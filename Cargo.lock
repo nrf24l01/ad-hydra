@@ -985,6 +985,7 @@ dependencies = [
 name = "hydra-protocol-runtime"
 version = "0.1.0"
 dependencies = [
+ "httparse",
  "hydra-domain",
  "hydra-protocol-sdk",
  "serde_json",

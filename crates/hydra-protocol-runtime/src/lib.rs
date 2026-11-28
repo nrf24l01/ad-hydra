@@ -3,6 +3,7 @@ mod decoder;
 mod framing;
 mod http;
 mod http_response;
+pub mod http_stream;
 mod raw;
 mod utf8;
 pub use decoder::ProtocolDecoder;
