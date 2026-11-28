@@ -61,6 +61,25 @@ pub(crate) enum Job {
 }
 
 impl Job {
+    #[cfg(test)]
+    fn debug_name(&self) -> &'static str {
+        match self {
+            Self::Chunk { to_ram, .. } => {
+                if *to_ram {
+                    "chunk-ram"
+                } else {
+                    "chunk-disk"
+                }
+            }
+            Self::Spill { .. } => "spill",
+            Self::Seal { .. } => "seal",
+            Self::Abort { .. } => "abort",
+            Self::Meta { .. } => "meta",
+            Self::Checkpoint { .. } => "checkpoint",
+            Self::Cleanup { .. } => "cleanup",
+        }
+    }
+
     fn flow_key(&self) -> String {
         match self {
             Self::Chunk { message, .. }
@@ -300,48 +319,60 @@ impl SealWaiter {
     }
 }
 
-/// Test-only gate that blocks the worker inside `process_spill`, making the
-/// "spill requested but not yet committed" window deterministic.
+/// Test-only gate that parks the worker inside `process_spill`.
+///
+/// The wait is a bounded 1 ms poll that also observes shutdown, and the gate is
+/// released by the RAII guard on drop. A panicking test therefore cannot wedge
+/// `CaptureStore::drop`; it fails the suite instead of hanging it.
 #[cfg(test)]
 pub(crate) struct SpillGate {
-    armed: std::sync::atomic::AtomicBool,
+    inflight: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
-    lock: Mutex<()>,
-    wake: Condvar,
+}
+
+/// Releases the gate when dropped, so a panic still unblocks the worker.
+#[cfg(test)]
+pub(crate) struct SpillGateGuard<'a> {
+    gate: &'a SpillGate,
+}
+
+#[cfg(test)]
+impl Drop for SpillGateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .released
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[cfg(test)]
 impl SpillGate {
     pub(crate) fn new() -> Self {
         Self {
-            armed: std::sync::atomic::AtomicBool::new(false),
-            released: std::sync::atomic::AtomicBool::new(false),
-            lock: Mutex::new(()),
-            wake: Condvar::new(),
+            inflight: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
-    pub(crate) fn arm(&self) {
+    pub(crate) fn arm_inflight(&self) -> SpillGateGuard<'_> {
         self.released
             .store(false, std::sync::atomic::Ordering::Release);
-        self.armed.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(crate) fn release(&self) {
-        self.released
+        self.inflight
             .store(true, std::sync::atomic::Ordering::Release);
-        self.wake.notify_all();
+        SpillGateGuard { gate: self }
     }
 
-    pub(crate) fn wait(&self) {
-        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+    /// Park until the guard drops, shutdown starts, or the gate is disarmed.
+    pub(crate) fn wait_inflight(&self, shutdown: &std::sync::atomic::AtomicBool) {
+        if !self.inflight.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.released.load(std::sync::atomic::Ordering::Acquire) {
-            guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        while !self.released.load(std::sync::atomic::Ordering::Acquire)
+            && !shutdown.load(std::sync::atomic::Ordering::Acquire)
+        {
+            thread::sleep(Duration::from_millis(1));
         }
-        self.armed
+        self.inflight
             .store(false, std::sync::atomic::Ordering::Release);
     }
 }
@@ -458,18 +489,41 @@ fn finish_pending(message: &MessageState) {
 }
 
 fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>, to_ram: bool) {
-    {
+    let route_to_ram = {
         // Once the worker cannot store this message's bytes any more, queued
         // chunks are dropped. The message is already marked incomplete, so the
         // loss is explicit rather than a silent hole in the prefix.
-        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         if core.stopped {
             drop(core);
             finish_pending(message);
             return;
         }
-    }
-    if to_ram {
+        if to_ram {
+            // Revalidate the admission-time routing. A RAM chunk admitted
+            // before the spill is ahead of it in this message's lane, so it may
+            // still write the live buffer (`spilling` is already set here but
+            // `spill_view` is not yet frozen). Once the spill has frozen the
+            // prefix there is no live buffer to append to, so such a chunk
+            // would vanish: fail the message explicitly instead of creating an
+            // unreadable tail.
+            if core.placement == CapturePlacement::Ram && core.spill_view.is_none() {
+                true
+            } else {
+                core.broken = Some("store_io");
+                core.stopped = true;
+                core.state = CaptureState::Incomplete;
+                core.reason = "store_io";
+                core.updated_ms = now_ms();
+                drop(core);
+                finish_pending(message);
+                return;
+            }
+        } else {
+            false
+        }
+    };
+    if route_to_ram {
         // Already-admitted bytes are always written: a later rejected append
         // must not create a hole in the durable prefix.
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -593,30 +647,32 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
 }
 
 fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
-    #[cfg(test)]
-    inner.spill_gate.wait();
-    let (data, permits, initial_file_len) = {
+    // Freeze the RAM prefix into a shared view. This *moves* the existing
+    // allocation into an `Arc` (no copy, no extra buffer) and leaves its
+    // permits attached to the message, so the bytes stay readable and
+    // permit-accounted for the whole spill.
+    let data = {
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            std::mem::take(&mut core.ram),
-            std::mem::take(&mut core.permits),
-            core.file_len,
-        )
+        if core.ram.is_empty() {
+            core.spilling = false;
+            drop(core);
+            finish_pending(message);
+            return;
+        }
+        let frozen: Arc<Vec<u8>> = Arc::new(std::mem::take(&mut core.ram));
+        core.spill_view = Some(frozen.clone());
+        frozen
     };
-    // Permits are released exactly once: after the RAM prefix is durable, or
-    // immediately when there was nothing left in RAM to spill.
-    if data.is_empty() {
-        drop(permits);
-        message
-            .core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .spilling = false;
-        finish_pending(message);
-        return;
-    }
-    let committed = message.committed_len.load(Ordering::Acquire);
+    // The spill runs after every chunk ahead of it in this message's lane, so
+    // the frozen prefix is exactly the committed prefix.
+    let committed = data.len() as u64;
+    message.committed_len.store(committed, Ordering::Release);
+
+    #[cfg(test)]
+    inner.spill_gate.wait_inflight(&inner.shutdown);
+
     let mut written = 0u64;
+    let mut original_file_len = None;
     let result = (|| -> Result<(), ()> {
         if super::store::format::safe_directory(&message.directory).is_err() {
             return Err(());
@@ -634,6 +690,7 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             (core.file_len, core.chunk_ends.clone())
         };
+        original_file_len = Some(file_len);
         let mut raw = chunk_ends.last().copied().unwrap_or(0);
         for chunk in data.chunks(MAX_CHUNK_DATA) {
             if chunk_ends.len() >= MAX_CHUNKS_PER_MESSAGE {
@@ -659,11 +716,13 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
         core.file_len = file_len;
         core.chunk_ends = chunk_ends;
         core.last_sync_len = committed;
-        // The spill is committed: the prefix now lives on disk and the RAM
-        // bytes are gone, so the placement flips in the same critical section
-        // that installs the file. Reads never see `Disk` without a file.
+        // Publish atomically: the prefix now lives on disk, so `spill_view` and
+        // the arena permits are released in the same critical section that
+        // installs the file and flips the placement.
         core.placement = CapturePlacement::Disk;
         core.spilling = false;
+        core.spill_view = None;
+        core.permits.clear();
         core.state = CaptureState::Partial;
         core.updated_ms = now_ms();
         message.durable_prefix.store(committed, Ordering::Release);
@@ -673,18 +732,20 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
         Ok(())
     })();
     if result.is_err() {
-        // Undo the partial write so physical bytes and quota accounting stay
-        // equal, and never leak the encoded size into `disk_bytes`.
-        if written > 0
-            && let Ok(file) = super::store::disk::DiskFile::open(&message.message_path)
+        // Roll the physical file back to its pre-spill length through a
+        // write-capable handle. If that cannot be proven, account the written
+        // bytes so eviction releases them: never unaccounted physical bytes.
+        if let Some(original) = original_file_len
+            && !rollback_file(&message.message_path, original, written)
         {
-            let _ = file.truncate(initial_file_len);
-            let _ = file.sync();
+            inner.disk_bytes.fetch_add(written, Ordering::Relaxed);
         }
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-        core.ram = data;
-        core.permits = permits;
+        // The frozen prefix is retained (still readable, permits still held)
+        // and the message stops here: the tail is explicitly incomplete.
+        core.spill_view = Some(data);
         core.spilling = false;
+        core.placement = CapturePlacement::Ram;
         core.broken = Some("store_fsync_failed");
         core.stopped = true;
         core.state = CaptureState::Incomplete;
@@ -694,10 +755,25 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
         drop(core);
         let _ = persist_meta(inner, message);
     } else {
-        drop(permits);
         let _ = persist_meta(inner, message);
     }
     finish_pending(message);
+}
+
+/// Truncate a partially written message file back to `original` bytes using a
+/// write-capable handle, and verify the physical length. Returns whether the
+/// rollback was proven.
+fn rollback_file(path: &std::path::Path, original: u64, written: u64) -> bool {
+    if written == 0 {
+        return true;
+    }
+    let Ok(file) = super::store::disk::DiskFile::open_rw(path) else {
+        return false;
+    };
+    if file.truncate(original).is_err() || file.sync().is_err() {
+        return false;
+    }
+    file.len().map(|len| len == original).unwrap_or(false)
 }
 
 fn process_seal(
@@ -1043,6 +1119,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("capture worker did not commit the expected bytes");
+    }
+
+    fn find_message_file_optional(directory: &Path) -> Option<PathBuf> {
+        let mut stack = vec![directory.to_owned()];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(directory).ok()? {
+                let path = entry.ok()?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("msg") {
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
 
     fn find_message_file(directory: &Path) -> PathBuf {
@@ -1756,29 +1847,172 @@ mod tests {
 
     #[test]
     fn spill_keeps_the_committed_prefix_readable() {
+        // I4: the window under test is the *in-flight* spill (RAM ownership
+        // already moved to the frozen snapshot, disk I/O not yet published).
+        // Arming before the take only exercised the queued window.
         let directory = temp_dir("spill-readable");
         let mut config = config(&directory, 20);
         config.ram_bytes = 4096;
         let store = CaptureStore::open(&config).unwrap();
-        store.arm_spill_gate();
         let handle = store
             .begin(id("spill-read", 1), "svc", b"GET / HTTP/1.1\r\n")
             .unwrap();
         wait_committed(&handle, 16);
-        // Crossing the threshold requests a spill, which is blocked at the gate.
+        let gate = store.arm_spill_gate_inflight();
+        // Crossing the threshold requests a spill; the worker freezes the RAM
+        // prefix and then blocks inside the disk write.
         assert_eq!(
             store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
             AppendOutcome::Appended { prefix_len: 27 }
         );
-        // The committed prefix must stay readable while the spill is in flight.
+        // While the spill owns the bytes and is writing them to disk, the whole
+        // committed prefix must still read back exactly.
         assert_eq!(read_all(&store, &handle), b"GET / HTTP/1.1\r\n");
-        store.release_spill_gate();
+        drop(gate);
         let sealed = store.seal(&handle, 27).unwrap();
         assert_eq!(sealed.durable_prefix, 27);
         assert_eq!(sealed.placement, CapturePlacement::Disk);
         assert_eq!(
             read_all(&store, &handle),
             b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn chunk_admitted_after_a_queued_spill_stays_on_disk() {
+        // N1: once a spill owns the RAM prefix, a chunk admitted while the
+        // spill is in flight must go to disk. If it were admitted to the RAM
+        // tier it would be written into a buffer that is no longer the read
+        // source, so its bytes would vanish while `committed_len` (and the seal
+        // fence) still counted them.
+        let directory = temp_dir("spill-routing");
+        let mut config = config(&directory, 1024);
+        config.ram_bytes = 128; // exactly two 64-byte RAM messages
+        let store = CaptureStore::open(&config).unwrap();
+
+        let target = store.begin(id("routing", 1), "svc", &[b'a'; 64]).unwrap();
+        wait_committed(&target, 64);
+        let filler = store.begin(id("routing", 2), "svc", &[b'f'; 64]).unwrap();
+        wait_committed(&filler, 64);
+        assert_eq!(store.counters().ram_permits, 128);
+
+        // Free the filler's permits *before* the spill is requested, so a later
+        // append can genuinely reach the RAM branch.
+        store.abort(&filler, "test_release");
+        for _ in 0..200 {
+            if store.status(&filler).unwrap().state == CaptureState::Aborted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = store.evict_expired(current_ms() + 61_000);
+        assert_eq!(store.counters().ram_permits, 64, "filler permits released");
+
+        let gate = store.arm_spill_gate_inflight();
+        // 128 bytes cannot fit the 64 free arena bytes, so this requests a
+        // spill of the committed 64-byte prefix; the 128 bytes themselves are
+        // admitted to disk.
+        assert_eq!(
+            store.append(&target, &[b'b'; 128]).unwrap(),
+            AppendOutcome::Appended { prefix_len: 192 }
+        );
+
+        // Permits are free (64) and `next_len` is below the threshold, so a
+        // pre-fix store would take the RAM branch here even though the spill is
+        // in flight. The fix routes it to disk.
+        assert_eq!(
+            store.append(&target, &[b'c'; 64]).unwrap(),
+            AppendOutcome::Appended { prefix_len: 256 }
+        );
+        drop(gate);
+
+        let sealed = store.seal(&target, 256).unwrap();
+        assert_eq!(sealed.durable_prefix, 256);
+        let mut expected = vec![b'a'; 64];
+        expected.extend(vec![b'b'; 128]);
+        expected.extend(vec![b'c'; 64]);
+        assert_eq!(
+            read_all(&store, &target),
+            expected,
+            "bytes admitted behind the spill must be present exactly once"
+        );
+        assert_eq!(store.status(&target).unwrap().state, CaptureState::Final);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_spill_rolls_back_physical_bytes() {
+        // N2: the rollback must use a write-capable handle. A read-only
+        // `set_len` silently fails (EINVAL), leaving chunk records on disk that
+        // nothing accounts for and only eviction can remove.
+        let directory = temp_dir("spill-rollback");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("rollback", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+        // A RAM-placed message has no message file before the spill.
+        assert!(find_message_file_optional(&directory).is_none());
+        let before = store.counters().bytes;
+
+        store.fail_next_fsync(true);
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        for _ in 0..400 {
+            if store.status(&handle).unwrap().reason == "store_fsync_failed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.status(&handle).unwrap().reason, "store_fsync_failed");
+
+        // The partially written chunk records must be gone from the file.
+        let physical = find_message_file_optional(&directory)
+            .map(|path| fs::metadata(path).unwrap().len())
+            .unwrap_or(0);
+        assert_eq!(
+            physical, 0,
+            "failed spill left {physical} unaccounted physical bytes"
+        );
+        // Only the (bounded) metadata rewrite may add accounting.
+        assert!(
+            store.counters().bytes <= before + 1024,
+            "failed spill leaked {} bytes of quota",
+            store.counters().bytes - before
+        );
+        // And eviction still returns the store to zero.
+        let _ = store.evict_expired(current_ms() + 61_000);
+        assert_eq!(store.counters().bytes, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn armed_spill_gate_never_hangs_store_drop() {
+        // N3: an armed-but-unreleased gate must not wedge shutdown. This models
+        // a panicking test that never reaches the explicit release.
+        let directory = temp_dir("spill-gate-drop");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("gate-drop", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+        let gate = store.arm_spill_gate_inflight();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        // Leak the guard: only the shutdown check can unblock the worker now.
+        // This models a panic that never reaches the guard's drop.
+        std::mem::forget(gate);
+        let start = std::time::Instant::now();
+        drop(store);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "store drop hung on an armed spill gate"
         );
         let _ = fs::remove_dir_all(&directory);
     }

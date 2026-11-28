@@ -580,16 +580,21 @@ impl CaptureStore {
         if piece.is_empty() {
             return true;
         }
-        let placement = {
+        let (placement, spilling) = {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             if core.stopped || core.broken.is_some() {
                 return false;
             }
-            core.placement
+            (core.placement, core.spilling)
         };
         let admitted = message.admitted_len.load(Ordering::Relaxed);
         let allowed = piece.len() as u64;
-        let mut to_ram = placement == CapturePlacement::Ram;
+        // Routing is decided here, once, under the message's admission lock.
+        // Once a spill owns the RAM prefix, every later chunk is disk-routed:
+        // a RAM chunk behind the spill would be written into a buffer that is
+        // no longer the read source, silently dropping bytes that the seal
+        // fence still counts.
+        let mut to_ram = placement == CapturePlacement::Ram && !spilling;
         let mut permit = None;
         if to_ram {
             let next_len = admitted.saturating_add(allowed);
@@ -939,16 +944,13 @@ impl CaptureStore {
         Ok(f())
     }
 
-    /// Test hook: block the worker the next time it processes a spill, so the
-    /// "spill requested but not committed" window is deterministic.
+    /// Test hook: park the worker inside the spill *after* the RAM prefix has
+    /// moved into the frozen snapshot and before the disk write is published.
+    /// The returned guard releases the gate on drop, so a panicking test cannot
+    /// wedge shutdown.
     #[cfg(test)]
-    pub(crate) fn arm_spill_gate(&self) {
-        self.inner.spill_gate.arm();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn release_spill_gate(&self) {
-        self.inner.spill_gate.release();
+    pub(crate) fn arm_spill_gate_inflight(&self) -> super::append::SpillGateGuard<'_> {
+        self.inner.spill_gate.arm_inflight()
     }
 
     /// Test hook: number of over-quota cleanup passes the worker ran.

@@ -61,6 +61,11 @@ pub(crate) struct MsgCore {
     /// The worker can no longer store this message's bytes (I/O, fsync or chunk
     /// limit). Queued chunks are dropped and the message is never `final`.
     pub(crate) stopped: bool,
+    /// Frozen, shared view of the RAM prefix while a spill owns it. This is the
+    /// *same* allocation as `ram` (moved into an `Arc`, never copied), so the
+    /// prefix stays readable for the whole spill without an extra buffer. While
+    /// it is set, `ram` is empty and no new RAM chunk may be admitted.
+    pub(crate) spill_view: Option<Arc<Vec<u8>>>,
     pub(crate) ram: Vec<u8>,
     pub(crate) permits: Vec<RamPermit>,
     pub(crate) file: Option<DiskFile>,
@@ -131,6 +136,7 @@ impl MessageState {
                 broken: None,
                 spilling: false,
                 stopped: false,
+                spill_view: None,
                 ram: Vec::new(),
                 permits: Vec::new(),
                 file: None,
@@ -153,6 +159,16 @@ impl MessageState {
             prefix_len: self.admitted_len.load(Ordering::Relaxed),
             durable_prefix: self.durable_prefix.load(Ordering::Relaxed),
             placement: core.placement,
+        }
+    }
+
+    /// Bytes of the prefix currently held in the RAM tier. While a spill owns
+    /// them they live in `spill_view`; otherwise in `ram`.
+    pub(crate) fn ram_prefix_len(&self) -> usize {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        match core.spill_view.as_ref() {
+            Some(view) => view.len(),
+            None => core.ram.len(),
         }
     }
 

@@ -26,6 +26,20 @@ impl DiskFile {
         })
     }
 
+    /// Open read+write. Required for rollback: `ftruncate` on a read-only
+    /// descriptor fails with `EINVAL`, so a rollback through `open` is a silent
+    /// no-op.
+    pub(crate) fn open_rw(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: Arc::new(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)?,
+            ),
+        })
+    }
+
     pub(crate) fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<u64> {
         self.file.write_all_at(bytes, offset)?;
         Ok(offset + bytes.len() as u64)
@@ -43,6 +57,11 @@ impl DiskFile {
     /// chunk record so physical bytes and the quota accounting stay equal.
     pub(crate) fn truncate(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
+    }
+
+    /// Current physical length, used to verify a rollback actually happened.
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        self.file.metadata().map(|metadata| metadata.len())
     }
 
     pub(crate) fn handle(&self) -> Arc<File> {

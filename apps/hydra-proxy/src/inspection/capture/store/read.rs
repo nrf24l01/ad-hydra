@@ -36,6 +36,21 @@ pub(crate) fn read_message(
     }
     let source = {
         let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        // While a spill owns the RAM prefix it lives in `spill_view`. That
+        // allocation is the same one the spill is writing to disk, so the
+        // committed prefix stays readable for the whole in-flight window.
+        if let Some(view) = core.spill_view.as_ref() {
+            let start = offset as usize;
+            let finish = end as usize;
+            if finish > view.len() {
+                return Err(StoreError::new(
+                    StoreErrorKind::Unavailable,
+                    "store_short_ram",
+                ));
+            }
+            buf[..finish - start].copy_from_slice(&view[start..finish]);
+            return Ok(finish - start);
+        }
         match core.placement {
             CapturePlacement::Ram => {
                 let start = offset as usize;
