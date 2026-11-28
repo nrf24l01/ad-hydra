@@ -1,10 +1,12 @@
 //! Domain/protobuf conversions for the capture contract.
 
+use crate::rules::{value_from_wire, value_to_wire};
 use crate::v1;
 use hydra_domain::capture::{
     CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage, CapturePlacement,
     CaptureState, HeaderField, MAX_MESSAGE_BYTES, PreviewMode,
 };
+use std::collections::BTreeMap;
 
 /// Largest preview retained in one capture event (4 KiB raw).
 const MAX_PREVIEW_BYTES: usize = 4096;
@@ -17,10 +19,25 @@ pub enum CaptureConversionError {
     UnknownPreviewMode(i32),
     UnknownPlacement(String),
     EmptyId(&'static str),
-    PrefixTooLarge { prefix_len: u64, max: u64 },
-    GenerationMismatch { generation: u64, prefix_len: u64 },
-    PreviewTooLarge { len: usize, max: usize },
+    PrefixTooLarge {
+        prefix_len: u64,
+        max: u64,
+    },
+    GenerationMismatch {
+        generation: u64,
+        prefix_len: u64,
+    },
+    PreviewTooLarge {
+        len: usize,
+        max: usize,
+    },
     OrdinalOverflow(u64),
+    CounterBeyondPrefix {
+        field: &'static str,
+        value: u64,
+        prefix_len: u64,
+    },
+    InvalidFieldValue(String),
 }
 
 impl std::fmt::Display for CaptureConversionError {
@@ -47,6 +64,14 @@ impl std::fmt::Display for CaptureConversionError {
             Self::OrdinalOverflow(ordinal) => {
                 write!(f, "capture ordinal {ordinal} does not fit u32")
             }
+            Self::CounterBeyondPrefix {
+                field,
+                value,
+                prefix_len,
+            } => write!(f, "capture {field} {value} exceeds prefix {prefix_len}"),
+            Self::InvalidFieldValue(reason) => {
+                write!(f, "invalid capture typed field: {reason}")
+            }
         }
     }
 }
@@ -56,10 +81,9 @@ impl std::error::Error for CaptureConversionError {}
 /// Convert a domain message into the canonical wire shape.
 ///
 /// The protobuf `CaptureMessage` deliberately has no `service_id` (the
-/// enclosing `Event` carries it), no standalone `placement` (the body
-/// reference carries it), and no `durable_prefix`/`parsed_through` slots.
-/// Published messages are durable and a successful pass reads the published
-/// prefix, so `from_proto` reconstructs those counters from `prefix_len`.
+/// enclosing `Event` carries it) and no standalone `placement` (the body
+/// reference carries it). Durable and parse progress are carried explicitly
+/// in additive optional fields 33/34; this function never infers them.
 pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
     v1::CaptureMessage {
         message_id: message.message_id.clone(),
@@ -80,8 +104,14 @@ pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
         preview: message.preview.clone(),
         preview_offset: message.preview_offset,
         preview_truncated: message.preview_truncated,
-        fields: None,
-        fields_truncated: false,
+        fields: (!message.fields.is_empty()).then(|| v1::FieldObject {
+            fields: message
+                .fields
+                .iter()
+                .map(|(name, value)| (name.clone(), value_to_wire(value)))
+                .collect(),
+        }),
+        fields_truncated: message.fields_truncated,
         reason: message.reason.clone(),
         opaque_offset: message.opaque_offset,
         ordinal: u64::from(message.ordinal),
@@ -94,6 +124,8 @@ pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
         reparse_count: message.counters.reparse_count,
         body_ref: message.body_ref.as_ref().map(to_proto_ref),
         entire_parse_supported: message.entire_parse_supported,
+        durable_prefix: Some(message.counters.durable_prefix),
+        parsed_through: Some(message.counters.parsed_through),
     }
 }
 
@@ -128,14 +160,39 @@ pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureC
     )?;
     let ordinal = u32::try_from(proto.ordinal)
         .map_err(|_| CaptureConversionError::OrdinalOverflow(proto.ordinal))?;
+    let durable_prefix = proto.durable_prefix.unwrap_or(0);
+    if durable_prefix > proto.prefix_len {
+        return Err(CaptureConversionError::CounterBeyondPrefix {
+            field: "durable_prefix",
+            value: durable_prefix,
+            prefix_len: proto.prefix_len,
+        });
+    }
+    let parsed_through = proto.parsed_through.unwrap_or(0);
+    if parsed_through > proto.prefix_len {
+        return Err(CaptureConversionError::CounterBeyondPrefix {
+            field: "parsed_through",
+            value: parsed_through,
+            prefix_len: proto.prefix_len,
+        });
+    }
+    let fields = match &proto.fields {
+        None => BTreeMap::new(),
+        Some(object) => object
+            .fields
+            .iter()
+            .map(|(name, value)| {
+                Ok((
+                    name.clone(),
+                    value_from_wire(value, 0).map_err(CaptureConversionError::InvalidFieldValue)?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?,
+    };
     let body_ref = proto.body_ref.as_ref().map(from_proto_ref).transpose()?;
     let placement = body_ref
         .as_ref()
         .map_or(CapturePlacement::Ram, |body_ref| body_ref.placement);
-    let parsed_through = match state {
-        CaptureState::Partial | CaptureState::Final => proto.prefix_len,
-        _ => 0,
-    };
     Ok(CaptureMessage {
         message_id,
         flow_id,
@@ -159,12 +216,13 @@ pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureC
         preview: proto.preview.clone(),
         preview_offset: proto.preview_offset,
         preview_truncated: proto.preview_truncated,
+        fields,
+        fields_truncated: proto.fields_truncated,
         reason: proto.reason.clone(),
         opaque_offset: proto.opaque_offset,
         counters: CaptureCounters {
             wire_bytes: proto.prefix_len,
-            // Only durable prefixes are published, so the published prefix is durable.
-            durable_prefix: proto.prefix_len,
+            durable_prefix,
             entity_bytes: proto.entity_bytes,
             parsed_through,
             reparse_count: proto.reparse_count,
@@ -228,15 +286,21 @@ fn header_from_proto(header: &v1::HeaderField) -> HeaderField {
 mod tests {
     use super::*;
     use crate::v1;
+    use hydra_domain::FieldValue;
     use hydra_domain::capture::{
         CAPTURE_B0, CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage,
         CaptureMessageId, CapturePlacement, CaptureState, HeaderField, MAX_MESSAGE_BYTES,
         PreviewMode,
     };
+    use std::collections::BTreeMap;
 
     fn sample_capture(state: CaptureState, prefix_len: u64) -> CaptureMessage {
         let message_id =
             CaptureMessageId::new("f1", CaptureDirection::ClientToServer, 7).as_string();
+        let parsed_through = match state {
+            CaptureState::Partial | CaptureState::Final => prefix_len,
+            _ => 0,
+        };
         CaptureMessage {
             message_id: message_id.clone(),
             flow_id: "f1".into(),
@@ -268,13 +332,15 @@ mod tests {
             preview: b"GET / HTTP/1.1\r\n".to_vec(),
             preview_offset: 0,
             preview_truncated: false,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
             reason: "milestone".into(),
             opaque_offset: Some(128),
             counters: CaptureCounters {
                 wire_bytes: prefix_len,
                 durable_prefix: prefix_len,
                 entity_bytes: 1024,
-                parsed_through: prefix_len,
+                parsed_through,
                 reparse_count: 2,
                 bytes_reparsed: prefix_len * 2,
                 body_bytes_seen: 512,
@@ -372,20 +438,20 @@ mod tests {
     #[test]
     fn envelope_fields_are_derived_not_carried() {
         // Documented constraints, not round-trip claims: the wire CaptureMessage
-        // has no service_id, standalone placement, durable_prefix, parsed_through
-        // or typed fields. Core takes service_id from the enclosing Event.
+        // has no service_id or standalone placement, and Core takes service_id
+        // from the enclosing Event.
         let mut message = sample_capture(CaptureState::Final, 8192);
         message.service_id = "svc-from-event".into();
         message.body_ref.as_mut().unwrap().placement = CapturePlacement::Disk;
         message.counters.durable_prefix = 8192;
         message.counters.parsed_through = 8192;
         let proto = to_proto(&message);
-        assert!(proto.fields.is_none());
         let back = from_proto(&proto).unwrap();
         assert_eq!(back.service_id, "");
         assert_eq!(back.placement, CapturePlacement::Disk);
-        assert_eq!(back.counters.durable_prefix, back.prefix_len);
-        assert_eq!(back.counters.parsed_through, back.prefix_len);
+        // Durable and parse progress are explicit wire facts, not inferred.
+        assert_eq!(back.counters.durable_prefix, 8192);
+        assert_eq!(back.counters.parsed_through, 8192);
         assert_eq!(back.counters.wire_bytes, back.prefix_len);
     }
 
@@ -518,5 +584,137 @@ mod tests {
         assert_eq!(back.counters.wire_bytes, 512);
         assert_eq!(back.counters.durable_prefix, 512);
         assert_eq!(back.counters.parsed_through, 0);
+    }
+
+    #[test]
+    fn preserves_durable_prefix_and_parsed_through_explicitly() {
+        // A partial milestone may be published before the append is fsynced.
+        let mut partial = sample_capture(CaptureState::Partial, 8192);
+        partial.counters.durable_prefix = 4096;
+        partial.counters.parsed_through = 8192;
+        let proto = to_proto(&partial);
+        assert_eq!(proto.durable_prefix, Some(4096));
+        assert_eq!(proto.parsed_through, Some(8192));
+        assert_eq!(from_proto(&proto).unwrap(), partial);
+        assert_eq!(from_proto(&proto).unwrap().counters.durable_prefix, 4096);
+    }
+
+    #[test]
+    fn aborted_keeps_previous_parsed_through() {
+        // An aborted message may follow a successful milestone; do not regress it.
+        let mut aborted = sample_capture(CaptureState::Aborted, 8192);
+        aborted.counters.durable_prefix = 8192;
+        aborted.counters.parsed_through = 4096;
+        let proto = to_proto(&aborted);
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back, aborted);
+        assert_eq!(back.counters.parsed_through, 4096);
+    }
+
+    #[test]
+    fn absent_counter_presence_reads_as_unknown_zero() {
+        // An old sender omits the additive fields; 0 means "unknown", not "durable".
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.durable_prefix = None;
+        proto.parsed_through = None;
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back.counters.durable_prefix, 0);
+        assert_eq!(back.counters.parsed_through, 0);
+    }
+
+    #[test]
+    fn rejects_counters_beyond_prefix() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.durable_prefix = Some(8193);
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::CounterBeyondPrefix {
+                field: "durable_prefix",
+                value: 8193,
+                prefix_len: 8192,
+            })
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.parsed_through = Some(8193);
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::CounterBeyondPrefix {
+                field: "parsed_through",
+                value: 8193,
+                prefix_len: 8192,
+            })
+        );
+    }
+
+    #[test]
+    fn typed_fields_round_trip_all_variants() {
+        let mut message = sample_capture(CaptureState::Final, 8192);
+        message.fields = BTreeMap::from([
+            ("string".into(), FieldValue::String("v".into())),
+            ("int".into(), FieldValue::Int(-5)),
+            ("uint".into(), FieldValue::Uint(u64::MAX)),
+            ("double".into(), FieldValue::Double(1.5)),
+            ("bool".into(), FieldValue::Bool(true)),
+            ("bytes".into(), FieldValue::Bytes(vec![0, 255])),
+            (
+                "object".into(),
+                FieldValue::Object(BTreeMap::from([(
+                    "nested".into(),
+                    FieldValue::String("x".into()),
+                )])),
+            ),
+            (
+                "list".into(),
+                FieldValue::List(vec![FieldValue::Int(1), FieldValue::Bool(false)]),
+            ),
+        ]);
+        message.fields_truncated = true;
+        let proto = to_proto(&message);
+        assert!(proto.fields.is_some());
+        assert!(proto.fields_truncated);
+        assert_eq!(from_proto(&proto).unwrap(), message);
+    }
+
+    #[test]
+    fn typed_fields_reject_missing_value_and_nonfinite_double() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Final, 8192));
+        proto.fields = Some(v1::FieldObject {
+            fields: std::collections::HashMap::from([(
+                "broken".into(),
+                v1::FieldValue { value: None },
+            )]),
+        });
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::InvalidFieldValue(
+                "missing value".into()
+            ))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Final, 8192));
+        proto.fields = Some(v1::FieldObject {
+            fields: std::collections::HashMap::from([(
+                "nan".into(),
+                v1::FieldValue {
+                    value: Some(v1::field_value::Value::DoubleValue(f64::NAN)),
+                },
+            )]),
+        });
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::InvalidFieldValue(
+                "nonfinite value".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_typed_fields_map_to_no_field_object() {
+        let message = sample_capture(CaptureState::Started, 0);
+        assert!(message.fields.is_empty());
+        let proto = to_proto(&message);
+        assert!(proto.fields.is_none());
+        assert!(from_proto(&proto).unwrap().fields.is_empty());
     }
 }

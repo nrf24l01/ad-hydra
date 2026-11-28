@@ -237,7 +237,8 @@ spec §19.4; `capture_protocol_version=1` capability gate so an old Core never r
   - `HeaderField { name: String, value: String }`
   - `CaptureCounters { wire_bytes, durable_prefix, entity_bytes, parsed_through, reparse_count, bytes_reparsed, body_bytes_seen, body_length: Option<u64> }`
   - `CaptureBodyRef { store_id, message_id, generation, prefix_len, placement }`
-  - `CaptureMessage { message_id, flow_id, service_id, direction, protocol_id, message_type, state, revision, generation, prefix_len, ordinal, entire_parse, entire_parse_supported, headers, trailers, headers_truncated, trailers_truncated, preview, preview_offset, preview_truncated, reason, opaque_offset: Option<u64>, counters, placement, body_ref: Option<CaptureBodyRef> }`
+  - `PreviewMode { None, Delta, Snapshot }` with `as_str()`, `code() -> i32`, `from_code(i32) -> Option<Self>`
+  - `CaptureMessage { message_id, flow_id, service_id, direction, protocol_id, message_type, state, revision, generation, prefix_len, ordinal, entire_parse, entire_parse_supported, headers, trailers, headers_truncated, trailers_truncated, preview_mode: PreviewMode, preview, preview_offset, preview_truncated, fields: BTreeMap<String, hydra_domain::FieldValue>, fields_truncated, reason, opaque_offset: Option<u64>, counters, placement, body_ref: Option<CaptureBodyRef> }`
   - `CaptureMessageId::new(flow_id: &str, direction: CaptureDirection, ordinal: u32) -> Self`, `as_string()`, `parse(&str) -> Option<Self>`
   - `hydra_wire::capture::{to_proto, from_proto, to_proto_ref, from_proto_ref}`
 
@@ -270,19 +271,26 @@ Expected: FAIL — module `capture` and conversion functions do not exist.
 - [ ] **Step 3: Add the additive proto fields**
 
 Add exactly: `HeaderField`, `CaptureState`, `PreviewMode`, `CaptureBodyRef`, `CaptureMessage`
-(fields 1–32 as in spec §11.1); `Event.capture_sequence = 5`, `Event.spool_epoch_id = 6`,
+(fields 1–32 as in spec §11.1, plus additive optional `durable_prefix = 33` and
+`parsed_through = 34`); `Event.capture_sequence = 5`, `Event.spool_epoch_id = 6`,
 `Event.payload.capture = 17`; `EventLoss.first_sequence = 3`, `last_sequence = 4`,
 `spool_epoch_id = 5`; `StreamTelemetryRequest.capture_protocol_version = 2`,
 `spool_epoch_id = 3`, `after_sequence = 4`; `ProxyStatus` capture counters at 21+; reserve nothing
-else. Do not renumber existing fields. Do **not** add the `AckCapture`/`GetCaptureBody` RPCs here:
-adding an RPC makes tonic's generated server trait require the method, so each RPC is added in the
-task that implements it (Task 8 and Task 11). This keeps `cargo check` green without a stub.
+else. Do not renumber existing fields. `opaque_offset = 22` is `optional uint64` so a failure at
+byte 0 is distinguishable from an absent offset. Fields 33/34 are optional so an old sender's
+absence reads as unknown (`0`), never as inferred durability or parse success. Do **not** add the
+`AckCapture`/`GetCaptureBody` RPCs here: adding an RPC makes tonic's generated server trait require
+the method, so each RPC is added in the task that implements it (Task 8 and Task 11). This keeps
+`cargo check` green without a stub.
 
 - [ ] **Step 4: Implement the domain model and wire conversions**
 
 Domain types are pure (`serde` only). `to_proto` maps enums by `code()`; `from_proto` rejects
 unknown enum values and empty ids with a typed `CaptureConversionError`. `from_proto` enforces
-`prefix_len <= MAX_MESSAGE_BYTES`, `generation == prefix_len`, and `preview.len() <= 4096`.
+`prefix_len <= MAX_MESSAGE_BYTES`, `generation == prefix_len`, `preview.len() <= 4096`, and
+`durable_prefix <= prefix_len`, `parsed_through <= prefix_len`. Typed `fields` use the existing
+`hydra_domain::FieldValue` model and are converted through the existing wire value helpers, so
+string/int/uint/double/bool/bytes/object/list values keep their type and bytes.
 
 - [ ] **Step 5: Run tests**
 

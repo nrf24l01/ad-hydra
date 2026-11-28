@@ -507,6 +507,10 @@ message CaptureMessage {
   uint32 reparse_count = 30;
   CaptureBodyRef body_ref = 31;  // no full body on the wire
   bool entire_parse_supported = 32;
+  // Additive counter presence. Absent means "unknown" (older sender), not zero
+  // durability and not "no successful pass". Values are <= prefix_len.
+  optional uint64 durable_prefix = 33;
+  optional uint64 parsed_through = 34;
 }
 
 message ParsedMessage {

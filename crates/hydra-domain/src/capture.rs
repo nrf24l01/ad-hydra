@@ -4,6 +4,9 @@
 //! transport, database, or runtime dependencies.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::FieldValue;
 
 /// Hard cap for one captured HTTP message, raw wire bytes included.
 pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -212,8 +215,8 @@ pub struct CaptureBodyRef {
 }
 
 /// One captured HTTP message. Raw bytes are the primary artifact; parsed
-/// headers and preview are supplemental and may be absent.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// headers, typed fields and preview are supplemental and may be absent.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CaptureMessage {
     pub message_id: String,
     pub flow_id: String,
@@ -236,6 +239,9 @@ pub struct CaptureMessage {
     pub preview: Vec<u8>,
     pub preview_offset: u64,
     pub preview_truncated: bool,
+    /// Bounded typed decoder output; supplemental to the raw prefix.
+    pub fields: BTreeMap<String, FieldValue>,
+    pub fields_truncated: bool,
     pub reason: String,
     pub opaque_offset: Option<u64>,
     pub counters: CaptureCounters,
