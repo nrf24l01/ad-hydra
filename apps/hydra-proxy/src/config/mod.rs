@@ -211,6 +211,33 @@ mod tests {
     }
 
     #[test]
+    fn every_valid_config_can_open_the_store() {
+        // M1 regression: the config must never accept a value the store rejects.
+        type Case = (&'static str, fn(&mut CaptureConfig));
+        let edge: [Case; 8] = [
+            ("quota floor", |c| c.quota_bytes = 32 * 1024 * 1024),
+            ("quota ceiling", |c| c.quota_bytes = 2 * 1024 * 1024 * 1024),
+            ("ttl floor", |c| c.ttl_ms = 1000),
+            ("ttl ceiling", |c| c.ttl_ms = 24 * 60 * 60 * 1000),
+            ("ram floor", |c| c.ram_bytes = 1024 * 1024),
+            ("ram ceiling", |c| c.ram_bytes = 1024 * 1024 * 1024),
+            ("threshold ceiling", |c| {
+                c.ram_threshold = hydra_domain::capture::MAX_MESSAGE_BYTES;
+            }),
+            ("append ceiling", |c| c.append_bytes = 64 * 1024 * 1024),
+        ];
+        for (label, mutate) in edge {
+            let mut capture = CaptureConfig::default();
+            mutate(&mut capture);
+            assert!(capture.validate().is_ok(), "{label}: config rejected");
+            assert!(
+                capture.store_config().validate().is_ok(),
+                "{label}: store rejected a valid config"
+            );
+        }
+    }
+
+    #[test]
     fn capture_maps_to_the_store_config() {
         let capture = CaptureConfig {
             path: "/tmp/hydra-capture-config".into(),

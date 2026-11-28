@@ -269,6 +269,12 @@ impl Queue {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.chunks, state.bytes)
     }
+
+    /// Per-flow in-flight byte share. Admission splits input into pieces no
+    /// larger than this, so a single piece always fits an empty flow slot.
+    pub(crate) fn share_bytes(&self) -> u64 {
+        self.share_bytes
+    }
 }
 
 #[derive(Default)]
@@ -294,6 +300,52 @@ impl SealWaiter {
     }
 }
 
+/// Test-only gate that blocks the worker inside `process_spill`, making the
+/// "spill requested but not yet committed" window deterministic.
+#[cfg(test)]
+pub(crate) struct SpillGate {
+    armed: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+#[cfg(test)]
+impl SpillGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn arm(&self) {
+        self.released
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.armed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wait(&self) {
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.released.load(std::sync::atomic::Ordering::Acquire) {
+            guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(crate) fn spawn(inner: Arc<StoreInner>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("capture-store".into())
@@ -302,6 +354,20 @@ pub(crate) fn spawn(inner: Arc<StoreInner>) -> std::io::Result<JoinHandle<()>> {
 
 fn run(inner: Arc<StoreInner>) {
     loop {
+        // Shutdown is checked first so a paused (test) or idle worker can never
+        // ignore it and hang `CaptureStore::drop`.
+        if inner.shutdown.load(Ordering::Acquire) {
+            // Drain already-admitted work so a seal waiter is not stranded.
+            let mut drained = 0;
+            while drained < 4096 {
+                let Some(job) = inner.queue.pop_data().or_else(|| inner.queue.pop_control()) else {
+                    break;
+                };
+                process(&inner, job);
+                drained += 1;
+            }
+            break;
+        }
         #[cfg(test)]
         if inner.paused.load(Ordering::Acquire) {
             inner.queue.wait_timeout(Duration::from_millis(10));
@@ -317,20 +383,15 @@ fn run(inner: Arc<StoreInner>) {
             did_work = true;
         }
         if inner.disk_bytes.load(Ordering::Relaxed) > inner.quota_bytes() {
-            cleanup(&inner, now_ms());
-            did_work = true;
-        }
-        if inner.shutdown.load(Ordering::Acquire) {
-            // Drain already-admitted work so a seal waiter is not stranded.
-            let mut drained = 0;
-            while drained < 4096 {
-                let Some(job) = inner.queue.pop_data().or_else(|| inner.queue.pop_control()) else {
-                    break;
-                };
-                process(&inner, job);
-                drained += 1;
+            #[cfg(test)]
+            inner.over_quota_passes.fetch_add(1, Ordering::Relaxed);
+            let report = cleanup(&inner, now_ms());
+            // Only real progress counts as work. When every candidate is pinned
+            // (a live body fetch, an in-flight admission) the loop must fall
+            // through to the bounded wait instead of spinning on the map lock.
+            if report.evicted > 0 {
+                did_work = true;
             }
-            break;
         }
         if !did_work {
             inner.queue.wait_timeout(Duration::from_millis(50));
@@ -397,6 +458,17 @@ fn finish_pending(message: &MessageState) {
 }
 
 fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>, to_ram: bool) {
+    {
+        // Once the worker cannot store this message's bytes any more, queued
+        // chunks are dropped. The message is already marked incomplete, so the
+        // loss is explicit rather than a silent hole in the prefix.
+        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.stopped {
+            drop(core);
+            finish_pending(message);
+            return;
+        }
+    }
     if to_ram {
         // Already-admitted bytes are always written: a later rejected append
         // must not create a hole in the durable prefix.
@@ -416,6 +488,17 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
 
     // Disk tier. The per-message lock is never held across file I/O: the relay
     // admits appends on the same message and must not wait for the disk.
+    if let Err(error) = super::store::format::safe_directory(&message.directory) {
+        tracing::warn!(%error, "capture store flow directory");
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.broken = Some("store_io");
+        core.stopped = true;
+        core.state = CaptureState::Incomplete;
+        core.reason = "store_io";
+        drop(core);
+        finish_pending(message);
+        return;
+    }
     let existing = {
         let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         core.file.clone()
@@ -424,12 +507,15 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
         Some(file) => file,
         None => match super::store::disk::DiskFile::create(&message.message_path) {
             Ok(file) => {
+                // The directory entry must be durable before any data fsync.
+                let _ = super::store::format::fsync_dir(&message.directory);
                 message.core.lock().unwrap_or_else(|e| e.into_inner()).file = Some(file.clone());
                 file
             }
             Err(_) => {
                 let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.broken = Some("store_io");
+                core.stopped = true;
                 core.state = CaptureState::Incomplete;
                 core.reason = "store_io";
                 drop(core);
@@ -495,6 +581,7 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
     }
     if let Some(reason) = failure {
         core.broken = Some(reason);
+        core.stopped = true;
         core.state = CaptureState::Incomplete;
         core.reason = reason;
     } else if core.state == CaptureState::Started {
@@ -506,22 +593,34 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
 }
 
 fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
-    let (data, permits) = {
+    #[cfg(test)]
+    inner.spill_gate.wait();
+    let (data, permits, initial_file_len) = {
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut core.ram),
             std::mem::take(&mut core.permits),
+            core.file_len,
         )
     };
     // Permits are released exactly once: after the RAM prefix is durable, or
     // immediately when there was nothing left in RAM to spill.
     if data.is_empty() {
         drop(permits);
+        message
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spilling = false;
         finish_pending(message);
         return;
     }
     let committed = message.committed_len.load(Ordering::Acquire);
+    let mut written = 0u64;
     let result = (|| -> Result<(), ()> {
+        if super::store::format::safe_directory(&message.directory).is_err() {
+            return Err(());
+        }
         let file = {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             core.file
@@ -530,6 +629,7 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
                 .unwrap_or_else(|| super::store::disk::DiskFile::create(&message.message_path))
                 .map_err(|_| ())?
         };
+        let _ = super::store::format::fsync_dir(&message.directory);
         let (mut file_len, mut chunk_ends) = {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             (core.file_len, core.chunk_ends.clone())
@@ -546,9 +646,7 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
                     file_len = next;
                     raw = raw.saturating_add(chunk.len() as u64);
                     chunk_ends.push(raw);
-                    inner
-                        .disk_bytes
-                        .fetch_add(encoded.len() as u64, Ordering::Relaxed);
+                    written = written.saturating_add(encoded.len() as u64);
                 }
                 Err(_) => return Err(()),
             }
@@ -561,19 +659,34 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
         core.file_len = file_len;
         core.chunk_ends = chunk_ends;
         core.last_sync_len = committed;
+        // The spill is committed: the prefix now lives on disk and the RAM
+        // bytes are gone, so the placement flips in the same critical section
+        // that installs the file. Reads never see `Disk` without a file.
         core.placement = CapturePlacement::Disk;
+        core.spilling = false;
         core.state = CaptureState::Partial;
         core.updated_ms = now_ms();
         message.durable_prefix.store(committed, Ordering::Release);
+        inner.disk_bytes.fetch_add(written, Ordering::Relaxed);
+        written = 0;
         drop(core);
         Ok(())
     })();
     if result.is_err() {
+        // Undo the partial write so physical bytes and quota accounting stay
+        // equal, and never leak the encoded size into `disk_bytes`.
+        if written > 0
+            && let Ok(file) = super::store::disk::DiskFile::open(&message.message_path)
+        {
+            let _ = file.truncate(initial_file_len);
+            let _ = file.sync();
+        }
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         core.ram = data;
         core.permits = permits;
-        core.placement = CapturePlacement::Ram;
+        core.spilling = false;
         core.broken = Some("store_fsync_failed");
+        core.stopped = true;
         core.state = CaptureState::Incomplete;
         core.reason = "store_fsync_failed";
         core.updated_ms = now_ms();
@@ -707,6 +820,38 @@ fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'stat
 }
 
 fn persist_meta(inner: &Arc<StoreInner>, message: &MessageState) -> Result<(), StoreError> {
+    // The worker owns all filesystem creation: the flow directory (never the
+    // relay thread) and, for a disk-placed message, the message file before its
+    // first metadata record so the directory entry exists when meta lands.
+    if let Err(error) = super::store::format::safe_directory(&message.directory) {
+        tracing::warn!(%error, "capture store flow directory");
+        return Err(StoreError::new(StoreErrorKind::Io, "store_directory"));
+    }
+    let placement = message
+        .core
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .placement;
+    if placement == CapturePlacement::Disk {
+        let missing = message
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file
+            .is_none();
+        if missing && !message.message_path.exists() {
+            match super::store::disk::DiskFile::create(&message.message_path) {
+                Ok(file) => {
+                    let _ = super::store::format::fsync_dir(&message.directory);
+                    message.core.lock().unwrap_or_else(|e| e.into_inner()).file = Some(file);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    return Err(StoreError::new(StoreErrorKind::Io, "store_io"));
+                }
+            }
+        }
+    }
     let before = {
         let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         core.meta_bytes
@@ -751,9 +896,14 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
             if victims.len() >= super::store::MAX_EVICTIONS_PER_PASS {
                 break;
             }
-            if message.pending.load(Ordering::Acquire) > 0
-                || message.readers.load(Ordering::Acquire) > 0
-            {
+            // Hold the admission lock across the check *and* the removal: a
+            // message being appended to is pinned, never unlinked underneath
+            // the writer. `try_lock` keeps cleanup from ever blocking.
+            let Ok(_admission) = message.admission.try_lock() else {
+                report.pinned += 1;
+                continue;
+            };
+            if !evictable(message) {
                 report.pinned += 1;
                 continue;
             }
@@ -774,6 +924,7 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
             }
             let bytes = message.disk_accounted();
             if messages.remove(&message.key).is_some() {
+                message.evicted.store(true, Ordering::Release);
                 if expired {
                     report.expired += 1;
                 }
@@ -788,9 +939,11 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
             if projected <= quota {
                 break;
             }
-            if message.pending.load(Ordering::Acquire) > 0
-                || message.readers.load(Ordering::Acquire) > 0
-            {
+            let Ok(_admission) = message.admission.try_lock() else {
+                report.pinned += 1;
+                continue;
+            };
+            if !evictable(message) {
                 report.pinned += 1;
                 continue;
             }
@@ -802,6 +955,7 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
             }
             let bytes = message.disk_accounted();
             if messages.remove(&message.key).is_some() {
+                message.evicted.store(true, Ordering::Release);
                 report.evicted += 1;
                 projected = projected.saturating_sub(bytes);
                 victims.push(message.clone());
@@ -819,6 +973,15 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
         report.bytes = report.bytes.saturating_add(bytes);
     }
     report
+}
+
+/// A message is evictable only when no job is pending, no reader holds it and
+/// it has not already been removed. The caller holds the admission lock, so an
+/// in-flight append cannot interleave with the removal.
+fn evictable(message: &MessageState) -> bool {
+    !message.evicted.load(Ordering::Acquire)
+        && message.pending.load(Ordering::Acquire) == 0
+        && message.readers.load(Ordering::Acquire) == 0
 }
 
 #[cfg(test)]
@@ -1387,6 +1550,94 @@ mod tests {
     }
 
     #[test]
+    fn seal_is_serialized_with_append_and_sees_the_admitted_prefix() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let directory = temp_dir("seal-serialize");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store.begin(id("seal", 1), "svc", b"0123456789").unwrap();
+        store.append(&handle, b"abcdefghij").unwrap();
+        wait_committed(&handle, 20);
+
+        // A seal must wait for an in-flight append rather than read a torn
+        // admitted length. Holding the admission lock models that append.
+        let sealed = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let thread = store
+            .with_admission_held(&handle, || {
+                let store = store.clone();
+                let handle = handle.clone();
+                let thread_flag = sealed.clone();
+                let check_flag = sealed.clone();
+                let thread = std::thread::spawn(move || {
+                    let result = store.seal(&handle, 20);
+                    thread_flag.store(true, AtomicOrdering::Release);
+                    let _ = tx.send(result.is_ok());
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(
+                    !check_flag.load(AtomicOrdering::Acquire),
+                    "seal completed while an append held the admission lock"
+                );
+                thread
+            })
+            .unwrap();
+        thread.join().unwrap();
+        assert!(rx.recv().unwrap(), "seal failed after the append released");
+
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Final);
+        assert_eq!(
+            status.reason, "",
+            "a serialized seal must not report tail loss"
+        );
+        assert_eq!(status.durable_prefix, 20);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn sequential_append_then_seal_never_reports_tail_loss() {
+        use std::sync::{Arc, Barrier};
+
+        // The Task 7 contract: seal runs after every append for the message has
+        // been admitted, possibly from a different thread.
+        let directory = temp_dir("seal-after-append");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        for round in 0..40 {
+            let handle = store
+                .begin(id("seal-after", round), "svc", b"0123456789")
+                .unwrap();
+            let appender_barrier = Arc::new(Barrier::new(2));
+            let appender = {
+                let store = store.clone();
+                let barrier = appender_barrier.clone();
+                let handle = handle.clone();
+                let main = appender_barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..3 {
+                        store.append(&handle, b"abcdefghij").unwrap();
+                    }
+                    drop(main);
+                })
+            };
+            appender_barrier.wait();
+            appender.join().unwrap();
+            let sealed = std::thread::spawn({
+                let store = store.clone();
+                let handle = handle.clone();
+                move || store.seal(&handle, 40)
+            });
+            let sealed = sealed.join().unwrap().unwrap();
+            assert_eq!(sealed.durable_prefix, 40, "round {round}");
+            let status = store.status(&handle).unwrap();
+            assert_eq!(status.state, CaptureState::Final, "round {round}");
+            assert_eq!(status.reason, "", "round {round}");
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn stale_generation_is_a_typed_error() {
         let directory = temp_dir("stale");
         let store = CaptureStore::open(&config(&directory, 16)).unwrap();
@@ -1404,6 +1655,334 @@ mod tests {
             .read_at_generation(&handle, sealed.durable_prefix, 0, &mut buffer)
             .unwrap();
         assert_eq!(read, 4);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // ---- fix round 1 regressions (review I1-I8) ----
+
+    #[test]
+    fn ram_budget_marks_incomplete_without_blocking() {
+        let directory = temp_dir("ram-budget");
+        // 128-byte arena and threshold: two 64-byte messages fill it exactly.
+        let mut config = config(&directory, 128);
+        config.ram_bytes = 128;
+        let store = CaptureStore::open(&config).unwrap();
+
+        // One disk message so the store has real bytes to be "over quota".
+        let disk = store.begin(id("ram", 1), "svc", &[b'd'; 200]).unwrap();
+        wait_committed(&disk, 200);
+        let ram_a = store.begin(id("ram", 2), "svc", &[b'a'; 64]).unwrap();
+        wait_committed(&ram_a, 64);
+        let ram_b = store.begin(id("ram", 3), "svc", &[b'b'; 64]).unwrap();
+        wait_committed(&ram_b, 64);
+        assert_eq!(store.counters().ram_permits, 128);
+
+        // Pin every message so cleanup can neither free disk bytes nor release
+        // permits: the store is then permanently over quota with a full arena.
+        let _pin_disk = store.pin_for_test(&disk).unwrap();
+        let _pin_a = store.pin_for_test(&ram_a).unwrap();
+        let _pin_b = store.pin_for_test(&ram_b).unwrap();
+        store.set_quota(1);
+
+        // A new RAM-sized message: arena full + over quota => ram_budget.
+        let over = store.begin(id("ram", 4), "svc", &[b'c'; 32]).unwrap();
+        let status = store.status(&over).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "ram_budget");
+
+        // Appending to a RAM message with a full arena and over quota is
+        // backpressured immediately, never blocked.
+        let (sender, receiver) = mpsc::channel();
+        let appender = store.clone();
+        let handle = ram_b.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(appender.append(&handle, &[b'x'; 4]));
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("append blocked on a full arena")
+            .unwrap();
+        assert_eq!(outcome, AppendOutcome::Backpressured);
+        assert_eq!(store.status(&ram_b).unwrap().reason, "ram_budget");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn over_quota_worker_does_not_spin_on_pinned_messages() {
+        let directory = temp_dir("no-spin");
+        let mut config = config(&directory, 4096);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store.begin(id("spin", 1), "svc", &[b'a'; 600]).unwrap();
+        wait_committed(&handle, 600);
+        let _pin = store.pin_for_test(&handle).unwrap();
+        // Over quota with the only message pinned: cleanup can evict nothing.
+        store.set_quota(1);
+        let before = store.over_quota_passes();
+        std::thread::sleep(Duration::from_millis(300));
+        let passes = store.over_quota_passes() - before;
+        // A spinning worker would run thousands of passes in 300 ms; the fixed
+        // loop retries at the bounded wait cadence.
+        assert!(passes < 20, "worker ran {passes} over-quota passes");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rejected_append_releases_its_ram_permit() {
+        let directory = temp_dir("permit-release");
+        let mut config = config(&directory, 4096);
+        config.ram_bytes = 64 * 1024;
+        config.append_chunks = 2; // share_chunks = 1
+        config.append_bytes = 64 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let handle = store.begin(id("permit", 1), "svc", b"aaaa").unwrap();
+        let permits = store.counters().ram_permits;
+        assert_eq!(permits, 4);
+        // The flow share is already consumed by the first chunk, so this append
+        // is rejected after its permit would have been acquired.
+        assert_eq!(
+            store.append(&handle, &[b'x'; 4000]).unwrap(),
+            AppendOutcome::Backpressured
+        );
+        assert_eq!(
+            store.counters().ram_permits,
+            permits,
+            "a rejected append must not retain arena bytes"
+        );
+        store.pause_worker(false);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn spill_keeps_the_committed_prefix_readable() {
+        let directory = temp_dir("spill-readable");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        store.arm_spill_gate();
+        let handle = store
+            .begin(id("spill-read", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+        // Crossing the threshold requests a spill, which is blocked at the gate.
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        // The committed prefix must stay readable while the spill is in flight.
+        assert_eq!(read_all(&store, &handle), b"GET / HTTP/1.1\r\n");
+        store.release_spill_gate();
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert_eq!(sealed.placement, CapturePlacement::Disk);
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn first_chunk_larger_than_the_flow_share_is_admitted() {
+        let directory = temp_dir("first-share");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 4; // share_chunks = 1
+        config.append_bytes = 64 * 1024; // minimum allowed; old share was 16 KiB
+        let store = CaptureStore::open(&config).unwrap();
+        let first = vec![b'h'; 64 * 1024];
+        let handle = store.begin(id("first-share", 1), "svc", &first).unwrap();
+        // The handle reports the prefix that was actually accepted.
+        assert_eq!(handle.generation, 64 * 1024);
+        assert_eq!(store.status(&handle).unwrap().prefix_len, 64 * 1024);
+        let sealed = store.seal(&handle, 64 * 1024).unwrap();
+        assert_eq!(sealed.durable_prefix, 64 * 1024);
+        assert_eq!(read_all(&store, &handle), first);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_begin_never_duplicates_or_exceeds_the_active_cap() {
+        use std::sync::{Arc, Barrier};
+
+        let directory = temp_dir("begin-race");
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 64 * 1024; // max_active = 16
+        let store = CaptureStore::open(&config).unwrap();
+
+        // Same id, 32 threads: exactly one insert may win.
+        for round in 0..8 {
+            let barrier = Arc::new(Barrier::new(32));
+            let mut threads = Vec::new();
+            for _ in 0..32 {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                let id = id("dup", round);
+                threads.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    store.begin(id, "svc", b"x").is_ok()
+                }));
+            }
+            let winners = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|won| *won)
+                .count();
+            assert_eq!(winners, 1, "round {round}: {winners} inserts won");
+        }
+        assert_eq!(store.active_messages(), 8);
+        assert_eq!(store.counters().messages, 8);
+
+        // Distinct ids beyond the remaining capacity: the map must never
+        // exceed max_active (16).
+        let barrier = Arc::new(Barrier::new(24));
+        let mut threads = Vec::new();
+        for ordinal in 0..24 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let id = id("cap", ordinal);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.begin(id, "svc", b"x").is_ok()
+            }));
+        }
+        let winners = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 8, "only the remaining 8 slots may be filled");
+        assert_eq!(store.active_messages(), 16);
+        assert_eq!(store.counters().messages, 16);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn eviction_skips_a_message_whose_admission_is_in_flight() {
+        let directory = temp_dir("admission-pin");
+        let mut config = config(&directory, 16);
+        config.ttl_ms = 1000;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("admission", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        store.seal(&handle, 27).unwrap();
+
+        // While an admission is in flight, eviction must pin, not remove.
+        let report = store
+            .with_admission_held(&handle, || store.evict_expired(current_ms() + 2000))
+            .unwrap();
+        assert_eq!(report.evicted, 0, "{report:?}");
+        assert_eq!(report.pinned, 1, "{report:?}");
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        // With the admission released the message is evictable again.
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 1, "{report:?}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_append_and_eviction_keep_accounting_exact() {
+        use std::sync::{Arc, Barrier};
+
+        let directory = temp_dir("append-evict");
+        let config = config(&directory, 4096);
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store.begin(id("storm", 1), "svc", b"seed").unwrap();
+        wait_committed(&handle, 4);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let appender = {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut appended = Vec::new();
+                for _ in 0..200 {
+                    match store.append(&handle, b"0123456789") {
+                        Ok(AppendOutcome::Appended { prefix_len }) => appended.push(prefix_len),
+                        // A concurrent eviction may retire the message: that is
+                        // a typed error, never a silent `Appended`.
+                        Ok(_) | Err(_) => break,
+                    }
+                }
+                appended
+            })
+        };
+        let evictor = {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    let _ = store.evict_expired(current_ms());
+                }
+            })
+        };
+        let appended = appender.join().unwrap();
+        evictor.join().unwrap();
+        // Every reported prefix is monotonic and within the cap.
+        let mut last = 0u64;
+        for prefix in appended {
+            assert!(prefix > last, "prefix went backwards: {prefix} <= {last}");
+            assert!(prefix <= MAX_MESSAGE_BYTES);
+            last = prefix;
+        }
+        // An active message is only evictable once it is terminal; seal it and
+        // then expire it, and accounting must return to exactly zero.
+        if let Ok(status) = store.status(&handle) {
+            let _ = store.seal(&handle, status.prefix_len);
+        }
+        let _ = store.evict_expired(current_ms() + 61_000);
+        assert_eq!(store.counters().bytes, 0);
+        assert_eq!(store.counters().messages, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_spill_does_not_leak_disk_accounting() {
+        let directory = temp_dir("spill-fail");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("spill-fail", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+        let before = store.counters().bytes;
+        // The spill's fsync fails.
+        store.fail_next_fsync(true);
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        for _ in 0..400 {
+            if store.status(&handle).unwrap().reason == "store_fsync_failed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "store_fsync_failed");
+        // The failed spill's encoded bytes must not survive as unreleasable
+        // quota; only the (bounded) metadata rewrite may add bytes.
+        assert!(
+            store.counters().bytes <= before + 1024,
+            "failed spill leaked {} bytes",
+            store.counters().bytes - before
+        );
+        let _ = store.evict_expired(current_ms() + 61_000);
+        assert_eq!(
+            store.counters().bytes,
+            0,
+            "eviction must release every accounted byte"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 }

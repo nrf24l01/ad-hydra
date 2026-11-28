@@ -3,10 +3,15 @@
 //! Recovery trusts only valid chunk CRCs. It truncates a damaged tail, marks
 //! the loss, rebuilds the bounded index and reports durable-but-unparsed
 //! messages plus persisted final checkpoints for Task 5.
+//!
+//! The scan is streaming and bounded: it never collects a directory into a
+//! `Vec`, it stops at the same entry/active/quota bounds that cap the index,
+//! and an unreadable directory or entry degrades to `store_unavailable`
+//! instead of aborting startup.
 
 use super::disk::DiskFile;
 use super::format::{
-    MessageMeta, read_meta, remove_message_file, remove_meta, scan_file, truncate_file,
+    MessageMeta, read_meta, remove_message_file, remove_meta, safe_file, scan_file, truncate_file,
 };
 use super::{
     CaptureMessageId, CapturePlacement, CaptureState, MessageState, RecoveredFinal,
@@ -18,26 +23,87 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+/// Upper bound on flow directories visited in one recovery pass.
+const MAX_FLOW_DIRECTORIES: usize = 4096;
+/// Upper bound on directory entries examined per flow directory.
+const MAX_ENTRIES_PER_DIRECTORY: usize = 8192;
+
 pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
     let mut disk_bytes = 0u64;
     let mut active = 0u64;
     let max_active = inner.max_active();
+    // Entries examined before the scan is declared truncated.
+    let scan_bound = (max_active as u64).saturating_mul(2).max(1);
 
-    let mut flow_directories: Vec<_> = fs::read_dir(&inner.epoch_dir)?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.path())
-        .collect();
-    flow_directories.sort();
+    let root = match fs::read_dir(&inner.epoch_dir) {
+        Ok(root) => root,
+        Err(error) => {
+            // A missing or unreadable epoch directory means "nothing to
+            // recover", not a startup failure: capture starts degraded.
+            tracing::warn!(%error, "capture store epoch directory unreadable");
+            report.unavailable += 1;
+            report.reason = Some("store_unavailable");
+            return Ok(report);
+        }
+    };
 
-    'flows: for directory in flow_directories {
-        let mut entries: Vec<_> = fs::read_dir(&directory)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
-        entries.sort();
-        for path in entries {
+    let mut directories = 0usize;
+    for entry in root {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                report.unavailable += 1;
+                continue;
+            }
+        };
+        let directory = entry.path();
+        // Only real directories are flow directories. A symlink or a regular
+        // file here is corruption, not a message.
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                report.unavailable += 1;
+                continue;
+            }
+            Err(_) => {
+                report.unavailable += 1;
+                continue;
+            }
+        }
+        if directories >= MAX_FLOW_DIRECTORIES {
+            report.truncated = true;
+            break;
+        }
+        directories += 1;
+        let read = match fs::read_dir(&directory) {
+            Ok(read) => read,
+            Err(error) => {
+                // One unreadable directory must not abort the whole store.
+                tracing::warn!(%error, "capture store flow directory unreadable");
+                report.unavailable += 1;
+                report.reason.get_or_insert("store_unavailable");
+                continue;
+            }
+        };
+        for (entries, item) in read.enumerate() {
+            if report.scanned >= scan_bound {
+                report.truncated = true;
+                return finish(inner, report, disk_bytes, active);
+            }
+            if entries >= MAX_ENTRIES_PER_DIRECTORY {
+                report.truncated = true;
+                break;
+            }
+            report.scanned += 1;
+            let item = match item {
+                Ok(item) => item,
+                Err(_) => {
+                    report.unavailable += 1;
+                    continue;
+                }
+            };
+            let path = item.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -47,22 +113,23 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             }
             if let Some(stem) = name.strip_suffix(".msg") {
                 let meta_path = directory.join(format!("{stem}.meta"));
-                if !meta_path.exists() {
-                    // A crash before the first metadata replacement leaves an
-                    // orphan file with no owner. Remove it bounded by the scan.
+                // A crash before the first metadata replacement leaves an
+                // orphan file with no owner. Count only a real removal, not a
+                // record another branch already cleaned up.
+                if !meta_path.exists() && path.exists() {
                     let _ = remove_message_file(&directory, stem);
-                    continue;
+                    report.unavailable += 1;
+                    report.reason.get_or_insert("store_orphan_removed");
                 }
                 continue;
             }
             let Some(stem) = name.strip_suffix(".meta") else {
                 continue;
             };
-            if report.scanned >= max_active as u64 * 2 {
+            if active as usize >= max_active {
                 report.truncated = true;
-                break 'flows;
+                return finish(inner, report, disk_bytes, active);
             }
-            report.scanned += 1;
             let meta_path = directory.join(format!("{stem}.meta"));
             let meta = match read_meta(&meta_path) {
                 Ok(meta) => meta,
@@ -74,10 +141,6 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                     continue;
                 }
             };
-            if active as usize >= max_active {
-                report.truncated = true;
-                break 'flows;
-            }
             let Some(id) = capture_id(&meta) else {
                 let _ = remove_meta(&directory, stem);
                 let _ = remove_message_file(&directory, stem);
@@ -85,6 +148,20 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 report.reason.get_or_insert("store_metadata_corrupt");
                 continue;
             };
+            if inner
+                .messages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id.as_string())
+            {
+                // A duplicate id would silently replace the first record and
+                // leak its file. Keep the first and count the duplicate.
+                let _ = remove_meta(&directory, stem);
+                let _ = remove_message_file(&directory, stem);
+                report.unavailable += 1;
+                report.reason.get_or_insert("store_duplicate_id");
+                continue;
+            }
             let placement =
                 CapturePlacement::parse(&meta.placement).unwrap_or(CapturePlacement::Disk);
             let message_path = directory.join(format!("{stem}.msg"));
@@ -116,6 +193,11 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 reason = Some("store_unavailable");
                 report.unavailable += 1;
             } else if !message_path.exists() {
+                reason = Some("store_unavailable");
+                report.unavailable += 1;
+            } else if let Err(error) = safe_file(&message_path) {
+                // Never truncate or read through a symlink or a foreign file.
+                tracing::warn!(%error, "capture store message file rejected");
                 reason = Some("store_unavailable");
                 report.unavailable += 1;
             } else {
@@ -185,22 +267,21 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             report.prefix_len = report.prefix_len.max(data_len);
 
             let message_bytes = message.disk_accounted();
-            if disk_bytes.saturating_add(message_bytes) > inner.config.quota_bytes {
+            if disk_bytes.saturating_add(message_bytes) > inner.quota_bytes() {
                 report.truncated = true;
-                break 'flows;
+                return finish(inner, report, disk_bytes, active);
             }
             disk_bytes = disk_bytes.saturating_add(message_bytes);
             active += 1;
 
-            let recovered = RecoveredMessage {
+            report.recovered += 1;
+            report.messages.push(RecoveredMessage {
                 id: id.clone(),
                 service_id: meta.service_id.clone(),
                 placement,
                 durable_prefix: data_len,
                 reason,
-            };
-            report.recovered += 1;
-            report.messages.push(recovered);
+            });
             if final_state
                 && let (Some(event_id), Some(revision)) =
                     (meta.final_event_id.clone(), meta.final_revision)
@@ -220,6 +301,15 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
         }
     }
 
+    finish(inner, report, disk_bytes, active)
+}
+
+fn finish(
+    inner: &Arc<StoreInner>,
+    report: RecoveryReport,
+    disk_bytes: u64,
+    active: u64,
+) -> anyhow::Result<RecoveryReport> {
     inner.disk_bytes.store(disk_bytes, Ordering::Release);
     inner.active.store(active, Ordering::Release);
     Ok(report)
@@ -242,4 +332,269 @@ fn with_state(message: MessageState, state: CaptureState, reason: &'static str) 
     core.reason = reason;
     drop(core);
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspection::capture::store::format::{encode_chunk, write_meta_atomic};
+    use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig};
+    use std::{
+        fs::{self, File},
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("hydra-recovery-{name}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn config(directory: &Path) -> CaptureStoreConfig {
+        let mut config = CaptureStoreConfig::new(directory);
+        config.quota_bytes = 64 * 1024;
+        config.ttl_ms = 60_000;
+        config.ram_bytes = 64 * 1024;
+        config.ram_threshold = 4096;
+        config.append_chunks = 16;
+        config.append_bytes = 64 * 1024;
+        config
+    }
+
+    fn epoch_dir(directory: &Path) -> PathBuf {
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("state.json")).unwrap()).unwrap();
+        directory.join(state["epoch"].as_str().unwrap())
+    }
+
+    fn write_message(directory: &Path, meta: &MessageMeta, chunks: &[&[u8]]) -> PathBuf {
+        let flow = directory.join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        let stem = "stem";
+        let message_path = flow.join(format!("{stem}.msg"));
+        let mut file = File::create(&message_path).unwrap();
+        for chunk in chunks {
+            let mut encoded = Vec::new();
+            encode_chunk(chunk, &mut encoded);
+            file.write_all(&encoded).unwrap();
+        }
+        file.sync_all().unwrap();
+        drop(file);
+        fs::set_permissions(&message_path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_meta_atomic(&flow, stem, meta).unwrap();
+        message_path
+    }
+
+    fn meta(state: &str, prefix_len: u64) -> MessageMeta {
+        MessageMeta {
+            flow_id: "flow".into(),
+            message_id: "flow:1:0".into(),
+            service_id: "svc".into(),
+            direction: 1,
+            ordinal: 0,
+            created_ms: 1,
+            updated_ms: 1,
+            prefix_len,
+            max_bytes: MAX_MESSAGE_BYTES,
+            placement: "disk".into(),
+            state: state.into(),
+            reason: String::new(),
+            generation: prefix_len,
+            durable_prefix: prefix_len,
+            final_event_id: None,
+            final_revision: None,
+        }
+    }
+
+    #[test]
+    fn corrupt_metadata_is_removed_and_reported() {
+        let directory = temp_dir("corrupt-meta");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let flow = epoch_dir(&directory).join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        fs::write(flow.join("stem.meta"), b"{not json").unwrap();
+        fs::write(flow.join("stem.msg"), b"bytes").unwrap();
+        fs::set_permissions(flow.join("stem.meta"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(flow.join("stem.msg"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.unavailable, 1);
+        assert_eq!(report.reason, Some("store_metadata_corrupt"));
+        assert_eq!(store.counters().messages, 0);
+        assert!(!flow.join("stem.meta").exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn orphan_message_file_is_removed_and_counted() {
+        let directory = temp_dir("orphan");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let flow = epoch_dir(&directory).join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        fs::write(flow.join("orphan.msg"), b"bytes").unwrap();
+        fs::set_permissions(flow.join("orphan.msg"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.unavailable, 1);
+        assert!(!flow.join("orphan.msg").exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn ram_placed_metadata_recovers_as_unavailable() {
+        let directory = temp_dir("ram-meta");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let mut ram_meta = meta("partial", 16);
+        ram_meta.placement = "ram".into();
+        write_message(&epoch_dir(&directory), &ram_meta, &[b"0123456789abcdef"]);
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.unavailable, 1);
+        assert_eq!(report.prefix_len, 0);
+        assert_eq!(store.counters().messages, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn damaged_tail_is_truncated_to_the_last_valid_chunk() {
+        let directory = temp_dir("tail");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let path = write_message(
+            &epoch_dir(&directory),
+            &meta("partial", 26),
+            &[b"GET / HTTP/1.1\r\n", b"Host: x\r\n\r\n"],
+        );
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.prefix_len, 16);
+        assert_eq!(report.reason, Some("store_tail_lost"));
+        assert_eq!(report.tail_lost, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn duplicate_message_ids_keep_the_first_and_are_counted() {
+        let directory = temp_dir("duplicate");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        write_message(&root, &meta("partial", 4), &[b"aaaa"]);
+        // A second record with the same message id in a different directory.
+        let flow = root.join("other");
+        fs::create_dir_all(&flow).unwrap();
+        let mut encoded = Vec::new();
+        encode_chunk(b"bbbb", &mut encoded);
+        fs::write(flow.join("second.msg"), &encoded).unwrap();
+        fs::set_permissions(flow.join("second.msg"), fs::Permissions::from_mode(0o600)).unwrap();
+        write_meta_atomic(&flow, "second", &meta("partial", 4)).unwrap();
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(store.counters().messages, 1, "{report:?}");
+        assert_eq!(report.unavailable, 1, "{report:?}");
+        assert_eq!(report.reason, Some("store_duplicate_id"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn message_symlink_is_never_truncated() {
+        let directory = temp_dir("symlink");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        let flow = root.join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        let outside = directory.join("outside");
+        fs::write(&outside, b"do not touch").unwrap();
+        std::os::unix::fs::symlink(&outside, flow.join("stem.msg")).unwrap();
+        write_meta_atomic(&flow, "stem", &meta("partial", 9)).unwrap();
+
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.unavailable, 1);
+        assert_eq!(fs::read(&outside).unwrap(), b"do not touch");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn unreadable_flow_directory_does_not_abort_startup() {
+        let directory = temp_dir("unreadable");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        let broken = root.join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
+        let good = root.join("good");
+        fs::create_dir_all(&good).unwrap();
+        let mut encoded = Vec::new();
+        encode_chunk(b"abcd", &mut encoded);
+        fs::write(good.join("ok.msg"), &encoded).unwrap();
+        fs::set_permissions(good.join("ok.msg"), fs::Permissions::from_mode(0o600)).unwrap();
+        write_meta_atomic(&good, "ok", &meta("partial", 4)).unwrap();
+
+        // Startup must succeed degraded, not fail on the unreadable directory.
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.recovered, 1, "{report:?}");
+        assert!(report.unavailable >= 1);
+        let _ = fs::set_permissions(&broken, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn recovery_scan_is_bounded_by_entries_not_by_collection() {
+        let directory = temp_dir("bounded");
+        let mut config = config(&directory);
+        // 64 KiB quota => 16 active slots => a 32-entry scan bound.
+        let store = CaptureStore::open(&config).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        for flow in 0..40 {
+            let flow = root.join(format!("flow-{flow}"));
+            fs::create_dir_all(&flow).unwrap();
+            for entry in 0..20 {
+                fs::write(flow.join(format!("junk-{entry}")), b"").unwrap();
+            }
+        }
+        config.quota_bytes = 64 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert!(report.scanned <= 32, "{report:?}");
+        assert!(report.truncated, "{report:?}");
+        assert_eq!(store.counters().messages, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tampered_epoch_is_rejected() {
+        let directory = temp_dir("epoch");
+        let store = CaptureStore::open(&config(&directory)).unwrap();
+        drop(store);
+        let state_path = directory.join("state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state["epoch"] = serde_json::Value::String("../../escape".into());
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let error = match CaptureStore::open(&config(&directory)) {
+            Ok(_) => panic!("tampered epoch was accepted"),
+            Err(error) => error,
+        };
+        assert!(format!("{error}").contains("epoch"), "{error}");
+        let _ = fs::remove_dir_all(&directory);
+    }
 }

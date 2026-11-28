@@ -39,6 +39,12 @@ impl DiskFile {
         self.file.sync_all()
     }
 
+    /// Truncate the file to `len` bytes. Used to undo a partially written
+    /// chunk record so physical bytes and the quota accounting stay equal.
+    pub(crate) fn truncate(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
     pub(crate) fn handle(&self) -> Arc<File> {
         self.file.clone()
     }

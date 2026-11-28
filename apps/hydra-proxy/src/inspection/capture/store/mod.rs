@@ -19,7 +19,7 @@ pub(crate) use message::{MessageState, write_message_meta};
 
 use super::append::{CleanupWaiter, Job, Queue, SealWaiter};
 use crate::inspection::capture::store::format::{
-    flow_dir_name, message_stem, now_ms, safe_directory,
+    MAX_CHUNK_DATA, flow_dir_name, message_stem, now_ms, safe_directory,
 };
 use crate::inspection::capture::store::ram::RamArena;
 use hydra_domain::capture::{
@@ -76,6 +76,10 @@ impl CaptureStoreConfig {
     /// example the 32 MiB minimum quota) are enforced by the proxy config.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.path.as_os_str().is_empty(), "capture store path");
+        // Structural bounds only. Product ranges (for example the 32 MiB quota
+        // floor and the 1 MiB arena floor) live in `CaptureConfig`, the only
+        // production entry point. These hard maxima are never stricter than the
+        // config, so a config that loads can always open the store.
         anyhow::ensure!(
             self.quota_bytes > 0 && self.quota_bytes <= 2 * 1024 * 1024 * 1024,
             "capture store quota"
@@ -85,7 +89,7 @@ impl CaptureStoreConfig {
             "capture store ttl"
         );
         anyhow::ensure!(
-            self.ram_bytes > 0 && self.ram_bytes <= 512 * 1024 * 1024,
+            self.ram_bytes > 0 && self.ram_bytes <= 1024 * 1024 * 1024,
             "capture store ram budget"
         );
         anyhow::ensure!(
@@ -255,9 +259,24 @@ pub(crate) struct StoreInner {
     /// Test-only quota override; `0` means "use the configured quota".
     #[cfg(test)]
     pub(crate) quota_override: AtomicU64,
+    #[cfg(test)]
+    pub(crate) over_quota_passes: AtomicU64,
+    #[cfg(test)]
+    pub(crate) spill_gate: super::append::SpillGate,
 }
 
 impl StoreInner {
+    /// Largest single admission piece. A piece never exceeds the per-flow byte
+    /// share, the queue byte bound or one on-disk chunk record, so a single
+    /// piece can always be admitted to an otherwise-empty flow slot.
+    pub(crate) fn piece_max(&self) -> usize {
+        let share = self.queue.share_bytes();
+        let bound = share
+            .min(self.config.append_bytes)
+            .min(MAX_CHUNK_DATA as u64);
+        bound.clamp(1, MAX_CHUNK_DATA as u64) as usize
+    }
+
     pub(crate) fn quota_bytes(&self) -> u64 {
         #[cfg(test)]
         {
@@ -336,11 +355,14 @@ impl CaptureStore {
         let epoch_dir = canonical.join(&state.epoch);
         safe_directory(&epoch_dir)?;
         let store_id = format::hash_name(&format!("{}:{}", state.canonical_path, state.epoch), 32);
+        // The per-flow byte share is at least one full chunk record, so a
+        // single 64 KiB piece is never rejected by the share itself.
+        let share_bytes = (config.append_bytes / 4).max(MAX_CHUNK_DATA as u64);
         let queue = Queue::new(
             config.append_chunks,
             config.append_bytes,
-            config.append_chunks.max(4) / 4,
-            config.append_bytes.max(4) / 4,
+            (config.append_chunks / 4).max(1),
+            share_bytes,
         );
         let inner = Arc::new(StoreInner {
             config: config.clone(),
@@ -363,6 +385,10 @@ impl CaptureStore {
             paused: AtomicBool::new(false),
             #[cfg(test)]
             quota_override: AtomicU64::new(0),
+            #[cfg(test)]
+            over_quota_passes: AtomicU64::new(0),
+            #[cfg(test)]
+            spill_gate: super::append::SpillGate::new(),
         });
         let report = recovery::recover(&inner)?;
         *inner.recovery.lock().unwrap_or_else(|e| e.into_inner()) = report;
@@ -373,7 +399,9 @@ impl CaptureStore {
         }))
     }
 
-    /// Admit a new message. Never waits for disk, fsync or a worker permit.
+    /// Admit a new message. Never waits for disk, fsync or a worker permit, and
+    /// never performs filesystem work on the caller's thread: the flow
+    /// directory and message file are created by the store worker.
     pub fn begin(
         &self,
         id: CaptureMessageId,
@@ -384,8 +412,41 @@ impl CaptureStore {
             return Err(StoreError::new(StoreErrorKind::Closed, "store_closed"));
         }
         let key = id.as_string();
+        let first_len = (first.len() as u64).min(MAX_MESSAGE_BYTES);
+        // Placement is decided per admitted piece; the arena permit is acquired
+        // there, once, so a chunk is never accounted twice.
+        let placement = if first_len <= self.inner.config.ram_threshold {
+            CapturePlacement::Ram
+        } else {
+            if self.inner.over_quota() {
+                let _ = self.enqueue(Job::Cleanup {
+                    now_ms: now_ms(),
+                    waiter: None,
+                });
+                return Err(StoreError::new(StoreErrorKind::Quota, "store_quota"));
+            }
+            CapturePlacement::Disk
+        };
+
+        let directory = self.inner.epoch_dir.join(flow_dir_name(&id.flow_id));
+        let stem = message_stem(&id);
+        let message = Arc::new(MessageState::new(
+            id.clone(),
+            service_id.to_owned(),
+            stem,
+            directory,
+            now_ms(),
+            self.inner.next_seq.fetch_add(1, Ordering::AcqRel),
+            placement,
+            CaptureState::Started,
+            "",
+        ));
+        // Hold the message's admission lock across insert + first admission so
+        // eviction cannot observe a half-admitted message, and so the duplicate
+        // and active-cap checks are atomic with the insert.
+        let admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let messages = self
+            let mut messages = self
                 .inner
                 .messages
                 .lock()
@@ -402,104 +463,48 @@ impl CaptureStore {
                     "active_session_limit",
                 ));
             }
+            messages.insert(key.clone(), message.clone());
+            self.inner.active.fetch_add(1, Ordering::AcqRel);
         }
-
-        let first_len = (first.len() as u64).min(MAX_MESSAGE_BYTES);
-        let wants_ram = first_len <= self.inner.config.ram_threshold;
-        let mut placement = if wants_ram {
-            CapturePlacement::Ram
-        } else {
-            CapturePlacement::Disk
-        };
-        let mut permits = Vec::new();
-        if wants_ram {
-            match self.inner.arena.try_acquire(first_len) {
-                Some(permit) => permits.push(permit),
-                None => {
-                    // RAM is full: spill this message to disk when quota allows.
-                    if !self.inner.over_quota() {
-                        placement = CapturePlacement::Disk;
-                    } else {
-                        placement = CapturePlacement::Ram;
-                    }
-                }
-            }
-        } else if self.inner.over_quota() {
-            let _ = self.enqueue(Job::Cleanup {
-                now_ms: now_ms(),
-                waiter: None,
-            });
-            return Err(StoreError::new(StoreErrorKind::Quota, "store_quota"));
-        }
-
-        let directory = self.inner.epoch_dir.join(flow_dir_name(&id.flow_id));
-        if let Err(error) = safe_directory(&directory) {
-            tracing::warn!(%error, "capture store flow directory");
-            return Err(StoreError::new(StoreErrorKind::Io, "store_directory"));
-        }
-        let stem = message_stem(&id);
-        let message = Arc::new(MessageState::new(
-            id.clone(),
-            service_id.to_owned(),
-            stem,
-            directory,
-            now_ms(),
-            self.inner.next_seq.fetch_add(1, Ordering::AcqRel),
-            placement,
-            CaptureState::Started,
-            "",
-        ));
-        {
-            let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.permits = permits;
-            if first_len > 0 && placement == CapturePlacement::Ram && core.permits.is_empty() {
-                core.broken = Some("ram_budget");
-                core.state = CaptureState::Incomplete;
-                core.reason = "ram_budget";
-            }
-        }
-        self.inner
-            .messages
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), message.clone());
-        self.inner.active.fetch_add(1, Ordering::AcqRel);
-
-        let handle = MessageHandle {
-            store_id: self.inner.store_id.clone(),
-            id,
-            placement,
-            generation: first_len,
-            inner: self.inner.clone(),
-        };
-
         if let Err(error) = self.enqueue(Job::Meta {
             message: message.clone(),
         }) {
             tracing::warn!(%error, "capture store metadata admission");
         }
         if first_len > 0 && message.status().state != CaptureState::Incomplete {
-            let data = first[..first_len as usize].to_vec();
-            match self.enqueue(Job::Chunk {
-                message: message.clone(),
-                data,
-                to_ram: placement == CapturePlacement::Ram,
-            }) {
-                Ok(()) => {
-                    message.admitted_len.store(first_len, Ordering::Release);
-                }
-                Err(_) => {
+            let mut offset = 0usize;
+            while offset < first_len as usize {
+                let end = (offset + self.inner.piece_max()).min(first_len as usize);
+                if !self.admit_piece(&message, &first[offset..end]) {
                     message.mark_broken("append_queue_full");
                     self.inner
                         .append_backpressure
                         .fetch_add(1, Ordering::Relaxed);
+                    break;
                 }
+                offset = end;
             }
         }
         if first_len < first.len() as u64 {
             message.mark_broken("message_cap");
         }
-        Ok(handle)
+        // The handle reports the prefix that was actually accepted, never the
+        // caller's raw first-chunk length.
+        let generation = message.admitted_len.load(Ordering::Acquire);
+        let placement = message
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .placement;
+        drop(admission);
+
+        Ok(MessageHandle {
+            store_id: self.inner.store_id.clone(),
+            id,
+            placement,
+            generation,
+            inner: self.inner.clone(),
+        })
     }
 
     /// Admit a raw chunk. The bytes are copied into the bounded queue; no disk
@@ -511,6 +516,9 @@ impl CaptureStore {
     ) -> Result<AppendOutcome, StoreError> {
         let message = self.inner.message(handle)?;
         let _admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if message.evicted.load(Ordering::Acquire) {
+            return Err(StoreError::new(StoreErrorKind::Evicted, "store_evicted"));
+        }
         if self.inner.shutdown.load(Ordering::Acquire) {
             return Err(StoreError::new(StoreErrorKind::Closed, "store_closed"));
         }
@@ -541,83 +549,66 @@ impl CaptureStore {
         }
         let over_cap = allowed < chunk.len() as u64;
 
-        let placement = message
-            .core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .placement;
-        // Admission target for this chunk. Spilling the RAM prefix flips it to
-        // disk; the chunk must then land after the spilled prefix, never back
-        // in the RAM buffer.
+        // Split at admission so a chunk larger than the per-flow share (or the
+        // queue byte bound) is never rejected outright, and so only admitted
+        // bytes are copied.
+        let mut offset = 0usize;
+        while offset < allowed as usize {
+            let end = (offset + self.inner.piece_max()).min(allowed as usize);
+            if !self.admit_piece(&message, &chunk[offset..end]) {
+                message.mark_broken("append_queue_full");
+                self.inner
+                    .append_backpressure
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(AppendOutcome::Backpressured);
+            }
+            offset = end;
+        }
+        let prefix_len = message.admitted_len.load(Ordering::Acquire);
+        if over_cap {
+            message.mark_broken("message_cap");
+            return Ok(AppendOutcome::OverCap { prefix_len });
+        }
+        Ok(AppendOutcome::Appended { prefix_len })
+    }
+
+    /// Admit one bounded piece. The caller holds `message.admission`, so the
+    /// placement/permit/enqueue sequence is atomic for this message. Returns
+    /// `false` when the piece was not admitted; the caller marks the message
+    /// incomplete, so this never fails with an unclassified error.
+    fn admit_piece(&self, message: &Arc<MessageState>, piece: &[u8]) -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        let placement = {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            if core.stopped || core.broken.is_some() {
+                return false;
+            }
+            core.placement
+        };
+        let admitted = message.admitted_len.load(Ordering::Relaxed);
+        let allowed = piece.len() as u64;
         let mut to_ram = placement == CapturePlacement::Ram;
-        if placement == CapturePlacement::Ram {
+        let mut permit = None;
+        if to_ram {
             let next_len = admitted.saturating_add(allowed);
             if next_len <= self.inner.config.ram_threshold {
                 match self.inner.arena.try_acquire(allowed) {
-                    Some(permit) => {
-                        message
-                            .core
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .permits
-                            .push(permit);
-                    }
+                    Some(acquired) => permit = Some(acquired),
                     None => {
-                        // Spill the existing prefix and continue on disk.
-                        if self.inner.over_quota() {
-                            message.mark_broken("ram_budget");
-                            self.inner
-                                .append_backpressure
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Ok(AppendOutcome::Backpressured);
+                        // RAM is full: spill the committed prefix and continue
+                        // on disk. Placement stays `Ram` until the spill commits.
+                        if !self.request_spill(message) {
+                            return false;
                         }
-                        message
-                            .core
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .placement = CapturePlacement::Disk;
                         to_ram = false;
-                        if self
-                            .enqueue(Job::Spill {
-                                message: message.clone(),
-                            })
-                            .is_err()
-                        {
-                            message.mark_broken("append_queue_full");
-                            self.inner
-                                .append_backpressure
-                                .fetch_add(1, Ordering::Relaxed);
-                            return Ok(AppendOutcome::Backpressured);
-                        }
                     }
                 }
+            } else if !self.request_spill(message) {
+                return false;
             } else {
-                // Crossing the threshold: spill and continue on disk.
-                if self.inner.over_quota() {
-                    message.mark_broken("ram_budget");
-                    self.inner
-                        .append_backpressure
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(AppendOutcome::Backpressured);
-                }
-                message
-                    .core
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .placement = CapturePlacement::Disk;
                 to_ram = false;
-                if self
-                    .enqueue(Job::Spill {
-                        message: message.clone(),
-                    })
-                    .is_err()
-                {
-                    message.mark_broken("append_queue_full");
-                    self.inner
-                        .append_backpressure
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(AppendOutcome::Backpressured);
-                }
             }
         } else if self.inner.over_quota() {
             if self.inner.has_evictable() {
@@ -630,11 +621,22 @@ impl CaptureStore {
                 self.inner
                     .append_backpressure
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(AppendOutcome::Backpressured);
+                return false;
             }
         }
 
-        let data = chunk[..allowed as usize].to_vec();
+        // Attach the permit before the worker can see the chunk, and roll it
+        // back if admission fails: a rejected append must not hold arena bytes.
+        let held_permit = permit.is_some();
+        if let Some(permit) = permit {
+            message
+                .core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .permits
+                .push(permit);
+        }
+        let data = piece.to_vec();
         if self
             .enqueue(Job::Chunk {
                 message: message.clone(),
@@ -643,21 +645,63 @@ impl CaptureStore {
             })
             .is_err()
         {
+            if held_permit {
+                message
+                    .core
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .permits
+                    .pop();
+            }
+            return false;
+        }
+        message.admitted_len.fetch_add(allowed, Ordering::AcqRel);
+        true
+    }
+
+    /// Ask the worker to move the committed RAM prefix to disk. Placement is
+    /// left as `Ram` so the prefix stays readable until the spill commits.
+    fn request_spill(&self, message: &Arc<MessageState>) -> bool {
+        if self.inner.over_quota() {
+            message.mark_broken("ram_budget");
+            self.inner
+                .append_backpressure
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        {
+            let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            let committed = message.committed_len.load(Ordering::Acquire);
+            let admitted = message.admitted_len.load(Ordering::Acquire);
+            if core.ram.is_empty() && committed == admitted {
+                // Every admitted byte is already committed and none is in RAM:
+                // there is nothing to spill, so place the message on disk
+                // directly. A queued RAM chunk (`committed < admitted`) must
+                // instead run before the spill, so it takes the job path.
+                core.placement = CapturePlacement::Disk;
+                core.spilling = false;
+                return true;
+            }
+            core.spilling = true;
+        }
+        if self
+            .enqueue(Job::Spill {
+                message: message.clone(),
+            })
+            .is_err()
+        {
+            message
+                .core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .spilling = false;
             message.mark_broken("append_queue_full");
             self.inner
                 .append_backpressure
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(AppendOutcome::Backpressured);
+            return false;
         }
-        let prefix_len = message
-            .admitted_len
-            .fetch_add(allowed, Ordering::AcqRel)
-            .saturating_add(allowed);
-        if over_cap {
-            message.mark_broken("message_cap");
-            return Ok(AppendOutcome::OverCap { prefix_len });
-        }
-        Ok(AppendOutcome::Appended { prefix_len })
+        true
     }
 
     /// Look up a message and pin it against eviction in one critical section.
@@ -721,12 +765,17 @@ impl CaptureStore {
     /// Flush and fence a message. `seal` is a terminal/control call: it waits
     /// for the store worker to finish prior chunks and fsync. It is not the
     /// relay hot path.
+    ///
+    /// `seal` holds the message's admission lock while it snapshots the
+    /// admitted length, so it is serialized with `append` and can never observe
+    /// a stale prefix and report a false `store_tail_lost`.
     pub fn seal(
         &self,
         handle: &MessageHandle,
         final_len: u64,
     ) -> Result<SealedMessage, StoreError> {
         let message = self.inner.message(handle)?;
+        let _admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
         {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             if core.state == CaptureState::Final {
@@ -805,12 +854,13 @@ impl CaptureStore {
         revision: u64,
     ) -> Result<(), StoreError> {
         let message = self.inner.message(handle)?;
+        let _admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
         if event_id.is_empty() {
             return Err(StoreError::new(StoreErrorKind::Invalid, "empty_event_id"));
         }
         let waiter = Arc::new(SealWaiter::default());
         self.enqueue(Job::Checkpoint {
-            message,
+            message: message.clone(),
             event_id: event_id.to_owned(),
             revision,
             waiter: waiter.clone(),
@@ -824,6 +874,9 @@ impl CaptureStore {
         }
         let pending = job.message().cloned();
         if let Some(message) = &pending {
+            if message.evicted.load(Ordering::Acquire) {
+                return Err(StoreError::new(StoreErrorKind::Evicted, "store_evicted"));
+            }
             message.pending.fetch_add(1, Ordering::AcqRel);
         }
         if self.inner.queue.enqueue(job).is_err() {
@@ -871,6 +924,47 @@ impl CaptureStore {
         if !paused {
             self.inner.queue.wake();
         }
+    }
+
+    /// Test hook: run `f` while holding the message's admission lock, so
+    /// eviction must treat an in-flight admission as in use.
+    #[cfg(test)]
+    pub(crate) fn with_admission_held<R>(
+        &self,
+        handle: &MessageHandle,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, StoreError> {
+        let message = self.inner.message(handle)?;
+        let _guard = message.admission.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f())
+    }
+
+    /// Test hook: block the worker the next time it processes a spill, so the
+    /// "spill requested but not committed" window is deterministic.
+    #[cfg(test)]
+    pub(crate) fn arm_spill_gate(&self) {
+        self.inner.spill_gate.arm();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_spill_gate(&self) {
+        self.inner.spill_gate.release();
+    }
+
+    /// Test hook: number of over-quota cleanup passes the worker ran.
+    #[cfg(test)]
+    pub(crate) fn over_quota_passes(&self) -> u64 {
+        self.inner.over_quota_passes.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: number of tracked messages.
+    #[cfg(test)]
+    pub(crate) fn active_messages(&self) -> usize {
+        self.inner
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 

@@ -284,7 +284,12 @@ pub(crate) fn load_or_create_state(root: &Path, canonical: &str) -> anyhow::Resu
             state.canonical_path == canonical,
             "capture store path mismatch"
         );
-        ensure!(!state.epoch.is_empty(), "capture store epoch is empty");
+        // The epoch is joined into the store path, so it must be a plain UUID.
+        // A corrupt `state.json` must never be able to point outside the root.
+        ensure!(
+            uuid::Uuid::parse_str(&state.epoch).is_ok(),
+            "capture store epoch is not a UUID"
+        );
         return Ok(state);
     }
     let state = StoreState {

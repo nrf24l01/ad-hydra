@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -54,6 +54,13 @@ pub(crate) struct MsgCore {
     pub(crate) state: CaptureState,
     pub(crate) reason: &'static str,
     pub(crate) broken: Option<&'static str>,
+    /// A spill of the RAM prefix is queued or in flight. While set, new bytes
+    /// go to the disk tier and `placement` stays `Ram` so the committed prefix
+    /// remains readable.
+    pub(crate) spilling: bool,
+    /// The worker can no longer store this message's bytes (I/O, fsync or chunk
+    /// limit). Queued chunks are dropped and the message is never `final`.
+    pub(crate) stopped: bool,
     pub(crate) ram: Vec<u8>,
     pub(crate) permits: Vec<RamPermit>,
     pub(crate) file: Option<DiskFile>,
@@ -80,6 +87,9 @@ pub(crate) struct MessageState {
     pub(crate) durable_prefix: AtomicU64,
     pub(crate) readers: AtomicUsize,
     pub(crate) pending: AtomicU64,
+    /// Set by eviction while it holds the map lock, so an in-flight admission
+    /// observes the removal without taking the map lock again.
+    pub(crate) evicted: AtomicBool,
     pub(crate) admission: Mutex<()>,
     pub(crate) core: Mutex<MsgCore>,
 }
@@ -112,12 +122,15 @@ impl MessageState {
             durable_prefix: AtomicU64::new(0),
             readers: AtomicUsize::new(0),
             pending: AtomicU64::new(0),
+            evicted: AtomicBool::new(false),
             admission: Mutex::new(()),
             core: Mutex::new(MsgCore {
                 placement,
                 state,
                 reason,
                 broken: None,
+                spilling: false,
+                stopped: false,
                 ram: Vec::new(),
                 permits: Vec::new(),
                 file: None,
@@ -158,13 +171,18 @@ impl MessageState {
         )
     }
 
+    /// Mark the message incomplete. The **first** failure reason wins: a later
+    /// generic label (`append_queue_full`) must never mask the real cause
+    /// (`ram_budget`, `message_cap`, `store_fsync_failed`).
     pub(crate) fn mark_broken(&self, reason: &'static str) {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         if core.broken.is_none() {
             core.broken = Some(reason);
+            core.reason = reason;
         }
-        core.state = CaptureState::Incomplete;
-        core.reason = reason;
+        if !matches!(core.state, CaptureState::Final | CaptureState::Aborted) {
+            core.state = CaptureState::Incomplete;
+        }
         core.updated_ms = now_ms();
     }
 
