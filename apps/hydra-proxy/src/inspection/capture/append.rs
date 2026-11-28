@@ -936,13 +936,17 @@ mod tests {
         config.append_chunks = 1024;
         config.append_bytes = 8 * 1024 * 1024;
         let store = CaptureStore::open(&config).unwrap();
-        let handle = store.begin(id("cap", 1), "svc", b"").unwrap();
         let chunk = vec![b'x'; 64 * 1024];
+        // The per-flow share bounds *in-flight* bytes, so a producer that
+        // outruns the worker is (correctly) marked `append_queue_full`. Drain
+        // between appends to exercise the message cap itself.
+        let handle = store.begin(id("cap", 1), "svc", b"").unwrap();
         let mut total = 0u64;
         while total < MAX_MESSAGE_BYTES {
             let length = (MAX_MESSAGE_BYTES - total).min(chunk.len() as u64) as usize;
             store.append(&handle, &chunk[..length]).unwrap();
             total += length as u64;
+            wait_committed(&handle, total);
         }
         let sealed = store.seal(&handle, MAX_MESSAGE_BYTES).unwrap();
         assert_eq!(sealed.durable_prefix, MAX_MESSAGE_BYTES);
@@ -954,6 +958,7 @@ mod tests {
             let length = (MAX_MESSAGE_BYTES - total).min(chunk.len() as u64) as usize;
             store.append(&second, &chunk[..length]).unwrap();
             total += length as u64;
+            wait_committed(&second, total);
         }
         let outcome = store.append(&second, b"x").unwrap();
         assert_eq!(
@@ -1174,13 +1179,17 @@ mod tests {
         let active = store.begin(id("quota", 3), "svc", &[b'c'; 600]).unwrap();
         wait_committed(&active, 600);
 
-        // Quota pressure one byte below the admitted total: exactly the oldest
-        // finalized message must go, and the active handle stays readable.
+        // `evict_expired` is a worker job, so its return is also a barrier: all
+        // earlier writes are accounted before the byte total is read.
+        assert_eq!(store.evict_expired(current_ms()).evicted, 0);
         let total = store.counters().bytes;
         assert!(total > 1);
+
+        // Quota one byte below the admitted total. The worker enforces quota on
+        // its own as well, so assert the observable outcome (exactly the oldest
+        // finalized message is gone) rather than which pass removed it.
         store.set_quota(total - 1);
-        let report = store.evict_expired(current_ms());
-        assert_eq!(report.evicted, 1, "{report:?}");
+        let _ = store.evict_expired(current_ms());
         let mut buffer = [0u8; 1];
         assert_eq!(
             store.read_at(&first, 0, &mut buffer).unwrap_err().kind,
@@ -1188,13 +1197,21 @@ mod tests {
         );
         assert_eq!(read_all(&store, &second), vec![b'b'; 600]);
         assert_eq!(read_all(&store, &active), vec![b'c'; 600]);
+        assert_eq!(store.counters().messages, 2);
 
-        // Active messages are pinned up to their cap; evicting one because the
-        // quota is exhausted is explicit, never silent.
+        // Quota far below any message: the remaining finalized message goes
+        // first, then the active message is evicted explicitly, never silently.
         store.set_quota(1);
-        let report = store.evict_expired(current_ms());
-        assert!(report.evicted >= 1, "{report:?}");
-        assert!(report.pinned >= 1 || report.evicted >= 2, "{report:?}");
+        let _ = store.evict_expired(current_ms());
+        assert_eq!(
+            store.read_at(&second, 0, &mut buffer).unwrap_err().kind,
+            StoreErrorKind::Evicted
+        );
+        assert_eq!(
+            store.read_at(&active, 0, &mut buffer).unwrap_err().kind,
+            StoreErrorKind::Evicted
+        );
+        assert_eq!(store.counters().messages, 0);
         let _ = fs::remove_dir_all(&directory);
     }
 
