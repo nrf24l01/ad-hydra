@@ -494,7 +494,9 @@ message CaptureMessage {
   FieldObject fields = 19;       // typed decoder fields, bounded
   bool fields_truncated = 20;
   string reason = 21;
-  uint64 opaque_offset = 22;
+  // Additive presence: a parser failure at byte 0 is a real observation and must
+  // not be confused with an absent offset.
+  optional uint64 opaque_offset = 22;
   uint64 ordinal = 23;
   bool terminal_unknown = 24;
   uint64 generation = 25;

@@ -132,6 +132,47 @@ impl CapturePlacement {
     }
 }
 
+/// How much of the observed prefix a `CaptureMessage.preview` carries.
+///
+/// The two non-empty modes are distinct on the wire and in the UI: a
+/// `Delta` preview carries bytes after `preview_offset` from the last
+/// milestone, while a `Snapshot` preview is the bounded leading window of
+/// the published prefix. The mode is never inferred from the preview length.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewMode {
+    None,
+    Delta,
+    Snapshot,
+}
+
+impl PreviewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Delta => "delta",
+            Self::Snapshot => "snapshot",
+        }
+    }
+
+    pub fn code(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Delta => 1,
+            Self::Snapshot => 2,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Delta),
+            2 => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
+}
+
 /// One ordered header or trailer field, preserving the observed bytes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HeaderField {
@@ -191,6 +232,7 @@ pub struct CaptureMessage {
     pub trailers: Vec<HeaderField>,
     pub headers_truncated: bool,
     pub trailers_truncated: bool,
+    pub preview_mode: PreviewMode,
     pub preview: Vec<u8>,
     pub preview_offset: u64,
     pub preview_truncated: bool,
@@ -311,5 +353,20 @@ mod tests {
             Some(CapturePlacement::Disk)
         );
         assert_eq!(CapturePlacement::parse("memory"), None);
+    }
+
+    #[test]
+    fn preview_mode_codes_round_trip() {
+        for (mode, code, text) in [
+            (PreviewMode::None, 0, "none"),
+            (PreviewMode::Delta, 1, "delta"),
+            (PreviewMode::Snapshot, 2, "snapshot"),
+        ] {
+            assert_eq!(mode.code(), code);
+            assert_eq!(mode.as_str(), text);
+            assert_eq!(PreviewMode::from_code(code), Some(mode));
+        }
+        assert_eq!(PreviewMode::from_code(3), None);
+        assert_eq!(PreviewMode::from_code(-1), None);
     }
 }

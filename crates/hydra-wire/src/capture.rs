@@ -3,7 +3,7 @@
 use crate::v1;
 use hydra_domain::capture::{
     CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage, CapturePlacement,
-    CaptureState, HeaderField, MAX_MESSAGE_BYTES,
+    CaptureState, HeaderField, MAX_MESSAGE_BYTES, PreviewMode,
 };
 
 /// Largest preview retained in one capture event (4 KiB raw).
@@ -76,18 +76,14 @@ pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
         trailers: message.trailers.iter().map(header_to_proto).collect(),
         headers_truncated: message.headers_truncated,
         trailers_truncated: message.trailers_truncated,
-        preview_mode: if message.preview.is_empty() {
-            v1::PreviewMode::None as i32
-        } else {
-            v1::PreviewMode::Snapshot as i32
-        },
+        preview_mode: message.preview_mode.code(),
         preview: message.preview.clone(),
         preview_offset: message.preview_offset,
         preview_truncated: message.preview_truncated,
         fields: None,
         fields_truncated: false,
         reason: message.reason.clone(),
-        opaque_offset: message.opaque_offset.unwrap_or_default(),
+        opaque_offset: message.opaque_offset,
         ordinal: u64::from(message.ordinal),
         terminal_unknown: false,
         generation: message.generation,
@@ -127,12 +123,9 @@ pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureC
         .ok_or(CaptureConversionError::UnknownDirection(proto.direction))?;
     let state = CaptureState::from_code(proto.state)
         .ok_or(CaptureConversionError::UnknownCaptureState(proto.state))?;
-    match proto.preview_mode {
-        code if code == v1::PreviewMode::None as i32
-            || code == v1::PreviewMode::Delta as i32
-            || code == v1::PreviewMode::Snapshot as i32 => {}
-        code => return Err(CaptureConversionError::UnknownPreviewMode(code)),
-    }
+    let preview_mode = PreviewMode::from_code(proto.preview_mode).ok_or(
+        CaptureConversionError::UnknownPreviewMode(proto.preview_mode),
+    )?;
     let ordinal = u32::try_from(proto.ordinal)
         .map_err(|_| CaptureConversionError::OrdinalOverflow(proto.ordinal))?;
     let body_ref = proto.body_ref.as_ref().map(from_proto_ref).transpose()?;
@@ -162,11 +155,12 @@ pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureC
         trailers: proto.trailers.iter().map(header_from_proto).collect(),
         headers_truncated: proto.headers_truncated,
         trailers_truncated: proto.trailers_truncated,
+        preview_mode,
         preview: proto.preview.clone(),
         preview_offset: proto.preview_offset,
         preview_truncated: proto.preview_truncated,
         reason: proto.reason.clone(),
-        opaque_offset: (proto.opaque_offset != 0).then_some(proto.opaque_offset),
+        opaque_offset: proto.opaque_offset,
         counters: CaptureCounters {
             wire_bytes: proto.prefix_len,
             // Only durable prefixes are published, so the published prefix is durable.
@@ -237,6 +231,7 @@ mod tests {
     use hydra_domain::capture::{
         CAPTURE_B0, CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage,
         CaptureMessageId, CapturePlacement, CaptureState, HeaderField, MAX_MESSAGE_BYTES,
+        PreviewMode,
     };
 
     fn sample_capture(state: CaptureState, prefix_len: u64) -> CaptureMessage {
@@ -269,6 +264,7 @@ mod tests {
             }],
             headers_truncated: false,
             trailers_truncated: true,
+            preview_mode: PreviewMode::Snapshot,
             preview: b"GET / HTTP/1.1\r\n".to_vec(),
             preview_offset: 0,
             preview_truncated: false,
@@ -309,22 +305,88 @@ mod tests {
     }
 
     #[test]
-    fn proto_maps_state_direction_and_preview_mode() {
+    fn proto_maps_state_direction_and_body_length() {
         let proto = to_proto(&sample_capture(CaptureState::Opaque, 4096));
         assert_eq!(proto.state, v1::CaptureState::Opaque as i32);
         assert_eq!(proto.direction, v1::Direction::ClientToServer as i32);
-        assert_eq!(proto.preview_mode, v1::PreviewMode::Snapshot as i32);
         assert!(proto.has_body_length);
         assert_eq!(proto.body_length, 512);
-        assert_eq!(proto.opaque_offset, 128);
+        assert_eq!(proto.opaque_offset, Some(128));
 
-        let mut empty = sample_capture(CaptureState::Started, 0);
-        empty.preview.clear();
-        empty.opaque_offset = None;
-        let proto = to_proto(&empty);
+        let mut no_length = sample_capture(CaptureState::Started, 0);
+        no_length.counters.body_length = None;
+        let proto = to_proto(&no_length);
+        assert!(!proto.has_body_length);
+        assert_eq!(proto.body_length, 0);
+        assert_eq!(from_proto(&proto).unwrap().counters.body_length, None);
+    }
+
+    #[test]
+    fn preview_mode_is_explicit_and_delta_semantics_survive() {
+        let mut delta = sample_capture(CaptureState::Partial, 8192);
+        delta.preview_mode = PreviewMode::Delta;
+        delta.preview = b"tail bytes".to_vec();
+        delta.preview_offset = 4096;
+        let proto = to_proto(&delta);
+        assert_eq!(proto.preview_mode, v1::PreviewMode::Delta as i32);
+        assert_eq!(proto.preview_offset, 4096);
+        assert_eq!(from_proto(&proto).unwrap(), delta);
+
+        let mut snapshot = sample_capture(CaptureState::Partial, 8192);
+        snapshot.preview = Vec::new();
+        let proto = to_proto(&snapshot);
+        assert_eq!(proto.preview_mode, v1::PreviewMode::Snapshot as i32);
+        assert_eq!(from_proto(&proto).unwrap(), snapshot);
+
+        // A mode is never inferred from the preview length.
+        let mut none = sample_capture(CaptureState::Started, 0);
+        none.preview_mode = PreviewMode::None;
+        none.preview = Vec::new();
+        let proto = to_proto(&none);
         assert_eq!(proto.preview_mode, v1::PreviewMode::None as i32);
-        assert_eq!(proto.opaque_offset, 0);
+        assert_eq!(from_proto(&proto).unwrap(), none);
+    }
+
+    #[test]
+    fn opaque_offset_presence_distinguishes_none_from_zero() {
+        let mut absent = sample_capture(CaptureState::Opaque, 4096);
+        absent.opaque_offset = None;
+        let proto = to_proto(&absent);
+        assert_eq!(proto.opaque_offset, None);
         assert_eq!(from_proto(&proto).unwrap().opaque_offset, None);
+
+        // A parser failure at byte 0 is a real observation, not an absent field.
+        let mut at_zero = sample_capture(CaptureState::Opaque, 4096);
+        at_zero.opaque_offset = Some(0);
+        let proto = to_proto(&at_zero);
+        assert_eq!(proto.opaque_offset, Some(0));
+        assert_eq!(from_proto(&proto).unwrap().opaque_offset, Some(0));
+
+        let mut later = sample_capture(CaptureState::Opaque, 4096);
+        later.opaque_offset = Some(4095);
+        let proto = to_proto(&later);
+        assert_eq!(proto.opaque_offset, Some(4095));
+        assert_eq!(from_proto(&proto).unwrap().opaque_offset, Some(4095));
+    }
+
+    #[test]
+    fn envelope_fields_are_derived_not_carried() {
+        // Documented constraints, not round-trip claims: the wire CaptureMessage
+        // has no service_id, standalone placement, durable_prefix, parsed_through
+        // or typed fields. Core takes service_id from the enclosing Event.
+        let mut message = sample_capture(CaptureState::Final, 8192);
+        message.service_id = "svc-from-event".into();
+        message.body_ref.as_mut().unwrap().placement = CapturePlacement::Disk;
+        message.counters.durable_prefix = 8192;
+        message.counters.parsed_through = 8192;
+        let proto = to_proto(&message);
+        assert!(proto.fields.is_none());
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back.service_id, "");
+        assert_eq!(back.placement, CapturePlacement::Disk);
+        assert_eq!(back.counters.durable_prefix, back.prefix_len);
+        assert_eq!(back.counters.parsed_through, back.prefix_len);
+        assert_eq!(back.counters.wire_bytes, back.prefix_len);
     }
 
     #[test]
