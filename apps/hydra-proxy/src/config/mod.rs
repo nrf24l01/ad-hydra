@@ -29,6 +29,82 @@ impl Limits {
         Duration::from_millis(self.udp_idle_ms)
     }
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    pub enabled: bool,
+    pub path: PathBuf,
+    pub quota_bytes: u64,
+    pub ttl_ms: u64,
+    pub ram_bytes: u64,
+    pub ram_threshold: u64,
+    pub append_chunks: usize,
+    pub append_bytes: u64,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            // Task 7 enables the relay pipeline; the store itself is inert
+            // until something opens it.
+            enabled: false,
+            path: PathBuf::from("/var/lib/hydra/proxy/capture-store"),
+            quota_bytes: 256 * 1024 * 1024,
+            ttl_ms: 3_600_000,
+            ram_bytes: 64 * 1024 * 1024,
+            ram_threshold: hydra_domain::capture::RAM_MESSAGE_THRESHOLD,
+            append_chunks: 256,
+            append_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+impl CaptureConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.path.as_os_str().is_empty(),
+            "capture_store.path is required"
+        );
+        ensure!(
+            (32 * 1024 * 1024..=2 * 1024 * 1024 * 1024).contains(&self.quota_bytes),
+            "capture_store.quota_bytes must be 32 MiB..2 GiB"
+        );
+        ensure!(
+            (1000..=24 * 60 * 60 * 1000).contains(&self.ttl_ms),
+            "capture_store.ttl_ms must be 1 s..24 h"
+        );
+        ensure!(
+            (1024 * 1024..=1024 * 1024 * 1024).contains(&self.ram_bytes),
+            "capture_store.ram_bytes must be 1 MiB..1 GiB"
+        );
+        ensure!(
+            (4 * 1024..=hydra_domain::capture::MAX_MESSAGE_BYTES).contains(&self.ram_threshold),
+            "capture_store.ram_threshold must be 4 KiB..8 MiB"
+        );
+        ensure!(
+            (1..=4096).contains(&self.append_chunks),
+            "capture_store.append_chunks must be 1..4096"
+        );
+        ensure!(
+            (64 * 1024..=64 * 1024 * 1024).contains(&self.append_bytes),
+            "capture_store.append_bytes must be 64 KiB..64 MiB"
+        );
+        Ok(())
+    }
+
+    pub fn store_config(&self) -> crate::inspection::capture::store::CaptureStoreConfig {
+        crate::inspection::capture::store::CaptureStoreConfig {
+            path: self.path.clone(),
+            quota_bytes: self.quota_bytes,
+            ttl_ms: self.ttl_ms,
+            ram_bytes: self.ram_bytes,
+            ram_threshold: self.ram_threshold,
+            append_chunks: self.append_chunks,
+            append_bytes: self.append_bytes,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -44,6 +120,8 @@ pub struct Config {
     pub allowed_core_uid: Option<u32>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub capture: CaptureConfig,
     #[serde(default)]
     pub snapshot: ServiceSnapshot,
 }
@@ -63,6 +141,7 @@ impl Config {
         let cfg: Self = serde_json::from_slice(&tokio::fs::read(path).await?)
             .context("invalid proxy config")?;
         cfg.snapshot.validate().map_err(anyhow::Error::msg)?;
+        cfg.capture.validate()?;
         ensure!(
             matches!(cfg.socket_mode, 0o600 | 0o660),
             "socket_mode must be 384 (0600) or 432 (0660)"
@@ -86,5 +165,64 @@ impl Config {
             "socket and state path must differ"
         );
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureConfig;
+
+    #[test]
+    fn capture_defaults_match_the_approved_bounds() {
+        let capture = CaptureConfig::default();
+        assert!(!capture.enabled);
+        assert_eq!(capture.quota_bytes, 256 * 1024 * 1024);
+        assert_eq!(capture.ttl_ms, 3_600_000);
+        assert_eq!(capture.ram_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            capture.ram_threshold,
+            hydra_domain::capture::RAM_MESSAGE_THRESHOLD
+        );
+        assert_eq!(capture.append_chunks, 256);
+        assert_eq!(capture.append_bytes, 8 * 1024 * 1024);
+        capture.validate().unwrap();
+    }
+
+    #[test]
+    fn capture_rejects_out_of_range_bounds() {
+        type Case = (&'static str, fn(&mut CaptureConfig));
+        let cases: [Case; 6] = [
+            ("quota below 32 MiB", |c| c.quota_bytes = 8 * 1024 * 1024),
+            ("quota above 2 GiB", |c| {
+                c.quota_bytes = 4 * 1024 * 1024 * 1024
+            }),
+            ("ttl must be positive", |c| c.ttl_ms = 0),
+            ("threshold above the cap", |c| {
+                c.ram_threshold = hydra_domain::capture::MAX_MESSAGE_BYTES + 1;
+            }),
+            ("append chunk bound", |c| c.append_chunks = 0),
+            ("append byte bound", |c| c.append_bytes = 0),
+        ];
+        for (label, mutate) in cases {
+            let mut capture = CaptureConfig::default();
+            mutate(&mut capture);
+            assert!(capture.validate().is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn capture_maps_to_the_store_config() {
+        let capture = CaptureConfig {
+            path: "/tmp/hydra-capture-config".into(),
+            ..CaptureConfig::default()
+        };
+        let store = capture.store_config();
+        assert_eq!(store.path, capture.path);
+        assert_eq!(store.quota_bytes, capture.quota_bytes);
+        assert_eq!(store.ttl_ms, capture.ttl_ms);
+        assert_eq!(store.ram_bytes, capture.ram_bytes);
+        assert_eq!(store.ram_threshold, capture.ram_threshold);
+        assert_eq!(store.append_chunks, capture.append_chunks);
+        assert_eq!(store.append_bytes, capture.append_bytes);
     }
 }

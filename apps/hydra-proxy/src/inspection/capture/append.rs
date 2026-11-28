@@ -1,0 +1,1392 @@
+//! Bounded append admission and the single store worker.
+//!
+//! Admission is byte- and count-accounted with a fair per-flow share. The
+//! worker owns every file write, fsync, metadata replacement, unlink and
+//! recovery-side effect; callers only enqueue.
+
+use super::store::format::{
+    CHUNK_OVERHEAD, MAX_CHUNK_DATA, MAX_CHUNKS_PER_MESSAGE, encode_chunk, fsync_dir, now_ms,
+    remove_message_file, remove_meta,
+};
+use super::store::{
+    EvictionReport, MessageState, SealedMessage, StoreError, StoreErrorKind, StoreInner,
+    write_message_meta,
+};
+use hydra_domain::capture::{CapturePlacement, CaptureState};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+const MAX_CONTROL_JOBS: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueFull;
+
+pub(crate) enum Job {
+    Chunk {
+        message: Arc<MessageState>,
+        data: Vec<u8>,
+        /// Placement decided at admission. Ordering is per-message FIFO, so a
+        /// `false` chunk always runs after the spill of the RAM prefix.
+        to_ram: bool,
+    },
+    Spill {
+        message: Arc<MessageState>,
+    },
+    Seal {
+        message: Arc<MessageState>,
+        final_len: u64,
+        waiter: Arc<SealWaiter>,
+    },
+    Abort {
+        message: Arc<MessageState>,
+        reason: &'static str,
+    },
+    Meta {
+        message: Arc<MessageState>,
+    },
+    Checkpoint {
+        message: Arc<MessageState>,
+        event_id: String,
+        revision: u64,
+        waiter: Arc<SealWaiter>,
+    },
+    Cleanup {
+        now_ms: i64,
+        waiter: Option<Arc<CleanupWaiter>>,
+    },
+}
+
+impl Job {
+    fn flow_key(&self) -> String {
+        match self {
+            Self::Chunk { message, .. }
+            | Self::Spill { message }
+            | Self::Seal { message, .. }
+            | Self::Abort { message, .. }
+            | Self::Meta { message }
+            | Self::Checkpoint { message, .. } => message.id.flow_id.clone(),
+            Self::Cleanup { .. } => String::new(),
+        }
+    }
+
+    fn counted_bytes(&self) -> u64 {
+        match self {
+            Self::Chunk { data, .. } => data.len() as u64,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn message(&self) -> Option<&Arc<MessageState>> {
+        match self {
+            Self::Chunk { message, .. }
+            | Self::Spill { message }
+            | Self::Seal { message, .. }
+            | Self::Abort { message, .. }
+            | Self::Meta { message }
+            | Self::Checkpoint { message, .. } => Some(message),
+            Self::Cleanup { .. } => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CleanupWaiter {
+    result: Mutex<Option<EvictionReport>>,
+    wake: Condvar,
+}
+
+impl CleanupWaiter {
+    pub(crate) fn complete(&self, report: EvictionReport) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wait(&self) -> EvictionReport {
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(value) = result.take() {
+                return value;
+            }
+            result = self.wake.wait(result).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) struct QueueState {
+    flows: HashMap<String, VecDeque<Job>>,
+    order: VecDeque<String>,
+    control: VecDeque<Job>,
+    chunks: usize,
+    bytes: u64,
+    closed: bool,
+}
+
+pub(crate) struct Queue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+    append_chunks: usize,
+    append_bytes: u64,
+    share_chunks: usize,
+    share_bytes: u64,
+}
+
+impl Queue {
+    pub(crate) fn new(
+        append_chunks: usize,
+        append_bytes: u64,
+        share_chunks: usize,
+        share_bytes: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                flows: HashMap::new(),
+                order: VecDeque::new(),
+                control: VecDeque::new(),
+                chunks: 0,
+                bytes: 0,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            append_chunks,
+            append_bytes,
+            share_chunks: share_chunks.max(1),
+            share_bytes: share_bytes.max(1),
+        })
+    }
+
+    pub(crate) fn enqueue(&self, job: Job) -> Result<(), QueueFull> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(QueueFull);
+        }
+        if matches!(job, Job::Cleanup { .. }) {
+            if state.control.len() >= MAX_CONTROL_JOBS {
+                return Err(QueueFull);
+            }
+            state.control.push_back(job);
+            drop(state);
+            self.wake.notify_one();
+            return Ok(());
+        }
+        let flow = job.flow_key();
+        let counted = job.counted_bytes();
+        if counted > 0 {
+            if state.chunks >= self.append_chunks
+                || state.bytes.saturating_add(counted) > self.append_bytes
+            {
+                return Err(QueueFull);
+            }
+            // Only data-bearing chunks count toward the per-flow share; a
+            // metadata/control job must not consume the flow's chunk slot.
+            let (flow_chunks, flow_bytes) = state.flows.get(&flow).map_or((0, 0), |queue| {
+                queue.iter().fold((0usize, 0u64), |(chunks, bytes), job| {
+                    let counted = job.counted_bytes();
+                    if counted == 0 {
+                        (chunks, bytes)
+                    } else {
+                        (chunks + 1, bytes.saturating_add(counted))
+                    }
+                })
+            });
+            if flow_chunks >= self.share_chunks
+                || flow_bytes.saturating_add(counted) > self.share_bytes
+            {
+                return Err(QueueFull);
+            }
+            state.chunks += 1;
+            state.bytes = state.bytes.saturating_add(counted);
+        }
+        let was_empty = state.flows.get(&flow).is_none_or(|queue| queue.is_empty());
+        state.flows.entry(flow.clone()).or_default().push_back(job);
+        if was_empty {
+            state.order.push_back(flow);
+        }
+        drop(state);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn pop_data(&self) -> Option<Job> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let flow = state.order.pop_front()?;
+            let (job, empty) = {
+                let Some(queue) = state.flows.get_mut(&flow) else {
+                    continue;
+                };
+                let job = queue.pop_front();
+                let empty = queue.is_empty();
+                (job, empty)
+            };
+            let Some(job) = job else {
+                state.flows.remove(&flow);
+                continue;
+            };
+            let counted = job.counted_bytes();
+            if counted > 0 {
+                state.chunks = state.chunks.saturating_sub(1);
+                state.bytes = state.bytes.saturating_sub(counted);
+            }
+            if empty {
+                state.flows.remove(&flow);
+            } else {
+                state.order.push_back(flow);
+            }
+            return Some(job);
+        }
+    }
+
+    pub(crate) fn pop_control(&self) -> Option<Job> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .control
+            .pop_front()
+    }
+
+    pub(crate) fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wake(&self) {
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wait_timeout(&self, duration: Duration) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .wake
+            .wait_timeout(state, duration)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub(crate) fn stats(&self) -> (usize, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.chunks, state.bytes)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SealWaiter {
+    result: Mutex<Option<Result<SealedMessage, StoreError>>>,
+    wake: Condvar,
+}
+
+impl SealWaiter {
+    pub(crate) fn complete(&self, result: Result<SealedMessage, StoreError>) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wait(&self) -> Result<SealedMessage, StoreError> {
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(value) = result.take() {
+                return value;
+            }
+            result = self.wake.wait(result).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) fn spawn(inner: Arc<StoreInner>) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("capture-store".into())
+        .spawn(move || run(inner))
+}
+
+fn run(inner: Arc<StoreInner>) {
+    loop {
+        #[cfg(test)]
+        if inner.paused.load(Ordering::Acquire) {
+            inner.queue.wait_timeout(Duration::from_millis(10));
+            continue;
+        }
+        let mut did_work = false;
+        if let Some(job) = inner.queue.pop_data() {
+            process(&inner, job);
+            did_work = true;
+        }
+        if let Some(job) = inner.queue.pop_control() {
+            process(&inner, job);
+            did_work = true;
+        }
+        if inner.disk_bytes.load(Ordering::Relaxed) > inner.quota_bytes() {
+            cleanup(&inner, now_ms());
+            did_work = true;
+        }
+        if inner.shutdown.load(Ordering::Acquire) {
+            // Drain already-admitted work so a seal waiter is not stranded.
+            let mut drained = 0;
+            while drained < 4096 {
+                let Some(job) = inner.queue.pop_data().or_else(|| inner.queue.pop_control()) else {
+                    break;
+                };
+                process(&inner, job);
+                drained += 1;
+            }
+            break;
+        }
+        if !did_work {
+            inner.queue.wait_timeout(Duration::from_millis(50));
+        }
+    }
+}
+
+fn process(inner: &Arc<StoreInner>, job: Job) {
+    match job {
+        Job::Chunk {
+            message,
+            data,
+            to_ram,
+        } => process_chunk(inner, &message, data, to_ram),
+        Job::Spill { message } => process_spill(inner, &message),
+        Job::Seal {
+            message,
+            final_len,
+            waiter,
+        } => process_seal(inner, &message, final_len, &waiter),
+        Job::Abort { message, reason } => process_abort(inner, &message, reason),
+        Job::Meta { message } => {
+            let _ = persist_meta(inner, &message);
+            finish_pending(&message);
+        }
+        Job::Checkpoint {
+            message,
+            event_id,
+            revision,
+            waiter,
+        } => {
+            {
+                let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.final_event_id = Some(event_id);
+                core.final_revision = Some(revision);
+            }
+            match persist_meta(inner, &message) {
+                Ok(()) => waiter.complete(Ok(SealedMessage {
+                    durable_prefix: message.durable_prefix.load(Ordering::Acquire),
+                    placement: message
+                        .core
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .placement,
+                })),
+                Err(_) => waiter.complete(Err(StoreError::new(
+                    StoreErrorKind::Io,
+                    "store_meta_failed",
+                ))),
+            }
+            finish_pending(&message);
+        }
+        Job::Cleanup { now_ms, waiter } => {
+            let report = cleanup(inner, now_ms);
+            if let Some(waiter) = waiter {
+                waiter.complete(report);
+            }
+        }
+    }
+}
+
+fn finish_pending(message: &MessageState) {
+    let _ = message.pending.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>, to_ram: bool) {
+    if to_ram {
+        // Already-admitted bytes are always written: a later rejected append
+        // must not create a hole in the durable prefix.
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.ram.extend_from_slice(&data);
+        message
+            .committed_len
+            .fetch_add(data.len() as u64, Ordering::AcqRel);
+        if core.state == CaptureState::Started {
+            core.state = CaptureState::Partial;
+        }
+        core.updated_ms = now_ms();
+        drop(core);
+        finish_pending(message);
+        return;
+    }
+
+    // Disk tier. The per-message lock is never held across file I/O: the relay
+    // admits appends on the same message and must not wait for the disk.
+    let existing = {
+        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.file.clone()
+    };
+    let file = match existing {
+        Some(file) => file,
+        None => match super::store::disk::DiskFile::create(&message.message_path) {
+            Ok(file) => {
+                message.core.lock().unwrap_or_else(|e| e.into_inner()).file = Some(file.clone());
+                file
+            }
+            Err(_) => {
+                let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.broken = Some("store_io");
+                core.state = CaptureState::Incomplete;
+                core.reason = "store_io";
+                drop(core);
+                finish_pending(message);
+                return;
+            }
+        },
+    };
+
+    // Snapshot the append position. Only this worker writes the file, so the
+    // position cannot change underneath the writes below.
+    let (mut file_len, mut chunk_ends, last_sync_len) = {
+        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        (core.file_len, core.chunk_ends.clone(), core.last_sync_len)
+    };
+    let mut committed = chunk_ends.last().copied().unwrap_or(0);
+    let mut written = 0u64;
+    let mut failure: Option<&'static str> = None;
+    for chunk in data.chunks(MAX_CHUNK_DATA) {
+        if chunk_ends.len() >= MAX_CHUNKS_PER_MESSAGE {
+            failure = Some("chunk_limit");
+            break;
+        }
+        let mut encoded = Vec::with_capacity(CHUNK_OVERHEAD + chunk.len());
+        encode_chunk(chunk, &mut encoded);
+        match file.write_at(file_len, &encoded) {
+            Ok(next) => {
+                file_len = next;
+                committed = committed.saturating_add(chunk.len() as u64);
+                chunk_ends.push(committed);
+                written = written.saturating_add(encoded.len() as u64);
+            }
+            Err(_) => {
+                failure = Some("store_io");
+                break;
+            }
+        }
+    }
+    if written > 0 {
+        inner.disk_bytes.fetch_add(written, Ordering::Relaxed);
+    }
+
+    // Periodic durability for long messages; also outside the lock.
+    let mut durable = None;
+    if failure.is_none()
+        && committed.saturating_sub(last_sync_len) >= super::store::SYNC_INTERVAL_BYTES
+    {
+        if fail_fsync(inner) || file.sync().is_err() {
+            inner.fsync_failures.fetch_add(1, Ordering::Relaxed);
+            failure = Some("store_fsync_failed");
+        } else {
+            durable = Some(committed);
+        }
+    }
+
+    let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+    core.file_len = file_len;
+    core.chunk_ends = chunk_ends;
+    message.committed_len.store(committed, Ordering::Release);
+    if let Some(durable) = durable {
+        core.last_sync_len = durable;
+        message.durable_prefix.store(durable, Ordering::Release);
+    }
+    if let Some(reason) = failure {
+        core.broken = Some(reason);
+        core.state = CaptureState::Incomplete;
+        core.reason = reason;
+    } else if core.state == CaptureState::Started {
+        core.state = CaptureState::Partial;
+    }
+    core.updated_ms = now_ms();
+    drop(core);
+    finish_pending(message);
+}
+
+fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
+    let (data, permits) = {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut core.ram),
+            std::mem::take(&mut core.permits),
+        )
+    };
+    // Permits are released exactly once: after the RAM prefix is durable, or
+    // immediately when there was nothing left in RAM to spill.
+    if data.is_empty() {
+        drop(permits);
+        finish_pending(message);
+        return;
+    }
+    let committed = message.committed_len.load(Ordering::Acquire);
+    let result = (|| -> Result<(), ()> {
+        let file = {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.file
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| super::store::disk::DiskFile::create(&message.message_path))
+                .map_err(|_| ())?
+        };
+        let (mut file_len, mut chunk_ends) = {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            (core.file_len, core.chunk_ends.clone())
+        };
+        let mut raw = chunk_ends.last().copied().unwrap_or(0);
+        for chunk in data.chunks(MAX_CHUNK_DATA) {
+            if chunk_ends.len() >= MAX_CHUNKS_PER_MESSAGE {
+                return Err(());
+            }
+            let mut encoded = Vec::with_capacity(CHUNK_OVERHEAD + chunk.len());
+            encode_chunk(chunk, &mut encoded);
+            match file.write_at(file_len, &encoded) {
+                Ok(next) => {
+                    file_len = next;
+                    raw = raw.saturating_add(chunk.len() as u64);
+                    chunk_ends.push(raw);
+                    inner
+                        .disk_bytes
+                        .fetch_add(encoded.len() as u64, Ordering::Relaxed);
+                }
+                Err(_) => return Err(()),
+            }
+        }
+        if fail_fsync(inner) || file.sync().is_err() {
+            return Err(());
+        }
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.file = Some(file);
+        core.file_len = file_len;
+        core.chunk_ends = chunk_ends;
+        core.last_sync_len = committed;
+        core.placement = CapturePlacement::Disk;
+        core.state = CaptureState::Partial;
+        core.updated_ms = now_ms();
+        message.durable_prefix.store(committed, Ordering::Release);
+        drop(core);
+        Ok(())
+    })();
+    if result.is_err() {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.ram = data;
+        core.permits = permits;
+        core.placement = CapturePlacement::Ram;
+        core.broken = Some("store_fsync_failed");
+        core.state = CaptureState::Incomplete;
+        core.reason = "store_fsync_failed";
+        core.updated_ms = now_ms();
+        inner.fsync_failures.fetch_add(1, Ordering::Relaxed);
+        drop(core);
+        let _ = persist_meta(inner, message);
+    } else {
+        drop(permits);
+        let _ = persist_meta(inner, message);
+    }
+    finish_pending(message);
+}
+
+fn process_seal(
+    inner: &Arc<StoreInner>,
+    message: &MessageState,
+    final_len: u64,
+    waiter: &SealWaiter,
+) {
+    let (placement, broken, committed) = {
+        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        if core.state == CaptureState::Aborted {
+            drop(core);
+            waiter.complete(Err(StoreError::new(
+                StoreErrorKind::Incomplete,
+                "store_aborted",
+            )));
+            finish_pending(message);
+            return;
+        }
+        (
+            core.placement,
+            core.broken,
+            message.committed_len.load(Ordering::Acquire),
+        )
+    };
+    let admitted = message.admitted_len.load(Ordering::Acquire);
+    let mut broken = broken;
+    if final_len > admitted {
+        // The shortfall is explained by the first failure that stopped
+        // accumulation; a generic tail loss must not mask `append_queue_full`,
+        // `ram_budget` or `message_cap`.
+        let reason = broken.unwrap_or("store_tail_lost");
+        broken = Some(reason);
+        message.mark_broken(reason);
+    } else if final_len < admitted {
+        broken = Some("store_length_mismatch");
+        message.mark_broken("store_length_mismatch");
+    }
+
+    if placement == CapturePlacement::Disk {
+        let file = {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.file.clone()
+        };
+        if let Some(file) = file {
+            if fail_fsync(inner) || file.sync().is_err() {
+                inner.fsync_failures.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                    core.broken = Some("store_fsync_failed");
+                    core.state = CaptureState::Incomplete;
+                    core.reason = "store_fsync_failed";
+                    core.updated_ms = now_ms();
+                }
+                let _ = persist_meta(inner, message);
+                waiter.complete(Err(StoreError::new(
+                    StoreErrorKind::FsyncFailed,
+                    "store_fsync_failed",
+                )));
+                finish_pending(message);
+                return;
+            }
+            message.durable_prefix.store(committed, Ordering::Release);
+            let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.last_sync_len = committed;
+        }
+    } else {
+        message.durable_prefix.store(committed, Ordering::Release);
+    }
+
+    {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = broken {
+            core.state = CaptureState::Incomplete;
+            core.reason = reason;
+        } else {
+            core.state = CaptureState::Final;
+            core.reason = "";
+        }
+        core.updated_ms = now_ms();
+    }
+    if persist_meta(inner, message).is_err() {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.state = CaptureState::Incomplete;
+        core.reason = "store_meta_failed";
+        drop(core);
+        waiter.complete(Err(StoreError::new(
+            StoreErrorKind::Io,
+            "store_meta_failed",
+        )));
+        finish_pending(message);
+        return;
+    }
+    let placement = message
+        .core
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .placement;
+    waiter.complete(Ok(SealedMessage {
+        durable_prefix: message.durable_prefix.load(Ordering::Acquire),
+        placement,
+    }));
+    finish_pending(message);
+}
+
+fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'static str) {
+    {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(core.state, CaptureState::Final | CaptureState::Aborted) {
+            drop(core);
+            finish_pending(message);
+            return;
+        }
+        core.state = CaptureState::Aborted;
+        core.reason = reason;
+        core.updated_ms = now_ms();
+    }
+    let _ = persist_meta(inner, message);
+    finish_pending(message);
+}
+
+fn persist_meta(inner: &Arc<StoreInner>, message: &MessageState) -> Result<(), StoreError> {
+    let before = {
+        let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.meta_bytes
+    };
+    match write_message_meta(message) {
+        Ok(after) => {
+            if after > before {
+                inner
+                    .disk_bytes
+                    .fetch_add(after - before, Ordering::Relaxed);
+            } else if before > after {
+                inner.release_disk(before - after);
+            }
+            Ok(())
+        }
+        Err(_) => Err(StoreError::new(StoreErrorKind::Io, "store_meta_failed")),
+    }
+}
+
+fn fail_fsync(inner: &StoreInner) -> bool {
+    #[cfg(test)]
+    {
+        inner.fail_fsync.swap(false, Ordering::AcqRel)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = inner;
+        false
+    }
+}
+
+fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
+    let mut report = EvictionReport::default();
+    let mut victims = Vec::new();
+    let mut projected = inner.disk_bytes.load(Ordering::Relaxed);
+    let quota = inner.quota_bytes();
+    {
+        let mut messages = inner.messages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<_> = messages.values().cloned().collect();
+        candidates.sort_by_key(|message| (message.created_ms, message.created_seq));
+        for message in &candidates {
+            if victims.len() >= super::store::MAX_EVICTIONS_PER_PASS {
+                break;
+            }
+            if message.pending.load(Ordering::Acquire) > 0
+                || message.readers.load(Ordering::Acquire) > 0
+            {
+                report.pinned += 1;
+                continue;
+            }
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            let terminal = matches!(
+                core.state,
+                CaptureState::Final
+                    | CaptureState::Aborted
+                    | CaptureState::Incomplete
+                    | CaptureState::Opaque
+            );
+            let expired =
+                terminal && now_ms.saturating_sub(core.updated_ms) >= inner.config.ttl_ms as i64;
+            drop(core);
+            let over = projected > quota;
+            if !expired && !(over && terminal) {
+                continue;
+            }
+            let bytes = message.disk_accounted();
+            if messages.remove(&message.key).is_some() {
+                if expired {
+                    report.expired += 1;
+                }
+                report.evicted += 1;
+                projected = projected.saturating_sub(bytes);
+                victims.push(message.clone());
+            }
+        }
+        // Still over quota with only active messages left: they are pinned up to
+        // their cap, then explicitly marked unavailable and removed.
+        for message in &candidates {
+            if projected <= quota {
+                break;
+            }
+            if message.pending.load(Ordering::Acquire) > 0
+                || message.readers.load(Ordering::Acquire) > 0
+            {
+                report.pinned += 1;
+                continue;
+            }
+            {
+                let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.state = CaptureState::Incomplete;
+                core.reason = "store_quota";
+                core.updated_ms = now_ms;
+            }
+            let bytes = message.disk_accounted();
+            if messages.remove(&message.key).is_some() {
+                report.evicted += 1;
+                projected = projected.saturating_sub(bytes);
+                victims.push(message.clone());
+            }
+        }
+    }
+    for message in victims {
+        let bytes = message.disk_accounted();
+        let _ = remove_message_file(&message.directory, &message.stem);
+        let _ = remove_meta(&message.directory, &message.stem);
+        let _ = fsync_dir(&message.directory);
+        inner.release_disk(bytes);
+        inner.active.fetch_sub(1, Ordering::AcqRel);
+        inner.evicted.fetch_add(1, Ordering::Relaxed);
+        report.bytes = report.bytes.saturating_add(bytes);
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::inspection::capture::store::{
+        AppendOutcome, CaptureStore, CaptureStoreConfig, MessageHandle, StoreErrorKind,
+        format::now_ms as current_ms,
+    };
+    use hydra_domain::capture::{
+        CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState, MAX_MESSAGE_BYTES,
+    };
+    use hydra_protocol_runtime::http_stream::MessageReader;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("hydra-capture-{name}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn config(directory: &Path, ram_threshold: u64) -> CaptureStoreConfig {
+        let mut config = CaptureStoreConfig::new(directory);
+        config.quota_bytes = 8 * 1024 * 1024;
+        config.ttl_ms = 60_000;
+        config.ram_bytes = 4 * 1024 * 1024;
+        config.ram_threshold = ram_threshold;
+        config.append_chunks = 64;
+        config.append_bytes = 1024 * 1024;
+        config
+    }
+
+    fn id(flow: &str, ordinal: u32) -> CaptureMessageId {
+        CaptureMessageId::new(flow, CaptureDirection::ClientToServer, ordinal)
+    }
+
+    fn read_all(store: &CaptureStore, handle: &MessageHandle) -> Vec<u8> {
+        let mut output = Vec::new();
+        loop {
+            let mut buffer = [0u8; 64 * 1024];
+            let read = store
+                .read_at(handle, output.len() as u64, &mut buffer)
+                .unwrap();
+            if read == 0 {
+                break;
+            }
+            output.extend_from_slice(&buffer[..read]);
+        }
+        output
+    }
+
+    fn wait_committed(handle: &MessageHandle, expected: u64) {
+        for _ in 0..400 {
+            if handle.len() >= expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("capture worker did not commit the expected bytes");
+    }
+
+    fn find_message_file(directory: &Path) -> PathBuf {
+        let mut stack = vec![directory.to_owned()];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("msg") {
+                    return path;
+                }
+            }
+        }
+        panic!("message file not found");
+    }
+
+    #[test]
+    fn chunk_format_round_trips_and_detects_corruption() {
+        let directory = temp_dir("round-trip");
+        let store = CaptureStore::open(&config(&directory, 16)).unwrap();
+        let handle = store
+            .begin(id("flow", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        // The raw prefix is 16 + 11 = 27 bytes; the byte count is authoritative.
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        drop(store);
+
+        let message_path = find_message_file(&directory);
+        let mut bytes = fs::read(&message_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&message_path, &bytes).unwrap();
+
+        let store = CaptureStore::open(&config(&directory, 16)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.prefix_len, 16);
+        assert_eq!(report.reason, Some("store_tail_lost"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn cap_is_inclusive_and_the_next_byte_is_over_cap() {
+        let directory = temp_dir("cap");
+        let mut config = config(&directory, MAX_MESSAGE_BYTES);
+        config.ram_bytes = 16 * 1024 * 1024;
+        config.quota_bytes = 32 * 1024 * 1024;
+        config.append_chunks = 1024;
+        config.append_bytes = 8 * 1024 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store.begin(id("cap", 1), "svc", b"").unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut total = 0u64;
+        while total < MAX_MESSAGE_BYTES {
+            let length = (MAX_MESSAGE_BYTES - total).min(chunk.len() as u64) as usize;
+            store.append(&handle, &chunk[..length]).unwrap();
+            total += length as u64;
+        }
+        let sealed = store.seal(&handle, MAX_MESSAGE_BYTES).unwrap();
+        assert_eq!(sealed.durable_prefix, MAX_MESSAGE_BYTES);
+        assert_eq!(handle.len(), MAX_MESSAGE_BYTES);
+
+        let second = store.begin(id("cap", 2), "svc", b"").unwrap();
+        let mut total = 0u64;
+        while total < MAX_MESSAGE_BYTES {
+            let length = (MAX_MESSAGE_BYTES - total).min(chunk.len() as u64) as usize;
+            store.append(&second, &chunk[..length]).unwrap();
+            total += length as u64;
+        }
+        let outcome = store.append(&second, b"x").unwrap();
+        assert_eq!(
+            outcome,
+            AppendOutcome::OverCap {
+                prefix_len: MAX_MESSAGE_BYTES
+            }
+        );
+        let status = store.status(&second).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "message_cap");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rejected_append_invalidates_completeness_without_a_gap() {
+        let directory = temp_dir("reject");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 2;
+        config.append_bytes = 64;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let handle = store.begin(id("reject", 1), "svc", b"0123456789").unwrap();
+        let outcome = store.append(&handle, &[b'x'; 100]).unwrap();
+        assert_eq!(outcome, AppendOutcome::Backpressured);
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "append_queue_full");
+        assert_eq!(
+            store.append(&handle, b"more").unwrap(),
+            AppendOutcome::Backpressured
+        );
+        store.pause_worker(false);
+        // Bytes admitted before the rejection are still durable and contiguous;
+        // the message is simply never `final`.
+        let sealed = store.seal(&handle, 10).unwrap();
+        assert_eq!(sealed.durable_prefix, 10);
+        assert_eq!(read_all(&store, &handle), b"0123456789");
+        assert_eq!(
+            store.status(&handle).unwrap().state,
+            CaptureState::Incomplete
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn append_never_blocks_when_the_queue_is_full() {
+        let directory = temp_dir("nonblocking");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 1;
+        config.append_bytes = 32;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let handle = store.begin(id("block", 1), "svc", b"0123456789").unwrap();
+        let sender_store = store.clone();
+        let sender_handle = handle.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = sender_store.append(&sender_handle, &[b'x'; 1024]);
+            let _ = sender.send(outcome);
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("append blocked on a full queue")
+            .unwrap();
+        assert_eq!(outcome, AppendOutcome::Backpressured);
+        let (chunks, bytes) = store.queue_stats();
+        assert!(chunks <= config.append_chunks);
+        assert!(bytes <= config.append_bytes);
+        store.pause_worker(false);
+        let _ = store.seal(&handle, 10);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn per_flow_share_keeps_one_upload_from_taking_the_queue() {
+        let directory = temp_dir("fair");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 4;
+        config.append_bytes = 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let first = store.begin(id("fair-a", 1), "svc", b"aaaa").unwrap();
+        let second = store.begin(id("fair-b", 1), "svc", b"bbbb").unwrap();
+        // Each flow keeps one admitted chunk: a second chunk on either flow is
+        // backpressured instead of consuming the other flow's share.
+        assert_eq!(
+            store.append(&first, b"0123456789").unwrap(),
+            AppendOutcome::Backpressured
+        );
+        assert_eq!(
+            store.append(&second, b"0123456789").unwrap(),
+            AppendOutcome::Backpressured
+        );
+        store.pause_worker(false);
+        let _ = store.seal(&first, 4);
+        let _ = store.seal(&second, 4);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn spill_releases_ram_permits_and_preserves_the_prefix() {
+        let directory = temp_dir("spill");
+        let mut config = config(&directory, 64);
+        config.ram_bytes = 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store.begin(id("spill", 1), "svc", &[b'a'; 64]).unwrap();
+        store.append(&handle, &[b'b'; 128]).unwrap();
+        let sealed = store.seal(&handle, 192).unwrap();
+        assert_eq!(sealed.durable_prefix, 192);
+        assert_eq!(sealed.placement, CapturePlacement::Disk);
+        assert_eq!(store.counters().ram_permits, 0);
+        let bytes = read_all(&store, &handle);
+        assert_eq!(bytes.len(), 192);
+        assert!(bytes[..64].iter().all(|byte| *byte == b'a'));
+        assert!(bytes[64..].iter().all(|byte| *byte == b'b'));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn fsync_failure_is_visible_and_never_final() {
+        let directory = temp_dir("fsync");
+        // Threshold 8 keeps this message disk-backed, so seal really fsyncs.
+        let store = CaptureStore::open(&config(&directory, 8)).unwrap();
+        let handle = store
+            .begin(id("fsync", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        store.fail_next_fsync(true);
+        let error = store.seal(&handle, 27).unwrap_err();
+        assert_eq!(error.kind, StoreErrorKind::FsyncFailed);
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "store_fsync_failed");
+        assert_eq!(store.counters().fsync_failures, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn raw_opaque_bytes_round_trip_exactly() {
+        let directory = temp_dir("opaque");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let payload = [0u8, 0xff, 0x80, b'\r', b'\n', 0, 0x01, b'\0', 0xfe];
+        let handle = store.begin(id("opaque", 1), "svc", &payload).unwrap();
+        let sealed = store.seal(&handle, payload.len() as u64).unwrap();
+        assert_eq!(sealed.durable_prefix, payload.len() as u64);
+        assert_eq!(read_all(&store, &handle), payload);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn readers_only_see_the_committed_prefix() {
+        let directory = temp_dir("snapshot");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        store.pause_worker(true);
+        let handle = store
+            .begin(id("snapshot", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        assert_eq!(read_all(&store, &handle), b"");
+        store.pause_worker(false);
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn ttl_evicts_terminal_messages_but_pins_active_ones() {
+        let directory = temp_dir("ttl");
+        let mut config = config(&directory, 16);
+        config.ttl_ms = 1000;
+        let store = CaptureStore::open(&config).unwrap();
+        let first = store
+            .begin(id("ttl", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&first, b"Host: x\r\n\r\n").unwrap();
+        store.seal(&first, 27).unwrap();
+        let second = store
+            .begin(id("ttl", 2), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&second, b"Host: y\r\n\r\n").unwrap();
+        store.seal(&second, 27).unwrap();
+
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 2);
+        assert_eq!(store.counters().messages, 0);
+        let mut buffer = [0u8; 4];
+        let error = store.read_at(&first, 0, &mut buffer).unwrap_err();
+        assert_eq!(error.kind, StoreErrorKind::Evicted);
+
+        let active = store
+            .begin(id("ttl", 3), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&active, 16);
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 0);
+        assert_eq!(read_all(&store, &active), b"GET / HTTP/1.1\r\n");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn quota_evicts_finalized_oldest_first_and_pins_active() {
+        let directory = temp_dir("quota");
+        let mut config = config(&directory, 16);
+        config.quota_bytes = 1024 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let first = store.begin(id("quota", 1), "svc", &[b'a'; 600]).unwrap();
+        store.seal(&first, 600).unwrap();
+        let second = store.begin(id("quota", 2), "svc", &[b'b'; 600]).unwrap();
+        store.seal(&second, 600).unwrap();
+        let active = store.begin(id("quota", 3), "svc", &[b'c'; 600]).unwrap();
+        wait_committed(&active, 600);
+
+        // Quota pressure one byte below the admitted total: exactly the oldest
+        // finalized message must go, and the active handle stays readable.
+        let total = store.counters().bytes;
+        assert!(total > 1);
+        store.set_quota(total - 1);
+        let report = store.evict_expired(current_ms());
+        assert_eq!(report.evicted, 1, "{report:?}");
+        let mut buffer = [0u8; 1];
+        assert_eq!(
+            store.read_at(&first, 0, &mut buffer).unwrap_err().kind,
+            StoreErrorKind::Evicted
+        );
+        assert_eq!(read_all(&store, &second), vec![b'b'; 600]);
+        assert_eq!(read_all(&store, &active), vec![b'c'; 600]);
+
+        // Active messages are pinned up to their cap; evicting one because the
+        // quota is exhausted is explicit, never silent.
+        store.set_quota(1);
+        let report = store.evict_expired(current_ms());
+        assert!(report.evicted >= 1, "{report:?}");
+        assert!(report.pinned >= 1 || report.evicted >= 2, "{report:?}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn aborted_and_evicted_messages_release_ram_permits() {
+        let directory = temp_dir("permits");
+        let mut config = config(&directory, 4096);
+        config.ttl_ms = 1000;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store.begin(id("permits", 1), "svc", &[b'a'; 100]).unwrap();
+        wait_committed(&handle, 100);
+        assert_eq!(store.counters().ram_permits, 100);
+        store.abort(&handle, "relay_reset");
+        for _ in 0..200 {
+            if store.status(&handle).unwrap().state == CaptureState::Aborted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.status(&handle).unwrap().state, CaptureState::Aborted);
+        // Aborted bytes stay readable until eviction.
+        assert_eq!(read_all(&store, &handle), vec![b'a'; 100]);
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 1);
+        assert_eq!(store.counters().ram_permits, 0);
+        assert_eq!(store.counters().messages, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn final_checkpoint_is_republished_after_recovery() {
+        let directory = temp_dir("checkpoint");
+        let store = CaptureStore::open(&config(&directory, 8)).unwrap();
+        let handle = store
+            .begin(id("checkpoint", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        store
+            .record_final_checkpoint(&handle, "event-1", 7)
+            .unwrap();
+        drop(store);
+
+        let store = CaptureStore::open(&config(&directory, 8)).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.finals.len(), 1);
+        assert_eq!(report.finals[0].event_id, "event-1");
+        assert_eq!(report.finals[0].revision, 7);
+        assert_eq!(report.finals[0].durable_prefix, 27);
+        assert_eq!(report.finals[0].id.as_string(), "checkpoint:1:1");
+        // The recovered message is republished as final, not claimed anew.
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].durable_prefix, 27);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn torn_final_is_not_republished_as_final() {
+        let directory = temp_dir("torn");
+        let store = CaptureStore::open(&config(&directory, 8)).unwrap();
+        let handle = store
+            .begin(id("torn", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        store.seal(&handle, 27).unwrap();
+        store
+            .record_final_checkpoint(&handle, "event-2", 3)
+            .unwrap();
+        drop(store);
+
+        let message_path = find_message_file(&directory);
+        let bytes = fs::read(&message_path).unwrap();
+        fs::write(&message_path, &bytes[..bytes.len() - 4]).unwrap();
+
+        let store = CaptureStore::open(&config(&directory, 8)).unwrap();
+        let report = store.recovery();
+        assert!(report.finals.is_empty(), "{report:?}");
+        assert_eq!(report.reason, Some("store_tail_lost"));
+        assert!(report.prefix_len < 27);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn seal_keeps_the_queue_reason_when_l1_reports_more_bytes() {
+        let directory = temp_dir("reason");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 2;
+        config.append_bytes = 64;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let handle = store.begin(id("reason", 1), "svc", b"0123456789").unwrap();
+        assert_eq!(
+            store.append(&handle, &[b'x'; 100]).unwrap(),
+            AppendOutcome::Backpressured
+        );
+        store.pause_worker(false);
+        // L1 saw 110 bytes but only 10 were admitted: the queue reason must win
+        // over a generic tail-loss label, and the message is never final.
+        let sealed = store.seal(&handle, 110).unwrap();
+        assert_eq!(sealed.durable_prefix, 10);
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "append_queue_full");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn active_message_cap_is_enforced() {
+        let directory = temp_dir("active-cap");
+        // 32 MiB quota => 8192 slots before the hard cap; the hard cap is 512,
+        // so a small test quota exercises the derived bound instead.
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 64 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let mut handles = Vec::new();
+        for ordinal in 0..16 {
+            handles.push(store.begin(id("active", ordinal), "svc", b"x").unwrap());
+        }
+        let error = store.begin(id("active", 99), "svc", b"x").unwrap_err();
+        assert_eq!(error.kind, StoreErrorKind::Quota);
+        assert_eq!(error.reason, "active_session_limit");
+        for handle in &handles {
+            store.abort(handle, "test_cleanup");
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn partial_prefix_is_readable_before_seal() {
+        let directory = temp_dir("partial");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store
+            .begin(id("partial", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        wait_committed(&handle, 27);
+        // A published generation is readable before the message is final.
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Partial);
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        assert_eq!(store.seal(&handle, 27).unwrap().durable_prefix, 27);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn eviction_pins_a_message_with_a_live_reader() {
+        let directory = temp_dir("reader-pin");
+        let mut config = config(&directory, 16);
+        config.ttl_ms = 1000;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("reader", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        store.seal(&handle, 27).unwrap();
+
+        let pin = store.pin_for_test(&handle).unwrap();
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 0, "{report:?}");
+        assert_eq!(report.pinned, 1, "{report:?}");
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        drop(pin);
+        let report = store.evict_expired(current_ms() + 2000);
+        assert_eq!(report.evicted, 1, "{report:?}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stale_generation_is_a_typed_error() {
+        let directory = temp_dir("stale");
+        let store = CaptureStore::open(&config(&directory, 16)).unwrap();
+        let handle = store
+            .begin(id("stale", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        let sealed = store.seal(&handle, 27).unwrap();
+        let mut buffer = [0u8; 4];
+        let error = store
+            .read_at_generation(&handle, sealed.durable_prefix + 1, 0, &mut buffer)
+            .unwrap_err();
+        assert_eq!(error.kind, StoreErrorKind::Stale);
+        let read = store
+            .read_at_generation(&handle, sealed.durable_prefix, 0, &mut buffer)
+            .unwrap();
+        assert_eq!(read, 4);
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

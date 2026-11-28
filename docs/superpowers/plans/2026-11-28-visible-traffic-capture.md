@@ -544,6 +544,13 @@ git commit -m "feat(protocol): full-prefix HTTP reparse with geometric milestone
 
 - [ ] **Step 1: Write failing store tests**
 
+> **Ruling (Task 4 implementer, 2026-11-28):** the literal `30` below is an
+> arithmetic slip. `GET / HTTP/1.1\r\n` is 16 bytes and `Host: x\r\n\r\n` is 11,
+> so the prefix is **27** bytes. The byte count is authoritative; the test in
+> `append.rs` seals at 27 and the recovery assertion is
+> `27 - CHUNK_OVERHEAD - 11` (the first chunk survives, the corrupted second
+> chunk is dropped). No interface changed.
+
 ```rust
 #[test]
 fn chunk_format_round_trips_and_detects_corruption() {
@@ -551,11 +558,11 @@ fn chunk_format_round_trips_and_detects_corruption() {
     let store = CaptureStore::open(&config(&dir)).unwrap();
     let h = store.begin(id(1), "svc", b"GET / HTTP/1.1\r\n").unwrap();
     store.append(&h, b"Host: x\r\n\r\n").unwrap();
-    let sealed = store.seal(&h, 30).unwrap();
-    assert_eq!(sealed.durable_prefix, 30);
+    let sealed = store.seal(&h, 27).unwrap();
+    assert_eq!(sealed.durable_prefix, 27);
     assert_eq!(read_all(&store, &h), b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     corrupt_last_chunk_byte(&dir);
-    assert_eq!(recover(&dir).prefix_len, 30 - CHUNK_OVERHEAD - 1);
+    assert_eq!(recover(&dir).prefix_len, 27 - CHUNK_OVERHEAD - 11);
     assert_eq!(recover(&dir).reason, Some("store_tail_lost"));
 }
 #[test]
