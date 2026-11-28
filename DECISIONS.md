@@ -495,3 +495,45 @@ SPEC line 84 ("frontend live traffic via SSE") for `TrafficPage` only. Design:
   finding truth.
 - No new process, crate, or data-plane path; `axum` gains the `ws` feature and `tokio-tungstenite` is a
   dev-dependency only.
+
+## 038 — UTF-8 text events grouped by original input bytes (2026-11-27)
+
+Amends the "bound each text event to4096 bytes and64 spans" rule of ADR 030. `Utf8Decoder` now
+bounds each emitted message by **original input bytes** (`SOURCE_BUDGET` = 4096), not by lossy display
+text length or annotation count. Invalid-dense payloads previously flushed at 64 spans, producing ~41
+messages per 16 KiB read (one span per invalid byte) and driving Proxy subscriber lag; the byte bound
+now yields the same ~4 messages/read as valid text while keeping every byte. Span cardinality stays
+capped at 64; the cap no longer decides event boundaries.
+
+- Grouping/annotation only: `protocol`/`message_type` names and the `utf8.text` / `utf8.spans` fields
+  are unchanged, and the public protobuf/OpenAPI schema is untouched. Existing valid-text behavior,
+  direction-isolated ≤3-byte partial tails, and `original_size`/`packet.size` read-size metadata are
+  unchanged; EOF tail omission is out of scope here.
+- `utf8.text` keeps its exact lossy semantics: one U+FFFD per invalid run (`error_len` chunk), so it
+  may reach `3 * 4096` = 12288 bytes per message (3 bytes per U+FFFD, at most one replacement per
+  source byte). Valid-only text stays ≤4096 bytes. `utf8.text` is display/rule-evaluation input and is
+  not the lossless representation.
+- Adjacent invalid runs are coalesced into one `Value::Bytes` span. If a message would need a 65th
+  span, the accumulated spans are compacted (losslessly, in order) into a single raw `Value::Bytes`
+  span, and all following source bytes are appended to that segment until the 4096-source-byte cap
+  (one compaction per message, not one per 64 spans). **Compatibility note:** a
+  `Value::Bytes` span is now defined as a raw segment of original bytes, not as "an invalid run"; it
+  may contain valid bytes after coalescing/compaction. `Value::String` spans remain valid UTF-8 text.
+- Reconstruction rule is unchanged and still exact: for a message with `utf8.spans`, concatenate
+  `String` spans (their UTF-8 bytes) and `Bytes` spans (verbatim) in order; use `utf8.text` only when
+  `utf8.spans` is absent. Never add `utf8.text` to the spans, and never sum `original_size` per
+  message.
+- Budget rationale: per message Core counts raw field bytes (ADR 033 ingest, `field()` budget) and
+  enforces 49152 bytes of field data and a 65536-byte serialized JSON row. Worst case here is 4096
+  source bytes: text ≤12288 B and span bytes ≤4096 B, i.e. ≤~16.4 KiB counted field data (plus ≤64
+  span slots and two keys) and ≤~28.7 KiB serialized when invalid (3 B text + 4-char JSON byte
+  arrays per byte); the valid-control-character worst case is ≤4096 B text +4096 B span text →
+  ≤~49.2 KiB serialized. Both stay under 49152/65536.
+- Cost bound: compaction is a one-way transition per message. When the 64-span budget is reached the
+  accumulated spans are flattened once into one raw `Value::Bytes` segment (≤4096 source bytes
+  copied), and every later source byte — valid or invalid — is appended to that same segment until
+  the 4096-source-byte flush, so a message pays one compaction instead of ~65 re-flattens of a
+  growing prefix (previously ~266 KiB copied per message). Compaction mode is reset by `flush`, so it
+  never leaks across messages, and small pre-compaction outputs are unchanged. The decoded
+  `Vec<ParsedMessage>` per feed is bounded by `MAX_INPUT` (≤17 messages). No queue,
+  gRPC batch, transport or Core validation limit was raised and no data is truncated.

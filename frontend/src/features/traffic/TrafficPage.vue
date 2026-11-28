@@ -11,6 +11,7 @@ import FlowConversation from './FlowConversation.vue'
 import SessionList from './SessionList.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import { flowRows,mergeFlows,messageRows,visibleFlows,text,serviceProtocol,type Flow,type Message } from './traffic'
+import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
 import { eventMessage,liveEvent,mergeMessages,updateFlows } from './live'
 import { applyActiveHistory,openLive,type LiveQuery,type LiveSocket,type LiveState,type SearchPage,type SearchItem,type SearchScope,type ServerFrame,type WorkspaceHistory,type WorkspaceStreamSource } from './liveSocket'
 import { useRouter } from 'vue-router'
@@ -35,6 +36,26 @@ function escapeExpanded(event:KeyboardEvent){if(event.key==='Escape'&&!event.def
 const showBlocked=ref(false)
 const favoritesOnly=ref(false)
 const visible=computed(()=>visibleFlows(rows.value,showBlocked.value))
+// The card list is the single loaded scope: SessionList renders exactly these
+// rows, so the header count and the list can never disagree. A selection that
+// contradicts a known service/blocked/favourite filter is not pinned.
+const cards=computed(()=>pinSelectedFlow(visible.value,selected.value,500,{serviceId:service.value==='all'?null:service.value,showBlocked:showBlocked.value,favoritesOnly:favoritesOnly.value}))
+const loaded=computed(()=>loadedTrafficSummary(cards.value,wsMessages.value,selected.value?.flow_id))
+const loadedLabel=computed(()=>`${loaded.value.loadedSessions} sessions loaded`)
+const selectionMessageLabel=computed(()=>`${loaded.value.selectedMessages} decoded messages in selection`)
+const loadedScopeTitle=computed(()=>`Loaded session cards: ${loaded.value.loadedOpen} open of ${loaded.value.loadedSessions} shown, including a pinned selected session when it is outside the list window. Not a global total.`)
+const countersScopeTitle=computed(()=>counters.value
+ ?`Live session window: ${counters.value}. Events counted by this connection since it subscribed; not retained or global totals.`
+ :'Live session-window counters have not arrived yet. They count events since this connection subscribed; not retained or global totals.')
+const liveStateText=computed(()=>liveState.value==='live'?'Live':liveState.value==='retrying'?'Reconnecting live traffic…':'Connecting live traffic…')
+// Accessible description for the status line: the raw session-window counters
+// live here (not in the primary text) and their scope is stated explicitly.
+const statusScopeDescription=computed(()=>[
+ counters.value?`Live session window: ${counters.value}.`:'Live session window counters have not arrived yet.',
+ 'Those events are counted by this live connection since it subscribed; they are not retained or global totals.',
+ `The session count describes the ${loaded.value.loadedSessions} session cards currently shown in the list window, including a pinned selected session when it lies outside that window.`,
+ selected.value?'The decoded-message count covers only the messages loaded for the selected session.':'No session is selected, so no decoded-message count is shown.',
+].join(' '))
 let live:LiveSocket|undefined,disposed=false
 let searchRequest:{q:string;scope:SearchScope;service_id:string|null}|null=null,autoContinues=0
 let selectionTimer:ReturnType<typeof setTimeout>|undefined
@@ -73,9 +94,37 @@ function startSelectionTimer(flowId:string){
   wsSelectionStatus.value='unavailable'
  },6000)
 }
-function subscribe(){
+// The scope that produced the current subscription. It is seeded by the
+// onMounted subscription, so the first Refresh is not mistaken for a change.
+const appliedScope=ref('')
+function scopeKey(){return JSON.stringify([service.value,favoritesOnly.value,showBlocked.value,query.value])}
+function clearWorkspaceSelection(){
  clearSelectionTimer();pendingSelect.value=undefined;selectionError.value='';wsHistoryError.value=''
- live?.select(null,false);rows.value=[];cursor.value=null;selected.value=undefined;wsMessages.value=[];wsHistory.value=undefined;wsMessageCursor.value=null;wsSelectionStatus.value='idle';loading.value=true;live?.subscribe(liveQuery())
+ // Explicit scope changes must deselect server-side too: Core keeps
+ // `session.selected` across a subscribe snapshot and would otherwise keep
+ // streaming a flow this page no longer shows.
+ live?.select(null,false)
+ selected.value=undefined;wsMessages.value=[];wsHistory.value=undefined;wsMessageCursor.value=null;wsSelectionStatus.value='idle'
+}
+/** Explicit query/service/blocked/favourite scope change: reset the workspace. */
+function subscribe(){
+ clearWorkspaceSelection();counters.value='';rows.value=[];cursor.value=null;loading.value=true
+ appliedScope.value=scopeKey();live?.subscribe(liveQuery())
+}
+/**
+ * Refresh with the same scope. Core's `subscribe` snapshot does not clear its
+ * server-side selection (only `select` with a null flow does), so the chosen
+ * session, its decoded messages and its captured history survive; the select
+ * frame is re-sent to keep the UI and the server pinned to the same flow.
+ */
+function refresh(){
+ if(!live)return
+ if(appliedScope.value!==scopeKey()){subscribe();return}
+ clearSelectionTimer();selectionError.value='';wsHistoryError.value=''
+ cursor.value=null;loading.value=true
+ const flow=selected.value
+ live?.subscribe(liveQuery())
+ if(flow){live?.select(flow.flow_id,true);if(wsMessages.value.length===0){wsSelectionStatus.value='loading';live?.messages(flow.flow_id)}}
 }
 function loadMore(){if(cursor.value!==null){loading.value=true;live?.page(cursor.value)}}
 function selectFlow(flow:Flow){
@@ -86,9 +135,12 @@ function selectFlow(flow:Flow){
 function loadMessages(more=false){const flow=selected.value;if(!flow)return;if(more&&wsMessageCursor.value===null)return;wsSelectionStatus.value='loading';live?.messages(flow.flow_id,more?wsMessageCursor.value??undefined:undefined)}
 function reopenSelected(){const flow=selected.value;if(!flow)return;wsHistoryError.value='';wsMessages.value=[];wsHistory.value=undefined;wsMessageCursor.value=null;wsSelectionStatus.value='loading';live?.select(flow.flow_id,true);live?.messages(flow.flow_id)}
 function selectVisible() {
- if(pendingSelect.value)return
- if(selected.value){const match=visible.value.find(flow=>flow.flow_id===selected.value?.flow_id);if(match)selected.value=match;else{selected.value=undefined;wsMessages.value=[];wsHistory.value=undefined;wsHistoryError.value='';wsSelectionStatus.value='idle'}}
- if(!selected.value&&visible.value[0])selectFlow(visible.value[0])
+ // A replaced list window (snapshot/resync/page merge) must not drop a real
+ // selection: keep its metadata and only adopt a fresher matching row.
+ const next=nextSelection(visible.value,selected.value,pendingSelect.value!==undefined)
+ if(!next)return
+ if(!selected.value){selectFlow(next);return}
+ if(next!==selected.value&&next.flow_id===selected.value.flow_id)selected.value=next
 }
 function applySelectedFlow(item:Record<string,unknown>){
  const flow=flowRows({items:[item],next_cursor:null})[0];if(!flow)return
@@ -103,8 +155,10 @@ function applyFlowEvent(raw:Record<string,unknown>){
  const event=readEvent(raw);if(!event)return
  if(service.value!=='all'&&event.service_id!==service.value)return
  rows.value=updateFlows(rows.value,event).filter(flow=>!favoritesOnly.value||flow.favorite)
+ // The selected session keeps receiving metadata even when its row is outside the loaded window.
+ const current=selected.value
+ if(current&&event.flow_id===current.flow_id){const fresh=updateFlows([current],event)[0];if(fresh)selected.value=fresh}
  selectVisible()
- if(event.flow_id===selected.value?.flow_id){const match=rows.value.find(flow=>flow.flow_id===event.flow_id);if(match)selected.value=match}
 }
 function onFrame(frame:ServerFrame){
  switch(frame.type){
@@ -158,7 +212,7 @@ function onFrame(frame:ServerFrame){
     searchLoading.value=false
    }
    break
-  case 'counters':counters.value=`${frame.flows_open??0} open · ${frame.flows_seen??0} seen · ${frame.messages_seen??0} messages`;break
+  case 'counters':counters.value=`session window: ${frame.flows_open??0} open · ${frame.flows_seen??0} seen · ${frame.messages_seen??0} messages`;break
   case 'loss':liveNotice.value='Some live events were lost. Resyncing retained traffic.';break
   case 'error':{
    // Every Core error frame carries the same generic `message`, so the `code`
@@ -198,7 +252,11 @@ function openSearchResult(item:SearchItem){
  startSelectionTimer(item.flow_id)
 }
 function retryPending(){if(pendingSelect.value)openSearchResult(pendingSelect.value)}
-function search(value:string){query.value=value;selected.value=undefined;subscribe()}
+function search(value:string){
+ // Re-submitting the identical query is a refresh, not a scope change.
+ if(value===query.value&&appliedScope.value===scopeKey()){refresh();return}
+ query.value=value;selected.value=undefined;subscribe()
+}
 function toggleFilter(flow:Flow,checked:boolean){filterSelection.value=toggleStream(filterSelection.value,flow,checked)}
 function favoriteChanged(change:FavoriteChange){
  rows.value=rows.value.map(flow=>flow.flow_id===change.flow_id?{...flow,...change}:flow).filter(flow=>!favoritesOnly.value||flow.favorite)
@@ -232,19 +290,21 @@ onMounted(async()=>{
   if(!disposed&&typeof settings.flag_pattern==='string')flagPattern.value=settings.flag_pattern
  }catch(e){serviceError.value=errorMessage(e)}
  if(disposed)return
- live=openLive({query:liveQuery(),onFrame,onState,health:coreHealth,onNotice:notice=>{liveNotice.value=notice}})
+ const initialQuery=liveQuery()
+ appliedScope.value=scopeKey()
+ live=openLive({query:initialQuery,onFrame,onState,health:coreHealth,onNotice:notice=>{liveNotice.value=notice}})
 })
 onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeEventListener('keydown',escapeExpanded);document.removeEventListener('visibilitychange',visibility);disposed=true;live?.close()})
 </script>
 <template>
  <section id="traffic-workspace" :class="expanded?'fixed inset-0 z-40 flex flex-col gap-3 bg-background p-3':'space-y-3'">
-  <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground">{{liveState==='live'?'Live':liveState==='retrying'?'Reconnecting live traffic…':'Connecting live traffic…'}}<span v-if="counters"> · {{counters}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
+  <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground" :title="countersScopeTitle" aria-describedby="traffic-live-scope">{{liveStateText}}<span id="traffic-loaded-count" :title="loadedScopeTitle"> · {{loadedLabel}}</span><span v-if="selected" id="traffic-selection-message-count" title="Decoded messages currently loaded for the selected session only."> · {{selectionMessageLabel}}</span><span id="traffic-live-scope" class="sr-only">{{statusScopeDescription}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
   <p v-if="liveNotice" role="status" class="text-xs text-muted-foreground">{{liveNotice}}</p>
   <TrafficQuery v-if="advanced" @search="search" />
   <GlobalSearch v-if="searchOpen" :result="searchResult" :loading="searchLoading" :error="searchError" :services="services" @search="receiveSearch" @more="moreSearch" @select="openSearchResult" @clear="clearSearch" />
   <Alert v-if="error||serviceError" variant="destructive"><AlertDescription>{{error||serviceError}}</AlertDescription></Alert>
   <div class="overflow-hidden rounded-md border bg-card" :class="expanded?'min-h-0 flex-1':'h-[calc(100dvh-230px)] min-h-[640px] md:min-h-[480px]'"><TrafficWorkspace><template #sessions>
-   <SessionList :rows="visible" :show-blocked="showBlocked" :favorites-only="favoritesOnly" @favorites-only="favoritesOnly=$event" @favorite="favoriteChanged" @error="error=$event" @show-blocked="showBlocked=$event" :services="services" :service="service" :selected="selected?.flow_id??''" :loading="loading" :more="cursor!==null" :filter-selection="filterSelection?.flow_ids??[]" :filter-selection-service="filterSelection?.service_id??''" @service="service=$event" @select="selectFlow" @toggle-filter="toggleFilter" @refresh="subscribe" @more="loadMore" />
+   <SessionList :rows="cards" :show-blocked="showBlocked" :favorites-only="favoritesOnly" @favorites-only="favoritesOnly=$event" @favorite="favoriteChanged" @error="error=$event" @show-blocked="showBlocked=$event" :services="services" :service="service" :selected="selected?.flow_id??''" :loading="loading" :more="cursor!==null" :filter-selection="filterSelection?.flow_ids??[]" :filter-selection-service="filterSelection?.service_id??''" @service="service=$event" @select="selectFlow" @toggle-filter="toggleFilter" @refresh="refresh" @more="loadMore" />
    </template><FlowConversation class="flex-1" v-if="selected" :key="selected.flow_id+':'+selectedProtocol" :flow-id="selected.flow_id" :flow="selected" :protocol-id="selectedProtocol" :show-blocked="showBlocked" :flag-pattern="flagPattern" :service-tls="selectedServiceTls" :ws-source="wsSource" @configure-tls="configureTls" @favorite="favoriteChanged" />
    <section v-else-if="pendingSelect" id="traffic-stream" role="status" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">{{selectionError?'Selected flow unavailable':'Loading selected flow…'}}</h2><p class="text-sm text-muted-foreground">{{selectionError||'Resolving this search result over the live connection.'}}</p><Button v-if="selectionError" class="mt-2" size="sm" variant="outline" @click="retryPending">Retry</Button></div></section>
    <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Follow traffic session</h2><p class="text-sm text-muted-foreground">Choose a service and select a session to inspect its conversation.</p></div></section>

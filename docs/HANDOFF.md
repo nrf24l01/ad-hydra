@@ -2,6 +2,8 @@
 
 Documentation review: 2026-11-23. Code baseline: `7629be1` on `main`. This is a continuation snapshot, not a claim that every original acceptance target has been measured.
 
+> **Current-state notice — 2026-11-28.** This file predates the Streams workspace deployment, the team1 live audit and the uncommitted UI/UTF-8 density fixes. For the dated evidence ledger, deployed hashes, capture configuration, corrected audit interpretations and continuation gates, read [CTF_SANDBOX_WORKLOG.md](CTF_SANDBOX_WORKLOG.md). Nothing in that worklog's uncommitted phase is deployed or verified; `HEAD` remains `c253b7b6a6897e70db5d16f012bd9a33d2445e83` and current team1 state is stale until inspected. The historical sections below are preserved unchanged.
+
 ## Implemented scope
 
 | Area | Working implementation and reference |
