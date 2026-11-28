@@ -5,6 +5,11 @@
 //! is a boolean supplied by the caller (Task 5 owns the clock); a closed gate
 //! merges already-crossed thresholds into one pending pass at the latest
 //! generation, and the final pass is always recorded.
+//!
+//! A dispatched generation is the exact immutable prefix length of one job: the
+//! caller parses `0..generation` and publishes that generation. It never reads a
+//! later store length under the same job, which is what keeps total parse work
+//! below `3n`.
 
 use hydra_domain::capture::{CAPTURE_B0, MAX_MESSAGE_BYTES};
 
@@ -64,8 +69,12 @@ impl MilestoneSchedule {
     /// Returns the latest geometric threshold crossed since the previous
     /// observation. Several thresholds crossed by one observation coalesce
     /// into that latest one. Returns `None` when no threshold was crossed.
-    /// The returned value is the geometric generation; the caller parses the
-    /// prefix it has accumulated at dispatch, which may be longer.
+    ///
+    /// The returned value is the **exact, immutable prefix length** of the job:
+    /// the caller must parse `0..returned` and publish that same generation. It
+    /// never returns a value above the observed `prefix_len`, and a later store
+    /// length must not be parsed under the returned generation. Because each
+    /// generation is a geometric milestone, total parse work stays `< 3n`.
     pub fn observe(&mut self, prefix_len: u64) -> Option<u64> {
         self.observe_gated(prefix_len, true)
     }
@@ -76,6 +85,11 @@ impl MilestoneSchedule {
     /// one pending generation; opening the gate dispatches that latest
     /// generation. The gate is a boolean, not a clock: calling this repeatedly
     /// with the same prefix and an open gate creates nothing.
+    ///
+    /// Like [`MilestoneSchedule::observe`], the returned value is the exact
+    /// immutable prefix length to parse (`0..returned`). Reading the store's
+    /// current, longer length under the same generation would break the `< 3n`
+    /// bound and is not the contract.
     pub fn observe_gated(&mut self, prefix_len: u64, gate_open: bool) -> Option<u64> {
         if self.finished {
             return None;
@@ -250,15 +264,71 @@ mod tests {
         for len in 1..=n {
             // The gate opens every 10 KiB, so several thresholds coalesce.
             let gate_open = len % 10_000 == 0;
-            if schedule.observe_gated(len, gate_open).is_some() {
-                // A dispatched pass parses the prefix accumulated at dispatch.
-                counter.record(len);
+            if let Some(generation) = schedule.observe_gated(len, gate_open) {
+                // A dispatched job parses exactly `0..generation`; it never
+                // reads a later store length under the same generation.
+                counter.record(generation);
             }
         }
         counter.record(schedule.final_pass(n));
         assert!(!counter.passes.is_empty());
         assert!(counter.bytes_read <= 3 * n);
         assert_eq!(counter.passes.last().copied(), Some(n));
+    }
+
+    #[test]
+    fn returned_generation_is_the_exact_immutable_prefix_to_parse() {
+        let mut schedule = MilestoneSchedule::new();
+        // One irregular jump crosses 4096..262144 at once and coalesces to the
+        // largest eligible milestone, never the observed length.
+        assert_eq!(schedule.observe(300_000), Some(262_144));
+        // The same generation is never re-issued while the prefix is unchanged.
+        assert_eq!(schedule.observe(300_000), None);
+        assert_eq!(schedule.passes(), &[262_144]);
+    }
+
+    #[test]
+    fn overshoot_and_irregular_prefixes_never_return_more_than_observed() {
+        let mut schedule = MilestoneSchedule::new();
+        let mut last = 0u64;
+        for len in [
+            1u64, 4_096, 4_097, 9_000, 9_000, 30_000, 30_001, 100_000, 100_000, 200_000,
+        ] {
+            if let Some(generation) = schedule.observe_gated(len, true) {
+                assert!(generation <= len, "{generation} > observed {len}");
+                assert!(generation > last, "generations must advance");
+                last = generation;
+            }
+        }
+        assert_eq!(schedule.final_pass(200_000), 200_000);
+        assert_eq!(schedule.passes().last().copied(), Some(200_000));
+        for pair in schedule.passes().windows(2) {
+            assert!(pair[0] < pair[1], "passes must be strictly increasing");
+        }
+    }
+
+    #[test]
+    fn adversarial_gate_cadence_parses_only_returned_generations() {
+        let n = 200_000u64;
+        let cadence = [8_191u64, 16_383, 32_767, 65_535, 131_071, 199_999, 200_000];
+        let mut schedule = MilestoneSchedule::new();
+        let mut counter = WorkCounter::default();
+        for len in cadence {
+            if let Some(generation) = schedule.observe_gated(len, true) {
+                assert!(generation <= len);
+                counter.record(generation);
+            }
+        }
+        counter.record(schedule.final_pass(n));
+        assert!(
+            counter.bytes_read <= 3 * n,
+            "actual work {} exceeded 3n",
+            counter.bytes_read
+        );
+        // The review's counterexample: parsing the observed length at each
+        // dispatch would exceed the bound. Only immutable generations keep it.
+        let observed_sum: u64 = cadence.iter().sum();
+        assert!(observed_sum > 3 * n);
     }
 
     #[test]

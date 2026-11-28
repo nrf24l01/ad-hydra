@@ -431,9 +431,10 @@ git commit -m "feat(protocol): incremental L1 boundary framing for visible captu
 - Produces:
   - `pub trait MessageReader { fn len(&self) -> u64; fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReaderError>; }`
   - `pub fn parse_full(reader: &dyn MessageReader, direction: CaptureDirection, start: &StartLine, framing: BodyFraming, max_bytes: u64) -> Result<FullParse, ParseFailure>`
+  - `pub enum ParseCompletion { Open, CleanEof, Aborted }` and `pub fn parse_full_with_completion(reader: &dyn MessageReader, direction: CaptureDirection, start: &StartLine, framing: BodyFraming, max_bytes: u64, completion: ParseCompletion) -> Result<FullParse, ParseFailure>`; `parse_full` is the `Open` form
   - `pub struct FullParse { pub fields: BTreeMap<String, Value>, pub headers: Vec<HeaderField>, pub trailers: Vec<HeaderField>, pub entity_bytes: u64, pub body_bytes_seen: u64, pub body_length: Option<u64>, pub entire_parse: bool, pub preview: Vec<u8> }`
   - `pub enum ParseFailure { WindowLimit, Incomplete, Malformed(&'static str), CapExceeded }`
-  - `pub struct MilestoneSchedule` with `new() -> Self`, `observe(prefix_len: u64) -> Option<u64>`, `final_pass(prefix_len: u64) -> u64`, `passes(&self) -> &[u64]`
+  - `pub struct MilestoneSchedule` with `new() -> Self`, `observe(prefix_len: u64) -> Option<u64>`, `final_pass(prefix_len: u64) -> u64`, `passes(&self) -> &[u64]`; a returned non-final value is the exact immutable job prefix (`0..returned`)
   - `pub struct WorkCounter { pub bytes_read: u64, pub passes: Vec<u64> }`
 
 - [ ] **Step 1: Write failing tests**
@@ -489,9 +490,15 @@ Expected: FAIL — `parse_full` missing.
 `parse_full` reads sequentially from offset 0 through the reader in 64 KiB windows, re-validates the
 start line, ordered headers, framing (fixed/chunked/close), trailers and entity accounting; it never
 trusts L1 hints beyond a cross-check. A header/trailer block >16 KiB is `WindowLimit` (bounded
-reason), not a splice. `entire_parse=true` only after reading `0..len`. Preview is the first 4 KiB of
-the raw prefix. `MilestoneSchedule` crosses `B0 * 2^k`; it never uses time. The 250 ms gate lives in
-Task 5 because it needs a clock.
+reason), not a splice. `entire_parse=true` only after reading `0..len` **and** framing completing:
+fixed/chunked framing completes from their own terminal bytes, while close-delimited framing
+completes only with `ParseCompletion::CleanEof` (a reset/aborted or still-growing prefix is never
+entire). Preview is the first 4 KiB of the raw prefix. Content-coding and non-identity
+`Transfer-Encoding` codings (for example `deflate, chunked`) are dechunked/counted but never rendered
+as `http.body_text`; their labels stay in `http.content_encoding`/`http.transfer_encoding`.
+`MilestoneSchedule` crosses `B0 * 2^k`; it never uses time. The value it returns is the exact,
+immutable prefix length of the job: the caller parses `0..returned` and publishes that generation, so
+total work stays `< 3n`. The 250 ms gate lives in Task 5 because it needs a clock.
 
 - [ ] **Step 4: Run tests**
 
@@ -649,8 +656,11 @@ Two blocking workers (1–4 configurable), job queue bounded by count and metada
 reserved final share; permits acquired before spawn; each job reads at most 64 KiB per step and
 checks cancellation; results older than the latest generation are discarded; each successful
 publication increments `revision` and maps to `partial` (non-final) or `final` (full-prefix pass over
-`0..durable_prefix`). `final` requires `durable_prefix >= final_len`; otherwise publish `incomplete`
-with `store_fsync_failed`/`store_tail_lost`. Blocking permits released on every path.
+`0..durable_prefix`). A non-final job parses exactly `0..generation` from `MilestoneSchedule` and
+never reads the store's later length under that generation; a close-delimited final job uses
+`parse_full_with_completion(..., ParseCompletion::CleanEof)`. `final` requires
+`durable_prefix >= final_len`; otherwise publish `incomplete` with
+`store_fsync_failed`/`store_tail_lost`. Blocking permits released on every path.
 
 - [ ] **Step 4: Run tests**
 

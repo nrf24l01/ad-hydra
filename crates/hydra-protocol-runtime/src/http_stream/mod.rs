@@ -43,7 +43,7 @@ pub use boundary::{
     BodyFraming, BoundaryFramer, BoundaryOutcome, BoundarySink, FramerWork, FramingState,
     MessageEnd, StartLine,
 };
-pub use full::{FullParse, ParseFailure, parse_full};
+pub use full::{FullParse, ParseCompletion, ParseFailure, parse_full, parse_full_with_completion};
 pub use method_queue::{MethodNote, MethodQueue, RequestMethod};
 pub use reader::{MessageReader, ReaderError};
 pub use schedule::{MilestoneSchedule, WorkCounter};

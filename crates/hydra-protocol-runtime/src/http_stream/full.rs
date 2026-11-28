@@ -68,7 +68,40 @@ impl ParseFailure {
     }
 }
 
+/// How the caller knows the observed prefix relates to message completion.
+///
+/// `entire_parse` reports **framing completion**, not merely that the prefix
+/// scan succeeded. The two are distinct for close-delimited framing, whose end
+/// is only observable at a clean direction EOF.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParseCompletion {
+    /// The prefix may still grow; no completion was observed (a milestone pass).
+    #[default]
+    Open,
+    /// L1 observed a clean EOF for this direction; a close-delimited body ends here.
+    CleanEof,
+    /// The direction was reset, timed out or shut down. The prefix is final but
+    /// framing never completed, so it is never an entire parse.
+    Aborted,
+}
+
+impl ParseCompletion {
+    /// Stable label for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::CleanEof => "clean_eof",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
 /// Re-parse one message prefix from byte zero.
+///
+/// This is the milestone form: the prefix is treated as still open, so a
+/// close-delimited pass reports `entire_parse=false`. A final pass that observed
+/// a clean EOF must use [`parse_full_with_completion`] with
+/// [`ParseCompletion::CleanEof`].
 ///
 /// `start` and `framing` are L1 hints. They are cross-checked against the raw
 /// bytes; the only context the parser cannot derive itself is a response to
@@ -80,6 +113,29 @@ pub fn parse_full(
     start: &StartLine,
     framing: BodyFraming,
     max_bytes: u64,
+) -> Result<FullParse, ParseFailure> {
+    parse_full_with_completion(
+        reader,
+        direction,
+        start,
+        framing,
+        max_bytes,
+        ParseCompletion::Open,
+    )
+}
+
+/// Re-parse one message prefix from byte zero with explicit completion context.
+///
+/// `completion` is the only input that can make a close-delimited pass an
+/// entire parse. Fixed and chunked framing report `entire_parse` from their own
+/// observed terminal bytes and do not depend on it.
+pub fn parse_full_with_completion(
+    reader: &dyn MessageReader,
+    direction: CaptureDirection,
+    start: &StartLine,
+    framing: BodyFraming,
+    max_bytes: u64,
+    completion: ParseCompletion,
 ) -> Result<FullParse, ParseFailure> {
     let len = reader.len();
     if len > max_bytes {
@@ -104,7 +160,7 @@ pub fn parse_full(
     let framing = resolve_framing(direction, framing, &parsed)?;
 
     let mut stream = WindowStream::new(reader, len, first, header_end);
-    let body = parse_body(&mut stream, framing, &parsed, &header_fields)?;
+    let body = parse_body(&mut stream, framing, &parsed, &header_fields, completion)?;
     let body_bytes_seen = len - header_end as u64;
     let fields = build_fields(direction, &parsed.start, &header_fields, &body);
 
@@ -315,13 +371,20 @@ fn parse_body(
     framing: BodyFraming,
     parsed: &headers::ParsedHeaderBlock,
     header_fields: &[HeaderField],
+    completion: ParseCompletion,
 ) -> Result<BodyOutcome, ParseFailure> {
     let content_type = first_header_value(header_fields, "content-type")
         .map(str::trim)
         .unwrap_or("");
-    let encoding = content_encoding_label(header_fields);
-    let encoded = encoding.as_deref().is_some_and(|label| !is_identity(label));
-    let collect_text = is_textual(content_type) && !encoded;
+    let content_encoded = content_encoding_label(header_fields)
+        .as_deref()
+        .is_some_and(|label| !is_identity(label));
+    // `Transfer-Encoding: <coding>, chunked` removes chunk framing only; the
+    // earlier codings are still compressed, so their bytes are never text.
+    let transfer_encoded = transfer_encoding_label(header_fields)
+        .as_deref()
+        .is_some_and(has_transfer_content_coding);
+    let collect_text = is_textual(content_type) && !content_encoded && !transfer_encoded;
 
     match framing {
         BodyFraming::None => {
@@ -381,7 +444,9 @@ fn parse_body(
             Ok(BodyOutcome {
                 entity_bytes: entity,
                 body_length: None,
-                entire_parse: true,
+                // A close-delimited body ends only at a clean direction EOF.
+                // A reset/aborted or still-growing prefix is never entire.
+                entire_parse: completion == ParseCompletion::CleanEof,
                 trailers: Vec::new(),
                 body_text: text.finish(),
                 text_truncated: text.truncated(entity),
@@ -617,6 +682,41 @@ fn content_encoding_label(headers: &[HeaderField]) -> Option<String> {
     }
 }
 
+fn transfer_encoding_label(headers: &[HeaderField]) -> Option<String> {
+    let labels: Vec<&str> = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|header| header.value.trim())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(", "))
+    }
+}
+
+/// True when any coding before the final `chunked` is not `identity`.
+///
+/// L1 accepts `Transfer-Encoding: gzip, chunked` and removes only chunk
+/// framing; the entity is still transfer-coded and must never be shown as text.
+fn has_transfer_content_coding(label: &str) -> bool {
+    let mut tokens: Vec<&str> = label
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens
+        .last()
+        .is_some_and(|last| last.eq_ignore_ascii_case("chunked"))
+    {
+        tokens.pop();
+    }
+    tokens
+        .iter()
+        .any(|token| !token.eq_ignore_ascii_case("identity"))
+}
+
 fn is_identity(label: &str) -> bool {
     label
         .split(',')
@@ -691,6 +791,9 @@ fn build_fields(
     }
     if let Some(encoding) = content_encoding_label(headers) {
         fields.insert("http.content_encoding".to_owned(), Value::String(encoding));
+    }
+    if let Some(transfer) = transfer_encoding_label(headers) {
+        fields.insert("http.transfer_encoding".to_owned(), Value::String(transfer));
     }
     if let Some(text) = &body.body_text {
         fields.insert("http.body_text".to_owned(), Value::String(text.clone()));
@@ -1400,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn close_delimited_response_reads_to_prefix_end() {
+    fn close_delimited_partial_prefix_is_not_an_entire_parse() {
         let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
         let reader = SliceReader::new(wire);
         let parsed = parse_full(
@@ -1411,11 +1514,70 @@ mod tests {
             CAP,
         )
         .unwrap();
+        // An open prefix may still grow: framing is not complete, so this pass
+        // must never claim an entire parse.
+        assert!(!parsed.entire_parse);
+        assert_eq!(parsed.body_bytes_seen, 5);
+        assert_eq!(parsed.entity_bytes, 5);
+        assert_eq!(parsed.body_length, None);
+        assert_eq!(parsed.fields["http.body_length"], Value::Unsigned(5));
+    }
+
+    #[test]
+    fn close_delimited_is_entire_only_with_a_clean_eof_completion() {
+        let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full_with_completion(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::CloseDelimited,
+            CAP,
+            ParseCompletion::CleanEof,
+        )
+        .unwrap();
         assert!(parsed.entire_parse);
         assert_eq!(parsed.body_bytes_seen, 5);
         assert_eq!(parsed.entity_bytes, 5);
         assert_eq!(parsed.body_length, None);
         assert_eq!(parsed.fields["http.body_length"], Value::Unsigned(5));
+    }
+
+    #[test]
+    fn reset_close_delimited_prefix_is_never_entire() {
+        let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full_with_completion(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::CloseDelimited,
+            CAP,
+            ParseCompletion::Aborted,
+        )
+        .unwrap();
+        assert!(!parsed.entire_parse);
+        // Raw visibility and accounting are independent of framing completion.
+        assert_eq!(parsed.body_bytes_seen, 5);
+        assert_eq!(parsed.entity_bytes, 5);
+        assert_eq!(parsed.preview, wire);
+    }
+
+    #[test]
+    fn fixed_body_completed_before_a_reset_stays_entire() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full_with_completion(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Fixed,
+            CAP,
+            ParseCompletion::Aborted,
+        )
+        .unwrap();
+        assert!(parsed.entire_parse);
+        assert_eq!(parsed.entity_bytes, 2);
     }
 
     #[test]
@@ -1443,6 +1605,119 @@ mod tests {
                 .headers
                 .iter()
                 .any(|header| header.name == "Content-Encoding" && header.value == " gzip")
+        );
+    }
+
+    #[test]
+    fn deflate_chunked_body_is_dechunked_but_never_rendered_as_text() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: deflate, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Chunked,
+            CAP,
+        )
+        .unwrap();
+        // Chunk framing is removed and counted, but the entity is still coded.
+        assert!(parsed.entire_parse);
+        assert_eq!(parsed.entity_bytes, 5);
+        assert_eq!(
+            parsed.fields["http.transfer_encoding"],
+            Value::String("deflate, chunked".to_owned())
+        );
+        assert!(!parsed.fields.contains_key("http.body_text"));
+        // The raw prefix stays visible and exact.
+        assert_eq!(parsed.preview, wire);
+    }
+
+    #[test]
+    fn gzip_chunked_body_is_dechunked_but_never_rendered_as_text() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Chunked,
+            CAP,
+        )
+        .unwrap();
+        assert!(parsed.entire_parse);
+        assert_eq!(parsed.entity_bytes, 5);
+        assert_eq!(
+            parsed.fields["http.transfer_encoding"],
+            Value::String("gzip, chunked".to_owned())
+        );
+        assert!(!parsed.fields.contains_key("http.body_text"));
+    }
+
+    #[test]
+    fn identity_chunked_body_still_emits_bounded_text() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: identity, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Chunked,
+            CAP,
+        )
+        .unwrap();
+        assert!(parsed.entire_parse);
+        assert_eq!(
+            parsed.fields["http.body_text"],
+            Value::String("hello".to_owned())
+        );
+        assert_eq!(
+            parsed.fields["http.transfer_encoding"],
+            Value::String("identity, chunked".to_owned())
+        );
+    }
+
+    #[test]
+    fn chunked_only_transfer_encoding_is_labeled_but_not_treated_as_compressed() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Chunked,
+            CAP,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.fields["http.transfer_encoding"],
+            Value::String("chunked".to_owned())
+        );
+        assert_eq!(
+            parsed.fields["http.body_text"],
+            Value::String("hello".to_owned())
+        );
+    }
+
+    #[test]
+    fn content_encoding_plus_transfer_coding_stays_non_textual() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: br\r\nTransfer-Encoding: deflate, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reader = SliceReader::new(wire);
+        let parsed = parse_full(
+            &reader,
+            CaptureDirection::ServerToClient,
+            &response_start(),
+            BodyFraming::Chunked,
+            CAP,
+        )
+        .unwrap();
+        assert!(!parsed.fields.contains_key("http.body_text"));
+        assert_eq!(
+            parsed.fields["http.content_encoding"],
+            Value::String("br".to_owned())
+        );
+        assert_eq!(
+            parsed.fields["http.transfer_encoding"],
+            Value::String("deflate, chunked".to_owned())
         );
     }
 
