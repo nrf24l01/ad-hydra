@@ -68,7 +68,8 @@ pub struct MessageEnd {
     pub trailers: Vec<HeaderField>,
 }
 
-/// Per-feed accounting.
+/// Per-feed accounting. Aborted terminals are reported through
+/// [`BoundarySink::message_aborted`] only and are not counted here.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BoundaryOutcome {
     pub consumed: usize,
@@ -90,6 +91,35 @@ pub struct FramerWork {
 }
 
 /// Consumer of L1 boundary events.
+///
+/// ## Event ordering contract
+///
+/// Ordinals are allocated once per header-block attempt and are monotonic per
+/// direction with no gaps. Two lifecycles exist:
+///
+/// - **Framed message:** `message_started` (the raw header block) → zero or
+///   more `message_bytes` → exactly one of `message_complete`,
+///   `message_opaque`, `message_aborted`.
+/// - **Unframed message:** zero or more `message_bytes` → exactly one of
+///   `message_opaque`, `message_aborted`. No `message_started` is emitted
+///   because no start line was validated. This is how a malformed header block
+///   or a header block truncated by EOF stays visible.
+///
+/// ## Raw byte ownership
+///
+/// Every byte the framer attributes to a message is delivered to the sink
+/// exactly once and in order: the header block through `message_started` for a
+/// framed message, or through `message_bytes` for an unframed one; body bytes,
+/// chunk framing and trailers through `message_bytes`. The terminal
+/// `offset`/`observed` value equals the total number of delivered bytes for
+/// that message, so a sink can verify `prefix_len` without re-deriving it.
+/// Bytes after a terminal event belong to no message (opaque tail or tunnel
+/// payload) and are only counted in [`BoundaryOutcome::consumed`].
+///
+/// The sink owns accumulation and must bound it at
+/// `hydra_domain::capture::MAX_MESSAGE_BYTES`; L1 keeps framing counters beyond
+/// that cap so the store can mark the message `incomplete`/`message_cap`
+/// instead of the framer turning a large message `opaque`.
 pub trait BoundarySink {
     fn message_started(&mut self, ordinal: u32, start: &StartLine, header_block: &[u8]);
     fn message_bytes(&mut self, ordinal: u32, bytes: &[u8]);
@@ -271,9 +301,26 @@ impl BoundaryFramer {
         outcome
     }
 
-    /// Finish this direction. Only this direction's open message is
-    /// completed/aborted; the opposite direction is untouched.
+    /// Finish this direction at a **clean** EOF. A close-delimited body is
+    /// complete; an unterminated header block or a fixed/chunked body that has
+    /// not finished is `aborted` with `eof_incomplete`. Only this direction is
+    /// affected; the opposite direction is untouched.
     pub fn finish(&mut self, sink: &mut dyn BoundarySink) -> BoundaryOutcome {
+        self.terminate(None, sink)
+    }
+
+    /// Terminate this direction on a reset, timeout, shutdown or enforced drop.
+    /// An open message is reported `aborted` with `reason`, never `complete`,
+    /// so a truncated close-delimited body cannot be published as `final`.
+    pub fn abort(&mut self, reason: &'static str, sink: &mut dyn BoundarySink) -> BoundaryOutcome {
+        self.terminate(Some(reason), sink)
+    }
+
+    fn terminate(
+        &mut self,
+        abort: Option<&'static str>,
+        sink: &mut dyn BoundarySink,
+    ) -> BoundaryOutcome {
         let mut outcome = BoundaryOutcome::default();
         if self.finished {
             return outcome;
@@ -281,13 +328,15 @@ impl BoundaryFramer {
         match self.state {
             FramingState::Headers => {
                 if !self.header.is_empty() {
-                    sink.message_aborted(self.ordinal, "eof_incomplete", self.header.len() as u64);
+                    let observed = self.header.len() as u64;
+                    self.deliver_header_bytes(sink);
+                    sink.message_aborted(self.ordinal, abort.unwrap_or("eof_incomplete"), observed);
                     self.ordinal = self.ordinal.wrapping_add(1);
                 }
             }
             FramingState::Body => {
                 if let Some(current) = self.current.take() {
-                    if current.framing == BodyFraming::CloseDelimited {
+                    if abort.is_none() && current.framing == BodyFraming::CloseDelimited {
                         let end = MessageEnd {
                             framing: current.framing,
                             body_bytes: current.body_bytes,
@@ -305,7 +354,11 @@ impl BoundaryFramer {
                         }
                         self.ordinal = self.ordinal.wrapping_add(1);
                     } else {
-                        sink.message_aborted(self.ordinal, "eof_incomplete", current.observed());
+                        sink.message_aborted(
+                            self.ordinal,
+                            abort.unwrap_or("eof_incomplete"),
+                            current.observed(),
+                        );
                         self.ordinal = self.ordinal.wrapping_add(1);
                     }
                 }
@@ -340,24 +393,51 @@ impl BoundaryFramer {
         let mut index = 0;
         while index < bytes.len() {
             let byte = bytes[index];
-            if byte == b'\n' && self.prev != b'\r' {
-                self.emit_opaque(sink, "bare_lf", self.header.len() as u64, outcome);
-                return index + 1;
-            }
             if self.header.len() >= CAPTURE_HEADER_BLOCK_MAX {
-                self.emit_opaque(sink, "header_limit", self.header.len() as u64, outcome);
+                self.fail_headers(sink, "header_limit", outcome);
                 return index;
             }
+            let previous = self.prev;
             self.header.push(byte);
             self.work.header_scan_bytes = self.work.header_scan_bytes.saturating_add(1);
             self.prev = byte;
             index += 1;
+            if byte == b'\n' && previous != b'\r' {
+                self.fail_headers(sink, "bare_lf", outcome);
+                return index;
+            }
             if self.scanner.push(byte) {
                 self.finish_headers(sink, outcome);
                 return index;
             }
         }
         index
+    }
+
+    /// Deliver the observed header bytes to the sink exactly once, then report
+    /// one `opaque`. Used when the header block itself cannot be framed.
+    fn fail_headers(
+        &mut self,
+        sink: &mut dyn BoundarySink,
+        reason: &'static str,
+        outcome: &mut BoundaryOutcome,
+    ) {
+        let observed = self.header.len() as u64;
+        self.deliver_header_bytes(sink);
+        self.emit_opaque(sink, reason, observed, outcome);
+    }
+
+    /// Hand the accumulated (partial) header block to the sink as raw message
+    /// bytes, preserving the buffer allocation. Clears the block afterwards.
+    fn deliver_header_bytes(&mut self, sink: &mut dyn BoundarySink) {
+        if self.header.is_empty() {
+            return;
+        }
+        let ordinal = self.ordinal;
+        let bytes = std::mem::take(&mut self.header);
+        sink.message_bytes(ordinal, &bytes);
+        self.header = bytes;
+        self.header.clear();
     }
 
     fn finish_headers(&mut self, sink: &mut dyn BoundarySink, outcome: &mut BoundaryOutcome) {
@@ -372,24 +452,20 @@ impl BoundaryFramer {
         let parsed = match headers::parse_header_block(self.direction, &block) {
             Ok(parsed) => parsed,
             Err(reason) => {
-                self.emit_opaque(sink, reason, block.len() as u64, outcome);
                 self.header = block;
-                self.header.clear();
+                self.fail_headers(sink, reason, outcome);
                 return;
             }
         };
+        self.header = block;
 
         if self.direction == CaptureDirection::ServerToClient {
             if self.methods_overflow {
-                self.emit_opaque(sink, "method_queue_limit", block.len() as u64, outcome);
-                self.header = block;
-                self.header.clear();
+                self.fail_headers(sink, "method_queue_limit", outcome);
                 return;
             }
             if self.methods.front().is_none() {
-                self.emit_opaque(sink, "method_unknown", block.len() as u64, outcome);
-                self.header = block;
-                self.header.clear();
+                self.fail_headers(sink, "method_unknown", outcome);
                 return;
             }
         }
@@ -402,7 +478,7 @@ impl BoundaryFramer {
             }
         }
 
-        sink.message_started(ordinal, &parsed.start, &block);
+        sink.message_started(ordinal, &parsed.start, &self.header);
         outcome.messages_started = outcome.messages_started.saturating_add(1);
 
         let response = if self.direction == CaptureDirection::ServerToClient {
@@ -440,13 +516,12 @@ impl BoundaryFramer {
             body_bytes: 0,
             entity_bytes: 0,
             trailers: Vec::new(),
-            header_len: block.len() as u64,
+            header_len: self.header.len() as u64,
             response,
             upgrade: parsed.upgrade,
             connect: parsed.connect,
         };
         self.current = Some(current);
-        self.header = block;
         self.header.clear();
 
         if framing == BodyFraming::None {
@@ -824,6 +899,15 @@ mod tests {
         opaque: Option<(&'static str, u64)>,
     }
 
+    impl Recorded {
+        /// Exact raw bytes the sink received for this message, in order.
+        fn raw(&self) -> Vec<u8> {
+            let mut raw = self.header_block.clone();
+            raw.extend_from_slice(&self.bytes);
+            raw
+        }
+    }
+
     #[derive(Default)]
     struct Recorder {
         messages: Vec<Recorded>,
@@ -856,6 +940,12 @@ mod tests {
                 if message.end.is_none() && message.aborted.is_none() && message.opaque.is_none() {
                     message.bytes.extend_from_slice(bytes);
                 }
+            } else {
+                self.messages.push(Recorded {
+                    ordinal,
+                    bytes: bytes.to_vec(),
+                    ..Recorded::default()
+                });
             }
         }
 
@@ -868,6 +958,12 @@ mod tests {
         fn message_aborted(&mut self, ordinal: u32, reason: &'static str, observed: u64) {
             if let Some(index) = self.index(ordinal) {
                 self.messages[index].aborted = Some((reason, observed));
+            } else {
+                self.messages.push(Recorded {
+                    ordinal,
+                    aborted: Some((reason, observed)),
+                    ..Recorded::default()
+                });
             }
         }
 
@@ -972,6 +1068,30 @@ mod tests {
         framer.feed(wire, &mut sink);
         framer.finish(&mut sink);
         sink.messages.iter().find_map(|m| m.opaque.map(|(r, _)| r))
+    }
+
+    /// Terminal event for a single feed + finish, with its exact raw prefix.
+    fn terminal_with_raw(wire: &[u8]) -> (Vec<u8>, Option<(&'static str, u64)>, Option<u64>) {
+        let mut framer = BoundaryFramer::new(CaptureDirection::ClientToServer);
+        let mut sink = Recorder::default();
+        framer.feed(wire, &mut sink);
+        framer.finish(&mut sink);
+        assert_eq!(
+            sink.messages.len(),
+            1,
+            "expected exactly one message record"
+        );
+        let message = &sink.messages[0];
+        assert_eq!(message.ordinal, 0);
+        assert!(
+            message.start.is_none(),
+            "an unframed message has no start line"
+        );
+        (
+            message.raw(),
+            message.opaque,
+            message.aborted.map(|(_, observed)| observed),
+        )
     }
 
     #[test]
@@ -1160,6 +1280,165 @@ mod tests {
             Some(body.len() as u64)
         );
         assert_eq!(framer.state(), FramingState::Idle);
+    }
+
+    #[test]
+    fn close_delimited_clean_eof_completes_and_reset_aborts() {
+        let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
+
+        let mut framer = BoundaryFramer::new(CaptureDirection::ServerToClient);
+        framer.note_request_method("GET", false);
+        let mut sink = Recorder::default();
+        framer.feed(wire, &mut sink);
+        framer.finish(&mut sink);
+        let end = sink.messages[0].end.as_ref().unwrap();
+        assert_eq!(end.framing, BodyFraming::CloseDelimited);
+        assert_eq!(end.body_bytes, 5);
+        assert!(sink.messages[0].aborted.is_none());
+        assert_eq!(sink.messages[0].raw(), wire);
+
+        let mut framer = BoundaryFramer::new(CaptureDirection::ServerToClient);
+        framer.note_request_method("GET", false);
+        let mut sink = Recorder::default();
+        framer.feed(wire, &mut sink);
+        let outcome = framer.abort("reset", &mut sink);
+        assert_eq!(outcome.messages_completed, 0);
+        assert!(sink.messages[0].end.is_none(), "a reset is never `final`");
+        assert_eq!(
+            sink.messages[0].aborted,
+            Some(("reset", sink.messages[0].raw().len() as u64))
+        );
+        assert_eq!(sink.messages[0].raw(), wire);
+        assert_eq!(framer.state(), FramingState::Done);
+
+        // A reset mid-headers aborts the partial message with its observed bytes.
+        let mut framer = BoundaryFramer::new(CaptureDirection::ClientToServer);
+        let mut sink = Recorder::default();
+        framer.feed(b"GET / HTTP/1.1\r\nHost: x\r\n", &mut sink);
+        framer.abort("reset", &mut sink);
+        assert_eq!(sink.messages[0].aborted, Some(("reset", 25)));
+        assert_eq!(sink.messages[0].raw(), b"GET / HTTP/1.1\r\nHost: x\r\n");
+        assert!(sink.messages[0].start.is_none());
+    }
+
+    #[test]
+    fn header_eof_abort_delivers_the_observed_bytes_once() {
+        let wire = b"GET / HTTP/1.1\r\nHost:";
+        let mut framer = BoundaryFramer::new(CaptureDirection::ClientToServer);
+        let mut sink = Recorder::default();
+        framer.feed(wire, &mut sink);
+        framer.finish(&mut sink);
+
+        assert_eq!(sink.messages.len(), 1);
+        assert_eq!(sink.messages[0].ordinal, 0);
+        assert!(sink.messages[0].start.is_none());
+        assert_eq!(sink.messages[0].aborted, Some(("eof_incomplete", 21)));
+        assert_eq!(sink.messages[0].raw(), wire);
+    }
+
+    #[test]
+    fn opaque_header_failures_deliver_the_raw_prefix_once() {
+        let shapes: [&[u8]; 7] = [
+            b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST / HTTP/1.1\r\nX: a\r\n b\r\n\r\n",
+            b"POST / HTTP/1.1\r\nX : a\r\n\r\n",
+            b"GET / HTTP/1.1\nHost: x\n\n",
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ];
+        for wire in shapes {
+            let (raw, opaque, aborted) = terminal_with_raw(wire);
+            assert!(opaque.is_some(), "expected an opaque terminal");
+            assert!(aborted.is_none());
+            let (reason, offset) = opaque.unwrap();
+            assert!(!reason.is_empty());
+            assert_eq!(
+                offset,
+                raw.len() as u64,
+                "offset must equal the delivered prefix for {reason}"
+            );
+            assert!(
+                wire.starts_with(&raw),
+                "delivered bytes must be a raw wire prefix for {reason}"
+            );
+            assert!(!raw.is_empty());
+        }
+
+        // A capped header block delivers exactly the accumulated 16 KiB once.
+        let mut wire = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        wire.extend(vec![b'a'; CAPTURE_HEADER_BLOCK_MAX]);
+        wire.extend_from_slice(b"\r\n\r\n");
+        let (raw, opaque, _) = terminal_with_raw(&wire);
+        assert_eq!(opaque.map(|(reason, _)| reason), Some("header_limit"));
+        assert_eq!(raw.len(), CAPTURE_HEADER_BLOCK_MAX);
+        assert!(wire.starts_with(&raw));
+        assert_eq!(opaque.map(|(_, offset)| offset), Some(raw.len() as u64));
+    }
+
+    #[test]
+    fn raw_prefix_is_exact_at_every_split_for_valid_and_malformed() {
+        let valid = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        let malformed = b"GET /b HTTP/1.1\nHost: y\n\n".to_vec();
+        let wire = [valid.clone(), malformed.clone()].concat();
+        let expected = vec![valid, malformed[..16].to_vec()];
+
+        for split in 0..=wire.len() {
+            let (a, b) = wire.split_at(split);
+            let messages = run_two(a, b);
+            let raws: Vec<Vec<u8>> = messages.iter().map(Recorded::raw).collect();
+            assert_eq!(raws, expected, "split at {split}");
+            assert_eq!(
+                messages[1].opaque,
+                Some(("bare_lf", 16)),
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn obs_text_header_values_frame_instead_of_opaque() {
+        let wire = b"GET / HTTP/1.1\r\nX-Latin1: caf\xe9\r\nX-Space:  a  b \r\n\r\n";
+        let mut framer = BoundaryFramer::new(CaptureDirection::ClientToServer);
+        let mut sink = Recorder::default();
+        let outcome = framer.feed(wire, &mut sink);
+        assert_eq!(outcome.messages_started, 1);
+        assert_eq!(outcome.messages_opaque, 0);
+        assert_eq!(sink.messages[0].raw(), wire);
+        assert_eq!(framer.state(), FramingState::Idle);
+
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"caf\xe9.txt\"\r\nContent-Length: 0\r\n\r\n";
+        let messages = run_response(wire);
+        assert!(messages[0].opaque.is_none());
+        assert_eq!(messages[0].raw(), wire);
+    }
+
+    #[test]
+    fn obs_text_trailer_value_is_lossy_but_message_completes() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-Trailer: caf\xe9\r\n\r\n";
+        let messages = run_response(wire);
+        assert!(messages[0].opaque.is_none());
+        let end = messages[0].end.as_ref().unwrap();
+        assert_eq!(end.framing, BodyFraming::Chunked);
+        assert_eq!(end.trailers.len(), 1);
+        assert_eq!(end.trailers[0].name, "X-Trailer");
+        assert_eq!(end.trailers[0].value, " caf\u{fffd}");
+        // The exact raw bytes, including the obs-text trailer, remain delivered.
+        assert_eq!(messages[0].raw(), wire);
+    }
+
+    #[test]
+    fn method_unknown_still_delivers_the_header_bytes() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let mut framer = BoundaryFramer::new(CaptureDirection::ServerToClient);
+        let mut sink = Recorder::default();
+        framer.feed(wire, &mut sink);
+        assert_eq!(
+            sink.messages[0].opaque,
+            Some(("method_unknown", wire.len() as u64))
+        );
+        assert_eq!(sink.messages[0].raw(), wire);
+        assert!(sink.messages[0].start.is_none());
     }
 
     #[test]

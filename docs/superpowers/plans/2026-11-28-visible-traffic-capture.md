@@ -323,12 +323,28 @@ git commit -m "feat(contracts): additive capture message and body-fetch contract
   - `pub struct BoundaryFramer` with `new(direction: CaptureDirection) -> Self`,
     `feed(&mut self, bytes: &[u8], sink: &mut dyn BoundarySink) -> BoundaryOutcome`,
     `finish(&mut self, sink: &mut dyn BoundarySink) -> BoundaryOutcome`,
+    `abort(&mut self, reason: &'static str, sink: &mut dyn BoundarySink) -> BoundaryOutcome`,
     `state(&self) -> FramingState`
   - `pub trait BoundarySink { fn message_started(&mut self, ordinal: u32, start: &StartLine, header_block: &[u8]); fn message_bytes(&mut self, ordinal: u32, bytes: &[u8]); fn message_complete(&mut self, ordinal: u32, end: &MessageEnd); fn message_aborted(&mut self, ordinal: u32, reason: &'static str, observed: u64); fn message_opaque(&mut self, ordinal: u32, reason: &'static str, offset: u64); }`
   - `pub struct StartLine { method: Option<String>, target: Option<String>, version: String, status: Option<u16>, reason: Option<String>, message_type: &'static str }`
   - `pub struct MessageEnd { framing: BodyFraming, body_bytes: u64, entity_bytes: u64, trailers: Vec<HeaderField> }`
   - `pub enum FramingState { Idle, Headers, Body, TunnelPending, Tunnel, Opaque, Done }`
   - `pub struct BoundaryOutcome { pub consumed: usize, pub messages_started: u32, pub messages_completed: u32, pub messages_opaque: u32 }`
+
+- Event ordering and raw-byte ownership (manager ruling, fix round 1):
+  - Framed message: `message_started` (raw header block) → `message_bytes`* → exactly one terminal
+    (`message_complete` | `message_opaque` | `message_aborted`).
+  - Unframed message (malformed/capped/h2 header block, or header block truncated by EOF):
+    `message_bytes`* → one terminal, **no** `message_started`. Raw bytes stay visible when framing
+    fails; `opaque`/`aborted` are never empty.
+  - Every byte attributed to a message is delivered exactly once and in order; the terminal
+    `offset`/`observed` equals the delivered byte count. Bytes after a terminal belong to no message.
+  - `finish` is clean EOF (close-delimited completes at EOF); `abort(reason, sink)` is
+    reset/timeout/shutdown and never reports an open message `complete`.
+  - The sink owns accumulation and bounds it at `MAX_MESSAGE_BYTES`; L1 keeps framing counters past
+    the cap so the store marks `incomplete` (`message_cap`) instead of L1 becoming `opaque`.
+  - `BoundaryOutcome` counts starts/completions/opaques; aborted terminals are reported through
+    `message_aborted` only.
 
 - [ ] **Step 1: Write failing split-point and state tests**
 
@@ -376,12 +392,16 @@ Expected: FAIL — module missing.
 Per-direction state machine exactly as spec §5.2.3. Header terminator is a
 `Start|CR|CRLF|CRLFCR|Done` scanner over new bytes only. Validate the completed header block once
 with `httparse`; then scan the observed bytes once for ordered `{name, value}` (preserve casing,
-duplicates, whitespace). On disagreement or any smuggling shape, emit one `opaque` with a bounded
-reason and stop semantic framing for that direction only. Caps: 16 KiB header block, 128 fields,
-8 KiB request target, 8 KiB field value. `HEAD`/`1xx`/`204`/`304` have no body; 1xx does not consume
-the method; 101 and CONNECT enter `TunnelPending` with a 16 KiB bounded pending counter; cleartext
-h2 preface and `Upgrade: h2c` mark `http2_passthrough`; `Expect` starts accumulation at headers;
-pipelining is capped at 32 open messages and 64 messages / 256 KiB per feed. All framing bytes,
+duplicates, whitespace). On disagreement or any smuggling shape, deliver the observed header bytes
+to the sink and emit one `opaque` with a bounded reason, then stop semantic framing for that
+direction only. Field values are validated as raw octets: obs-text (0x80–0xFF) is legal and must not
+become `opaque`; only owned trailer values carry a lossy UTF-8 view while the exact bytes stay in
+the delivered prefix. Caps: 16 KiB header block, 128 fields, 8 KiB request target, 8 KiB field
+value. `HEAD`/`1xx`/`204`/`304` have no body; 1xx does not consume the method; 101 and CONNECT enter
+`TunnelPending` with a 16 KiB bounded pending counter; cleartext h2 preface and `Upgrade: h2c` mark
+`http2_passthrough`; `Expect` starts accumulation at headers; pipelining is capped at 32 open
+messages (consumer-owned) and 64 messages / 256 KiB per feed. `finish` is clean EOF;
+`abort(reason)` is reset/timeout/shutdown and never completes an open message. All framing bytes,
 chunk sizes/CRLFs and trailers are reported through `message_bytes` because L2 re-validates from 0.
 
 - [ ] **Step 4: Run tests**
@@ -757,8 +777,11 @@ async fn relay_exact_bytes_with_100k_response_capture() {
 }
 #[tokio::test]
 async fn one_direction_opaque_keeps_other_final() {
-    // Request uses a smuggling shape (opaque) while the response is a normal 200.
-    // Request direction opaque, response direction final; both close-time summaries emitted.
+    // Request becomes opaque at the body level (e.g. a malformed chunk size) after its header block
+    // was framed, so the request method is known. Request direction opaque, response direction
+    // final; both close-time summaries emitted. Do not use a header-level smuggling shape here:
+    // §5.2.3 then makes the response `method_unknown`/opaque, which is correct and must not be
+    // weakened into a guessed HEAD/non-HEAD framing.
 }
 #[tokio::test]
 async fn half_close_finalizes_one_direction() {

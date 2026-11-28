@@ -25,10 +25,12 @@ pub(crate) struct ParsedHeaderBlock {
 }
 
 /// One ordered field as observed in the raw block. Header validation borrows
-/// these slices; only trailers are materialized as owned fields.
+/// these slices; only trailers are materialized as owned fields. Values stay
+/// raw bytes because obs-text (0x80–0xFF) is legal in field values
+/// (RFC 9110 §5.5); only names are guaranteed ASCII tokens.
 struct RawField<'a> {
     name: &'a str,
-    value: &'a str,
+    value: &'a [u8],
 }
 
 pub(crate) fn parse_header_block(
@@ -55,15 +57,15 @@ pub(crate) fn parse_header_block(
     let mut h2c = false;
     for field in &fields {
         if field.name.eq_ignore_ascii_case("content-length") {
-            content_lengths.push(field.value.trim());
+            content_lengths.push(field.value.trim_ascii());
         } else if field.name.eq_ignore_ascii_case("transfer-encoding") {
-            transfer_encodings.push(field.value.trim());
+            transfer_encodings.push(field.value.trim_ascii());
         } else if field.name.eq_ignore_ascii_case("upgrade") {
             upgrade = true;
             if field
                 .value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("h2c"))
+                .split(|byte| *byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"h2c"))
             {
                 h2c = true;
             }
@@ -82,10 +84,15 @@ pub(crate) fn parse_header_block(
     }
     let content_length = match content_lengths.first() {
         Some(value) => {
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                 return Err("invalid_content_length");
             }
-            Some(value.parse::<u64>().map_err(|_| "invalid_content_length")?)
+            let digits = std::str::from_utf8(value).map_err(|_| "invalid_content_length")?;
+            Some(
+                digits
+                    .parse::<u64>()
+                    .map_err(|_| "invalid_content_length")?,
+            )
         }
         None => None,
     };
@@ -97,15 +104,18 @@ pub(crate) fn parse_header_block(
         if transfer_encodings.len() > 1 {
             return Err("unsupported_transfer_encoding");
         }
-        let tokens: Vec<&str> = transfer_encodings[0].split(',').map(str::trim).collect();
+        let tokens: Vec<&[u8]> = transfer_encodings[0]
+            .split(|byte| *byte == b',')
+            .map(<[u8]>::trim_ascii)
+            .collect();
         if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
             return Err("unsupported_transfer_encoding");
         }
         let last = tokens[tokens.len() - 1];
-        if !last.eq_ignore_ascii_case("chunked")
+        if !last.eq_ignore_ascii_case(b"chunked")
             || tokens[..tokens.len() - 1]
                 .iter()
-                .any(|token| token.eq_ignore_ascii_case("chunked"))
+                .any(|token| token.eq_ignore_ascii_case(b"chunked"))
         {
             return Err("unsupported_transfer_encoding");
         }
@@ -234,6 +244,10 @@ pub(crate) fn parse_header_block(
 }
 
 /// Validate one complete chunked trailer block and return its ordered fields.
+///
+/// Trailer names are ASCII tokens. Values may contain obs-text, so the owned
+/// `HeaderField` carries a lossy UTF-8 view; the exact raw bytes stay in the
+/// message prefix delivered to the sink and are re-parsed by L2.
 pub(crate) fn parse_trailer_block(block: &[u8]) -> Result<Vec<HeaderField>, &'static str> {
     if block.len() > CAPTURE_HEADER_BLOCK_MAX {
         return Err("trailer_limit");
@@ -242,7 +256,7 @@ pub(crate) fn parse_trailer_block(block: &[u8]) -> Result<Vec<HeaderField>, &'st
         .into_iter()
         .map(|field| HeaderField {
             name: field.name.to_owned(),
-            value: field.value.to_owned(),
+            value: String::from_utf8_lossy(field.value).into_owned(),
         })
         .collect())
 }
@@ -297,7 +311,6 @@ fn scan_fields<'a>(
             return Err(limit_reason);
         }
         let name = std::str::from_utf8(name).map_err(|_| "header_encoding")?;
-        let value = std::str::from_utf8(value).map_err(|_| "header_encoding")?;
         fields.push(RawField { name, value });
         position += line_end + 2;
     }
