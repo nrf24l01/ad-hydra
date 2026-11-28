@@ -1,4 +1,5 @@
 //! Pure, framework-independent service configuration shared by both applications.
+pub mod capture;
 mod forwarding;
 pub mod history;
 pub use forwarding::{ForwardFraming, Forwarding};

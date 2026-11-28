@@ -54,6 +54,7 @@ fn flow_opened(
             }),
             ..Default::default()
         })),
+        ..Default::default()
     }
 }
 
@@ -82,6 +83,7 @@ fn message(event_id: &str, flow: &str, service: &str, seconds: i64, text: &str) 
             }),
             ..Default::default()
         })),
+        ..Default::default()
     }
 }
 

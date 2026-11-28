@@ -73,6 +73,23 @@ enum Direction {
   DIRECTION_CLIENT_TO_SERVER = 1;
   DIRECTION_SERVER_TO_CLIENT = 2;
 }
+// Additive capture contract. One capture shape; raw bytes live in the Proxy
+// capture store and are fetched separately in bounded chunks.
+enum CaptureState {
+  CAPTURE_STATE_UNSPECIFIED = 0;
+  CAPTURE_STATE_STARTED = 1;
+  CAPTURE_STATE_PENDING = 2;    // L1 complete or durable append; final L2 job queued/running
+  CAPTURE_STATE_PARTIAL = 3;    // milestone pass published
+  CAPTURE_STATE_FINAL = 4;      // full-prefix pass succeeded
+  CAPTURE_STATE_ABORTED = 5;
+  CAPTURE_STATE_OPAQUE = 6;
+  CAPTURE_STATE_INCOMPLETE = 7;
+}
+enum PreviewMode {
+  PREVIEW_MODE_NONE = 0;
+  PREVIEW_MODE_DELTA = 1;
+  PREVIEW_MODE_SNAPSHOT = 2;
+}
 enum RuleMode {
   RULE_MODE_UNSPECIFIED = 0;
   RULE_MODE_SHADOW = 1;
@@ -237,6 +254,17 @@ message ProxyStatus {
   ForwardingStats forwarding_stats = 18;
   uint64 request_checker_errors = 19;
   string last_request_checker_error = 20;
+  // Additive capture/spool status. Paths are reported only as hashes.
+  uint64 capture_store_bytes = 21;
+  uint64 capture_store_messages = 22;
+  uint64 capture_store_evicted = 23;
+  string capture_spool_path_hash = 24;
+  uint64 capture_spool_durable_sequence = 25;
+  uint64 capture_spool_acked_floor = 26;
+  bool capture_spool_degraded = 27;
+  uint64 capture_worker_queue_depth = 28;
+  uint64 capture_reparse_lag = 29;
+  uint32 capture_protocol_version = 30;
 }
 message RequestCheckerPolicy {
   string id = 1;
@@ -312,6 +340,9 @@ message ActivateProtocolRequest {
 
 message StreamTelemetryRequest {
   uint32 max_events_per_batch = 1;
+  uint32 capture_protocol_version = 2;
+  string spool_epoch_id = 3;
+  uint64 after_sequence = 4;
 }
 message StreamCriticalRequest {
   string proxy_epoch_id = 1;
@@ -328,6 +359,8 @@ message Event {
   google.protobuf.Timestamp occurred_at = 2;
   string service_id = 3;
   string flow_id = 4;
+  uint64 capture_sequence = 5;   // 0 for live-only events; durable sequence otherwise
+  string spool_epoch_id = 6;
   oneof payload {
     FlowOpened flow_opened = 10;
     FlowClosed flow_closed = 11;
@@ -336,6 +369,7 @@ message Event {
     FlagFinding flag = 14;
     ProxyCounters counters = 15;
     EventLoss loss = 16;
+    CaptureMessage capture = 17;
   }
 }
 message Endpoint {
@@ -428,6 +462,51 @@ message FilterPreviewResult {
   uint32 matched_messages = 5;
 }
 message PreviewFilterReply { repeated FilterPreviewResult results = 1; }
+message HeaderField { string name = 1; string value = 2; }
+
+message CaptureBodyRef {
+  string store_id = 1;
+  string message_id = 2;
+  uint64 generation = 3;
+  uint64 prefix_len = 4;
+  string placement = 5;         // "ram" | "disk"
+}
+
+message CaptureMessage {
+  string message_id = 1;
+  string flow_id = 2;
+  Direction direction = 3;
+  string protocol_id = 4;
+  string message_type = 5;
+  CaptureState state = 6;
+  uint64 revision = 7;
+  bool has_body_length = 8;
+  uint64 body_length = 9;
+  uint64 body_bytes_seen = 10;
+  repeated HeaderField headers = 11;
+  repeated HeaderField trailers = 12;
+  bool headers_truncated = 13;
+  bool trailers_truncated = 14;
+  PreviewMode preview_mode = 15;
+  bytes preview = 16;
+  uint64 preview_offset = 17;
+  bool preview_truncated = 18;
+  FieldObject fields = 19;       // typed decoder fields, bounded
+  bool fields_truncated = 20;
+  string reason = 21;
+  uint64 opaque_offset = 22;
+  uint64 ordinal = 23;
+  bool terminal_unknown = 24;
+  uint64 generation = 25;
+  uint64 prefix_len = 26;
+  bool entire_parse = 27;
+  uint64 entity_bytes = 28;
+  uint64 bytes_reparsed = 29;
+  uint32 reparse_count = 30;
+  CaptureBodyRef body_ref = 31;  // no full body on the wire
+  bool entire_parse_supported = 32;
+}
+
 message ParsedMessage {
   string message_id = 1;
   string protocol_id = 2;
@@ -462,6 +541,9 @@ message ProxyCounters {
 message EventLoss {
   uint64 count = 1;
   string reason = 2;
+  uint64 first_sequence = 3;
+  uint64 last_sequence = 4;
+  string spool_epoch_id = 5;
 }
 message AckCriticalRequest {
   string proxy_epoch_id = 1;

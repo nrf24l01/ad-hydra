@@ -1,0 +1,460 @@
+//! Domain/protobuf conversions for the capture contract.
+
+use crate::v1;
+use hydra_domain::capture::{
+    CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage, CapturePlacement,
+    CaptureState, HeaderField, MAX_MESSAGE_BYTES,
+};
+
+/// Largest preview retained in one capture event (4 KiB raw).
+const MAX_PREVIEW_BYTES: usize = 4096;
+
+/// Typed failure for a capture message that cannot be represented safely.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CaptureConversionError {
+    UnknownCaptureState(i32),
+    UnknownDirection(i32),
+    UnknownPreviewMode(i32),
+    UnknownPlacement(String),
+    EmptyId(&'static str),
+    PrefixTooLarge { prefix_len: u64, max: u64 },
+    GenerationMismatch { generation: u64, prefix_len: u64 },
+    PreviewTooLarge { len: usize, max: usize },
+    OrdinalOverflow(u64),
+}
+
+impl std::fmt::Display for CaptureConversionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownCaptureState(code) => write!(f, "unknown capture state code {code}"),
+            Self::UnknownDirection(code) => write!(f, "unknown direction code {code}"),
+            Self::UnknownPreviewMode(code) => write!(f, "unknown preview mode code {code}"),
+            Self::UnknownPlacement(value) => write!(f, "unknown capture placement {value:?}"),
+            Self::EmptyId(field) => write!(f, "empty capture {field}"),
+            Self::PrefixTooLarge { prefix_len, max } => {
+                write!(f, "capture prefix {prefix_len} exceeds cap {max}")
+            }
+            Self::GenerationMismatch {
+                generation,
+                prefix_len,
+            } => write!(
+                f,
+                "capture generation {generation} does not match prefix {prefix_len}"
+            ),
+            Self::PreviewTooLarge { len, max } => {
+                write!(f, "capture preview {len} exceeds cap {max}")
+            }
+            Self::OrdinalOverflow(ordinal) => {
+                write!(f, "capture ordinal {ordinal} does not fit u32")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CaptureConversionError {}
+
+/// Convert a domain message into the canonical wire shape.
+///
+/// The protobuf `CaptureMessage` deliberately has no `service_id` (the
+/// enclosing `Event` carries it), no standalone `placement` (the body
+/// reference carries it), and no `durable_prefix`/`parsed_through` slots.
+/// Published messages are durable and a successful pass reads the published
+/// prefix, so `from_proto` reconstructs those counters from `prefix_len`.
+pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
+    v1::CaptureMessage {
+        message_id: message.message_id.clone(),
+        flow_id: message.flow_id.clone(),
+        direction: message.direction.code(),
+        protocol_id: message.protocol_id.clone(),
+        message_type: message.message_type.clone(),
+        state: message.state.code(),
+        revision: message.revision,
+        has_body_length: message.counters.body_length.is_some(),
+        body_length: message.counters.body_length.unwrap_or_default(),
+        body_bytes_seen: message.counters.body_bytes_seen,
+        headers: message.headers.iter().map(header_to_proto).collect(),
+        trailers: message.trailers.iter().map(header_to_proto).collect(),
+        headers_truncated: message.headers_truncated,
+        trailers_truncated: message.trailers_truncated,
+        preview_mode: if message.preview.is_empty() {
+            v1::PreviewMode::None as i32
+        } else {
+            v1::PreviewMode::Snapshot as i32
+        },
+        preview: message.preview.clone(),
+        preview_offset: message.preview_offset,
+        preview_truncated: message.preview_truncated,
+        fields: None,
+        fields_truncated: false,
+        reason: message.reason.clone(),
+        opaque_offset: message.opaque_offset.unwrap_or_default(),
+        ordinal: u64::from(message.ordinal),
+        terminal_unknown: false,
+        generation: message.generation,
+        prefix_len: message.prefix_len,
+        entire_parse: message.entire_parse,
+        entity_bytes: message.counters.entity_bytes,
+        bytes_reparsed: message.counters.bytes_reparsed,
+        reparse_count: message.counters.reparse_count,
+        body_ref: message.body_ref.as_ref().map(to_proto_ref),
+        entire_parse_supported: message.entire_parse_supported,
+    }
+}
+
+/// Convert a wire capture message, rejecting values that cannot be trusted.
+pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureConversionError> {
+    let message_id = require_id(&proto.message_id, "message_id")?;
+    let flow_id = require_id(&proto.flow_id, "flow_id")?;
+    if proto.prefix_len > MAX_MESSAGE_BYTES {
+        return Err(CaptureConversionError::PrefixTooLarge {
+            prefix_len: proto.prefix_len,
+            max: MAX_MESSAGE_BYTES,
+        });
+    }
+    if proto.generation != proto.prefix_len {
+        return Err(CaptureConversionError::GenerationMismatch {
+            generation: proto.generation,
+            prefix_len: proto.prefix_len,
+        });
+    }
+    if proto.preview.len() > MAX_PREVIEW_BYTES {
+        return Err(CaptureConversionError::PreviewTooLarge {
+            len: proto.preview.len(),
+            max: MAX_PREVIEW_BYTES,
+        });
+    }
+    let direction = CaptureDirection::from_code(proto.direction)
+        .ok_or(CaptureConversionError::UnknownDirection(proto.direction))?;
+    let state = CaptureState::from_code(proto.state)
+        .ok_or(CaptureConversionError::UnknownCaptureState(proto.state))?;
+    match proto.preview_mode {
+        code if code == v1::PreviewMode::None as i32
+            || code == v1::PreviewMode::Delta as i32
+            || code == v1::PreviewMode::Snapshot as i32 => {}
+        code => return Err(CaptureConversionError::UnknownPreviewMode(code)),
+    }
+    let ordinal = u32::try_from(proto.ordinal)
+        .map_err(|_| CaptureConversionError::OrdinalOverflow(proto.ordinal))?;
+    let body_ref = proto.body_ref.as_ref().map(from_proto_ref).transpose()?;
+    let placement = body_ref
+        .as_ref()
+        .map_or(CapturePlacement::Ram, |body_ref| body_ref.placement);
+    let parsed_through = match state {
+        CaptureState::Partial | CaptureState::Final => proto.prefix_len,
+        _ => 0,
+    };
+    Ok(CaptureMessage {
+        message_id,
+        flow_id,
+        // The enclosing Event owns service_id; the capture message itself does not.
+        service_id: String::new(),
+        direction,
+        protocol_id: proto.protocol_id.clone(),
+        message_type: proto.message_type.clone(),
+        state,
+        revision: proto.revision,
+        generation: proto.generation,
+        prefix_len: proto.prefix_len,
+        ordinal,
+        entire_parse: proto.entire_parse,
+        entire_parse_supported: proto.entire_parse_supported,
+        headers: proto.headers.iter().map(header_from_proto).collect(),
+        trailers: proto.trailers.iter().map(header_from_proto).collect(),
+        headers_truncated: proto.headers_truncated,
+        trailers_truncated: proto.trailers_truncated,
+        preview: proto.preview.clone(),
+        preview_offset: proto.preview_offset,
+        preview_truncated: proto.preview_truncated,
+        reason: proto.reason.clone(),
+        opaque_offset: (proto.opaque_offset != 0).then_some(proto.opaque_offset),
+        counters: CaptureCounters {
+            wire_bytes: proto.prefix_len,
+            // Only durable prefixes are published, so the published prefix is durable.
+            durable_prefix: proto.prefix_len,
+            entity_bytes: proto.entity_bytes,
+            parsed_through,
+            reparse_count: proto.reparse_count,
+            bytes_reparsed: proto.bytes_reparsed,
+            body_bytes_seen: proto.body_bytes_seen,
+            body_length: proto.has_body_length.then_some(proto.body_length),
+        },
+        placement,
+        body_ref,
+    })
+}
+
+/// Convert a bounded body reference into its wire shape.
+pub fn to_proto_ref(body_ref: &CaptureBodyRef) -> v1::CaptureBodyRef {
+    v1::CaptureBodyRef {
+        store_id: body_ref.store_id.clone(),
+        message_id: body_ref.message_id.clone(),
+        generation: body_ref.generation,
+        prefix_len: body_ref.prefix_len,
+        placement: body_ref.placement.as_str().to_owned(),
+    }
+}
+
+/// Convert a wire body reference, rejecting empty ids and unknown placements.
+pub fn from_proto_ref(
+    proto: &v1::CaptureBodyRef,
+) -> Result<CaptureBodyRef, CaptureConversionError> {
+    Ok(CaptureBodyRef {
+        store_id: require_id(&proto.store_id, "store_id")?,
+        message_id: require_id(&proto.message_id, "message_id")?,
+        generation: proto.generation,
+        prefix_len: proto.prefix_len,
+        placement: CapturePlacement::parse(&proto.placement)
+            .ok_or_else(|| CaptureConversionError::UnknownPlacement(proto.placement.clone()))?,
+    })
+}
+
+fn require_id(value: &str, field: &'static str) -> Result<String, CaptureConversionError> {
+    if value.is_empty() {
+        Err(CaptureConversionError::EmptyId(field))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn header_to_proto(header: &HeaderField) -> v1::HeaderField {
+    v1::HeaderField {
+        name: header.name.clone(),
+        value: header.value.clone(),
+    }
+}
+
+fn header_from_proto(header: &v1::HeaderField) -> HeaderField {
+    HeaderField {
+        name: header.name.clone(),
+        value: header.value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1;
+    use hydra_domain::capture::{
+        CAPTURE_B0, CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage,
+        CaptureMessageId, CapturePlacement, CaptureState, HeaderField, MAX_MESSAGE_BYTES,
+    };
+
+    fn sample_capture(state: CaptureState, prefix_len: u64) -> CaptureMessage {
+        let message_id =
+            CaptureMessageId::new("f1", CaptureDirection::ClientToServer, 7).as_string();
+        CaptureMessage {
+            message_id: message_id.clone(),
+            flow_id: "f1".into(),
+            // CaptureMessage protobuf intentionally has no service_id; Core takes
+            // it from the enclosing Event. The wire round-trip therefore leaves it
+            // empty.
+            service_id: String::new(),
+            direction: CaptureDirection::ClientToServer,
+            protocol_id: "http".into(),
+            message_type: "request".into(),
+            state,
+            revision: 3,
+            generation: prefix_len,
+            prefix_len,
+            ordinal: 7,
+            entire_parse: false,
+            entire_parse_supported: true,
+            headers: vec![HeaderField {
+                name: "Host".into(),
+                value: "example.test".into(),
+            }],
+            trailers: vec![HeaderField {
+                name: "X-Trailer".into(),
+                value: "done".into(),
+            }],
+            headers_truncated: false,
+            trailers_truncated: true,
+            preview: b"GET / HTTP/1.1\r\n".to_vec(),
+            preview_offset: 0,
+            preview_truncated: false,
+            reason: "milestone".into(),
+            opaque_offset: Some(128),
+            counters: CaptureCounters {
+                wire_bytes: prefix_len,
+                durable_prefix: prefix_len,
+                entity_bytes: 1024,
+                parsed_through: prefix_len,
+                reparse_count: 2,
+                bytes_reparsed: prefix_len * 2,
+                body_bytes_seen: 512,
+                body_length: Some(512),
+            },
+            placement: CapturePlacement::Ram,
+            body_ref: Some(CaptureBodyRef {
+                store_id: "store-1".into(),
+                message_id,
+                generation: prefix_len,
+                prefix_len,
+                placement: CapturePlacement::Ram,
+            }),
+        }
+    }
+
+    #[test]
+    fn capture_message_round_trips_through_proto() {
+        let message = sample_capture(CaptureState::Partial, 8192);
+        let proto = to_proto(&message);
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back, message);
+        assert_eq!(back.generation, 8192);
+        assert_eq!(
+            back.body_ref.as_ref().unwrap().placement,
+            CapturePlacement::Ram
+        );
+    }
+
+    #[test]
+    fn proto_maps_state_direction_and_preview_mode() {
+        let proto = to_proto(&sample_capture(CaptureState::Opaque, 4096));
+        assert_eq!(proto.state, v1::CaptureState::Opaque as i32);
+        assert_eq!(proto.direction, v1::Direction::ClientToServer as i32);
+        assert_eq!(proto.preview_mode, v1::PreviewMode::Snapshot as i32);
+        assert!(proto.has_body_length);
+        assert_eq!(proto.body_length, 512);
+        assert_eq!(proto.opaque_offset, 128);
+
+        let mut empty = sample_capture(CaptureState::Started, 0);
+        empty.preview.clear();
+        empty.opaque_offset = None;
+        let proto = to_proto(&empty);
+        assert_eq!(proto.preview_mode, v1::PreviewMode::None as i32);
+        assert_eq!(proto.opaque_offset, 0);
+        assert_eq!(from_proto(&proto).unwrap().opaque_offset, None);
+    }
+
+    #[test]
+    fn rejects_unknown_enums_and_placement() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.state = 99;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::UnknownCaptureState(99))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.direction = 3;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::UnknownDirection(3))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.preview_mode = 9;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::UnknownPreviewMode(9))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.body_ref.as_mut().unwrap().placement = "memory".into();
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::UnknownPlacement("memory".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_empty_identity() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.message_id.clear();
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::EmptyId("message_id"))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.flow_id.clear();
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::EmptyId("flow_id"))
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.body_ref.as_mut().unwrap().store_id.clear();
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::EmptyId("store_id"))
+        );
+    }
+
+    #[test]
+    fn rejects_generation_prefix_and_preview_violations() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.generation = 8191;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::GenerationMismatch {
+                generation: 8191,
+                prefix_len: 8192,
+            })
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.prefix_len = MAX_MESSAGE_BYTES + 1;
+        proto.generation = proto.prefix_len;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::PrefixTooLarge {
+                prefix_len: MAX_MESSAGE_BYTES + 1,
+                max: MAX_MESSAGE_BYTES,
+            })
+        );
+
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.preview = vec![0; 4097];
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::PreviewTooLarge {
+                len: 4097,
+                max: 4096
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_ordinal_overflow() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.ordinal = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::OrdinalOverflow(
+                u64::from(u32::MAX) + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn body_ref_round_trips_independently() {
+        let body_ref = sample_capture(CaptureState::Final, CAPTURE_B0)
+            .body_ref
+            .unwrap();
+        let proto = to_proto_ref(&body_ref);
+        assert_eq!(proto.placement, "ram");
+        assert_eq!(from_proto_ref(&proto).unwrap(), body_ref);
+    }
+
+    #[test]
+    fn missing_body_ref_is_allowed_and_derives_ram_placement() {
+        let mut message = sample_capture(CaptureState::Opaque, 512);
+        message.placement = CapturePlacement::Ram;
+        message.body_ref = None;
+        let proto = to_proto(&message);
+        assert!(proto.body_ref.is_none());
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back.placement, CapturePlacement::Ram);
+        assert!(back.body_ref.is_none());
+        // Raw visibility is independent of parse state: an opaque message keeps
+        // the whole observed prefix and its generation.
+        assert_eq!(back.state, CaptureState::Opaque);
+        assert_eq!(back.prefix_len, 512);
+        assert_eq!(back.generation, 512);
+        assert_eq!(back.counters.wire_bytes, 512);
+        assert_eq!(back.counters.durable_prefix, 512);
+        assert_eq!(back.counters.parsed_through, 0);
+    }
+}

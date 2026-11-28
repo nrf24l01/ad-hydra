@@ -24,6 +24,7 @@ fn loss_event(n: u64) -> v1::Event {
         payload: Some(Payload::Loss(v1::EventLoss {
             count: n,
             reason: "subscriber_lag".into(),
+            ..Default::default()
         })),
         ..Default::default()
     }

@@ -172,6 +172,7 @@ async fn explorer_filters_share_message_predicate_and_stable_pagination() {
             service_id: "svc".into(),
             occurred_at: Some(timestamp),
             payload: Some(payload),
+            ..Default::default()
         };
         events.push(event(
             "open",
@@ -942,6 +943,7 @@ async fn flow_detail_exposes_only_allowlisted_decoder_warnings() {
                     payload: Some(Payload::Loss(proto::EventLoss {
                         count: 1,
                         reason: "http_response_decoder_disabled".into(),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -952,6 +954,7 @@ async fn flow_detail_exposes_only_allowlisted_decoder_warnings() {
                     payload: Some(Payload::Loss(proto::EventLoss {
                         count: 1,
                         reason: "private decoder detail".into(),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

@@ -150,6 +150,7 @@ impl CriticalSpool {
                             payload: Some(Payload::Loss(v1::EventLoss {
                                 count,
                                 reason: "critical_queue_quota_or_disk_loss".into(),
+                                ..Default::default()
                             })),
                             ..Default::default()
                         };

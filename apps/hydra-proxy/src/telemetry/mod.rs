@@ -129,6 +129,7 @@ impl Telemetry {
             Payload::Loss(v1::EventLoss {
                 count: 1,
                 reason: reason.into(),
+                ..Default::default()
             }),
         );
     }
@@ -306,6 +307,7 @@ impl Telemetry {
             service_id: service.into(),
             flow_id: flow.into(),
             payload: Some(payload),
+            ..Default::default()
         };
         if matches!(event.payload, Some(Payload::Flag(_))) {
             if let Some(spool) = self

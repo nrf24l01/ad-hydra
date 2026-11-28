@@ -56,6 +56,7 @@ pub async fn events(channel: Channel) -> anyhow::Result<tonic::Streaming<v1::Eve
     Ok(ProxyTelemetryClient::new(channel)
         .stream_telemetry(v1::StreamTelemetryRequest {
             max_events_per_batch: 64,
+            ..Default::default()
         })
         .await?
         .into_inner())

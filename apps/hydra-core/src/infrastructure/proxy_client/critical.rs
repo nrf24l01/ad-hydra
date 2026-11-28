@@ -164,6 +164,7 @@ mod tests {
                     payload: Some(Payload::Loss(v1::EventLoss {
                         count: 3,
                         reason: "quota".into(),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

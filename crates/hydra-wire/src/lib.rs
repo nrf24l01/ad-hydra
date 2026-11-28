@@ -1,8 +1,10 @@
 //! Only this crate compiles the canonical protobuf contract.
 #[allow(clippy::result_large_err)] // tonic 0.12 generated signatures use tonic::Status.
+#[allow(clippy::large_enum_variant)] // generated Event.payload gains the bounded CaptureMessage
 pub mod v1 {
     tonic::include_proto!("hydra.proxy.v1");
 }
+pub mod capture;
 use hydra_domain::{Service, ServiceSnapshot, Transport};
 
 impl From<&ServiceSnapshot> for v1::ApplyServiceSnapshotRequest {

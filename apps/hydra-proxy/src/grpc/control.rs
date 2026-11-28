@@ -91,6 +91,7 @@ impl ProxyControl for Rpc {
                 .iter()
                 .map(|(id, n)| (id.clone(), *n))
                 .collect(),
+            ..Default::default()
         }))
     }
     async fn get_request_checker_settings(

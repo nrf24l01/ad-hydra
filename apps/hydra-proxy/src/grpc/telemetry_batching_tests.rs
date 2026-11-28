@@ -123,6 +123,7 @@ fn emit_message(telemetry: &crate::telemetry::Telemetry, index: usize) {
 async fn open(rpc: &Rpc, max_events_per_batch: u32) -> Result<Stream, Status> {
     let request = Request::new(v1::StreamTelemetryRequest {
         max_events_per_batch,
+        ..Default::default()
     });
     rpc.stream_telemetry(request)
         .await
@@ -211,6 +212,7 @@ fn emitted_event_len(payload: &Payload) -> usize {
         service_id: "svc".into(),
         flow_id: "flow".into(),
         payload: Some(payload.clone()),
+        ..Default::default()
     }
     .encoded_len()
 }
