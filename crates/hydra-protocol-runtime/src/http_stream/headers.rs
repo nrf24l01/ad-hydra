@@ -243,6 +243,31 @@ pub(crate) fn parse_header_block(
     }
 }
 
+/// Materialize the ordered initial header fields exactly as observed.
+///
+/// L1 validates and frames from borrowed slices; L2 needs owned fields for its
+/// supplemental output. Names keep their casing and values keep their raw
+/// whitespace; only non-UTF-8 octets become a lossy view while the exact bytes
+/// stay in the stored prefix.
+pub(crate) fn parse_header_fields(block: &[u8]) -> Result<Vec<HeaderField>, &'static str> {
+    if block.len() > CAPTURE_HEADER_BLOCK_MAX {
+        return Err("header_limit");
+    }
+    let start_line_end = block
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .ok_or("header_syntax")?;
+    Ok(
+        scan_fields(block, start_line_end + 2, "header_limit", "header_syntax")?
+            .into_iter()
+            .map(|field| HeaderField {
+                name: field.name.to_owned(),
+                value: String::from_utf8_lossy(field.value).into_owned(),
+            })
+            .collect(),
+    )
+}
+
 /// Validate one complete chunked trailer block and return its ordered fields.
 ///
 /// Trailer names are ASCII tokens. Values may contain obs-text, so the owned

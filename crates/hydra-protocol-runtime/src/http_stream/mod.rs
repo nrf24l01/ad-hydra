@@ -28,8 +28,11 @@
 //! that cap so the store can mark the message `incomplete`.
 
 mod boundary;
+mod full;
 mod headers;
 mod method_queue;
+mod reader;
+mod schedule;
 
 /// Bound on one request target (design §5.2.3 / §13).
 pub(crate) const TARGET_MAX: usize = 8 * 1024;
@@ -40,4 +43,7 @@ pub use boundary::{
     BodyFraming, BoundaryFramer, BoundaryOutcome, BoundarySink, FramerWork, FramingState,
     MessageEnd, StartLine,
 };
+pub use full::{FullParse, ParseFailure, parse_full};
 pub use method_queue::{MethodNote, MethodQueue, RequestMethod};
+pub use reader::{MessageReader, ReaderError};
+pub use schedule::{MilestoneSchedule, WorkCounter};
