@@ -336,6 +336,7 @@ mod tests {
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
+            terminal: None,
         }
     }
 

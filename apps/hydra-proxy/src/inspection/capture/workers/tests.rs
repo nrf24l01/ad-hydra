@@ -1820,3 +1820,227 @@ fn each_rejected_final_is_counted_exactly_once() {
 
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+// ---------------------------------------------------------------------------
+// Task 7 follow-on: L1 terminal routing through the worker facade (I3)
+// ---------------------------------------------------------------------------
+
+/// The relay must not publish a terminal event inline: an L1-decided `opaque`
+/// goes through the worker facade and is emitted **after** the in-flight
+/// milestone it supersedes, with a higher producer revision, and a later
+/// milestone is suppressed instead of overwriting it.
+#[test]
+fn l1_terminal_is_ordered_after_the_milestone_and_blocks_later_ones() {
+    let directory = temp_dir("terminal-order");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "terminal-order",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = ParkFirstPublisher::new();
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        publisher.clone(),
+        WorkersConfig {
+            workers: 2,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    );
+    let guard = publisher.arm();
+    // Worker A: milestone in flight, parked inside the sink after reserving.
+    assert_eq!(
+        workers.submit(ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        )),
+        SubmitOutcome::Queued
+    );
+    assert!(
+        publisher.wait_entered(Duration::from_secs(2)),
+        "milestone never reached the publisher"
+    );
+    // Worker B: L1 decides `opaque` for the same message.
+    assert_eq!(
+        workers.observe_terminal(
+            handle.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "body_level_failure"),
+        ),
+        SubmitOutcome::Queued
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    drop(guard);
+    let events = publisher.wait_events(2, Duration::from_secs(2));
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0].message.state,
+        CaptureState::Partial,
+        "the in-flight milestone must be delivered first"
+    );
+    assert_eq!(events[1].message.state, CaptureState::Opaque);
+    assert_eq!(events[1].message.reason, "body_level_failure");
+    assert!(events[1].terminal);
+    assert!(
+        events[1].message.revision > events[0].message.revision,
+        "terminal revision {} must exceed the milestone revision {}",
+        events[1].message.revision,
+        events[0].message.revision
+    );
+    // The terminal event keeps the raw prefix visible and never claims a full parse.
+    assert!(!events[1].message.entire_parse);
+    let body = events[1].message.body_ref.as_ref().expect("raw prefix");
+    assert_eq!(body.prefix_len, 27);
+    assert_eq!(events[1].message.counters.wire_bytes, 27);
+
+    // A later milestone for the same message is stale: no overwrite.
+    process_job(
+        &workers.shared,
+        ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        ),
+    );
+    let after = publisher.wait_events(3, Duration::from_millis(300));
+    assert_eq!(
+        after.len(),
+        2,
+        "a later milestone overwrote the terminal: {after:?}"
+    );
+    assert_eq!(after[1].message.state, CaptureState::Opaque);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The real L1 body-failure offset is preserved, not flattened to 0.
+#[test]
+fn l1_terminal_retains_the_real_opaque_offset() {
+    let directory = temp_dir("terminal-offset");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "terminal-offset",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.observe_terminal(
+            handle.id.clone(),
+            "svc",
+            27,
+            31,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "chunk_size").with_opaque_offset(Some(17)),
+        ),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.message.state, CaptureState::Opaque);
+    assert_eq!(event.message.reason, "chunk_size");
+    assert_eq!(
+        event.message.opaque_offset,
+        Some(17),
+        "the L1 failure offset must survive, not be flattened to 0"
+    );
+    assert_eq!(event.message.counters.wire_bytes, 31);
+    assert_eq!(event.message.prefix_len, 27);
+    assert!(event.message.body_ref.is_some());
+    assert!(!event.message.entire_parse);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A terminal that cannot be admitted is published as an honest `incomplete`
+/// (queue-full), never dropped and never a false `final`.
+#[test]
+fn l1_terminal_rejected_by_a_full_queue_is_incomplete() {
+    let directory = temp_dir("terminal-queue-full");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "terminal-queue-full",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let shared = Arc::new(Shared {
+        store: store.clone(),
+        publisher: publisher.clone(),
+        queue: Mutex::new(JobQueue::new(1, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        index: Mutex::new(ActiveIndex::new(256)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
+        alive: AtomicUsize::new(1),
+    });
+    let filler = ReparseJob::milestone(
+        id("filler", CaptureDirection::ClientToServer, 2),
+        "svc",
+        27,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    assert_eq!(submit_shared(&shared, filler), SubmitOutcome::Queued);
+    assert_eq!(
+        facade(shared.clone()).observe_terminal(
+            handle.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "body_level_failure"),
+        ),
+        SubmitOutcome::FinalRejected
+    );
+    assert!(publisher.events().is_empty(), "submit must not publish");
+    let rejection = shared
+        .rejections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
+        .expect("queued rejection");
+    publish_rejected(&shared, &rejection.job, rejection.reason);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Incomplete);
+    assert_eq!(event.message.reason, "worker_queue_full");
+    assert!(event.message.body_ref.is_some());
+    assert_eq!(facade(shared.clone()).counters().final_rejected, 1);
+    let _ = std::fs::remove_dir_all(&directory);
+}

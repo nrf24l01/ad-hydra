@@ -39,6 +39,9 @@ pub(crate) struct EventParts<'a> {
     pub(crate) event_id: String,
     pub(crate) revision: u64,
     pub(crate) terminal: bool,
+    /// Explicit L1 opaque failure offset. When absent, an `opaque` event still
+    /// reports presence (`Some(0)`) rather than silently dropping the axis.
+    pub(crate) opaque_offset: Option<u64>,
 }
 
 /// Assemble one `CaptureMessage` from a successful or failed pass.
@@ -105,11 +108,12 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         fields,
         fields_truncated: false,
         reason: parts.reason.to_owned(),
-        // Presence, not absence: an `opaque` message reports the failure offset.
-        // The L2 parser reports a reason, not a byte offset, so the only honest
-        // value available here is 0 (opaque from the start); Task 6/9 may refine
-        // it from a parser offset without changing presence semantics.
-        opaque_offset: (parts.state == CaptureState::Opaque).then_some(0),
+        // Presence, not absence: an `opaque` message always reports an offset.
+        // L1 supplies the real failure offset when it knows one; an L2 parse
+        // failure has no byte offset, so it reports 0 (opaque from the start).
+        opaque_offset: parts
+            .opaque_offset
+            .or((parts.state == CaptureState::Opaque).then_some(0)),
         counters: parts.counters,
         placement: parts.status.placement,
         body_ref,
@@ -150,6 +154,7 @@ mod tests {
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
+            terminal: None,
         }
     }
 
@@ -183,6 +188,7 @@ mod tests {
             event_id: "event".to_owned(),
             revision: 4,
             terminal: true,
+            opaque_offset: None,
         });
         assert!(event.terminal);
         assert_eq!(event.message.state, CaptureState::Opaque);
@@ -221,6 +227,7 @@ mod tests {
             event_id: "event".to_owned(),
             revision: 1,
             terminal: true,
+            opaque_offset: None,
         });
         assert!(event.message.body_ref.is_none());
         assert_eq!(event.message.state, CaptureState::Incomplete);
@@ -273,6 +280,7 @@ mod tests {
             event_id: "event".to_owned(),
             revision: 2,
             terminal: true,
+            opaque_offset: None,
         });
         assert!(event.terminal);
         assert_eq!(event.message.state, CaptureState::Final);

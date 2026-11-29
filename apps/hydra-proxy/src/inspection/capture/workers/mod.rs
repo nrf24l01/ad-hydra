@@ -111,6 +111,42 @@ pub struct ReparseJob {
     /// A recovery-side defect (for example a torn tail) that must stay
     /// `incomplete` even if the shortened prefix happens to parse cleanly.
     pub recovery_reason: Option<&'static str>,
+    /// L1-decided terminal state. When set the job publishes this outcome
+    /// instead of parsing, so a message with no trustworthy framing still gets
+    /// an ordered, revision-tracked terminal event.
+    pub terminal: Option<TerminalOutcome>,
+}
+
+/// A terminal outcome decided by L1 rather than by an L2 parse.
+///
+/// Used when the relay must publish `opaque`/`incomplete`/`aborted` for a
+/// message it cannot reparse. Routing it through the worker facade keeps the
+/// producer revision, the per-message serial and the terminal barrier intact;
+/// publishing it inline from the relay would let a queued milestone overwrite
+/// it with a lower revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalOutcome {
+    pub state: CaptureState,
+    /// Bounded reason code (`body_level_failure`, `header_limit`, ...).
+    pub reason: &'static str,
+    /// Byte offset of the failure when L1 knows it (`opaque` only). `None`
+    /// means "unknown", never a fabricated `0`.
+    pub opaque_offset: Option<u64>,
+}
+
+impl TerminalOutcome {
+    pub fn new(state: CaptureState, reason: &'static str) -> Self {
+        Self {
+            state,
+            reason,
+            opaque_offset: None,
+        }
+    }
+
+    pub fn with_opaque_offset(mut self, offset: Option<u64>) -> Self {
+        self.opaque_offset = offset;
+        self
+    }
 }
 
 /// Persisted final `event_id`/`revision` from a recovered sidecar.
@@ -148,6 +184,7 @@ impl ReparseJob {
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
+            terminal: None,
         }
     }
 
@@ -174,6 +211,7 @@ impl ReparseJob {
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
+            terminal: None,
         }
     }
 
@@ -214,6 +252,40 @@ impl ReparseJob {
             recovered,
             checkpoint,
             recovery_reason,
+            terminal: None,
+        }
+    }
+
+    /// A terminal job for a message L1 could not hand to a normal L2 pass.
+    ///
+    /// It is a *final* job (`final_len = Some(prefix)`) so it uses the reserved
+    /// final share, supersedes a queued milestone and gets worker priority. It
+    /// never parses and never claims `final`.
+    pub fn terminal_pass(
+        message_id: CaptureMessageId,
+        service_id: impl Into<String>,
+        captured_prefix: u64,
+        observed_len: u64,
+        start: StartLine,
+        framing: BodyFraming,
+        placement: CapturePlacement,
+        outcome: TerminalOutcome,
+    ) -> Self {
+        Self {
+            direction: message_id.direction,
+            message_id,
+            service_id: service_id.into(),
+            generation: captured_prefix,
+            final_len: Some(captured_prefix),
+            start,
+            framing,
+            placement,
+            completion: ParseCompletion::Aborted,
+            observed_len,
+            recovered: false,
+            checkpoint: None,
+            recovery_reason: None,
+            terminal: Some(outcome),
         }
     }
 
@@ -414,6 +486,64 @@ impl CaptureWorkers {
             message_id, service_id, final_len, start, framing, placement, completion,
         )
         .with_observed_len(observed_len);
+        if ensured.is_err() {
+            enqueue_rejection(&self.shared, &job, "worker_index_full", true);
+            return SubmitOutcome::FinalRejected;
+        }
+        submit_shared(&self.shared, job)
+    }
+
+    /// Production terminal entry point for a message L1 cannot reparse.
+    ///
+    /// The relay calls this instead of publishing an event itself. The outcome
+    /// is routed through the same bounded terminal queue, per-message serial and
+    /// revision index as a normal final, so:
+    ///
+    /// - it is emitted in revision order (a queued milestone can never overwrite
+    ///   it with a lower revision),
+    /// - it sets the terminal barrier, so any later milestone is suppressed as
+    ///   stale,
+    /// - it keeps the raw prefix visible through `body_ref` and never claims
+    ///   `entire_parse`.
+    ///
+    /// Non-blocking: it takes only the index mutex, never the serial, never a
+    /// store lock, and never calls the publisher.
+    #[allow(clippy::too_many_arguments)] // Mirrors ReparseJob's explicit context fields.
+    pub fn observe_terminal(
+        &self,
+        message_id: CaptureMessageId,
+        service_id: impl Into<String>,
+        captured_prefix: u64,
+        observed_len: u64,
+        start: StartLine,
+        framing: BodyFraming,
+        placement: CapturePlacement,
+        outcome: TerminalOutcome,
+    ) -> SubmitOutcome {
+        let key = message_id.as_string();
+        let ensured = {
+            // Never hold the index across the rejection lane (lock order).
+            let mut index = self.shared.index.lock().unwrap_or_else(|e| e.into_inner());
+            match index.ensure(&key, captured_prefix) {
+                Ok(()) => {
+                    // Record the terminal pass in the schedule: a pending
+                    // milestone is superseded, and no further pass is created.
+                    index.finalize(&key, captured_prefix);
+                    Ok(())
+                }
+                Err(()) => Err(()),
+            }
+        };
+        let job = ReparseJob::terminal_pass(
+            message_id,
+            service_id,
+            captured_prefix,
+            observed_len,
+            start,
+            framing,
+            placement,
+            outcome,
+        );
         if ensured.is_err() {
             enqueue_rejection(&self.shared, &job, "worker_index_full", true);
             return SubmitOutcome::FinalRejected;
@@ -699,6 +829,10 @@ fn process_job(shared: &Arc<Shared>, job: ReparseJob) {
             return;
         }
     }
+    if job.terminal.is_some() {
+        process_terminal(shared, &job, &handle);
+        return;
+    }
     match job.final_len {
         Some(final_len) => process_final(shared, &job, &handle, final_len, &start, framing),
         None => process_milestone(shared, &job, &handle, &start, framing),
@@ -777,6 +911,38 @@ fn process_milestone(
             work_bytes: work,
             terminal: false,
             checkpoint: None,
+            opaque_offset: None,
+        },
+    );
+}
+
+/// Publish an L1-decided terminal state without parsing.
+///
+/// No durability claim is made (this is never `final`): the store records the
+/// terminal state so retention/eviction can release it, the raw prefix stays
+/// readable through `body_ref`, and `entire_parse` is false. The store abort is
+/// a non-blocking enqueue and runs here, on the worker, not on the relay.
+fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHandle) {
+    let Some(outcome) = job.terminal else {
+        return;
+    };
+    shared.store.abort(handle, outcome.reason);
+    let status = store_status(shared, handle, job);
+    publish(
+        shared,
+        PublicationRequest {
+            job,
+            generation: job.generation,
+            status,
+            store_id: Some(&handle.store_id),
+            state: outcome.state,
+            reason: outcome.reason,
+            entire_parse: false,
+            parse: None,
+            work_bytes: 0,
+            terminal: true,
+            checkpoint: None,
+            opaque_offset: outcome.opaque_offset,
         },
     );
 }
@@ -918,6 +1084,7 @@ fn process_final(
                     work_bytes: work,
                     terminal: true,
                     checkpoint: job.checkpoint.clone(),
+                    opaque_offset: None,
                 },
             );
         }
@@ -964,6 +1131,7 @@ fn publish_terminal(
             work_bytes: work,
             terminal: true,
             checkpoint: job.checkpoint.clone(),
+            opaque_offset: None,
         },
     );
 }
@@ -990,6 +1158,7 @@ fn publish_unavailable(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static 
             work_bytes: 0,
             terminal: true,
             checkpoint: job.checkpoint.clone(),
+            opaque_offset: None,
         },
     );
 }
@@ -1032,6 +1201,7 @@ fn publish_rejected(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str
             // A rejected final never reuses a persisted final identity: the
             // published state is not the payload that identity describes.
             checkpoint: None,
+            opaque_offset: None,
         },
     );
 }
@@ -1058,6 +1228,9 @@ struct PublicationRequest<'a> {
     work_bytes: u64,
     terminal: bool,
     checkpoint: Option<FinalCheckpoint>,
+    /// Explicit opaque failure offset from L1. `None` falls back to the
+    /// existing behaviour (`Some(0)` for an `opaque` parse failure).
+    opaque_offset: Option<u64>,
 }
 
 /// Decide the revision, record the terminal state, then emit — under a
@@ -1193,6 +1366,7 @@ fn publish_event(
         event_id,
         revision,
         terminal,
+        opaque_offset: request.opaque_offset,
     });
     // A misbehaving sink must not take a worker (and its terminal state) down.
     let emitted = catch_unwind(AssertUnwindSafe(|| shared.publisher.publish(event)));
