@@ -235,6 +235,10 @@ pub struct Metrics {
     unlink_pending: AtomicU64,
     /// Last published composite health, for edge-counting transitions.
     last_degraded: AtomicBool,
+    /// Serialises the compose-and-publish of `degraded`, so two threads cannot
+    /// interleave and briefly publish healthy while halted (or count a spurious
+    /// edge). Never held across I/O.
+    health: Mutex<()>,
     /// A batch failed to append/fsync and has not since been superseded by a
     /// successful commit. Part of the composite health, cleared on success.
     write_failed: AtomicBool,
@@ -242,6 +246,11 @@ pub struct Metrics {
     /// when trim actually reclaims space, so steady full-but-committing load does
     /// not flap the health flag.
     capacity_pressure: AtomicBool,
+    /// Startup recovery itself lost data (truncated tail, lost state file, or a
+    /// proven former-durable hole). Participates in the composite so a recovery
+    /// that lost records is never reported healthy; cleared only by an explicit
+    /// operator/restart-verified path, not by ordinary commits.
+    recovered_degraded: AtomicBool,
 }
 
 impl Metrics {
@@ -252,6 +261,13 @@ impl Metrics {
     /// therefore keeps the spool degraded across commits (no flap), and
     /// `degraded_events` counts episodes rather than commits.
     fn refresh_degraded(&self) {
+        // One lock over the read-compose-publish sequence: the inputs are four
+        // atomics written by the writer and the relay, so an unlocked compose can
+        // observe a torn view and publish the wrong edge.
+        let _guard = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let now = self.halted.load(std::sync::atomic::Ordering::Acquire)
             || self
                 .unlink_pending
@@ -260,6 +276,9 @@ impl Metrics {
             || self.write_failed.load(std::sync::atomic::Ordering::Acquire)
             || self
                 .capacity_pressure
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .recovered_degraded
                 .load(std::sync::atomic::Ordering::Acquire);
         self.degraded
             .store(now, std::sync::atomic::Ordering::Release);
@@ -336,6 +355,15 @@ impl Metrics {
     pub fn note_healthy(&self) {
         self.write_failed
             .store(false, std::sync::atomic::Ordering::Release);
+        self.refresh_degraded();
+    }
+
+    /// Startup recovery lost data, so the spool is degraded for this process
+    /// lifetime. Called once during `open`, before any admission, so it counts
+    /// exactly one episode per recovery.
+    pub fn note_recovered_degraded(&self) {
+        self.recovered_degraded
+            .store(true, std::sync::atomic::Ordering::Release);
         self.refresh_degraded();
     }
 

@@ -1834,3 +1834,183 @@ async fn poison_is_recorded_once_not_per_failed_replay() {
     drop(spool);
     cleanup(&path);
 }
+
+// ---------------------------------------------------------------------------
+// D7 fix round 3 (release-blockers-review.md N1/N2/N3)
+// ---------------------------------------------------------------------------
+
+/// N1: a recovery that lost data must report degraded and count exactly one
+/// episode. Reporting "healthy" after data loss is the operator signal inverted.
+#[tokio::test]
+async fn a_recovery_with_a_truncated_tail_reports_degraded_once() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..5 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // Torn tail: recovery truncates a real record.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let len = std::fs::metadata(&segment).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap();
+    file.set_len(len - 8).unwrap();
+    drop(file);
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(spool.loss().spool_tail_truncated > 0);
+    assert!(
+        spool.status().degraded,
+        "a recovery that lost records must report degraded: {:?}",
+        spool.status()
+    );
+    assert_eq!(
+        spool.status().degraded_events,
+        1,
+        "one recovery episode: {:?}",
+        spool.status()
+    );
+    drop(spool);
+    cleanup(&path);
+}
+
+/// N1: a lost/corrupt `state.json` (all records unacked) is a degraded recovery.
+#[tokio::test]
+async fn a_recovery_with_a_lost_state_file_reports_degraded_once() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..3 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    std::fs::write(path.join("state.json"), b"not json").unwrap();
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.loss().spool_state_missing, 1);
+    assert!(
+        spool.status().degraded,
+        "a lost watermark must report degraded: {:?}",
+        spool.status()
+    );
+    assert_eq!(spool.status().degraded_events, 1);
+    drop(spool);
+    cleanup(&path);
+}
+
+/// N1: a trusted watermark above the readable records (FormerDurableLost) is a
+/// degraded recovery.
+#[tokio::test]
+async fn a_recovery_with_a_former_durable_loss_reports_degraded_once() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..4 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // A trusted state that proves sequences were durable above the records.
+    let state_path = path.join("state.json");
+    let mut state = super::format::load_state(&state_path).unwrap().unwrap();
+    state.durable_seq = 9;
+    state.resolved_through = 9;
+    state.next_seq = 10;
+    super::format::save_state(&path, &state).unwrap();
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.status().durable_seq, 4);
+    assert_eq!(spool.status().resolved_through, 9);
+    assert_eq!(spool.lost_range_after(4), Some((5, 9)));
+    assert!(
+        spool.status().degraded,
+        "a proven former-durable loss must report degraded: {:?}",
+        spool.status()
+    );
+    assert_eq!(spool.status().degraded_events, 1);
+    drop(spool);
+    cleanup(&path);
+}
+
+/// N1: reopening an intact spool must not invent an episode, and a degraded
+/// recovery must not double count on a later healthy cycle.
+#[tokio::test]
+async fn a_clean_reopen_counts_no_episode_and_a_degraded_one_counts_exactly_one() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    drop(spool);
+
+    // Clean reopen: no episode.
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(!spool.status().degraded);
+    assert_eq!(spool.status().degraded_events, 0);
+    drop(spool);
+
+    // Degraded reopen: exactly one episode, and it stays one through a commit.
+    std::fs::write(path.join("state.json"), b"corrupt").unwrap();
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.status().degraded_events, 1);
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    assert_eq!(
+        spool.status().degraded_events,
+        1,
+        "a later commit must not add an episode: {:?}",
+        spool.status()
+    );
+    drop(spool);
+    cleanup(&path);
+}
+
+/// N3: a successful probe must be counted, so the C1 recovery route is provable.
+#[tokio::test]
+async fn a_successful_probe_is_counted() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    drive_until_halted(&spool);
+    wait_until(
+        &spool,
+        "the admission queue to drain while halted",
+        Duration::from_secs(20),
+        |spool| spool.pending_for_test().0 == 0,
+    );
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+
+    // Probe is the only route (nothing left to ACK past).
+    wait_until(
+        &spool,
+        "the probe to restore service",
+        Duration::from_secs(20),
+        |spool| {
+            if spool.halted() {
+                spool.try_admit(event("svc", 3, 32));
+            }
+            !spool.halted()
+        },
+    );
+    spool.flush_for_test();
+    assert!(
+        spool.status().probe_successes >= 1,
+        "a probe that restored service must be counted: {:?}",
+        spool.status()
+    );
+    assert!(spool.status().probe_attempts >= spool.status().probe_successes);
+
+    drop(spool);
+    cleanup(&path);
+}

@@ -54,6 +54,9 @@ pub struct Admission {
     pub event: v1::Event,
     pub service: String,
     pub size: u64,
+    /// This record was admitted as the single halted-recovery probe, so a
+    /// successful commit of its batch is the probe that restored service.
+    pub probe: bool,
 }
 
 /// Management commands. They share one bounded lane and never bypass the writer.
@@ -347,6 +350,12 @@ impl Disk {
             metrics
                 .bytes
                 .store(account.durable_bytes(), Ordering::Release);
+        }
+        // A committed probe is the recovery route that worked: count it before
+        // `note_progress` clears the slot, so `probe_successes` can prove the C1
+        // path actually ran.
+        if batch.iter().any(|admission| admission.probe) {
+            metrics.record_probe_success();
         }
         self.note_progress(metrics);
         metrics
@@ -642,7 +651,7 @@ impl Disk {
         let through = self.acked_floor;
         let mut released: Vec<(u32, u64)> = Vec::new();
         let mut keep: Vec<SegmentMeta> = Vec::with_capacity(self.segments.len());
-        for meta in std::mem::take(&mut self.segments) {
+        for mut meta in std::mem::take(&mut self.segments) {
             if meta.index == self.current_index || meta.last_seq == 0 || meta.last_seq > through {
                 keep.push(meta);
                 continue;
@@ -650,6 +659,10 @@ impl Disk {
             match segments::remove_segment(&self.dir, meta.index) {
                 Ok(()) => {
                     if meta.unlink_failed {
+                        // Clear the flag: this segment contributes at most one
+                        // pending decrement for the lifetime of its failure, so a
+                        // later success cannot cancel *another* segment's failure.
+                        meta.unlink_failed = false;
                         metrics.record_unlink_recovered();
                     }
                     released.extend(meta.per_service.iter().copied());
@@ -688,6 +701,10 @@ impl Disk {
             {
                 Ok(()) => {
                     if meta.unlink_failed {
+                        // Same invariant on the truncate path: the current segment
+                        // is truncated repeatedly, so a sticky flag would decrement
+                        // the global pending count on every later truncate.
+                        meta.unlink_failed = false;
                         metrics.record_unlink_recovered();
                     }
                     released.extend(meta.per_service.iter().copied());
@@ -891,6 +908,82 @@ mod tests {
             capture_sequence: seq,
             ..Default::default()
         }
+    }
+
+    /// N2 regression: a segment's `unlink_failed` must be cleared on the
+    /// successful truncate path, or the current segment (truncated repeatedly)
+    /// decrements the global pending count on every later success and can cancel
+    /// another, permanently-unlinkable segment's pending failure.
+    ///
+    /// Lives here because the trim decision and `SegmentMeta` are private to this
+    /// module; a public-API test cannot make the current segment fail and then
+    /// truncate successfully.
+    #[test]
+    fn a_successful_truncate_clears_the_pending_flag_exactly_once() {
+        use super::super::{admission::Account as ByteAccount, loss::LossLedger, recovery};
+        use super::{Disk, Metrics};
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("hydra-spool-n2-{}", uuid::Uuid::new_v4()));
+        let loss = LossLedger::new();
+        let recovered = recovery::recover(&dir, &loss).unwrap();
+        let mut disk = Disk::from_recovered(dir.clone(), recovered).unwrap();
+        let account = Arc::new(Mutex::new(ByteAccount::new(8 * 1024 * 1024)));
+        let metrics = Metrics::default();
+
+        // Segment A is permanently unlinkable: pending = 1.
+        metrics.record_unlink_failure();
+        // The current segment B also failed once, so it is pending too: 2.
+        metrics.record_unlink_failure();
+        assert_eq!(metrics.unlink_pending(), 2);
+
+        // B is now acked, so the next trim truncates it successfully.
+        disk.acked_floor = 1;
+        {
+            // Update the *existing* metadata entry for the current segment.
+            let meta = disk
+                .segments
+                .iter_mut()
+                .find(|meta| meta.index == disk.current_index)
+                .expect("recovery always tracks the current segment");
+            meta.first_seq = 1;
+            meta.last_seq = 1;
+            meta.unlink_failed = true;
+        }
+
+        disk.trim_acked(&account, &metrics);
+        assert!(
+            !disk
+                .segments
+                .iter()
+                .find(|meta| meta.index == disk.current_index)
+                .is_some_and(|meta| meta.unlink_failed),
+            "a successful truncate must clear the flag"
+        );
+        assert_eq!(
+            metrics.unlink_pending(),
+            1,
+            "B's success releases only B; A's pending failure must survive"
+        );
+
+        // A second successful truncate must not decrement A's pending failure.
+        disk.acked_floor = 1;
+        if let Some(meta) = disk
+            .segments
+            .iter_mut()
+            .find(|meta| meta.index == disk.current_index)
+        {
+            meta.last_seq = 1;
+        }
+        disk.trim_acked(&account, &metrics);
+        assert_eq!(
+            metrics.unlink_pending(),
+            1,
+            "a sticky flag would let B's repeat success cancel A's failure"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -225,7 +225,10 @@ impl CaptureSpool {
             .map_or(recovered.durable_seq.saturating_add(1), |record| record.seq);
         metrics.earliest.store(earliest, Ordering::Release);
         if recovered.degraded {
-            metrics.mark_degraded();
+            // A recovery that lost data must be *visible*: route it through the
+            // composite so `degraded` is true and one episode is counted. Without
+            // this the status field would report healthy after data loss.
+            metrics.note_recovered_degraded();
         }
         if recovered.poisoned {
             metrics.poisoned.store(true, Ordering::Release);
@@ -344,6 +347,7 @@ impl CaptureSpool {
                     event,
                     service: service.clone(),
                     size,
+                    probe: probe.is_some(),
                 };
                 let sent = self
                     .admit_tx
