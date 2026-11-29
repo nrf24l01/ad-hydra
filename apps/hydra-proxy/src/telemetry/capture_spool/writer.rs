@@ -341,7 +341,7 @@ impl Disk {
                 .bytes
                 .store(account.durable_bytes(), Ordering::Release);
         }
-        self.failures = 0;
+        self.note_progress(metrics);
         metrics
             .durable_seq
             .store(self.durable_seq, Ordering::Release);
@@ -349,8 +349,6 @@ impl Disk {
             .resolved
             .store(self.resolved_through, Ordering::Release);
         metrics.earliest.store(self.earliest(), Ordering::Release);
-        // A successful commit proves the device works again.
-        metrics.resume();
         // Bounded retry (one pass) for segments whose unlink previously failed.
         if self.acked_floor > 0 {
             self.trim_acked(account, metrics);
@@ -413,10 +411,40 @@ impl Disk {
         // short streak tolerance keeps one transient error from disabling capture
         // for the whole process.
         metrics.mark_degraded();
+
+        // Do not latch while trimming can still make room: a quota/ENOSPC failure
+        // with acked data waiting to be trimmed is not a dead device. One bounded
+        // trim pass here; if it frees bytes, the device works and capacity exists,
+        // so the failure streak resets instead of halting.
+        if self.acked_floor > 0 {
+            let before = account_bytes(account);
+            self.trim_acked(account, metrics);
+            if account_bytes(account) < before {
+                self.failures = 0;
+                self.note_progress(metrics);
+                return;
+            }
+        }
+
         self.failures = self.failures.saturating_add(1);
         if self.failures >= HALT_AFTER_FAILURES {
             metrics.halt();
         }
+        // Release the single probe slot: the next halted admission may probe
+        // again. Bounded to one per writer cycle, so a broken device sees a
+        // trickle rather than a retry storm.
+        metrics.clear_probe();
+    }
+
+    /// Record real, observable progress: the writer thread is alive, the device
+    /// accepted an fsync, and the spool is usable again.
+    ///
+    /// This is the only way out of a halt besides a successful commit. It runs on
+    /// the single writer thread — no watchdog, no timer, no busy loop.
+    fn note_progress(&mut self, metrics: &Metrics) {
+        self.failures = 0;
+        self.degraded = false;
+        metrics.resume();
     }
 
     fn mark_poisoned(&mut self, metrics: &Metrics, loss: &LossLedger) {
@@ -544,6 +572,11 @@ impl Disk {
             self.acked_floor = old_floor;
             return Err(error);
         }
+        // The device accepted a durable write, and the floor just moved: that is
+        // real, observable progress. A spool halted by a transient write failure
+        // must re-open here, otherwise a halted spool can never produce the
+        // successful commit that used to be the only path back to admission.
+        self.note_progress(metrics);
         // Logical ACK is now durable. Physical space is released only by
         // `trim_acked`, after each unlink/truncate is verified.
         self.head = end;
@@ -577,7 +610,10 @@ impl Disk {
             match segments::remove_segment(&self.dir, meta.index) {
                 Ok(()) => released.extend(meta.per_service.iter().copied()),
                 Err(_) => {
-                    // The file still occupies disk: keep it tracked and accounted.
+                    // The file still occupies disk: keep it tracked and accounted,
+                    // and make the condition observable (a non-zero
+                    // `unlink_failures` with bytes still accounted).
+                    metrics.record_unlink_failure();
                     metrics.mark_degraded();
                     keep.push(meta);
                 }
@@ -607,7 +643,10 @@ impl Disk {
                     meta.bytes = 0;
                     meta.per_service.clear();
                 }
-                Err(_) => metrics.mark_degraded(),
+                Err(_) => {
+                    metrics.record_unlink_failure();
+                    metrics.mark_degraded();
+                }
             }
         }
 
@@ -631,6 +670,12 @@ struct Touched {
     last: u64,
     bytes: u64,
     services: HashMap<u32, u64>,
+}
+
+/// Durable bytes currently accounted (used to prove a trim freed space).
+fn account_bytes(account: &Arc<Mutex<Account>>) -> u64 {
+    let account = account.lock().unwrap_or_else(|error| error.into_inner());
+    account.durable_bytes()
 }
 
 fn batch_events(epoch: &str, events: Vec<v1::Event>) -> Vec<v1::EventBatch> {

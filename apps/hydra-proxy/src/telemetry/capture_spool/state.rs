@@ -199,33 +199,159 @@ pub struct Metrics {
     pub degraded: AtomicBool,
     pub poisoned: AtomicBool,
     /// Admission is stopped after a persistent append/fsync/quota failure
-    /// (design §9.11). Cleared only by a subsequent successful commit.
+    /// (design §9.11). Cleared by real progress: a successful commit, or an
+    /// ACK/trim that the device accepted. Never by a timer.
     pub halted: AtomicBool,
+    /// Epoch-ms the current halt began; 0 while running.
+    halted_since_ms: AtomicU64,
+    /// Total time spent halted across cycles, in milliseconds.
+    halted_total_ms: AtomicU64,
+    /// Admissions refused because the spool was halted.
+    halt_rejections: AtomicU64,
+    /// Times admission re-opened after a halt.
+    resumes: AtomicU64,
+    /// Healthy -> degraded transitions (one per episode, not per event).
+    degraded_events: AtomicU64,
+    /// One bounded recovery probe may be in flight while halted and nothing is
+    /// at risk. Prevents both a permanent latch and a retry storm.
+    probe_in_flight: AtomicBool,
+    /// Segment unlink/truncate failures during ACK/trim. A non-zero value with
+    /// `bytes` still high is the observable "acked data still on disk" state.
+    unlink_failures: AtomicU64,
 }
 
 impl Metrics {
+    /// Mark the spool degraded, counting one transition per episode.
     pub fn mark_degraded(&self) {
-        self.degraded
-            .store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .degraded
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.degraded_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn degraded(&self) -> bool {
         self.degraded.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Stop admission after a persistent write failure. Idempotent: a repeated
+    /// halt does not restart the halted-time clock.
     pub fn halt(&self) {
-        self.halted
-            .store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .halted
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.halted_since_ms.store(
+                super::format::now_ms().max(1) as u64,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         self.mark_degraded();
     }
 
+    /// Re-open admission after real progress (commit, or an ACK/trim the device
+    /// accepted). Clears the degradation with it and accounts the halted time.
     pub fn resume(&self) {
-        self.halted
+        let was_halted = self.halted.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if was_halted {
+            let since = self
+                .halted_since_ms
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            if since > 0 {
+                let elapsed = (super::format::now_ms().max(1) as u64).saturating_sub(since);
+                self.halted_total_ms
+                    .fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.resumes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.probe_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.degraded
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub fn halted(&self) -> bool {
         self.halted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Claim the single recovery probe slot. `true` means this caller owns it and
+    /// must call [`Metrics::clear_probe`] once the writer resolved the batch (or
+    /// immediately, if the event never reached the writer).
+    pub fn try_claim_probe(&self) -> bool {
+        !self
+            .probe_in_flight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub fn probe_state_for_test(&self) -> bool {
+        self.probe_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn record_unlink_failure(&self) {
+        self.unlink_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn unlink_failures(&self) -> u64 {
+        self.unlink_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn clear_probe(&self) {
+        self.probe_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Count an admission refused because the spool is halted.
+    pub fn reject_halted(&self) {
+        self.halt_rejections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn halt_rejections(&self) -> u64 {
+        self.halt_rejections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn resumes(&self) -> u64 {
+        self.resumes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn degraded_events(&self) -> u64 {
+        self.degraded_events
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Time in the current halted episode plus all previous ones.
+    pub fn halted_ms(&self) -> u64 {
+        let total = self
+            .halted_total_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let since = self
+            .halted_since_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if since == 0 {
+            total
+        } else {
+            total.saturating_add((super::format::now_ms().max(1) as u64).saturating_sub(since))
+        }
     }
 }
 

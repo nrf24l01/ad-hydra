@@ -133,6 +133,19 @@ pub struct SpoolStatus {
     pub acked_floor: u64,
     pub bytes: u64,
     pub degraded: bool,
+    /// Admission is currently stopped after a persistent write failure.
+    pub halted: bool,
+    /// Admissions refused because the spool was halted (lifetime).
+    pub halt_rejections: u64,
+    /// Times admission re-opened after a halt (lifetime).
+    pub resumes: u64,
+    /// Healthy -> degraded transitions (lifetime).
+    pub degraded_events: u64,
+    /// Total time spent halted, in milliseconds (current episode included).
+    pub halted_ms: u64,
+    /// Segment unlink/truncate failures during ACK/trim (lifetime). Non-zero with
+    /// `bytes` still high means acked data is still occupying disk.
+    pub unlink_failures: u64,
     /// SHA-256 hex of the canonical spool path (never the path itself).
     pub path_hash: String,
 }
@@ -284,11 +297,30 @@ impl CaptureSpool {
             self.loss.record(LossReason::SpoolWriteError, 1);
             return AdmissionOutcome::QuotaFull;
         }
+        // A persistent append/fsync/quota failure stopped admission (design
+        // §9.11). Two things re-open it, both evidence-based and bounded:
+        //
+        // 1. ACK/trim on the writer thread (the normal path) — see
+        //    `Disk::note_progress`.
+        // 2. A single probe admission, but only while **nothing is at risk**
+        //    (every durable record is already ACKed, so a failed probe loses no
+        //    protected data). Without this, a halt that happens with nothing
+        //    unacked could never receive the ACK that used to be the only way
+        //    back — the same permanent-darkness deadlock in a different shape.
+        //
+        // The probe slot is a single flag: at most one probe is in flight per
+        // writer cycle, so a broken device sees a bounded trickle, never a storm.
+        let mut probing = false;
         if self.metrics.halted() {
-            // A persistent append/fsync/quota failure stopped admission
-            // (design §9.11). Keep the data we have and stop burning the device.
-            self.loss.record(LossReason::AdmissionHalted, 1);
-            return AdmissionOutcome::QuotaFull;
+            let nothing_at_risk = self.metrics.acked_floor.load(Ordering::Acquire)
+                >= self.metrics.durable_seq.load(Ordering::Acquire);
+            if nothing_at_risk && self.metrics.try_claim_probe() {
+                probing = true;
+            } else {
+                self.metrics.reject_halted();
+                self.loss.record(LossReason::AdmissionHalted, 1);
+                return AdmissionOutcome::QuotaFull;
+            }
         }
         let size = (format::RECORD_OVERHEAD + encoded) as u64;
         let service = event.service_id.clone();
@@ -317,6 +349,9 @@ impl CaptureSpool {
                 } else {
                     // The channel raced full after the reservation. Undo it with a
                     // bounded spin, never a blocking lock on the relay thread.
+                    if probing {
+                        self.metrics.clear_probe();
+                    }
                     if self.release_reservation(&service, size) {
                         self.loss.record(LossReason::AdmissionQueueFull, 1);
                     } else {
@@ -328,16 +363,25 @@ impl CaptureSpool {
                 }
             }
             admission::Verdict::QueueFull => {
+                if probing {
+                    self.metrics.clear_probe();
+                }
                 self.loss.record(LossReason::AdmissionQueueFull, 1);
                 AdmissionOutcome::QueueFull
             }
             admission::Verdict::Budget => {
                 // Ordinary per-service fairness pressure. This is not a spool
                 // health problem, so it must not mark the spool degraded.
+                if probing {
+                    self.metrics.clear_probe();
+                }
                 self.loss.record(LossReason::AdmissionBudget, 1);
                 AdmissionOutcome::QuotaFull
             }
             admission::Verdict::Full => {
+                if probing {
+                    self.metrics.clear_probe();
+                }
                 self.loss.record(LossReason::SpoolFull, 1);
                 self.metrics.mark_degraded();
                 AdmissionOutcome::QuotaFull
@@ -476,6 +520,12 @@ impl CaptureSpool {
             acked_floor: self.metrics.acked_floor.load(Ordering::Acquire),
             bytes: self.metrics.bytes.load(Ordering::Acquire),
             degraded: self.metrics.degraded(),
+            halted: self.metrics.halted(),
+            halt_rejections: self.metrics.halt_rejections(),
+            resumes: self.metrics.resumes(),
+            degraded_events: self.metrics.degraded_events(),
+            halted_ms: self.metrics.halted_ms(),
+            unlink_failures: self.metrics.unlink_failures(),
             path_hash: self.path_hash.clone(),
         }
     }
@@ -626,6 +676,11 @@ impl CaptureSpool {
     #[cfg(test)]
     pub fn force_holes_incomplete_for_test(&self) {
         self.holes_incomplete.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn probe_state_for_test(&self) -> bool {
+        self.metrics.probe_state_for_test()
     }
 
     /// Test-only: mark the spool poisoned so `replay`/`tail` fail.

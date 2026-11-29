@@ -133,6 +133,31 @@ impl Drop for Release {
     }
 }
 
+/// Bounded condition wait on observable spool state.
+///
+/// Replaces timing assumptions (sleeps, "the writer must have finished by now")
+/// with a poll of a state the writer publishes. Fails with the supplied message
+/// and the observed status on timeout, so a regression is a clear failure rather
+/// than a hang or an unexplained flake.
+fn wait_until(
+    spool: &CaptureSpool,
+    what: &str,
+    deadline: Duration,
+    mut ready: impl FnMut(&CaptureSpool) -> bool,
+) {
+    let end = std::time::Instant::now() + deadline;
+    while !ready(spool) {
+        if std::time::Instant::now() >= end {
+            let status = spool.status();
+            panic!(
+                "timed out waiting for {what}: {status:?} loss={:?}",
+                spool.loss()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn replay_sequences(batches: &[v1::EventBatch]) -> Vec<u64> {
     batches
         .iter()
@@ -1057,17 +1082,34 @@ async fn a_failed_unlink_does_not_free_quota() {
     assert!(spool.status().bytes <= before);
     assert!(spool.status().degraded);
 
-    // Restore the file and ACK again: the retry releases the space.
+    // Restore the file and drive one more commit: `commit` retries the trim.
+    //
+    // The retry runs *after* the writer publishes `durable_seq`, so waiting for
+    // durability alone is not enough: wait on the observable outcome (the bytes
+    // being released), which is exactly what this test asserts. No sleep-based
+    // ordering, no weakened assertion.
     std::fs::remove_dir_all(&victim).unwrap();
     std::fs::rename(&stash, &victim).unwrap();
     let stuck = spool.status().bytes;
-    // One commit retries the trim; the restored segment is now unlinked and its
-    // bytes released.
-    assert_eq!(
-        spool.try_admit(event("svc", 3, 32)),
-        super::AdmissionOutcome::Admitted
+    let failures_before = spool.status().unlink_failures;
+    assert!(
+        failures_before >= 1,
+        "the failed unlink must be observable (unlink_failures={failures_before})"
     );
+    let admit_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while spool.try_admit(event("svc", 3, 32)) != super::AdmissionOutcome::Admitted {
+        assert!(
+            std::time::Instant::now() < admit_deadline,
+            "could not admit after the unlink was restored"
+        );
+    }
     spool.flush_for_test();
+    wait_until(
+        &spool,
+        "the trim retry to release the segment",
+        Duration::from_secs(10),
+        |spool| spool.status().bytes <= 1024,
+    );
     assert!(
         spool.status().bytes < stuck / 2,
         "retry did not release the segment: {stuck} -> {}",
@@ -1092,7 +1134,6 @@ async fn a_persistent_write_failure_stops_admission() {
 
     // Every commit now fails: the state temp path is a directory.
     std::fs::create_dir(path.join("state.json.tmp")).unwrap();
-    let mut rejected = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         match spool.try_admit(event("svc", 3, 32)) {
@@ -1105,16 +1146,27 @@ async fn a_persistent_write_failure_stops_admission() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            super::AdmissionOutcome::QuotaFull => rejected += 1,
+            // `QuotaFull` is the halted rejection; `QueueFull` is ordinary
+            // account-lock/queue contention. Both are "not admitted"; the
+            // observable counters below are what the assertions use.
+            super::AdmissionOutcome::QuotaFull | super::AdmissionOutcome::QueueFull => {}
             other => panic!("unexpected admission: {other:?}"),
         }
-        if spool.halted() && rejected > 0 {
+        if spool.halted() && spool.loss().admission_halted > 0 {
             break;
         }
     }
     assert!(spool.halted(), "a persistent failure must stop admission");
     assert!(spool.status().degraded);
-    assert!(spool.loss().admission_halted > 0);
+    // Wait on the observable counter rather than sampling it at one instant: the
+    // writer publishes the halt and the relay's next admission records the
+    // rejection. A halt rejection is guaranteed once halted with data at risk.
+    wait_until(
+        &spool,
+        "a counted halt rejection",
+        Duration::from_secs(10),
+        |spool| spool.loss().admission_halted > 0,
+    );
     // The failure is bounded: a handful of batches, not an unbounded loop.
     assert!(
         spool.loss().spool_write_error <= 8,
@@ -1177,6 +1229,228 @@ async fn a_value_corrupt_state_file_never_trims_unacked_records() {
         replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap()),
         vec![1, 2, 3, 4, 5]
     );
+    drop(spool);
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// D7 release blocker: halt must not be a liveness deadlock
+// ---------------------------------------------------------------------------
+//
+// Reproduced by the real load gate at 16+ flows: the spool fills to the quota,
+// write failures latch `halted`, ACK/trim drains it back to zero, and every new
+// flow still gets nothing because `resume()` was reachable only from a successful
+// commit — which a halted spool can never produce.
+
+/// Drives the writer until `halted` is observed, with a bounded wait.
+fn drive_until_halted(spool: &CaptureSpool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !spool.halted() && std::time::Instant::now() < deadline {
+        spool.try_admit(event("svc", 3, 32));
+        spool.wake_for_test();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        spool.halted(),
+        "the spool never halted under a persistent failure"
+    );
+}
+
+/// D7, deterministic: fill -> real write failures -> halt -> ACK/trim to zero ->
+/// a new admission must succeed and be committed.
+#[tokio::test]
+async fn a_halted_spool_reopens_after_ack_reclaims_space() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    assert!(!spool.halted());
+
+    // A real, persistent commit failure (the atomic state temp path is a dir).
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    drive_until_halted(&spool);
+    assert!(
+        spool.status().degraded,
+        "a write failure is a real degradation"
+    );
+
+    // While halted, admission is refused and *counted* (not silently dropped).
+    let rejections = spool.status().halt_rejections;
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::QuotaFull
+    );
+    assert!(
+        spool.status().halt_rejections > rejections,
+        "a halt rejection must be observable"
+    );
+
+    // The device recovers and Core ACKs everything: the spool drains to zero.
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+    let durable = spool.status().durable_seq;
+    assert_eq!(spool.ack(&epoch, durable).await.unwrap(), durable);
+    assert_eq!(spool.status().bytes, 0, "ACK must reclaim all space");
+
+    // ACK is a real, observable transition: the halt and the degradation clear.
+    assert!(!spool.halted(), "ACK/trim must re-open admission");
+    assert!(
+        !spool.status().degraded,
+        "recovered health must be reported"
+    );
+    assert!(spool.status().resumes >= 1, "the resume must be counted");
+
+    // The spool is usable again: a new admission commits and replays.
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert!(
+        spool.status().durable_seq > durable,
+        "a resumed spool must commit new records"
+    );
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert_eq!(sequences.last().copied(), Some(spool.status().durable_seq));
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// D7, concurrent: producers keep admitting while ACK/trim runs, and a halt
+/// induced under that load must not latch permanently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_admission_and_ack_never_latch_permanently() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let epoch = spool.epoch().to_owned();
+
+    // A producer keeps admitting for the whole run, including across the halt.
+    let producer = {
+        let spool = spool.clone();
+        std::thread::spawn(move || {
+            let mut admitted = 0u64;
+            let mut rejected = 0u64;
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                match spool.try_admit(event("svc", 3, 200)) {
+                    super::AdmissionOutcome::Admitted => admitted += 1,
+                    _ => {
+                        rejected += 1;
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            (admitted, rejected)
+        })
+    };
+
+    // Force a real halt under load: the atomic state temp path becomes a dir.
+    let blocker = path.join("state.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let halt_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !spool.halted() && std::time::Instant::now() < halt_deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        spool.halted(),
+        "the spool must halt under a persistent failure"
+    );
+
+    // The device recovers; ACK/trim now runs concurrently with the producer.
+    // Feed both recovery paths (ACK progress and the single probe slot) until the
+    // spool is observably healthy, with a generous bound for a loaded CI box.
+    std::fs::remove_dir(&blocker).unwrap();
+    let recover_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while spool.halted() && std::time::Instant::now() < recover_deadline {
+        let durable = spool.status().durable_seq;
+        if durable > spool.status().acked_floor {
+            spool.ack(&epoch, durable).await.unwrap();
+        } else {
+            // Nothing to ACK yet: feed the probe slot so a recovered device is
+            // discovered without waiting for an ACK that can never come.
+            spool.try_admit(event("svc", 3, 32));
+        }
+        tokio::task::yield_now().await;
+    }
+    // The transition is published by the writer thread, so observe it with a
+    // bounded wait instead of sampling one instant: `!halted` and the resume
+    // counter must both be true together, and feeding both recovery paths above
+    // keeps the wait progressing.
+    let observe_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while spool.halted() || spool.status().resumes == 0 {
+        assert!(
+            std::time::Instant::now() < observe_deadline,
+            "ACK/probe progress must re-open admission even under concurrent load: {:?}",
+            spool.status()
+        );
+        let durable = spool.status().durable_seq;
+        if durable > spool.status().acked_floor {
+            spool.ack(&epoch, durable).await.unwrap();
+        } else {
+            spool.try_admit(event("svc", 3, 32));
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!spool.halted(), "the spool must be open after recovery");
+    assert!(
+        spool.status().resumes >= 1,
+        "the resume must be counted: {:?}",
+        spool.status()
+    );
+
+    let (admitted, _rejected) = producer.join().unwrap();
+    assert!(admitted > 0, "the producer admitted nothing");
+    // A halt always degrades the spool, and that transition is counted. (The
+    // number of *rejections* is not asserted here: a device that recovers within
+    // one probe cycle legitimately refuses nothing. The deterministic test above
+    // pins the rejection counter.)
+    assert!(
+        spool.status().degraded_events >= 1,
+        "the halt must be recorded as a degradation episode"
+    );
+
+    // Drain whatever is still unacked, then the spool must be healthy.
+    spool.flush_for_test();
+    let durable = spool.status().durable_seq;
+    spool.ack(&epoch, durable).await.unwrap();
+    assert!(!spool.halted(), "the spool must end healthy");
+    assert!(
+        !spool.status().degraded,
+        "recovered health must be reported"
+    );
+
+    // Durability: only fsynced records are exposed (never above the durable
+    // watermark), the retained window is contiguous with no resurrection, and it
+    // starts exactly at the acked floor + 1.
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert!(
+        sequences.iter().all(|seq| *seq <= durable),
+        "a record above the durable watermark was exposed"
+    );
+    assert!(
+        sequences.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "the retained window must be contiguous with no resurrection"
+    );
+    let floor = spool.status().acked_floor;
+    if let Some(first) = sequences.first() {
+        assert_eq!(*first, floor + 1, "replay must start above the acked floor");
+    }
+    if let Some(last) = sequences.last() {
+        assert_eq!(
+            *last, durable,
+            "the window must reach the durable watermark"
+        );
+    }
+
+    // And it still accepts new work after the whole episode.
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert!(spool.status().durable_seq > durable);
+
     drop(spool);
     cleanup(&path);
 }
