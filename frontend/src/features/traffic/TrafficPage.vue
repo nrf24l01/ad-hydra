@@ -12,7 +12,7 @@ import SessionList from './SessionList.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import { flowRows,mergeFlows,messageRows,visibleFlows,text,serviceProtocol,type Flow,type Message } from './traffic'
 import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
-import { eventMessage,liveEvent,mergeMessages,updateFlows } from './live'
+import { eventMessage,liveEvent,mergeMessages,receiveMessageUpdate,updateFlows } from './live'
 import { applyActiveHistory,openLive,type LiveQuery,type LiveSocket,type LiveState,type SearchPage,type SearchItem,type SearchScope,type ServerFrame,type WorkspaceHistory,type WorkspaceStreamSource } from './liveSocket'
 import { useRouter } from 'vue-router'
 import { toggleStream, type StreamSelection } from './streamSelection'
@@ -188,6 +188,10 @@ function onFrame(frame:ServerFrame){
    if(frame.flow_id&&frame.flow_id!==selected.value?.flow_id&&frame.flow_id!==pendingSelect.value?.flow_id)break
    wsMessages.value=mergeMessages(wsMessages.value,messageRows({items:frame.items,next_cursor:null}))
    wsMessageCursor.value=frame.next_cursor??null;wsSelectionStatus.value='ready';break
+  case 'message_update':
+   // Capture milestone for the selected (or still-resolving) flow: merged by
+   // message_id + revision, never appended as a new conversation row.
+   wsMessages.value=receiveMessageUpdate(wsMessages.value,frame,selected.value?.flow_id,pendingSelect.value?.flow_id);break
   case 'active_bytes':
    if(frame.snapshot.flow_id!==selected.value?.flow_id&&frame.snapshot.flow_id!==pendingSelect.value?.flow_id)break
    wsHistoryError.value=''

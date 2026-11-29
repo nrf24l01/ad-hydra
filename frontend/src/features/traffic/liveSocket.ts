@@ -129,6 +129,8 @@ export interface FlowsPageFrame { type: 'flows_page'; request_id?: string; gener
 export interface MessagesPageFrame { type: 'messages_page'; request_id?: string; generation?: number; flow_id?: string; items: Array<Record<string, unknown>>; next_cursor?: number | null }
 export interface FlowFrame { type: 'flow'; request_id?: string; generation?: number; event: Record<string, unknown>; flow?: Record<string, unknown> }
 export interface MessageFrame { type: 'message'; request_id?: string; generation?: number; flow_id?: string; event: Record<string, unknown>; display_text?: string; flag_spans?: FlagSpan[] }
+/** Additive live capture milestone; merged by message_id + revision, never appended per milestone. */
+export interface MessageUpdateFrame { type: 'message_update'; generation?: number; flow_id?: string; message_id?: string; revision?: number; state?: string; direction?: number; prefix_len?: number; body_bytes_seen?: number; has_body_length?: boolean; body_length?: number; preview_mode?: string; preview?: string; preview_offset?: number; preview_truncated?: boolean; entire_parse?: boolean }
 export interface CountersFrame { type: 'counters'; generation?: number; flows_open?: number; flows_seen?: number; messages_seen?: number; bytes_c2s?: number; bytes_s2c?: number; sockets?: number; at_ms?: number }
 export interface SearchPageFrame extends SearchPage { type: 'search_page'; generation?: number }
 export interface ActiveBytesFrame { type: 'active_bytes'; request_id?: string; generation?: number; flow_id?: string; snapshot: ActiveHistorySnapshot }
@@ -137,7 +139,7 @@ export interface ErrorFrame { type: 'error'; request_id?: string; code?: string;
 export interface ReauthRequiredFrame { type: 'reauth_required'; reason?: string }
 /** Core's selection acknowledgement: actual flow metadata for the requested flow. */
 export interface SelectedFrame { type: 'selected'; request_id?: string; generation?: number; flow_id?: string; flow?: Record<string, unknown> }
-export type ServerFrame = ReadyFrame | SnapshotFrame | FlowsPageFrame | MessagesPageFrame | FlowFrame | MessageFrame | CountersFrame | SearchPageFrame | ActiveBytesFrame | LossFrame | ErrorFrame | ReauthRequiredFrame | SelectedFrame
+export type ServerFrame = ReadyFrame | SnapshotFrame | FlowsPageFrame | MessagesPageFrame | FlowFrame | MessageFrame | MessageUpdateFrame | CountersFrame | SearchPageFrame | ActiveBytesFrame | LossFrame | ErrorFrame | ReauthRequiredFrame | SelectedFrame
 
 export interface OpenLiveOptions {
   query: LiveQuery
@@ -229,6 +231,25 @@ export function parseServerFrame(data: unknown): ServerFrame | undefined {
       return { type, request_id: typeof frame.request_id === 'string' ? frame.request_id : undefined, generation: number(frame.generation), event: record(frame.event), flow: Object.keys(record(frame.flow)).length ? record(frame.flow) : undefined }
     case 'message':
       return { type, request_id: typeof frame.request_id === 'string' ? frame.request_id : undefined, generation: number(frame.generation), flow_id: typeof frame.flow_id === 'string' ? frame.flow_id : undefined, event: record(frame.event), display_text: typeof frame.display_text === 'string' ? frame.display_text : undefined, flag_spans: Array.isArray(frame.flag_spans) ? frame.flag_spans.filter((item): item is FlagSpan => Array.isArray(item) && item.length === 2 && typeof item[0] === 'number' && typeof item[1] === 'number') : undefined }
+    case 'message_update':
+      return {
+        type,
+        generation: number(frame.generation),
+        flow_id: typeof frame.flow_id === 'string' ? frame.flow_id : undefined,
+        message_id: typeof frame.message_id === 'string' ? frame.message_id : undefined,
+        revision: number(frame.revision),
+        state: typeof frame.state === 'string' ? frame.state : undefined,
+        direction: number(frame.direction),
+        prefix_len: number(frame.prefix_len),
+        body_bytes_seen: number(frame.body_bytes_seen),
+        has_body_length: boolean(frame.has_body_length),
+        body_length: number(frame.body_length),
+        preview_mode: typeof frame.preview_mode === 'string' ? frame.preview_mode : undefined,
+        preview: typeof frame.preview === 'string' ? frame.preview : undefined,
+        preview_offset: number(frame.preview_offset),
+        preview_truncated: boolean(frame.preview_truncated),
+        entire_parse: boolean(frame.entire_parse),
+      }
     case 'counters':
       return { type, generation: number(frame.generation), flows_open: number(frame.flows_open), flows_seen: number(frame.flows_seen), messages_seen: number(frame.messages_seen), bytes_c2s: number(frame.bytes_c2s), bytes_s2c: number(frame.bytes_s2c), sockets: number(frame.sockets), at_ms: number(frame.at_ms) }
     case 'search_page':

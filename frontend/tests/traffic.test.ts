@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
 import * as traffic from '../src/features/traffic/traffic'
+import { mergeMessages } from '../src/features/traffic/live'
+import { captureView } from '../src/features/traffic/capture'
 
 test('live session refresh keeps newest ordering and replaces stale state', () => {
  expect(traffic).toHaveProperty('mergeFlows')
@@ -85,4 +87,31 @@ test('byte totals remain unknown for open flows and come from completed capture 
  expect(totals(open,{closed_at_ms:2,bytes_client_to_server:4,bytes_server_to_client:2})).toEqual({bytesUp:'4',bytesDown:'2'})
  const [closedZero]=traffic.flowRows({items:[{flow_id:'closed-zero',closed:{bytes_client_to_server:'0',bytes_server_to_client:'0'}}],next_cursor:null})
  expect(totals(closedZero)).toEqual({bytesUp:'0',bytesDown:'0'})
+})
+
+test('capture message rows preserve the raw-first fields and keep parse/body/retention independent',()=>{
+ const [row]=traffic.messageRows({items:[{message_id:'f1:1:0',flow_id:'f1',direction:1,revision:3,parse_state:'final',generation:4096,prefix_len:4096,durable_prefix:4096,wire_bytes:4096,body_availability:'evicted',retention_state:'expired',reason:'store_tail_lost',entire_parse:true,entire_parse_supported:true,body_bytes_seen:3000,has_body_length:true,body_length:9000,entity_bytes:2500,parsed_through:4096,reparse_count:2,bytes_reparsed:6000,amplification:1.46,capture_complete:true,content_decoded:false,preview_mode:'snapshot',preview:'GET / HTTP/1.1',preview_offset:0,preview_truncated:false,fields:{'http.method':{type:'string',value:'GET'}}}],next_cursor:null})
+ expect(row).toMatchObject({message_id:'f1:1:0',revision:3,parse_state:'final',generation:4096,prefix_len:4096,durable_prefix:4096,wire_bytes:4096,body_availability:'evicted',retention_state:'expired',reason:'store_tail_lost',entire_parse:true,entire_parse_supported:true,body_bytes_seen:3000,has_body_length:true,body_length:9000,entity_bytes:2500,parsed_through:4096,reparse_count:2,bytes_reparsed:6000,capture_complete:true,content_decoded:false,preview:'GET / HTTP/1.1'})
+ const view=captureView(row)
+ expect(view).toMatchObject({stateLabel:'Complete',bodyState:'Evicted',showBytes:true,emptyMessage:undefined})
+ expect(view.bytesLabel).toBe('4,096 bytes captured')
+})
+
+test('legacy message rows keep their shape and gain no capture-only values',()=>{
+ const [row]=traffic.messageRows({items:[{message_id:'legacy',flow_id:'f',direction:2,message_type:'response',protocol_id:'http',fields:{'http.status_code':{type:'uint',value:'200'}}}],next_cursor:null})
+ expect(row).toMatchObject({message_id:'legacy',direction:2,message_type:'response',protocol_id:'http',truncated:false})
+ expect(row?.parse_state).toBe('')
+ expect(row?.wire_bytes).toBeUndefined()
+ expect(captureView(row).showBytes).toBe(false)
+})
+
+test('mergeMessages replaces a row only at a newer revision and keeps decoded fields',()=>{
+ const [base]=traffic.messageRows({items:[{message_id:'m1',flow_id:'f',stream_sequence:2,occurred_ms:5,revision:1,parse_state:'started',prefix_len:10,fields:{a:{type:'string',value:'x'}}}],next_cursor:null})
+ const [newer]=traffic.messageRows({items:[{message_id:'m1',flow_id:'f',revision:2,parse_state:'partial',prefix_len:20}],next_cursor:null})
+ const [older]=traffic.messageRows({items:[{message_id:'m1',flow_id:'f',revision:0,parse_state:'pending',prefix_len:1}],next_cursor:null})
+ const merged=mergeMessages([base!],[newer!])
+ expect(merged).toHaveLength(1)
+ expect(merged[0]).toMatchObject({revision:2,parse_state:'partial',prefix_len:20,stream_sequence:2,occurred_ms:5})
+ expect(merged[0]!.fields).toEqual(base!.fields)
+ expect(mergeMessages(merged,[older!])[0]).toMatchObject({revision:2,prefix_len:20})
 })

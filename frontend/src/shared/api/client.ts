@@ -63,6 +63,34 @@ export async function api<T = Record<string, unknown>>(path: string, method = 'G
   if (!response.ok) await error(response)
   return response.status === 204 ? undefined as T : response.json() as Promise<T>
 }
+export interface ByteResponse {
+ data: Uint8Array
+ totalLen?: number
+ generation?: number
+ eof?: boolean
+ requestId?: string
+}
+function headerNumber(response: Response, name: string): number | undefined {
+ const raw = response.headers.get(name)
+ if (raw === null || raw.trim() === '') return undefined
+ const value = Number(raw)
+ return Number.isFinite(value) ? Math.trunc(value) : undefined
+}
+/** Authenticated binary GET through the same client, retry and error mapping as `api`. */
+export async function apiBytes(path: string, options: {signal?: AbortSignal} = {}, retry = true): Promise<ByteResponse> {
+ if (!token || Date.now() > expires - 5000) await refresh()
+ const response = await fetch(endpoint(path), {method:'GET', credentials:'same-origin', headers:{Authorization:`Bearer ${token}`}, signal:options.signal})
+ if (response.status === 401 && retry) { await refresh(); return apiBytes(path,options,false) }
+ if (!response.ok) await error(response)
+ const data = new Uint8Array(await response.arrayBuffer())
+ return {
+  data,
+  totalLen: headerNumber(response,'x-hydra-total-len'),
+  generation: headerNumber(response,'x-hydra-generation'),
+  eof: response.headers.has('x-hydra-eof') ? response.headers.get('x-hydra-eof') === 'true' : undefined,
+  requestId: response.headers.get('x-request-id') || undefined,
+ }
+}
 export async function logout(): Promise<void> { await api('/auth/logout','POST'); clear(); changed(); sessions?.postMessage('logout') }
 export type LiveState = 'connecting' | 'live' | 'retrying'
 export async function events(onEvent: (frame: string) => void, signal: AbortSignal, onState?: (state:LiveState)=>void): Promise<void> {

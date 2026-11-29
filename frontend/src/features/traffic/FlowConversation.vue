@@ -10,6 +10,8 @@ import { looksLikeTls } from './tlsDetect'
 import { Select,SelectContent,SelectItem,SelectTrigger,SelectValue } from '@/components/ui/select'
 import FlowCapture from './FlowCapture.vue'
 import HttpMessage from './HttpMessage.vue'
+import CaptureBytes from './CaptureBytes.vue'
+import {captureBytesProps,captureCounters,captureView} from './capture'
 import {isHttpMessage} from './http'
 import {terminalMessages,terminalHistory} from './terminal'
 const TerminalStream=defineAsyncComponent(()=>import('./TerminalStream.vue'))
@@ -65,6 +67,10 @@ const captureBounds=computed(()=>{
  }
 })
 const visible=computed(()=>messages.value.filter(m=>(props.showBlocked||m.blocked!==true)&&(side.value==='both'||String(m.direction)===side.value)))
+const streamCountLabel=computed(()=>rawSummariesOnly.value?`${messages.value.length} raw metadata records`:captureCounters(visible.value).label)
+const openCapture=ref<Record<string,boolean>>({})
+function capture(message:Message){return captureView(message)}
+function toggleCapture(messageId:string){openCapture.value={...openCapture.value,[messageId]:!openCapture.value[messageId]}}
 const terminalTranscript=computed(()=>{
  if(history.value){const saved=terminalHistory(history.value.segments,side.value);if(saved.ordered||side.value!=='both')return saved}
  return terminalMessages(visible.value,side.value)
@@ -154,7 +160,7 @@ onUnmounted(()=>{disposed=true;request++})
    <p v-if="decoderWarning" role="status" class="text-xs text-muted-foreground">{{decoderWarning}} <Button size="sm" variant="link" class="h-auto p-0" @click="mode='bytes'">Captured bytes</Button></p>
    <p v-if="detail?.decoded_incomplete&&!detail.favorite" role="status" class="text-xs text-muted-foreground">Decoded history is partial; older data was rotated at this service’s retention limit.</p>
    <p v-if="detail?.favorite" class="text-xs text-muted-foreground">Saved to favourites; ordinary traffic rotation does not remove this stream.<span v-if="detail?.raw_history_state==='pending'"> Capture is pending completion; the saved snapshot is retained.</span><span v-if="detail?.raw_history_state==='partial'"> The connection was interrupted; its saved snapshot is partial and remains available under Captured bytes.</span><span v-if="detail?.raw_history_state==='unavailable'"> Captured bytes were unavailable when saved.</span><span v-if="detail?.decoded_incomplete"> Decoded history is incomplete because a capture limit was reached.</span></p>
-   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><span>{{detail?.service_id}}</span><span v-if="flow?.has_flag||detail?.has_flag" class="rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 font-medium text-amber-500">Flag detected</span><span v-if="flow?.blocked||detail?.blocked" class="text-destructive">Blocked</span><span>· {{detail?.state??'Loading'}}</span><span v-if="forwardedTotals">· {{forwardedTotals.bytesUp}} B sent / {{forwardedTotals.bytesDown}} B received</span><span>· {{messages.length}} {{rawSummariesOnly?'raw metadata records':'decoded messages'}}</span></div>
+   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><span>{{detail?.service_id}}</span><span v-if="flow?.has_flag||detail?.has_flag" class="rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 font-medium text-amber-500">Flag detected</span><span v-if="flow?.blocked||detail?.blocked" class="text-destructive">Blocked</span><span>· {{detail?.state??'Loading'}}</span><span v-if="forwardedTotals">· {{forwardedTotals.bytesUp}} B sent / {{forwardedTotals.bytesDown}} B received</span><span>· {{streamCountLabel}}</span></div>
    <div v-if="liveCapture||wsPending||wsGap||wsHistoryNotice||(captureBounds&&mode!=='bytes')" class="space-y-1" role="status">
     <p v-if="liveCapture&&!wsPending" class="text-xs text-muted-foreground">Live capture (partial, bounded). This is the retained tail for the selected direction, not a complete packet record.</p>
     <p v-if="wsPending" class="text-xs text-muted-foreground">The Proxy is still saving this closed flow's history. Retrying over the live connection…</p>
@@ -201,8 +207,8 @@ onUnmounted(()=>{disposed=true;request++})
     </template>
    </section>
    <template v-if="mode==='decoded'">
-    <p v-if="messages.length>=500" class="text-xs text-muted-foreground">Showing the latest 500 decoded messages in this session.</p>
-    <p class="text-xs text-muted-foreground">Decoded fields in session order. Client traffic is red; server traffic is blue. Byte samples are available under Captured bytes.</p>
+    <p v-if="messages.length>=500" class="text-xs text-muted-foreground">Showing the latest 500 captured messages in this session.</p>
+    <p class="text-xs text-muted-foreground">Captured messages in session order. Parsed fields are supplemental; raw bytes are the primary record. Client traffic is red; server traffic is blue.</p>
     <p v-if="(loading||wsLoading)&&!messages.length" role="status">Loading conversation…</p>
     <template v-if="hasHistoryTextFallback&&history">
      <p class="text-xs text-muted-foreground">No parser messages were retained. Showing saved bytes as UTF-8. <span v-if="udp">UDP datagrams retain their boundaries and arrival order.</span><span v-else-if="orderedTcpHistory">TCP read chunks retain capture order.</span><span v-else>Older TCP captures did not retain cross-direction order, so their bytes are grouped by direction.</span> Switch to Captured bytes for the default hex view.</p>
@@ -218,11 +224,17 @@ onUnmounted(()=>{disposed=true;request++})
       <DataTable :columns="[{key:'key',label:'Field'},{key:'type',label:'Type'},{key:'value',label:'Value'}]" :rows="fields(message)" />
      </article>
     </details>
-    <p v-else-if="!loading&&!wsLoading&&!messages.length" class="py-8 text-sm text-muted-foreground">No decoded messages were retained for this session. Unknown and encrypted protocols still have session metadata. Closed conversations appear here as UTF-8 when saved history is available; use Captured bytes for hex or to inspect the next chunk on a live session.</p>
+    <p v-else-if="!loading&&!wsLoading&&!messages.length" class="py-8 text-sm text-muted-foreground">No captured messages were retained for this session. Unknown and encrypted protocols still have session metadata. Closed conversations appear here as UTF-8 when saved history is available; use Captured bytes for hex or to inspect the next chunk on a live session.</p>
     <article v-for="message in decodedMessages" :key="message.message_id" :data-message-id="message.message_id" :data-direction="message.direction" class="rounded-sm border-l-2 p-3 @3xl:w-[78%]" :class="message.direction===1?'border-red-400/60 bg-red-500/5 @3xl:mr-auto':message.direction===2?'border-blue-400/60 bg-blue-500/5 @3xl:ml-auto':'border-border'">
-     <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span></div>
+     <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span><span v-if="capture(message).showBytes" data-capture-state>{{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span></div>
      <HttpMessage v-if="isHttpMessage(message)" :message="message" @bytes="mode='bytes'" />
      <pre v-else class="!max-h-none !rounded-none !border-0 !bg-transparent !p-0 font-mono !text-[13px] !leading-6"><template v-for="(part,index) in messageSegments(message)" :key="index"><mark v-if="part.flag" class="rounded-sm bg-amber-500/25 px-0.5 text-inherit">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
+     <div v-if="!isHttpMessage(message)&&capture(message).hasCapture" class="mt-2 space-y-1 rounded-sm border p-2">
+      <div class="flex flex-wrap items-center gap-2 text-xs"><span class="font-medium">Raw message bytes</span><span class="text-muted-foreground">Parsed fields above are supplemental.</span><Button size="sm" variant="outline" :aria-expanded="openCapture[message.message_id]===true" :disabled="!capture(message).showBytes" @click="toggleCapture(message.message_id)">{{openCapture[message.message_id]?'Hide bytes':'Show bytes'}}</Button></div>
+      <p v-if="capture(message).reasonText" class="text-xs text-muted-foreground">{{capture(message).reasonText}}</p>
+      <p v-if="capture(message).emptyMessage" role="status" class="text-xs text-muted-foreground">{{capture(message).emptyMessage}}</p>
+      <CaptureBytes v-if="openCapture[message.message_id]" v-bind="captureBytesProps(message)" />
+     </div>
      <div class="flex gap-2"><Button size="sm" variant="ghost" @click="inspect=inspect?.message_id===message.message_id?undefined:message">{{inspect?.message_id===message.message_id?'Hide fields':'Inspect fields'}}</Button><Button size="sm" variant="ghost" @click="compare(message)">Compare</Button></div>
      <DataTable v-if="inspect?.message_id===message.message_id" :columns="[{key:'key',label:'Field'},{key:'type',label:'Type'},{key:'value',label:'Value'},{key:'filter',label:'Filter'}]" :rows="fields(message)"><template #cell-filter="{row}"><Button size="sm" variant="outline" @click="createFilter(message,row.key)">Create filter</Button></template></DataTable>
     </article>

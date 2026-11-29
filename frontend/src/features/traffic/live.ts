@@ -1,4 +1,5 @@
 import { flowRows, messageRows, record, isBlockedHit, type Flow, type Message } from './traffic'
+import { applyMessageUpdate, mergeCaptureMessage, messageUpdateMessage, type MessageUpdate } from './capture'
 import { parseEventFrame } from '@/shared/api/sse'
 export type TrafficEvent = Record<string, unknown> & { kind: string; flow_id: string; service_id: string }
 export function trafficEvent(frame: string): TrafficEvent | undefined {
@@ -27,11 +28,23 @@ export function updateFlows(rows: Flow[],event:TrafficEvent):Flow[] {
  if(event.kind==='flag_detected')return rows.map(row=>row.flow_id===event.flow_id?{...row,has_flag:true}:row)
  return rows
 }
+/** Merge rows by stable message id; capture updates only replace a row at a newer revision. */
 export function mergeMessages(current:Message[],incoming:Message[]):Message[] {
  const byId=new Map(current.map(m=>[m.message_id,m]))
- for(const message of incoming)byId.set(message.message_id,message)
+ for(const message of incoming)byId.set(message.message_id,mergeCaptureMessage(byId.get(message.message_id),message))
  return [...byId.values()].sort((a,b)=>typeof a.stream_sequence==='number'&&typeof b.stream_sequence==='number'?a.stream_sequence-b.stream_sequence:Number(a.occurred_ms??0)-Number(b.occurred_ms??0)).slice(-500)
 }
 export function eventMessage(event:TrafficEvent):Message|undefined {
- return event.kind==='message'?messageRows({items:[event],next_cursor:null})[0]:undefined
+ if(event.kind==='message')return messageRows({items:[event],next_cursor:null})[0]
+ if(event.kind==='message_update')return messageUpdateMessage(event as unknown as MessageUpdate)
+ return undefined
+}
+/**
+ * Apply one live capture milestone to the selected conversation only. A milestone for
+ * another flow (or with no selection) is ignored rather than appended; the row is
+ * merged by `message_id` + `revision`, so milestones never create a row per update.
+ */
+export function receiveMessageUpdate(current:Message[],update:MessageUpdate,selectedFlowId:string|undefined,pendingFlowId:string|undefined):Message[] {
+ if(!update.flow_id||(update.flow_id!==selectedFlowId&&update.flow_id!==pendingFlowId))return current
+ return applyMessageUpdate(current,update)
 }
