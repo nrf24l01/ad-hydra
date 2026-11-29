@@ -1194,8 +1194,10 @@ async fn capture_e2e_truncated_response_is_not_a_false_final() {
         .await
         .expect("the connection ends")
         .expect("read to EOF");
-    assert_eq!(received, expected,
-               "relay delivers exactly the bytes the upstream sent");
+    assert_eq!(
+        received, expected,
+        "relay delivers exactly the bytes the upstream sent"
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut terminals: Vec<hydra_wire::v1::CaptureMessage> = Vec::new();
@@ -1223,13 +1225,19 @@ async fn capture_e2e_truncated_response_is_not_a_false_final() {
         hydra_wire::v1::CaptureState::Final as i32,
         "a body cut off before its declared length is never final"
     );
-    assert!(!response.entire_parse, "a truncated message is not entirely parsed");
+    assert!(
+        !response.entire_parse,
+        "a truncated message is not entirely parsed"
+    );
     assert_eq!(
         response.prefix_len,
         expected.len() as u64,
         "every observed byte is captured"
     );
-    assert!(response.body_ref.is_some(), "the raw prefix stays referenceable");
+    assert!(
+        response.body_ref.is_some(),
+        "the raw prefix stays referenceable"
+    );
     // The store holds exactly those bytes.
     let id = hydra_domain::capture::CaptureMessageId::new(
         &response.flow_id,
@@ -1240,7 +1248,9 @@ async fn capture_e2e_truncated_response_is_not_a_false_final() {
     let mut all = Vec::new();
     while (all.len() as u64) < response.prefix_len {
         let mut window = vec![0u8; 64 * 1024];
-        let read = store.read_at(&handle, all.len() as u64, &mut window).unwrap();
+        let read = store
+            .read_at(&handle, all.len() as u64, &mut window)
+            .unwrap();
         if read == 0 {
             break;
         }

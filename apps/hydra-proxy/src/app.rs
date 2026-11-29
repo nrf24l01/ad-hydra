@@ -270,7 +270,10 @@ fn with_fallback<T>(
                 "capture root is unusable; using the state directory"
             );
             let value = open(&fallback).map_err(|error| {
-                anyhow::anyhow!("{name} failed at {} and at the fallback: {error}", requested.display())
+                anyhow::anyhow!(
+                    "{name} failed at {} and at the fallback: {error}",
+                    requested.display()
+                )
             })?;
             Ok((fallback, value))
         }
