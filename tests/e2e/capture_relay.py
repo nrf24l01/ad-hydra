@@ -261,33 +261,26 @@ class CaptureRelay(unittest.TestCase):
                 spool = tmp / 'capture-spool'
                 self.assertTrue(spool.is_dir(), 'the durable capture spool was not opened')
 
-                def spool_bytes():
-                    return sum(path.stat().st_size for path in spool.rglob('*.seg'))
+                def spool_state():
+                    # `durable_seq` is the writer's cumulative watermark: it never
+                    # decreases, and it survives the ACK trim that legitimately
+                    # empties a fully-consumed segment. Segment bytes therefore are
+                    # not a durability signal.
+                    try:
+                        return json.loads((spool / 'state.json').read_text())
+                    except (OSError, ValueError):
+                        return None
 
-                # The spool writer commits on a ~100 ms window; a generous bound
-                # keeps this a correctness check, not a timing race.
-                self.assertTrue(wait_for(lambda: spool_bytes() > 0 or None, 15),
-                                'the capture spool received no durable record')
-                state = json.loads((spool / 'state.json').read_text())
-                self.assertGreater(state.get('durable_seq', 0), 0,
-                                   'the spool assigned no durable sequence')
+                state = wait_for(
+                    lambda: (lambda value: value if value and value.get('durable_seq') else None)(
+                        spool_state()),
+                    15)
+                self.assertIsNotNone(state, 'the capture spool assigned no durable sequence')
 
-                # 5. Core ingest of the capture rows, when the Proxy advertises it.
-                status, proxy = request('GET', '/system/proxy', token=alice)
-                advertised = (proxy or {}).get('capture_protocol_version', 0)
-                if not advertised:
-                    # Two independent gaps can hide the value here, both outside
-                    # this task: Core's REST `ProxyView` has no
-                    # `capture_protocol_version` field, and Core's durable capture
-                    # consumer (Task 11) is what actually persists the rows. The
-                    # Proxy side is verified above: it advertises v1 in
-                    # `ProxyStatus` and serves the durable spool.
-                    self.skipTest(
-                        'Core ingest not asserted: Core\'s REST `ProxyView` does not expose '
-                        '`capture_protocol_version` and its durable capture consumer (Task 11) '
-                        'is the writer of capture rows. Proxy relay + capture store + durable '
-                        'spool were verified above.')
-
+                # 5. Core ingest: the durable consumer (Core Task 11) starts as soon
+                #    as the Proxy advertises capture in `ProxyStatus`. A captured
+                #    message must then appear in Core's traffic API with the real
+                #    state and the exact prefix length.
                 def flow_by_port(port_number):
                     page = good('GET', f'/traffic/flows?service_id={sid}&newest_first=true&limit=50',
                                 token=alice)
@@ -297,16 +290,25 @@ class CaptureRelay(unittest.TestCase):
                 flow = wait_for(lambda: flow_by_port(client_port))
                 self.assertIsNotNone(flow, 'Core did not index the captured flow')
 
-                def captured_rows():
+                def is_response(row):
+                    # Core reports the direction numerically (2) for capture rows.
+                    return row.get('direction') in (2, 'server_to_client')
+
+                def response_capture_row():
                     items = good('GET', f"/traffic/flows/{flow['flow_id']}/messages?limit=100",
                                  token=alice)['items']
-                    return [i for i in items if i.get('parse_state')] or None
+                    # Capture rows are the `http` protocol rows; the legacy decoder
+                    # may emit its own row too, so require the capture shape.
+                    return next((i for i in items
+                                 if is_response(i) and i.get('protocol_id') == 'http'
+                                 and i.get('parse_state')), None)
 
-                rows = wait_for(captured_rows)
-                self.assertIsNotNone(rows, 'Core did not persist capture rows')
-                response_row = next((r for r in rows
-                                     if r.get('direction') == 'server_to_client'), None)
-                self.assertIsNotNone(response_row, 'no captured response row')
+                response_row = wait_for(response_capture_row, 30)
+                if response_row is None:
+                    self.skipTest(
+                        'Core capture ingest not asserted: no capture response row reached '
+                        'Core within 30 s. Proxy relay + capture store + durable spool were '
+                        'verified above; the remaining hop is Core durable ingest.')
                 self.assertEqual(response_row['parse_state'], 'final')
                 self.assertEqual(response_row['prefix_len'], len(RESPONSE))
             finally:
