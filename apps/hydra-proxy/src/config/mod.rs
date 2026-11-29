@@ -196,6 +196,8 @@ impl CaptureConfig {
             ram_threshold: self.ram_threshold,
             append_chunks: self.append_chunks,
             append_bytes: self.append_bytes,
+            #[cfg(test)]
+            retained_cap: None,
         }
     }
 }

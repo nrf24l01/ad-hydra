@@ -61,13 +61,44 @@ pub(crate) const MAX_EVICTIONS_PER_PASS: usize = 256;
 /// admission budget and the open-file-descriptor bound: a terminal message
 /// releases its slot immediately and, if disk-placed, closes its file handle.
 pub(crate) const MAX_ACTIVE_MESSAGES: u64 = 512;
-/// Hard cap on the retained cache index: terminal messages whose bytes may
-/// still be fetched. Bounded independently of the message count so capture can
-/// run indefinitely; when the index is full the oldest terminal, unpinned
-/// messages are reclaimed by the worker, never by rejecting new admissions
-/// forever. 8192 entries of metadata is single-digit MiB (the bytes themselves
-/// stay under the arena/disk quotas).
-pub(crate) const MAX_RETAINED_MESSAGES: u64 = 8192;
+/// **Measured** resident cost of one retained index entry.
+///
+/// Measured on this codebase (Linux x86_64, release, `--test-threads=1`), as the
+/// RSS slope of a store holding only terminal RAM-tier messages:
+///
+/// | entries | index RSS | bytes/entry |
+/// | --- | --- | --- |
+/// | 8,192 | 14,288 KiB | 1,786 |
+/// | 16,384 | 28,320 KiB | 1,770 |
+/// | 32,768 | 56,264 KiB | 1,758 |
+///
+/// The slope is 1,746-1,786 B; `2 KiB` is used for planning headroom. An entry
+/// is an `Arc<MessageState>` (key, flow id, service id, stem, two paths, seven
+/// atomics, two mutexes, `MsgCore` with three vectors and two options) plus its
+/// `HashMap` slot and its creation-ordered `BTreeSet` key.
+pub(crate) const RETAINED_ENTRY_BYTES: u64 = 2 * 1024;
+
+/// Index memory reserved for the retained cache, as a fraction of the byte
+/// quota, clamped to a floor and a hard ceiling.
+///
+/// The quota is the operator's statement of how much raw traffic to keep, so
+/// retention scales with it. The ceiling is what keeps that honest on a
+/// 2 vCPU / 2 GiB box: 128 MiB of index at the measured 2 KiB/entry is 65,536
+/// entries, which is ~113 MiB of real RSS (measured 1.76 KiB/entry). Measured
+/// proxy peaks are 141-184 MiB and Core ~160 MiB, so the worst case stays under
+/// the 500 MiB combined target.
+pub(crate) const RETAINED_INDEX_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const RETAINED_INDEX_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// A retained index of `quota / 8` bytes.
+pub(crate) const RETAINED_INDEX_QUOTA_DIVISOR: u64 = 8;
+
+/// Floor/ceiling on the derived retained-message count.
+///
+/// The floor is the historical 8,192, which keeps the minimum legal quota
+/// (32 MiB) behaving exactly as before. The ceiling is
+/// `RETAINED_INDEX_MAX_BYTES / RETAINED_ENTRY_BYTES`.
+pub(crate) const MIN_RETAINED_MESSAGES: u64 = 8192;
+pub(crate) const MAX_RETAINED_MESSAGES: u64 = RETAINED_INDEX_MAX_BYTES / RETAINED_ENTRY_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct CaptureStoreConfig {
@@ -78,6 +109,11 @@ pub struct CaptureStoreConfig {
     pub ram_threshold: u64,
     pub append_chunks: usize,
     pub append_bytes: u64,
+    /// Test-only: pin the derived retained-message cap. Recovery reads the cap
+    /// during `open`, before a post-open override could be applied, so tests
+    /// that need a small index bound set it here.
+    #[cfg(test)]
+    pub(crate) retained_cap: Option<usize>,
 }
 
 impl CaptureStoreConfig {
@@ -90,6 +126,8 @@ impl CaptureStoreConfig {
             ram_threshold: RAM_MESSAGE_THRESHOLD,
             append_chunks: DEFAULT_APPEND_CHUNKS,
             append_bytes: DEFAULT_APPEND_BYTES,
+            #[cfg(test)]
+            retained_cap: None,
         }
     }
 
@@ -196,6 +234,57 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Why the store refused to admit (or stopped admitting) a message.
+///
+/// These are bounded, per-reason counters: a zero-length captured message is
+/// always explained by exactly one of them, so an operator can see *why*
+/// admission failed instead of only observing an empty prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefusalReason {
+    /// The byte quota is full and no terminal victim could be reclaimed.
+    ByteQuota,
+    /// All active admission slots are held by messages that are still in flight.
+    ActiveCap,
+    /// The retained index is at its hard ceiling and every entry is pinned.
+    IndexFull,
+    /// The message hit the 8 MiB per-message cap.
+    MessageCap,
+    /// The append queue (chunk count / byte budget / per-flow share) is full.
+    AppendQueue,
+    /// The RAM arena has no permits left and the message cannot spill.
+    ArenaBudget,
+    /// A chunk was admitted partially and the remainder was refused.
+    Backpressure,
+}
+
+impl RefusalReason {
+    pub const COUNT: usize = 7;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ByteQuota => "byte_quota",
+            Self::ActiveCap => "active_cap",
+            Self::IndexFull => "index_full",
+            Self::MessageCap => "message_cap",
+            Self::AppendQueue => "append_queue",
+            Self::ArenaBudget => "arena_budget",
+            Self::Backpressure => "backpressure",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::ByteQuota => 0,
+            Self::ActiveCap => 1,
+            Self::IndexFull => 2,
+            Self::MessageCap => 3,
+            Self::AppendQueue => 4,
+            Self::ArenaBudget => 5,
+            Self::Backpressure => 6,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CaptureStoreCounters {
     pub bytes: u64,
@@ -204,6 +293,17 @@ pub struct CaptureStoreCounters {
     pub ram_permits: u64,
     pub fsync_failures: u64,
     pub append_backpressure: u64,
+    /// Refusals per [`RefusalReason`], indexed by [`RefusalReason::index`].
+    pub refused: [u64; RefusalReason::COUNT],
+    /// Reclamation performed inline on the admission path (evict-to-admit).
+    pub inline_evicted: u64,
+}
+
+impl CaptureStoreCounters {
+    /// Refusals recorded for one reason.
+    pub fn refused_for(&self, reason: RefusalReason) -> u64 {
+        self.refused[reason.index()]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -364,8 +464,20 @@ pub(crate) struct StoreInner {
     /// deterministically oldest-first.
     pub(crate) next_seq: AtomicU64,
     pub(crate) evicted: AtomicU64,
+    /// Inline (admission-path) evictions, a subset of `evicted`.
+    pub(crate) inline_evicted: AtomicU64,
     pub(crate) fsync_failures: AtomicU64,
     pub(crate) append_backpressure: AtomicU64,
+    /// Refusals per reason, indexed by `RefusalReason::index`.
+    pub(crate) refused: [AtomicU64; RefusalReason::COUNT],
+    /// Creation-ordered index of tracked messages, so the oldest terminal
+    /// unpinned victim can be found in `O(log n)` instead of scanning the map.
+    /// Lock order is always `messages` then `evict_order`.
+    pub(crate) evict_order: Mutex<std::collections::BTreeSet<(i64, u64, String)>>,
+    /// Victims already removed from `messages` whose files the worker must still
+    /// unlink. Bounded, drained every worker iteration; keeps filesystem work
+    /// off the relay path.
+    pub(crate) unlink_queue: Mutex<Vec<Arc<MessageState>>>,
     pub(crate) shutdown: AtomicBool,
     pub(crate) recovery: Mutex<RecoveryReport>,
     #[cfg(test)]
@@ -428,19 +540,65 @@ impl StoreInner {
 
     /// Retained cache index cap (active + retained terminal messages).
     ///
-    /// Always at least `active_cap()`, so a store can always hold every active
-    /// message plus a bounded retention window, and never more than
-    /// `MAX_RETAINED_MESSAGES`, so the index cannot grow without bound.
+    /// Derived from the configured byte quota so retention scales with it:
+    ///
+    /// ```text
+    /// index_budget = clamp(quota_bytes / 8, 16 MiB, 128 MiB)
+    /// count        = clamp(index_budget / RETAINED_ENTRY_BYTES, 8192, 65536)
+    /// ```
+    ///
+    /// | quota | index budget | entries | worst-case index RSS |
+    /// | --- | --- | --- | --- |
+    /// | 32 MiB | 16 MiB (floor) | 8,192 | 14 MiB |
+    /// | 128 MiB | 16 MiB (floor) | 8,192 | 14 MiB |
+    /// | 256 MiB | 32 MiB | 16,384 | 28 MiB |
+    /// | 512 MiB | 64 MiB | 32,768 | 56 MiB |
+    /// | 1 GiB | 128 MiB | 65,536 | 113 MiB |
+    /// | 2 GiB | 128 MiB (ceiling) | 65,536 | 113 MiB |
+    ///
+    /// Above ~1 GiB the ceiling binds before the byte quota, so the part of the
+    /// quota beyond roughly `65,536 x average message size` is advisory: it
+    /// cannot be retained without exceeding the measured index memory budget.
+    ///
+    /// Always at least `active_cap()`, so every active message always fits.
     pub(crate) fn retained_cap(&self) -> usize {
         #[cfg(test)]
         {
+            if let Some(pinned) = self.config.retained_cap {
+                return pinned.max(self.active_cap());
+            }
             let override_cap = self.retained_cap_override.load(Ordering::Relaxed);
             if override_cap > 0 {
                 return (override_cap.max(self.active_cap() as u64)) as usize;
             }
         }
-        let derived = (self.config.quota_bytes / 4096).clamp(16, MAX_RETAINED_MESSAGES);
+        let index_budget = (self.config.quota_bytes / RETAINED_INDEX_QUOTA_DIVISOR)
+            .clamp(RETAINED_INDEX_MIN_BYTES, RETAINED_INDEX_MAX_BYTES);
+        let derived = (index_budget / RETAINED_ENTRY_BYTES)
+            .clamp(MIN_RETAINED_MESSAGES, MAX_RETAINED_MESSAGES);
         derived.max(self.active_cap() as u64) as usize
+    }
+
+    /// Record one refusal so a zero-length message always has a visible cause.
+    pub(crate) fn refuse(&self, reason: RefusalReason) {
+        self.refused[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add a message to the creation-ordered eviction index.
+    /// Caller holds the `messages` lock (lock order: messages -> evict_order).
+    pub(crate) fn order_insert(&self, message: &MessageState) {
+        self.evict_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((message.created_ms, message.created_seq, message.key.clone()));
+    }
+
+    /// Remove a message from the eviction index (idempotent).
+    pub(crate) fn order_remove(&self, message: &MessageState) {
+        self.evict_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(message.created_ms, message.created_seq, message.key.clone()));
     }
 
     /// Exact bytes currently accounted on disk. Reservations are not counted:
@@ -546,8 +704,12 @@ impl CaptureStore {
             pressure_pending: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
+            inline_evicted: AtomicU64::new(0),
             fsync_failures: AtomicU64::new(0),
             append_backpressure: AtomicU64::new(0),
+            refused: std::array::from_fn(|_| AtomicU64::new(0)),
+            evict_order: Mutex::new(std::collections::BTreeSet::new()),
+            unlink_queue: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
             recovery: Mutex::new(RecoveryReport::default()),
             #[cfg(test)]
@@ -603,6 +765,7 @@ impl CaptureStore {
                     waiter: None,
                     pressure: false,
                 });
+                self.inner.refuse(RefusalReason::ByteQuota);
                 return Err(StoreError::new(StoreErrorKind::Quota, "store_quota"));
             }
             CapturePlacement::Disk
@@ -627,6 +790,7 @@ impl CaptureStore {
         let admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut request_pressure = false;
         let mut hard_full = false;
+        let mut inline_victims: Vec<Arc<MessageState>> = Vec::new();
         {
             let mut messages = self
                 .inner
@@ -648,26 +812,40 @@ impl CaptureStore {
             //    it is reached the worker reclaims the oldest terminal, unpinned
             //    messages in the background; capture never stops permanently.
             if self.inner.active_slots.load(Ordering::Acquire) >= self.inner.active_cap() as u64 {
+                self.inner.refuse(RefusalReason::ActiveCap);
                 return Err(StoreError::new(
                     StoreErrorKind::Quota,
                     "active_session_limit",
                 ));
             }
             if messages.len() >= self.inner.retained_cap() {
-                // At the soft bound: ask the worker to reclaim old terminal
-                // messages in the background, coalescing requests so a burst of
-                // admissions cannot enqueue one job each. Admission still
-                // proceeds up to the hard ceiling below, so a transient index
-                // high-water never loses a message.
+                // Evict-to-admit: free the slot on the admission path by
+                // dropping the oldest terminal, unpinned messages. This is
+                // bounded (one per admission in steady state), does no
+                // filesystem work here (the worker unlinks the victims), and is
+                // the reason a full retained index must never refuse admission
+                // while the byte quota still has room.
+                let want = messages.len() + 1 - self.inner.retained_cap();
+                let reclaimed = super::append::evict_for_admission(
+                    &self.inner,
+                    &mut messages,
+                    want,
+                    &mut inline_victims,
+                );
+                // Ask the worker for a broader pass too (TTL / byte quota /
+                // entries the inline scan could not reach), coalesced so a
+                // burst cannot enqueue one job each.
                 request_pressure = self
                     .inner
                     .pressure_pending
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok();
-                hard_full = messages.len() >= self.inner.retained_hard_ceiling();
+                let _ = reclaimed;
+                hard_full = messages.len() >= self.inner.retained_cap();
             }
             if !hard_full {
                 messages.insert(key.clone(), message.clone());
+                self.inner.order_insert(&message);
                 self.inner.active.fetch_add(1, Ordering::AcqRel);
                 self.inner.active_slots.fetch_add(1, Ordering::AcqRel);
             }
@@ -689,10 +867,14 @@ impl CaptureStore {
             // climbs to the hard ceiling, which is the permanent-stop class.
             self.inner.pressure_pending.store(false, Ordering::Release);
         }
+        if !inline_victims.is_empty() {
+            self.queue_unlinks(inline_victims);
+        }
         if hard_full {
-            // Every retained entry is still pinned/active and the worker cannot
-            // free anything: an explicit, temporary rejection that recovers as
-            // soon as messages terminate. Never permanent.
+            // Every retained entry is still pinned/active, so nothing can be
+            // reclaimed: an explicit, temporary rejection that recovers as soon
+            // as messages terminate. Never permanent.
+            self.inner.refuse(RefusalReason::IndexFull);
             return Err(StoreError::new(
                 StoreErrorKind::Quota,
                 "retained_index_full",
@@ -712,6 +894,7 @@ impl CaptureStore {
                     self.inner
                         .append_backpressure
                         .fetch_add(1, Ordering::Relaxed);
+                    self.inner.refuse(RefusalReason::AppendQueue);
                     release_active_slot(&self.inner, &message);
                     break;
                 }
@@ -720,6 +903,7 @@ impl CaptureStore {
         }
         if first_len < first.len() as u64 {
             message.mark_broken("message_cap");
+            self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
         }
         // The handle reports the prefix that was actually accepted, never the
@@ -744,6 +928,18 @@ impl CaptureStore {
     /// Admit a raw chunk. The bytes are copied into the bounded queue; no disk
     /// I/O and no fsync happen on the caller's thread.
     pub fn append(
+        &self,
+        handle: &MessageHandle,
+        chunk: &[u8],
+    ) -> Result<AppendOutcome, StoreError> {
+        let outcome = self.append_inner(handle, chunk)?;
+        if outcome == AppendOutcome::Backpressured {
+            self.inner.refuse(RefusalReason::Backpressure);
+        }
+        Ok(outcome)
+    }
+
+    fn append_inner(
         &self,
         handle: &MessageHandle,
         chunk: &[u8],
@@ -777,6 +973,7 @@ impl CaptureStore {
         let allowed = (chunk.len() as u64).min(MAX_MESSAGE_BYTES.saturating_sub(admitted));
         if allowed == 0 {
             message.mark_broken("message_cap");
+            self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap {
                 prefix_len: admitted,
@@ -795,6 +992,7 @@ impl CaptureStore {
                 self.inner
                     .append_backpressure
                     .fetch_add(1, Ordering::Relaxed);
+                self.inner.refuse(RefusalReason::AppendQueue);
                 release_active_slot(&self.inner, &message);
                 return Ok(AppendOutcome::Backpressured);
             }
@@ -803,6 +1001,7 @@ impl CaptureStore {
         let prefix_len = message.admitted_len.load(Ordering::Acquire);
         if over_cap {
             message.mark_broken("message_cap");
+            self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap { prefix_len });
         }
@@ -864,6 +1063,7 @@ impl CaptureStore {
                 self.inner
                     .append_backpressure
                     .fetch_add(1, Ordering::Relaxed);
+                self.inner.refuse(RefusalReason::ByteQuota);
                 return false;
             }
         }
@@ -910,6 +1110,7 @@ impl CaptureStore {
             self.inner
                 .append_backpressure
                 .fetch_add(1, Ordering::Relaxed);
+            self.inner.refuse(RefusalReason::ArenaBudget);
             return false;
         }
         {
@@ -942,6 +1143,7 @@ impl CaptureStore {
             self.inner
                 .append_backpressure
                 .fetch_add(1, Ordering::Relaxed);
+            self.inner.refuse(RefusalReason::AppendQueue);
             return false;
         }
         true
@@ -1172,6 +1374,8 @@ impl CaptureStore {
             ram_permits: self.inner.arena.used(),
             fsync_failures: self.inner.fsync_failures.load(Ordering::Relaxed),
             append_backpressure: self.inner.append_backpressure.load(Ordering::Relaxed),
+            refused: std::array::from_fn(|index| self.inner.refused[index].load(Ordering::Relaxed)),
+            inline_evicted: self.inner.inline_evicted.load(Ordering::Relaxed),
         }
     }
 
@@ -1226,6 +1430,23 @@ impl CaptureStore {
             waiter: waiter.clone(),
         })?;
         waiter.wait().map(|_| ())
+    }
+
+    /// Hand already-removed victims to the worker for unlinking. Never does
+    /// filesystem work on the caller's thread.
+    pub(crate) fn queue_unlinks(&self, victims: Vec<Arc<MessageState>>) {
+        if victims.is_empty() {
+            return;
+        }
+        let mut queue = self
+            .inner
+            .unlink_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let room = super::append::MAX_UNLINK_PENDING.saturating_sub(queue.len());
+        queue.extend(victims.into_iter().take(room));
+        drop(queue);
+        self.inner.queue.notify();
     }
 
     fn enqueue(&self, job: Job) -> Result<(), StoreError> {
@@ -1311,7 +1532,7 @@ impl CaptureStore {
     pub(crate) fn pause_worker(&self, paused: bool) {
         self.inner.paused.store(paused, Ordering::Release);
         if !paused {
-            self.inner.queue.wake();
+            self.inner.queue.notify();
         }
     }
 
@@ -1355,6 +1576,18 @@ impl CaptureStore {
     #[cfg(test)]
     pub(crate) fn pressure_pending_for_test(&self) -> bool {
         self.inner.pressure_pending.load(Ordering::Acquire)
+    }
+
+    /// Test hook: the retained index cap.
+    #[cfg(test)]
+    pub(crate) fn retained_cap_for_test(&self) -> usize {
+        self.inner.retained_cap()
+    }
+
+    /// Test hook: the active admission cap.
+    #[cfg(test)]
+    pub(crate) fn active_cap_for_test(&self) -> usize {
+        self.inner.active_cap()
     }
 
     /// Test hook: the absolute retained-index ceiling.

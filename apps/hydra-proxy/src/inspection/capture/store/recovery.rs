@@ -440,6 +440,7 @@ fn index_candidate(
                 .and_then(FinalParseContext::from_persisted),
         });
     }
+    inner.order_insert(&message);
     inner
         .messages
         .lock()
@@ -705,7 +706,8 @@ mod tests {
         // entries; it never collects a directory and it stops at the budget.
         let directory = temp_dir("bounded");
         let mut config = config(&directory);
-        config.quota_bytes = 64 * 1024; // index bound 528 => entry budget 1584
+        config.quota_bytes = 64 * 1024;
+        config.retained_cap = Some(16);
         let store = CaptureStore::open(&config).unwrap();
         let budget = (store.retained_hard_ceiling_for_test() as u64) * 3;
         drop(store);
@@ -738,7 +740,8 @@ mod tests {
         // full store while the hard work budget stays bounded.
         let directory = temp_dir("full-store");
         let mut config = config(&directory);
-        // 64 KiB quota => 16 active slots (the minimum).
+        // 64 KiB quota => 16 active slots; pin the retained cap to the same.
+        config.retained_cap = Some(16);
         let store = CaptureStore::open(&config).unwrap();
         drop(store);
         let root = epoch_dir(&directory);
@@ -809,7 +812,10 @@ mod tests {
         // unaccounted disk use.
         let directory = temp_dir("index-bound");
         let mut config = config(&directory);
-        config.quota_bytes = 1024 * 1024; // retained cap 256, hard ceiling 768
+        config.quota_bytes = 1024 * 1024;
+        // Pin a small retained cap so this test writes a manageable number of
+        // files; the production formula is asserted separately.
+        config.retained_cap = Some(256);
         let store = CaptureStore::open(&config).unwrap();
         let index_bound = store.retained_hard_ceiling_for_test() as u32;
         assert_eq!(index_bound, 768);
@@ -841,7 +847,8 @@ mod tests {
         // files must be removed rather than left unaccounted.
         let directory = temp_dir("newest-kept");
         let mut config = config(&directory);
-        config.quota_bytes = 1024 * 1024; // hard ceiling 768
+        config.quota_bytes = 1024 * 1024;
+        config.retained_cap = Some(256);
         let store = CaptureStore::open(&config).unwrap();
         let index_bound = store.retained_hard_ceiling_for_test() as u32;
         drop(store);
@@ -991,7 +998,8 @@ mod tests {
         // orders must retain the same subset.
         let directory = temp_dir("tied-trim");
         let mut config = config(&directory);
-        config.quota_bytes = 1024 * 1024; // hard ceiling 768
+        config.quota_bytes = 1024 * 1024;
+        config.retained_cap = Some(256);
         let store = CaptureStore::open(&config).unwrap();
         let index_bound = store.retained_hard_ceiling_for_test() as u32;
         drop(store);
