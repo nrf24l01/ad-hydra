@@ -93,6 +93,15 @@ impl Database {
         })
         .await?
     }
+    /// Test-only: take every operation permit so the next [`Database::run`]
+    /// fails exactly like a saturated pool ("database busy"). The returned
+    /// permits release the pool again when dropped.
+    #[cfg(test)]
+    pub(crate) fn exhaust_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        (0..self.slots.available_permits())
+            .filter_map(|_| self.slots.clone().try_acquire_owned().ok())
+            .collect()
+    }
 }
 impl Database {
     pub async fn migrate(&self, version: i64, sql: &'static str) -> anyhow::Result<()> {

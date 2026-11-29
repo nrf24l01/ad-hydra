@@ -1,7 +1,7 @@
 //! Mutation attempts are durable even when validation rejects the business transaction.
 use crate::modules::{
     audit::{self, Actor},
-    auth::AuthState,
+    auth::{AuthFailure, AuthState},
 };
 use axum::{
     Json,
@@ -31,16 +31,25 @@ pub async fn middleware(State(auth): State<AuthState>, request: Request, next: N
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
-        Some(
-            match token {
-                Some(token) => auth.authenticate(token).await.ok(),
-                None => None,
-            }
-            .unwrap_or(Actor {
+        Some(match token {
+            Some(token) => match auth.authenticate(token).await {
+                Ok(actor) => actor,
+                // A storage failure is not an authentication failure; label
+                // it honestly instead of recording the request as unauthenticated.
+                Err(AuthFailure::Unavailable) => Actor {
+                    kind: "service".into(),
+                    id: "authentication-unavailable".into(),
+                },
+                Err(AuthFailure::Unauthenticated) => Actor {
+                    kind: "service".into(),
+                    id: "unauthenticated-http-request".into(),
+                },
+            },
+            None => Actor {
                 kind: "service".into(),
                 id: "unauthenticated-http-request".into(),
-            }),
-        )
+            },
+        })
     } else {
         None
     };

@@ -1,5 +1,5 @@
 use super::Protocols;
-use crate::modules::audit::Actor;
+use crate::modules::{audit::Actor, auth::AuthFailure};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -10,17 +10,26 @@ use axum::{
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
-struct Error(StatusCode, String);
+struct Error(StatusCode, &'static str, String);
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, e.to_string())
+        Self(
+            StatusCode::BAD_REQUEST,
+            "protocol_request_failed",
+            e.to_string(),
+        )
+    }
+}
+impl Error {
+    fn auth(failure: AuthFailure) -> Self {
+        Self(failure.status(), failure.code(), failure.message().into())
     }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (
             self.0,
-            Json(serde_json::json!({"error":{"code":"protocol_request_failed","message":self.1}})),
+            Json(serde_json::json!({"error":{"code":self.1,"message":self.2}})),
         )
             .into_response()
     }
@@ -30,11 +39,8 @@ async fn actor(s: &Protocols, h: &HeaderMap) -> Result<Actor, Error> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
-    s.auth
-        .authenticate(token)
-        .await
-        .map_err(|_| Error(StatusCode::UNAUTHORIZED, "Authentication failed".into()))
+        .ok_or_else(|| Error::auth(AuthFailure::Unauthenticated))?;
+    s.auth.authenticate(token).await.map_err(Error::auth)
 }
 #[utoipa::path(get,path="/api/v1/protocols",responses((status=200,body=Object),(status=401)),tag="protocols")]
 async fn list(State(s): State<Protocols>, h: HeaderMap) -> Result<Json<serde_json::Value>, Error> {
@@ -52,11 +58,18 @@ async fn upload(
     let hash = h
         .get("x-sha256")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Error(StatusCode::BAD_REQUEST, "X-SHA256 required".into()))?
+        .ok_or_else(|| {
+            Error(
+                StatusCode::BAD_REQUEST,
+                "protocol_request_failed",
+                "X-SHA256 required".into(),
+            )
+        })?
         .to_owned();
     let permit = s.admission.clone().try_acquire_owned().map_err(|_| {
         Error(
             StatusCode::SERVICE_UNAVAILABLE,
+            "protocol_request_failed",
             "Protocol operation busy".into(),
         )
     })?;
@@ -68,6 +81,7 @@ async fn upload(
     .map_err(|_| {
         Error(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "protocol_request_failed",
             "Protocol operation failed".into(),
         )
     })??;
@@ -94,6 +108,7 @@ async fn activate(
     let permit = s.admission.clone().try_acquire_owned().map_err(|_| {
         Error(
             StatusCode::SERVICE_UNAVAILABLE,
+            "protocol_request_failed",
             "Protocol operation busy".into(),
         )
     })?;
@@ -105,6 +120,7 @@ async fn activate(
     .map_err(|_| {
         Error(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "protocol_request_failed",
             "Protocol operation failed".into(),
         )
     })??;
@@ -141,13 +157,24 @@ async fn profile(
     Json(input): Json<FramingProfileInput>,
 ) -> Result<Response, Error> {
     let a = actor(&s, &h).await?;
-    let input = serde_json::from_value(
-        serde_json::to_value(input).map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?,
-    )
-    .map_err(|e| Error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let input = serde_json::from_value(serde_json::to_value(input).map_err(|e| {
+        Error(
+            StatusCode::BAD_REQUEST,
+            "protocol_request_failed",
+            e.to_string(),
+        )
+    })?)
+    .map_err(|e| {
+        Error(
+            StatusCode::BAD_REQUEST,
+            "protocol_request_failed",
+            e.to_string(),
+        )
+    })?;
     let _permit = s.admission.clone().try_acquire_owned().map_err(|_| {
         Error(
             StatusCode::SERVICE_UNAVAILABLE,
+            "protocol_request_failed",
             "Protocol operation busy".into(),
         )
     })?;
@@ -159,6 +186,7 @@ async fn profile(
     .map_err(|_| {
         Error(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "protocol_request_failed",
             "Profile operation failed".into(),
         )
     })??;
@@ -179,6 +207,7 @@ async fn deactivate(
     let permit = s.admission.clone().try_acquire_owned().map_err(|_| {
         Error(
             StatusCode::SERVICE_UNAVAILABLE,
+            "protocol_request_failed",
             "Protocol operation busy".into(),
         )
     })?;
@@ -194,6 +223,7 @@ async fn deactivate(
     .map_err(|_| {
         Error(
             StatusCode::INTERNAL_SERVER_ERROR,
+            "protocol_request_failed",
             "Protocol operation failed".into(),
         )
     })??;

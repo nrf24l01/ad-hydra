@@ -19,7 +19,7 @@ mod session;
 mod subscribe;
 
 use super::Traffic;
-use crate::modules::auth::now;
+use crate::modules::auth::{AuthFailure, now};
 use axum::{
     extract::{
         State,
@@ -177,7 +177,10 @@ async fn run(t: Traffic, mut socket: WebSocket, permit: OwnedSemaphorePermit) {
             }
             Step::Auth => {
                 if let Some(actor) = session.actor.as_ref()
-                    && t.auth.authenticate(&session.token).await.is_err()
+                    && matches!(
+                        t.auth.authenticate(&session.token).await,
+                        Err(AuthFailure::Unauthenticated)
+                    )
                 {
                     out.emit(
                         session.generation,

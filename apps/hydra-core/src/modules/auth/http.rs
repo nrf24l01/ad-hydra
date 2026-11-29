@@ -1,4 +1,4 @@
-use super::{AuthState, TokenResponse, Tokens, now};
+use super::{AuthFailure, AuthState, TokenResponse, Tokens, now};
 use crate::modules::{audit::Actor, users};
 use axum::{
     Json, Router,
@@ -9,15 +9,65 @@ use axum::{
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
-pub struct AuthError;
-impl IntoResponse for AuthError {
-    fn into_response(self) -> Response {
-        (StatusCode::UNAUTHORIZED,Json(serde_json::json!({"error":{"code":"authentication_failed","message":"Authentication failed"}}))).into_response()
+#[derive(Debug, Clone, Copy)]
+pub enum AuthError {
+    Unauthenticated,
+    Unavailable,
+}
+impl From<AuthFailure> for AuthError {
+    fn from(failure: AuthFailure) -> Self {
+        match failure {
+            AuthFailure::Unauthenticated => Self::Unauthenticated,
+            AuthFailure::Unavailable => Self::Unavailable,
+        }
     }
 }
 impl From<anyhow::Error> for AuthError {
-    fn from(_: anyhow::Error) -> Self {
-        Self
+    fn from(error: anyhow::Error) -> Self {
+        // Handler errors keep their historical 401 meaning unless they carry
+        // the explicit authentication-unavailable classification.
+        match error.downcast_ref::<AuthFailure>() {
+            Some(AuthFailure::Unavailable) => Self::Unavailable,
+            _ => Self::Unauthenticated,
+        }
+    }
+}
+impl IntoResponse for AuthError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error":{"code":"authentication_failed","message":"Authentication failed"}})),
+            )
+                .into_response(),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":{"code":"authentication_unavailable","message":"Authentication temporarily unavailable"}})),
+            )
+                .into_response(),
+        }
+    }
+}
+impl AuthFailure {
+    /// HTTP status for the two authentication outcomes.
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+    /// Stable API error code, distinct from a credential failure.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "authentication_failed",
+            Self::Unavailable => "authentication_unavailable",
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "Authentication failed",
+            Self::Unavailable => "Authentication temporarily unavailable",
+        }
     }
 }
 pub struct Authenticated(pub Actor);
@@ -34,7 +84,7 @@ where
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or(AuthError)?;
+            .ok_or(AuthError::Unauthenticated)?;
         Ok(Self(state.authenticate(token).await?))
     }
 }
@@ -60,18 +110,18 @@ fn origin(state: &AuthState, headers: &HeaderMap) -> Result<(), AuthError> {
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(state.origin.as_str()) {
         Ok(())
     } else {
-        Err(AuthError)
+        Err(AuthError::Unauthenticated)
     }
 }
 fn csrf(state: &AuthState, headers: &HeaderMap) -> Result<(), AuthError> {
     origin(state, headers)?;
-    let value = cookie(headers, "hydra_csrf").ok_or(AuthError)?;
+    let value = cookie(headers, "hydra_csrf").ok_or(AuthError::Unauthenticated)?;
     if value.len() >= 32
         && headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) == Some(value.as_str())
     {
         Ok(())
     } else {
-        Err(AuthError)
+        Err(AuthError::Unauthenticated)
     }
 }
 fn token_response(tokens: Tokens) -> Result<Response, AuthError> {
@@ -79,7 +129,7 @@ fn token_response(tokens: Tokens) -> Result<Response, AuthError> {
     let mut response = Json(tokens.response).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        "no-store".parse().map_err(|_| AuthError)?,
+        "no-store".parse().map_err(|_| AuthError::Unauthenticated)?,
     );
     response.headers_mut().append(
         header::SET_COOKIE,
@@ -88,7 +138,7 @@ fn token_response(tokens: Tokens) -> Result<Response, AuthError> {
             tokens.refresh
         )
         .parse()
-        .map_err(|_| AuthError)?,
+        .map_err(|_| AuthError::Unauthenticated)?,
     );
     Ok(response)
 }
@@ -97,7 +147,7 @@ fn attach_csrf(mut response: Response, value: &str, age: i64) -> Result<Response
         header::SET_COOKIE,
         format!("hydra_csrf={value}; Secure; SameSite=Strict; Path=/; Max-Age={age}")
             .parse()
-            .map_err(|_| AuthError)?,
+            .map_err(|_| AuthError::Unauthenticated)?,
     );
     Ok(response)
 }
@@ -123,7 +173,7 @@ pub async fn refresh(
     csrf(&state, &headers)?;
     let tokens = state
         .refresh(
-            cookie(&headers, "hydra_refresh").ok_or(AuthError)?,
+            cookie(&headers, "hydra_refresh").ok_or(AuthError::Unauthenticated)?,
             request_id(),
         )
         .await?;
@@ -137,17 +187,17 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
     csrf(&state, &headers)?;
-    let token = cookie(&headers, "hydra_refresh").ok_or(AuthError)?;
+    let token = cookie(&headers, "hydra_refresh").ok_or(AuthError::Unauthenticated)?;
     let access = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or(AuthError)?;
+        .ok_or(AuthError::Unauthenticated)?;
     state.authenticate(access).await?;
     let ac = state.decode_at(access, "access", now())?;
     let rc = state.decode_at(&token, "refresh", now())?;
     if ac.sid != rc.sid || ac.sub != rc.sub {
-        return Err(AuthError);
+        return Err(AuthError::Unauthenticated);
     }
     state.logout(token, request_id()).await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -156,7 +206,7 @@ pub async fn logout(
             header::SET_COOKIE,
             format!("{name}=; Secure; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0")
                 .parse()
-                .map_err(|_| AuthError)?,
+                .map_err(|_| AuthError::Unauthenticated)?,
         );
     }
     Ok(response)

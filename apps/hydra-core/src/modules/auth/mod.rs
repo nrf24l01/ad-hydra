@@ -48,6 +48,27 @@ pub struct Tokens {
     pub refresh: String,
     pub deadline: i64,
 }
+/// Why an access token could not be turned into an actor.
+///
+/// Authentication has exactly two failure classes and they must never be
+/// conflated: a credential that is not valid is [`AuthFailure::Unauthenticated`],
+/// while a session store that cannot answer is [`AuthFailure::Unavailable`].
+/// Reporting storage pressure as a 401 makes clients discard a valid session
+/// and pollutes operator-facing auth-failure signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    Unauthenticated,
+    Unavailable,
+}
+impl std::fmt::Display for AuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unauthenticated => "authentication failed",
+            Self::Unavailable => "authentication temporarily unavailable",
+        })
+    }
+}
+impl std::error::Error for AuthFailure {}
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -108,13 +129,34 @@ impl AuthState {
         );
         Ok(c)
     }
-    pub async fn authenticate(&self, token: &str) -> anyhow::Result<Actor> {
-        let c = self.decode_at(token, "access", now())?;
+    pub async fn authenticate(&self, token: &str) -> Result<Actor, AuthFailure> {
+        let c = self
+            .decode_at(token, "access", now())
+            .map_err(|_| AuthFailure::Unauthenticated)?;
         self.active(c.clone(), now()).await?;
         Ok(Actor::user(c.sub))
     }
-    async fn active(&self, claims: Claims, at: i64) -> anyhow::Result<()> {
-        self.db.run(move|c|{let active:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?1 AND s.user_id=?2 AND s.revoked=0 AND s.expires_at>?3 AND u.active=1)",params![claims.sid,claims.sub,at],|r|r.get(0))?;anyhow::ensure!(active,"session revoked");Ok(())}).await
+    async fn active(&self, claims: Claims, at: i64) -> Result<(), AuthFailure> {
+        // The token is already cryptographically valid here; only the session
+        // lookup remains. A database error is not evidence that the token is
+        // invalid, so it is classified as unavailability and the caller may
+        // answer 503 without ever claiming the credential failed.
+        let active = self
+            .db
+            .run(move |c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?1 AND s.user_id=?2 AND s.revoked=0 AND s.expires_at>?3 AND u.active=1)",
+                    params![claims.sid, claims.sub, at],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .map_err(|_| AuthFailure::Unavailable)?;
+        if active {
+            Ok(())
+        } else {
+            Err(AuthFailure::Unauthenticated)
+        }
     }
     pub async fn login(
         &self,
@@ -123,10 +165,7 @@ impl AuthState {
         request_id: String,
     ) -> anyhow::Result<Tokens> {
         {
-            let mut attempts = self
-                .attempts
-                .lock()
-                .map_err(|_| anyhow::anyhow!("rate limiter unavailable"))?;
+            let mut attempts = self.attempts.lock().map_err(|_| AuthFailure::Unavailable)?;
             let at = now();
             if at - attempts.0 >= 60 {
                 *attempts = (at, 0)
@@ -148,7 +187,8 @@ impl AuthState {
                 )
                 .optional()?)
             })
-            .await?;
+            .await
+            .map_err(|_| AuthFailure::Unavailable)?;
         let (id, hash) = match user {
             Some(user) => user,
             None => {
@@ -170,11 +210,17 @@ impl AuthState {
                         tx.commit()?;
                         Ok(())
                     })
-                    .await?;
+                    .await
+                    .map_err(|_| AuthFailure::Unavailable)?;
                 anyhow::bail!("invalid credentials")
             }
         };
-        if !self.crypto.verify(password, hash).await? {
+        if !self
+            .crypto
+            .verify(password, hash)
+            .await
+            .map_err(|_| AuthFailure::Unavailable)?
+        {
             let actor = Actor::user(id);
             self.db
                 .run(move |c| {
@@ -191,14 +237,17 @@ impl AuthState {
                     tx.commit()?;
                     Ok(())
                 })
-                .await?;
+                .await
+                .map_err(|_| AuthFailure::Unavailable)?;
             anyhow::bail!("invalid credentials")
         }
         let at = now();
         let sid = uuid::Uuid::new_v4().to_string();
-        let tokens = self.issue(id.clone(), sid.clone(), at, at + 36000)?;
+        let tokens = self
+            .issue(id.clone(), sid.clone(), at, at + 36000)
+            .map_err(|_| AuthFailure::Unavailable)?;
         let hash = digest(&tokens.refresh);
-        self.db.run(move|c|{let tx=c.transaction()?;prune_expired(&tx,at)?;let n:i64=tx.query_row("SELECT count(*) FROM sessions",[],|r|r.get(0))?;anyhow::ensure!(n<10000,"session quota exhausted");tx.execute("INSERT INTO sessions(id,user_id,expires_at) SELECT ?1,id,?3 FROM users WHERE id=?2 AND active=1",params![sid,id,at+36000])?;tx.execute("INSERT INTO refresh_tokens VALUES(?1,?2,0)",params![hash,sid])?;audit::append(&tx,&Actor::user(id),"auth.login",&sid,&request_id,true,at)?;tx.commit()?;Ok(())}).await?;
+        self.db.run(move|c|{let tx=c.transaction()?;prune_expired(&tx,at)?;let n:i64=tx.query_row("SELECT count(*) FROM sessions",[],|r|r.get(0))?;anyhow::ensure!(n<10000,"session quota exhausted");tx.execute("INSERT INTO sessions(id,user_id,expires_at) SELECT ?1,id,?3 FROM users WHERE id=?2 AND active=1",params![sid,id,at+36000])?;tx.execute("INSERT INTO refresh_tokens VALUES(?1,?2,0)",params![hash,sid])?;audit::append(&tx,&Actor::user(id),"auth.login",&sid,&request_id,true,at)?;tx.commit()?;Ok(())}).await.map_err(|_| AuthFailure::Unavailable)?;
         Ok(tokens)
     }
     pub async fn refresh(&self, token: String, request_id: String) -> anyhow::Result<Tokens> {
@@ -212,8 +261,10 @@ impl AuthState {
         anyhow::ensure!(valid, "refresh reuse detected");
         Ok(tokens)
     }
-    pub async fn logout(&self, token: String, request_id: String) -> anyhow::Result<()> {
-        let c = self.decode_at(&token, "refresh", now())?;
+    pub async fn logout(&self, token: String, request_id: String) -> Result<(), AuthFailure> {
+        let c = self
+            .decode_at(&token, "refresh", now())
+            .map_err(|_| AuthFailure::Unauthenticated)?;
         self.db
             .run(move |db| {
                 let tx = db.transaction()?;
@@ -231,6 +282,7 @@ impl AuthState {
                 Ok(())
             })
             .await
+            .map_err(|_| AuthFailure::Unavailable)
     }
 }
 

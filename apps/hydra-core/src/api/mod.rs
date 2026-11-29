@@ -2,7 +2,7 @@ pub mod acceptor;
 mod request_audit;
 mod static_files;
 use crate::modules::{
-    auth::{AuthState, IdentityApi},
+    auth::{AuthError, AuthState, IdentityApi},
     services::{Control, ControlApi},
 };
 use axum::{
@@ -185,17 +185,17 @@ struct ApiState {
 async fn proxy(
     State(state): State<ApiState>,
     headers: HeaderMap,
-) -> Result<Json<ProxyView>, StatusCode> {
+) -> Result<Json<ProxyView>, AuthError> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or(AuthError::Unauthenticated)?;
     state
         .auth
         .authenticate(bearer)
         .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        .map_err(AuthError::from)?;
     Ok(Json(state.view.read().await.clone()))
 }
 

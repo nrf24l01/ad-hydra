@@ -1,7 +1,10 @@
 //! Audited, explicitly requested diagnostic bytes; separate from parsed telemetry.
 use crate::{
     infrastructure::proxy_client,
-    modules::{audit, auth::AuthState},
+    modules::{
+        audit,
+        auth::{AuthFailure, AuthState},
+    },
 };
 use axum::{
     Json, Router,
@@ -74,7 +77,10 @@ pub(super) async fn actor(
         .auth
         .authenticate(token)
         .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)
+        .map_err(|failure| match failure {
+            AuthFailure::Unauthenticated => StatusCode::UNAUTHORIZED,
+            AuthFailure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        })
 }
 pub(super) async fn record(
     state: &Diagnostics,

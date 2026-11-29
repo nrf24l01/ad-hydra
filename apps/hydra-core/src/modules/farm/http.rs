@@ -1,5 +1,8 @@
 use super::*;
-use crate::modules::audit::{self, Actor};
+use crate::modules::{
+    audit::{self, Actor},
+    auth::AuthFailure,
+};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -10,22 +13,35 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-pub(super) struct Error(pub(super) StatusCode, pub(super) String);
+pub(super) struct Error(
+    pub(super) StatusCode,
+    pub(super) &'static str,
+    pub(super) String,
+);
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
         // A state conflict is not a malformed request; keep 409 distinct.
         if e.downcast_ref::<super::Conflict>().is_some() {
-            Self(StatusCode::CONFLICT, e.to_string())
+            Self(StatusCode::CONFLICT, "farm_request_failed", e.to_string())
         } else {
-            Self(StatusCode::BAD_REQUEST, e.to_string())
+            Self(
+                StatusCode::BAD_REQUEST,
+                "farm_request_failed",
+                e.to_string(),
+            )
         }
+    }
+}
+impl Error {
+    fn auth(failure: AuthFailure) -> Self {
+        Self(failure.status(), failure.code(), failure.message().into())
     }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (
             self.0,
-            Json(json!({"error":{"code":"farm_request_failed","message":self.1}})),
+            Json(json!({"error":{"code":self.1,"message":self.2}})),
         )
             .into_response()
     }
@@ -35,11 +51,14 @@ pub(super) async fn actor(s: &Farm, h: &HeaderMap) -> Result<Actor, Error> {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| Error(StatusCode::UNAUTHORIZED, "authentication required".into()))?;
-    s.auth
-        .authenticate(token)
-        .await
-        .map_err(|_| Error(StatusCode::UNAUTHORIZED, "authentication failed".into()))
+        .ok_or_else(|| {
+            Error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_failed",
+                "authentication required".into(),
+            )
+        })?;
+    s.auth.authenticate(token).await.map_err(Error::auth)
 }
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -62,7 +81,11 @@ async fn listing(
     let a = actor(&s, &h).await?;
     let after = c.after.unwrap_or_default();
     if after.len() > 128 {
-        return Err(Error(StatusCode::BAD_REQUEST, "invalid cursor".into()));
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "farm_request_failed",
+            "invalid cursor".into(),
+        ));
     }
     Ok(Json(s.auth.db.run(move|db|{let tx=db.transaction()?;let sql=match kind {"targets"=>"SELECT id,json_object('id',id,'name',name,'host',host,'port',port,'transport',transport,'enabled',json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END),'revision',revision,'created_at',created_at,'updated_at',updated_at,'author_id',author_id) FROM farm_targets WHERE id>?1 ORDER BY id LIMIT 100","exploits"=>"SELECT id,json_object('service_id',service_id,'team_ids',json(team_ids),'id',id,'name',name,'enabled',json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END),'revision',revision,'version',version,'manifest',json(manifest),'target_ids',json(target_ids),'interval_seconds',interval_seconds,'initiated_by',initiated_by,'created_at',created_at,'updated_at',updated_at) FROM farm_exploits WHERE id>?1 ORDER BY id LIMIT 100",_=>"SELECT CAST(rowid AS TEXT),json_object('service_id',service_id,'team_ids',json(team_ids),'target_ids',json(target_ids),'id',id,'exploit_id',exploit_id,'version',version,'initiated_by',initiated_by,'origin_run_id',origin_run_id,'status',status,'created_at',created_at,'started_at',started_at,'finished_at',finished_at,'exit_code',exit_code) FROM farm_runs WHERE (?1='' OR rowid<CAST(?1 AS INTEGER)) ORDER BY rowid DESC LIMIT 100"};let rows=tx.prepare(sql)?.query_map([after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;audit::append(&tx,&a,"farm.list",kind,"farm",true,crate::modules::auth::now())?;let cursor=rows.last().map(|r|r.0.clone());let mut items=rows.into_iter().map(|(_,s)|serde_json::from_str::<Value>(&s)).collect::<Result<Vec<_>,_>>()?;if kind=="runs" {for item in &mut items {super::flag_counts::attach(&tx,item,false)?;super::run_labels::attach(&tx,item)?;}}tx.commit()?;Ok(json!({"items":items,"next_cursor":cursor}))}).await?))
 }

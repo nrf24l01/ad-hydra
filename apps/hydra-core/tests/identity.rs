@@ -880,3 +880,191 @@ async fn creation_requires_auth_origin_valid_fields_and_bounded_body() {
     drop(state);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn session_store_outage_is_503_not_401_and_is_not_a_failed_login() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (state, path) = setup().await;
+    users::create(
+        &state.db,
+        &state.crypto,
+        "alice".into(),
+        "correct horse battery".into(),
+    )
+    .await
+    .unwrap();
+    let token = state
+        .login(
+            "alice".into(),
+            "correct horse battery".into(),
+            "test".into(),
+        )
+        .await
+        .unwrap()
+        .response
+        .access_token;
+    let app = hydra_core::modules::auth::router(state.clone());
+    let request = |bearer: &str| {
+        Request::get("/api/v1/auth/me")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let code = |body: &[u8]| -> String {
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        json["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    let response = app.clone().oneshot(request("not-a-token")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        code(&to_bytes(response.into_body(), 4096).await.unwrap()),
+        "authentication_failed"
+    );
+
+    state
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions RENAME TO sessions_unavailable")?))
+        .await
+        .unwrap();
+    let response = app.clone().oneshot(request(&token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        code(&to_bytes(response.into_body(), 4096).await.unwrap()),
+        "authentication_unavailable"
+    );
+    state
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions_unavailable RENAME TO sessions")?))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request(&token)).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let (logins, failed): (i64, i64) = state
+        .db
+        .run(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login' AND success=0",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(logins, 1);
+    assert_eq!(failed, 0);
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn login_storage_failure_is_503_and_is_not_a_failed_login_audit_row() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    let (state, path) = setup().await;
+    users::create(
+        &state.db,
+        &state.crypto,
+        "alice".into(),
+        "correct horse battery".into(),
+    )
+    .await
+    .unwrap();
+    let app = hydra_core::modules::auth::router(state.clone());
+    let login = |password: &str| {
+        Request::post("/api/v1/auth/login")
+            .header(header::ORIGIN, "https://hydra.test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"username":"alice","password":"{password}"}}"#
+            )))
+            .unwrap()
+    };
+
+    // The credential is fine but the session store cannot accept a new session.
+    state
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions RENAME TO sessions_unavailable")?))
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(login("correct horse battery"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "authentication_unavailable");
+    state
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions_unavailable RENAME TO sessions")?))
+        .await
+        .unwrap();
+
+    let (total, failed): (i64, i64) = state
+        .db
+        .run(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login' AND success=0",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "a storage failure is not a login attempt");
+    assert_eq!(failed, 0);
+
+    // A genuine credential failure still produces exactly one failed-login row.
+    let response = app.oneshot(login("wrong password")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (total, failed): (i64, i64) = state
+        .db
+        .run(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login' AND success=0",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(failed, 1);
+
+    drop(state);
+    std::fs::remove_dir_all(path).unwrap();
+}

@@ -1,5 +1,5 @@
 use super::{Conflict, Control};
-use crate::modules::audit::Actor;
+use crate::modules::{audit::Actor, auth::AuthFailure};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use utoipa::ToSchema;
 #[derive(Debug)]
 pub enum Error {
-    Auth,
+    Auth(AuthFailure),
     Missing,
     Status(StatusCode),
     Checker(StatusCode, String),
@@ -27,11 +27,7 @@ impl From<anyhow::Error> for Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
-            Self::Auth => (
-                StatusCode::UNAUTHORIZED,
-                "authentication_failed",
-                "Authentication failed".into(),
-            ),
+            Self::Auth(failure) => (failure.status(), failure.code(), failure.message().into()),
             Self::Missing => (
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -67,12 +63,8 @@ pub(crate) async fn actor(control: &Control, headers: &HeaderMap) -> Result<Acto
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or(Error::Auth)?;
-    control
-        .auth
-        .authenticate(token)
-        .await
-        .map_err(|_| Error::Auth)
+        .ok_or(Error::Auth(AuthFailure::Unauthenticated))?;
+    control.auth.authenticate(token).await.map_err(Error::Auth)
 }
 pub(crate) fn request() -> String {
     crate::modules::audit::request_id()

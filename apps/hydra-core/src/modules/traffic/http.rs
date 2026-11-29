@@ -1,4 +1,5 @@
 use super::{Page, Query as TrafficQuery, Traffic};
+use crate::modules::auth::AuthFailure;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -22,13 +23,17 @@ fn query_error(operation: &'static str, error: anyhow::Error) -> Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (code, message) = if self.0 == StatusCode::NOT_FOUND {
-            (
+        let (code, message) = match self.0 {
+            StatusCode::NOT_FOUND => (
                 "traffic_not_retained",
                 "This traffic item is no longer retained or does not exist. Refresh Traffic and select a current stream. Save streams as favourites to preserve them during rotation.",
-            )
-        } else {
-            ("traffic_request_failed", "Traffic request failed")
+            ),
+            StatusCode::UNAUTHORIZED => ("authentication_failed", "Authentication failed"),
+            StatusCode::SERVICE_UNAVAILABLE => (
+                "authentication_unavailable",
+                "Authentication temporarily unavailable",
+            ),
+            _ => ("traffic_request_failed", "Traffic request failed"),
         };
         (
             self.0,
@@ -46,7 +51,7 @@ async fn authorize(t: &Traffic, h: &HeaderMap) -> Result<String, Error> {
     t.auth
         .authenticate(token)
         .await
-        .map_err(|_| Error(StatusCode::UNAUTHORIZED))?;
+        .map_err(|failure| Error(failure.status()))?;
     Ok(token.into())
 }
 #[utoipa::path(get,path="/api/v1/traffic/flows",params(TrafficQuery),responses((status=200,body=Page),(status=401)),tag="traffic")]
@@ -122,7 +127,7 @@ async fn stream(State(t): State<Traffic>, h: HeaderMap) -> Result<Response, Erro
         tokio::pin!(expiry);
         let mut verify = tokio::time::interval(Duration::from_secs(5));
         loop {
-            let event = tokio::select! {_= &mut expiry=>break,_=tx.closed()=>break,_=verify.tick()=>{if t.auth.authenticate(&token).await.is_err(){break}continue},next=events.recv()=>match next{Ok(v)=>Event::default().event("traffic").json_data(v).unwrap_or_else(|_|Event::default().event("loss").data("serialization")),Err(RecvError::Lagged(n))=>Event::default().event("loss").data(n.to_string()),Err(RecvError::Closed)=>break}};
+            let event = tokio::select! {_= &mut expiry=>break,_=tx.closed()=>break,_=verify.tick()=>{if matches!(t.auth.authenticate(&token).await, Err(AuthFailure::Unauthenticated)){break}continue},next=events.recv()=>match next{Ok(v)=>Event::default().event("traffic").json_data(v).unwrap_or_else(|_|Event::default().event("loss").data("serialization")),Err(RecvError::Lagged(n))=>Event::default().event("loss").data(n.to_string()),Err(RecvError::Closed)=>break}};
             tokio::select! {_= &mut expiry=>break,result=tx.send(Ok(event))=>if result.is_err(){break}}
         }
     });

@@ -976,3 +976,122 @@ async fn flow_detail_exposes_only_allowlisted_decoder_warnings() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn authentication_storage_failure_is_503_not_401_and_is_not_a_failed_login() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (traffic, path) = setup().await;
+    crate::modules::users::create(
+        &traffic.auth.db,
+        &traffic.auth.crypto,
+        "operator".into(),
+        "correct horse battery".into(),
+    )
+    .await
+    .unwrap();
+    let token = traffic
+        .auth
+        .login(
+            "operator".into(),
+            "correct horse battery".into(),
+            "test".into(),
+        )
+        .await
+        .unwrap()
+        .response
+        .access_token;
+    let app = super::router(traffic.clone());
+    let request = |bearer: &str| {
+        Request::get("/api/v1/traffic/flows")
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let code = |body: &[u8]| -> String {
+        let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        json["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    // Control: the credential is valid and the storage is healthy.
+    assert_eq!(
+        app.clone().oneshot(request(&token)).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // A bad credential is still a genuine 401.
+    let response = app.clone().oneshot(request("not-a-token")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        code(&to_bytes(response.into_body(), 4096).await.unwrap()),
+        "authentication_failed"
+    );
+
+    // A session-store read error is not evidence that the token is invalid.
+    traffic
+        .auth
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions RENAME TO sessions_unavailable")?))
+        .await
+        .unwrap();
+    let response = app.clone().oneshot(request(&token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        code(&to_bytes(response.into_body(), 4096).await.unwrap()),
+        "authentication_unavailable"
+    );
+    traffic
+        .auth
+        .db
+        .run(|db| Ok(db.execute_batch("ALTER TABLE sessions_unavailable RENAME TO sessions")?))
+        .await
+        .unwrap();
+
+    // A saturated pool is the other storage failure mode; it must classify the
+    // same way instead of reporting a credential problem.
+    let held = traffic.auth.db.exhaust_for_test();
+    assert!(!held.is_empty(), "the pool must have permits to hold");
+    let response = app.clone().oneshot(request(&token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        code(&to_bytes(response.into_body(), 4096).await.unwrap()),
+        "authentication_unavailable"
+    );
+    drop(held);
+
+    // The transient outage did not revoke or invalidate the session.
+    assert_eq!(
+        app.clone().oneshot(request(&token)).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // Neither a bad credential nor a storage failure is a failed login.
+    let (logins, failed): (i64, i64) = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='auth.login' AND success=0",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(logins, 1);
+    assert_eq!(failed, 0);
+
+    drop(app);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

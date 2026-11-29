@@ -28,6 +28,7 @@ pub(super) async fn effectiveness(
     {
         return Err(Error(
             StatusCode::BAD_REQUEST,
+            "farm_request_failed",
             "invalid effectiveness filters or page".into(),
         ));
     }

@@ -2,7 +2,7 @@ use super::{
     Browse, Flags, Triage,
     repository::{FlagView, SubmissionView},
 };
-use crate::modules::audit::Actor;
+use crate::modules::{audit::Actor, auth::AuthFailure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -12,25 +12,41 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
-pub(super) struct Error(pub(super) StatusCode, Option<String>);
+pub(super) struct Error(
+    pub(super) StatusCode,
+    pub(super) &'static str,
+    Option<String>,
+);
+impl Error {
+    fn auth(failure: AuthFailure) -> Self {
+        Self(
+            failure.status(),
+            failure.code(),
+            Some(failure.message().into()),
+        )
+    }
+}
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0,Json(serde_json::json!({"error":{"code":"flags_request_failed","message":self.1.unwrap_or_else(||"Flag operation failed".into())}}))).into_response()
+        (self.0,Json(serde_json::json!({"error":{"code":self.1,"message":self.2.unwrap_or_else(||"Flag operation failed".into())}}))).into_response()
     }
 }
 pub(super) async fn actor(f: &Flags, h: &HeaderMap, mutation: bool) -> Result<Actor, Error> {
     if mutation && h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&f.auth.origin) {
-        return Err(Error(StatusCode::FORBIDDEN, None));
+        return Err(Error(StatusCode::FORBIDDEN, "flags_request_failed", None));
     }
     let token = h
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(Error(StatusCode::UNAUTHORIZED, None))?;
-    f.auth
-        .authenticate(token)
-        .await
-        .map_err(|_| Error(StatusCode::UNAUTHORIZED, None))
+        .ok_or_else(|| {
+            Error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_failed",
+                Some("Authentication required".into()),
+            )
+        })?;
+    f.auth.authenticate(token).await.map_err(Error::auth)
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +71,7 @@ async fn list(
     f.list_page(a, request(), browse)
         .await
         .map(Json)
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(post,path="/api/v1/flags",request_body=ManualFlag,responses((status=200,body=FlagCreated),(status=400),(status=401)),tag="flags")]
 async fn create(
@@ -67,7 +83,7 @@ async fn create(
     f.record_captured(body.value, body.target_id, None, a, request())
         .await
         .map(|id| Json(FlagCreated { id }))
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(post,path="/api/v1/flags/{id}/submit",params(("id"=String,Path)),responses((status=204),(status=400),(status=401)),tag="flags")]
 async fn submit(
@@ -79,7 +95,7 @@ async fn submit(
     f.submit(id, a, request())
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(get,path="/api/v1/submissions",params(Browse),responses((status=200,body=Vec<SubmissionView>),(status=401)),tag="flags")]
 async fn submissions(
@@ -91,7 +107,7 @@ async fn submissions(
     f.submissions_page(a, request(), browse)
         .await
         .map(Json)
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(post,path="/api/v1/flags/{id}/triage",params(("id"=String,Path)),request_body=Triage,responses((status=204),(status=400),(status=401)),tag="flags")]
 async fn triage(
@@ -104,7 +120,7 @@ async fn triage(
     f.triage(id, body, a, request())
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(get,path="/api/v1/flags/page",operation_id="flags_page",params(Browse),responses((status=200,body=super::browse::FlagPage),(status=401)),tag="flags")]
 async fn page(
@@ -116,7 +132,7 @@ async fn page(
     f.browse_flags(a, request(), browse)
         .await
         .map(Json)
-        .map_err(|_| Error(StatusCode::BAD_REQUEST, None))
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "flags_request_failed", None))
 }
 #[utoipa::path(post,path="/api/v1/flags/import",operation_id="flags_import",request_body=super::imports::ImportFlags,responses((status=200,body=super::imports::ImportResult),(status=400),(status=401)),tag="flags")]
 async fn import(
@@ -128,7 +144,13 @@ async fn import(
     f.import_text(input, a, request())
         .await
         .map(Json)
-        .map_err(|error| Error(StatusCode::BAD_REQUEST, Some(error.to_string())))
+        .map_err(|error| {
+            Error(
+                StatusCode::BAD_REQUEST,
+                "flags_request_failed",
+                Some(error.to_string()),
+            )
+        })
 }
 #[derive(OpenApi)]
 #[openapi(

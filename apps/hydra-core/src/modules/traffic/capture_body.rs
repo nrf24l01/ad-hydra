@@ -6,7 +6,10 @@
 //! There is no path, store id or arbitrary destination in the public route.
 
 use super::Traffic;
-use crate::{infrastructure::proxy_client, modules::audit};
+use crate::{
+    infrastructure::proxy_client,
+    modules::{audit, auth::AuthFailure},
+};
 use axum::{
     Json,
     body::Body,
@@ -530,9 +533,13 @@ pub(super) async fn body(
         })?;
     // Identical rights for every authenticated user; the actor is derived
     // server-side from the access token, never from query/body input.
-    let actor = t.auth.authenticate(token).await.map_err(|_| {
-        BodyHttpError::new(StatusCode::UNAUTHORIZED, "unauthorized", request_id.clone())
-    })?;
+    let actor = t
+        .auth
+        .authenticate(token)
+        .await
+        .map_err(|failure: AuthFailure| {
+            BodyHttpError::new(failure.status(), failure.code(), request_id.clone())
+        })?;
     let offset = query.offset.unwrap_or(0);
     if offset > MAX_MESSAGE_BYTES {
         return Err(BodyHttpError::new(

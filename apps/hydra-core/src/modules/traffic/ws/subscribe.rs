@@ -5,7 +5,7 @@ use super::{
     outbound::{self, Outbound, error_frame},
     session::{Session, counters_frame},
 };
-use crate::modules::auth::now;
+use crate::modules::auth::{AuthFailure, now};
 use serde_json::json;
 use std::time::Instant;
 
@@ -22,9 +22,16 @@ pub(super) async fn authenticate(
     }
     let actor = match t.auth.authenticate(token).await {
         Ok(actor) => actor,
-        Err(_) => {
+        Err(AuthFailure::Unauthenticated) => {
             error_frame(out, session.generation, request_id, "unauthorized", false);
             return Some((4401, "unauthorized"));
+        }
+        Err(AuthFailure::Unavailable) => {
+            // The credential was not judged; closing as "unauthorized" would
+            // make a healthy client discard a valid token. 1013 is the
+            // standard "try again later" close code.
+            error_frame(out, session.generation, request_id, "unavailable", true);
+            return Some((1013, "authentication temporarily unavailable"));
         }
     };
     let claims = match t.auth.decode_at(token, "access", now()) {

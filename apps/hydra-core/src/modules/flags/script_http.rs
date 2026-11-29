@@ -9,17 +9,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-pub(super) struct Error(StatusCode, String);
+pub(super) struct Error(StatusCode, &'static str, String);
 impl From<anyhow::Error> for Error {
     fn from(value: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, value.to_string())
+        Self(
+            StatusCode::BAD_REQUEST,
+            "submitter_request_failed",
+            value.to_string(),
+        )
     }
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (
             self.0,
-            Json(serde_json::json!({"error":{"code":"submitter_request_failed","message":self.1}})),
+            Json(serde_json::json!({"error":{"code":self.1,"message":self.2}})),
         )
             .into_response()
     }
@@ -31,7 +35,7 @@ pub(super) async fn view(
 ) -> Result<Json<SubmitterView>, Error> {
     let actor = super::http::actor(&f, &h, false)
         .await
-        .map_err(|e| Error(e.0, "authentication required".into()))?;
+        .map_err(|e| Error(e.0, e.1, "authentication required".into()))?;
     Ok(Json(f.submitter_view(actor).await?))
 }
 #[utoipa::path(put,path="/api/v1/submitter",operation_id="submitter_configure",request_body=SubmitterConfig,responses((status=200,body=SubmitterView),(status=400),(status=401)),tag="flags")]
@@ -42,7 +46,7 @@ pub(super) async fn configure(
 ) -> Result<Json<SubmitterView>, Error> {
     let actor = super::http::actor(&f, &h, true)
         .await
-        .map_err(|e| Error(e.0, "authentication/origin validation failed".into()))?;
+        .map_err(|e| Error(e.0, e.1, "authentication/origin validation failed".into()))?;
     f.configure_submitter(actor.clone(), config).await?;
     Ok(Json(f.submitter_view(actor).await?))
 }
@@ -54,7 +58,7 @@ pub(super) async fn run(
 ) -> Result<(StatusCode, Json<super::manual::RunRequest>), Error> {
     let actor = super::http::actor(&f, &h, true)
         .await
-        .map_err(|e| Error(e.0, "authentication/origin validation failed".into()))?;
+        .map_err(|e| Error(e.0, e.1, "authentication/origin validation failed".into()))?;
     Ok((
         StatusCode::ACCEPTED,
         Json(f.request_manual_run(actor, input.count).await?),
@@ -78,7 +82,7 @@ pub(super) async fn batches(
 ) -> Result<Json<SubmitterBatchPage>, Error> {
     let actor = super::http::actor(&f, &h, false)
         .await
-        .map_err(|e| Error(e.0, "authentication required".into()))?;
+        .map_err(|e| Error(e.0, e.1, "authentication required".into()))?;
     Ok(Json(
         f.submitter_batches(actor, query.limit, query.offset)
             .await?,
@@ -92,11 +96,14 @@ pub(super) async fn batch_detail(
 ) -> Result<Json<SubmitterBatch>, Error> {
     let actor = super::http::actor(&f, &h, false)
         .await
-        .map_err(|e| Error(e.0, "authentication required".into()))?;
-    let batch = f
-        .submitter_batch(actor, id)
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "submitter batch not found".into()))?;
+        .map_err(|e| Error(e.0, e.1, "authentication required".into()))?;
+    let batch = f.submitter_batch(actor, id).await?.ok_or_else(|| {
+        Error(
+            StatusCode::NOT_FOUND,
+            "submitter_request_failed",
+            "submitter batch not found".into(),
+        )
+    })?;
     Ok(Json(batch))
 }
 pub(super) fn router(flags: Flags) -> Router {
