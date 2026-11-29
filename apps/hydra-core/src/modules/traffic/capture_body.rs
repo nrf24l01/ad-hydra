@@ -107,6 +107,92 @@ fn proxy_error(status: tonic::Status) -> BodyError {
     }
 }
 
+/// Reasons that mean the store decided not to retain the bytes. They are
+/// permanent: no retry can bring those bytes back.
+fn is_retention_loss_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "store_evicted"
+            | "capture_store_evicted"
+            | "store_quota"
+            | "store_tail_lost"
+            | "message_cap"
+            | "ram_budget"
+            | "append_queue_full"
+            | "active_session_limit"
+            | "expired"
+    )
+}
+
+/// Reasons that describe a store fault which may clear on its own.
+fn is_transient_store_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "store_io"
+            | "store_read"
+            | "store_fsync_failed"
+            | "store_meta_failed"
+            | "store_directory"
+            | "store_unavailable"
+            | "store_short_read"
+            | "store_short_ram"
+            | "store_short_chunks"
+            | "store_closed"
+    )
+}
+
+/// Classify a row that carries no `body_ref`.
+///
+/// The row is honest about why: `parse_state`, `reason` and `capture_incomplete`
+/// are written by the producer. Only the status mapping was wrong, so the fix
+/// lives here rather than in the stored data.
+///
+/// - retention loss (evicted, quota, tail lost, expired, over cap) -> permanent
+///   `410`, with the existing allowlisted code;
+/// - a terminal capture that never retained bytes -> permanent `410 evicted`;
+/// - a capture that is still producing may publish a reference later -> `409`;
+/// - a transient store fault on a still-live capture -> `503`;
+/// - a row with no capture metadata at all is a legacy parsed message -> `404`.
+fn missing_reference_error(
+    parse_state: Option<&str>,
+    reason: Option<&str>,
+    capture_incomplete: Option<bool>,
+) -> BodyError {
+    let reason = reason.unwrap_or("").trim();
+    if is_retention_loss_reason(reason) {
+        return BodyError::Evicted(if reason == "expired" {
+            "expired"
+        } else if reason == "store_tail_lost" {
+            "store_tail_lost"
+        } else {
+            "evicted"
+        });
+    }
+
+    // `capture_incomplete` is written by every capture row and is absent on a
+    // legacy parsed-message row, which was never captured at all. That is the
+    // honest discriminator; `parse_state` cannot be used because legacy rows
+    // also report `final`.
+    let Some(incomplete) = capture_incomplete else {
+        return BodyError::NotFound;
+    };
+
+    let state = parse_state.unwrap_or("").trim();
+    let terminal = incomplete || matches!(state, "final" | "aborted" | "incomplete" | "opaque");
+    if terminal {
+        // The producer finished and no reference exists, so nothing was
+        // retained: retrying can never succeed.
+        return BodyError::Evicted("evicted");
+    }
+
+    // Still capturing. A store fault here may clear; otherwise the capture is
+    // simply not far enough along to publish a reference yet.
+    if is_transient_store_reason(reason) {
+        return BodyError::Unavailable("store_unavailable");
+    }
+    BodyError::Pending
+}
+
 /// One row's bounded body reference. The row is authoritative for identity,
 /// generation and service ownership; it is never a promise that bytes exist.
 struct BodyTarget {
@@ -210,7 +296,7 @@ impl Traffic {
             .run(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len') FROM traffic_messages WHERE id=?1",
+                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len'),json_extract(data,'$.parse_state'),json_extract(data,'$.reason'),json_extract(data,'$.capture_incomplete') FROM traffic_messages WHERE id=?1",
                         [&target],
                         |r| {
                             Ok((
@@ -219,6 +305,9 @@ impl Traffic {
                                 r.get::<_, Option<String>>(2)?,
                                 r.get::<_, Option<i64>>(3)?,
                                 r.get::<_, Option<i64>>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<bool>>(7)?,
                             ))
                         },
                     )
@@ -227,12 +316,25 @@ impl Traffic {
             .await
             .map_err(|_| BodyError::Unavailable("row_lookup"))?
             .ok_or(BodyError::NotFound)?;
-        let (flow_id, service_id, reference_message_id, generation, prefix_len) = row;
-        // A row with no raw reference is a *legacy parsed message*: it is real
-        // traffic but no raw bytes were captured for it. That is the client's
-        // "no captured bytes" answer (404), never a transient 503.
+        let (
+            flow_id,
+            service_id,
+            reference_message_id,
+            generation,
+            prefix_len,
+            parse_state,
+            reason,
+            capture_incomplete,
+        ) = row;
+        // A row without a raw reference is not one condition but three, and the
+        // row itself says which. Reporting them all the same way is what made a
+        // permanently lost capture look retryable.
         let Some(reference_message_id) = reference_message_id else {
-            return Err(BodyError::NotFound);
+            return Err(missing_reference_error(
+                parse_state.as_deref(),
+                reason.as_deref(),
+                capture_incomplete,
+            ));
         };
         if reference_message_id != id {
             return Err(BodyError::Unavailable("body_ref_identity"));
@@ -644,6 +746,74 @@ mod tests {
         }
     }
 
+    /// Pin the whole no-reference classification table in one place so the
+    /// permanent/retryable split cannot drift back.
+    #[test]
+    fn missing_reference_classification_table() {
+        let cases: [(&str, Option<&str>, Option<bool>, BodyError); 9] = [
+            // Retention loss is permanent regardless of parse state.
+            (
+                "incomplete",
+                Some("store_evicted"),
+                Some(true),
+                BodyError::Evicted("evicted"),
+            ),
+            (
+                "incomplete",
+                Some("capture_store_evicted"),
+                Some(true),
+                BodyError::Evicted("evicted"),
+            ),
+            (
+                "incomplete",
+                Some("store_quota"),
+                Some(true),
+                BodyError::Evicted("evicted"),
+            ),
+            (
+                "incomplete",
+                Some("expired"),
+                Some(true),
+                BodyError::Evicted("expired"),
+            ),
+            (
+                "incomplete",
+                Some("store_tail_lost"),
+                Some(true),
+                BodyError::Evicted("store_tail_lost"),
+            ),
+            // Terminal capture with no retention reason: nothing was retained.
+            (
+                "incomplete",
+                Some(""),
+                Some(true),
+                BodyError::Evicted("evicted"),
+            ),
+            // Still capturing: retryable.
+            ("started", Some(""), Some(false), BodyError::Pending),
+            ("pending", Some(""), Some(false), BodyError::Pending),
+            // A store fault on a live capture may clear.
+            (
+                "started",
+                Some("store_io"),
+                Some(false),
+                BodyError::Unavailable("store_unavailable"),
+            ),
+        ];
+        for (state, reason, incomplete, expected) in cases {
+            assert_eq!(
+                missing_reference_error(Some(state), reason, incomplete),
+                expected,
+                "state={state} reason={reason:?} incomplete={incomplete:?}"
+            );
+        }
+        // No capture metadata at all: a legacy parsed-message row.
+        assert_eq!(
+            missing_reference_error(Some("final"), Some(""), None),
+            BodyError::NotFound
+        );
+    }
+
     #[test]
     fn states_map_to_explicit_http_errors() {
         assert_eq!(BodyError::Pending.status(), StatusCode::CONFLICT);
@@ -928,6 +1098,9 @@ mod tests {
     #[derive(Clone)]
     struct FixtureProxy {
         data: Vec<u8>,
+        /// Simulated store outcome for the served message, so the route can be
+        /// driven through the real Proxy error vocabulary.
+        fail: Option<Status>,
     }
 
     #[tonic::async_trait]
@@ -985,6 +1158,9 @@ mod tests {
             request: RpcRequest<v1::GetCaptureBodyRequest>,
         ) -> Result<RpcResponse<v1::GetCaptureBodyReply>, Status> {
             let request = request.into_inner();
+            if let Some(fail) = &self.fail {
+                return Err(fail.clone());
+            }
             if request.flow_id != "flow" || request.message_id != "flow:1:0" {
                 return Err(Status::failed_precondition("store_evicted"));
             }
@@ -1014,11 +1190,19 @@ mod tests {
     }
 
     async fn serve_fixture(socket: &std::path::Path, data: Vec<u8>) -> tokio::task::JoinHandle<()> {
+        serve_fixture_failing(socket, data, None).await
+    }
+
+    async fn serve_fixture_failing(
+        socket: &std::path::Path,
+        data: Vec<u8>,
+        fail: Option<Status>,
+    ) -> tokio::task::JoinHandle<()> {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let incoming = UnixListenerStream::new(listener);
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(ProxyDiagnosticsServer::new(FixtureProxy { data }))
+                .add_service(ProxyDiagnosticsServer::new(FixtureProxy { data, fail }))
                 .serve_with_incoming(incoming)
                 .await;
         })
@@ -1176,6 +1360,180 @@ mod tests {
         server.abort();
         drop(traffic);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A message evicted *before* its first publish has no `body_ref`, because
+    /// nothing was ever retained. Those bytes are gone forever, so the route
+    /// must answer 410 `evicted` and not a retryable status: a client that
+    /// retries would loop against data that no longer exists.
+    #[tokio::test]
+    async fn evicted_before_first_publish_is_410_evicted_not_retryable() {
+        let (traffic, path) = setup().await;
+        let mut event = capture_event_at(0);
+        if let Some(Payload::Capture(message)) = event.payload.as_mut() {
+            message.state = 7; // incomplete
+            message.reason = "store_evicted".into();
+            message.body_ref = None;
+            message.entire_parse = false;
+        }
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![event],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row = traffic.message("flow:1:0".into()).await.unwrap().unwrap();
+        assert_eq!(row["reason"], "store_evicted");
+        assert_eq!(row["parse_state"], "incomplete");
+        assert_eq!(row["capture_incomplete"], true);
+        assert!(row["body_ref"].is_null());
+
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let app = crate::modules::traffic::http::router(traffic.clone());
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/traffic/messages/flow%3A1%3A0/body")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::GONE,
+            "evicted-before-publish must be permanent, not retryable"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "evicted");
+
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A capture that has not published a reference *yet* is retryable. The
+    /// contrast with the evicted case above is the whole point of the fix.
+    #[tokio::test]
+    async fn capturing_row_without_reference_is_409_retryable() {
+        let (traffic, path) = setup().await;
+        let mut event = capture_event_at(0);
+        if let Some(Payload::Capture(message)) = event.payload.as_mut() {
+            message.state = 1; // started
+            message.reason = String::new();
+            message.body_ref = None;
+            message.entire_parse = false;
+        }
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![event],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let token = owner_token(&traffic).await;
+        let app = crate::modules::traffic::http::router(traffic.clone());
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/traffic/messages/flow%3A1%3A0/body")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "pending");
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The route keeps the Proxy's store vocabulary intact: real eviction after
+    /// publish stays permanent `410`, and a transient store fault stays `503`.
+    #[tokio::test]
+    async fn route_keeps_real_eviction_410_and_transient_store_error_503() {
+        for (fail, expected_status, expected_code) in [
+            (
+                Status::failed_precondition("store_evicted"),
+                StatusCode::GONE,
+                "evicted",
+            ),
+            (
+                Status::unavailable("store_unavailable"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            ),
+        ] {
+            let (traffic, path) = seeded().await;
+            let token = owner_token(&traffic).await;
+            let socket = path.join("proxy.sock");
+            let server = serve_fixture_failing(&socket, b"0123456789".to_vec(), Some(fail)).await;
+            let traffic = traffic.with_runtime(socket, None);
+            let app = crate::modules::traffic::http::router(traffic.clone());
+
+            let response = app
+                .oneshot(
+                    Request::get("/api/v1/traffic/messages/flow%3A1%3A0/body?generation=10")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "{expected_code}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], expected_code);
+
+            server.abort();
+            drop(traffic);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    /// Create the operator and return an access token.
+    async fn owner_token(traffic: &Traffic) -> String {
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token
     }
 
     #[tokio::test]
