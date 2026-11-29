@@ -1180,7 +1180,30 @@ async fn a_persistent_write_failure_stops_admission() {
         vec![1]
     );
 
+    // Repair the device: the spool must recover, not stay dark. This is the
+    // property the release gate asserts ("no path can leave admission
+    // permanently halted while records are drainable").
     std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+    let recover_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while spool.halted() && std::time::Instant::now() < recover_deadline {
+        spool.try_admit(event("svc", 3, 32));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !spool.halted(),
+        "a repaired device must re-open admission: {:?}",
+        spool.status()
+    );
+    assert!(spool.status().resumes >= 1, "the resume must be counted");
+    // Either recovery route is acceptable here (a queued batch may commit, or the
+    // probe may run); the dedicated probe test pins the probe route itself.
+    spool.flush_for_test();
+    assert!(
+        spool.status().durable_seq >= 2,
+        "the recovered spool must commit new records: {:?}",
+        spool.status()
+    );
+
     drop(spool);
     cleanup(&path);
 }
@@ -1450,6 +1473,317 @@ async fn concurrent_admission_and_ack_never_latch_permanently() {
     );
     spool.flush_for_test();
     assert!(spool.status().durable_seq > durable);
+
+    drop(spool);
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// D7 fix round 2 (release-blockers-review.md C1/C2 + D7-3)
+// ---------------------------------------------------------------------------
+
+/// C1: the exact gate terminal state (`acked = durable - 1`) must recover.
+///
+/// The gate ended at `durable=46478, acked=46477`: one drainable record never
+/// ACKed, so the ACK route never fires, and the old "nothing at risk" probe
+/// precondition (`acked >= durable`) was false. Admission stayed halted forever.
+#[tokio::test]
+async fn a_halted_spool_recovers_with_acked_below_durable() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    // Two durable records, only one ACKed: the gate's exact shape.
+    for _ in 0..2 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 32)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(spool.status().durable_seq, 2);
+    spool.ack(&epoch, 1).await.unwrap();
+    assert_eq!(spool.status().acked_floor, 1);
+    assert!(spool.status().acked_floor < spool.status().durable_seq);
+
+    // A persistent failure halts the spool in that state.
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    drive_until_halted(&spool);
+    assert!(spool.status().acked_floor < spool.status().durable_seq);
+
+    // Drain every already-queued admission so a repair cannot be discovered by a
+    // pending batch: then the probe is the *only* route back. This isolates the
+    // C1 property instead of passing through the commit route.
+    wait_until(
+        &spool,
+        "the admission queue to drain while halted",
+        Duration::from_secs(20),
+        |spool| spool.pending_for_test().0 == 0,
+    );
+
+    // The device recovers. Nothing is left that Core can ACK past, so the only
+    // route back is the probe: admission must re-open and commit.
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+    let mut admitted = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if spool.try_admit(event("svc", 3, 32)) == super::AdmissionOutcome::Admitted {
+            admitted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(admitted, "admission never re-opened: {:?}", spool.status());
+    // Admission only *queues* the probe; the writer publishes the transition when
+    // the batch commits. Wait for that observable state rather than sampling it.
+    wait_until(
+        &spool,
+        "the probe to commit and clear the halt",
+        Duration::from_secs(20),
+        |spool| !spool.halted() && spool.status().resumes >= 1,
+    );
+    spool.flush_for_test();
+    assert!(!spool.halted(), "the spool must leave the halted state");
+    assert!(
+        spool.status().resumes >= 1,
+        "the probe resume must be counted: {:?}",
+        spool.status()
+    );
+    assert!(
+        spool.status().durable_seq > 2,
+        "a resumed spool must commit new records: {:?}",
+        spool.status()
+    );
+    // The pre-existing record is still intact and replayable (no resurrection of
+    // a different value, no loss of sequence 2).
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert!(
+        sequences.contains(&2),
+        "record 2 must survive: {sequences:?}"
+    );
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// C2: the probe claim must be released on account-lock contention, so a busy
+/// account can never turn into a permanent halt.
+#[tokio::test]
+async fn probe_claim_is_released_on_account_lock_contention() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    drive_until_halted(&spool);
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+
+    // Drain queued admissions so only the probe route can recover the spool.
+    wait_until(
+        &spool,
+        "the admission queue to drain while halted",
+        Duration::from_secs(20),
+        |spool| spool.pending_for_test().0 == 0,
+    );
+
+    // Hold the byte account exactly while a halted admission probes. The probe
+    // must release its claim on the early return, or no later admission can ever
+    // probe again.
+    {
+        // Clear the probe backoff so this admission really claims the slot, then
+        // hold the account so it takes the `try_lock` early return.
+        spool.reset_probe_for_test();
+        let _held = spool.lock_account_for_test();
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 32)),
+            super::AdmissionOutcome::QueueFull,
+            "the held account must force the early return"
+        );
+        assert!(
+            !spool.probe_state_for_test(),
+            "the probe claim leaked on the account-lock early return"
+        );
+    }
+    // With the lock free the probe can run and the spool recovers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while spool.halted() && std::time::Instant::now() < deadline {
+        spool.try_admit(event("svc", 3, 32));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !spool.halted(),
+        "a leaked probe claim caused a permanent halt"
+    );
+    assert!(!spool.probe_state_for_test());
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// C2: a panicking probe must not leave the claim set.
+#[tokio::test]
+async fn probe_claim_is_released_when_the_writer_panics() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    drive_until_halted(&spool);
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+
+    // Clear the slot so the claim below is deterministic, then prove that a probe
+    // panicking inside the guarded section still releases it.
+    spool.reset_probe_for_test();
+    let claim = spool.claim_probe_for_test();
+    assert!(spool.probe_state_for_test());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _claim = claim;
+        panic!("simulated probe panic");
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !spool.probe_state_for_test(),
+        "the probe claim must be released on panic"
+    );
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// D7-3: `degraded_events` counts real healthy -> degraded transitions, not one
+/// per commit while a segment stays unlinkable.
+#[tokio::test]
+async fn degraded_events_counts_transitions_not_commits() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    // Force several segments: only a non-current segment is unlinked (the current
+    // one is truncated), so this must exceed one segment's capacity.
+    for _ in 0..200 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 700)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(
+        spool.status().degraded_events,
+        0,
+        "a healthy spool has no episodes"
+    );
+
+    // Make one segment permanently unlinkable: every commit's trim retry fails.
+    let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    segments.sort();
+    let victim = segments.first().unwrap().clone();
+    let stash = victim.with_extension("stash");
+    std::fs::rename(&victim, &stash).unwrap();
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::write(victim.join("blocker"), b"x").unwrap();
+
+    spool.ack(&epoch, spool.status().durable_seq).await.unwrap();
+    wait_until(
+        &spool,
+        "the unlink failure to be observed",
+        Duration::from_secs(10),
+        |spool| spool.status().unlink_failures >= 1,
+    );
+    let after_first = spool.status().degraded_events;
+    assert_eq!(after_first, 1, "one real transition into degraded");
+
+    // Several more commits, each retrying the same failing unlink.
+    for _ in 0..6 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 32)),
+            super::AdmissionOutcome::Admitted
+        );
+        spool.flush_for_test();
+    }
+    // The same segment keeps failing, so it is counted once (not once per
+    // commit) and the spool stays in ONE degraded episode.
+    assert_eq!(
+        spool.status().unlink_failures,
+        1,
+        "one un-unlinkable segment is counted once"
+    );
+    assert_eq!(
+        spool.status().degraded_events,
+        1,
+        "a persistent unlink failure is ONE episode, not one per commit"
+    );
+    assert!(
+        spool.status().degraded,
+        "an outstanding unlink failure keeps the spool degraded"
+    );
+
+    // Repairing the segment and trimming again returns to healthy; a later new
+    // failure is a *second* real transition.
+    std::fs::remove_dir_all(&victim).unwrap();
+    std::fs::rename(&stash, &victim).unwrap();
+    spool.ack(&epoch, spool.status().durable_seq).await.unwrap();
+    wait_until(
+        &spool,
+        "the retry to release the segment",
+        Duration::from_secs(10),
+        |spool| spool.status().bytes <= 1024,
+    );
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// D7: repeated halt/resume cycles keep counters monotonic and leak nothing.
+#[tokio::test]
+async fn repeated_halt_resume_cycles_do_not_leak() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let blocker = path.join("state.json.tmp");
+    let mut previous = spool.status();
+
+    for cycle in 0..3 {
+        std::fs::create_dir(&blocker).unwrap();
+        drive_until_halted(&spool);
+        assert!(spool.status().halted, "cycle {cycle}: must halt");
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while spool.halted() && std::time::Instant::now() < deadline {
+            spool.try_admit(event("svc", 3, 32));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!spool.halted(), "cycle {cycle}: must resume");
+        spool.flush_for_test();
+
+        let now = spool.status();
+        assert!(
+            now.resumes > previous.resumes,
+            "cycle {cycle}: resumes must advance ({} -> {})",
+            previous.resumes,
+            now.resumes
+        );
+        assert!(
+            now.halted_ms >= previous.halted_ms,
+            "cycle {cycle}: halted_ms must be monotonic"
+        );
+        assert!(
+            now.halt_rejections >= previous.halt_rejections,
+            "cycle {cycle}: halt_rejections must be monotonic"
+        );
+        assert!(
+            now.degraded_events >= previous.degraded_events,
+            "cycle {cycle}: degraded_events must be monotonic"
+        );
+        assert!(
+            !now.halted && !now.degraded,
+            "cycle {cycle}: must be healthy"
+        );
+        assert!(!spool.probe_state_for_test(), "cycle {cycle}: probe leaked");
+        previous = now;
+    }
 
     drop(spool);
     cleanup(&path);

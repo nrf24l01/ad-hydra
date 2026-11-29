@@ -185,6 +185,7 @@ impl Disk {
             last_seq: 0,
             bytes: 0,
             per_service: Vec::new(),
+            unlink_failed: false,
         });
         Ok(())
     }
@@ -410,7 +411,10 @@ impl Disk {
         // instead of burning CPU and counters on a device that keeps failing; a
         // short streak tolerance keeps one transient error from disabling capture
         // for the whole process.
-        metrics.mark_degraded();
+        metrics.note_write_failed();
+        // A failed probe is also a failed batch: arm the bounded probe backoff so
+        // a genuinely dead disk sees a trickle, not a spin.
+        metrics.record_probe_failure();
 
         // Do not latch while trimming can still make room: a quota/ENOSPC failure
         // with acked data waiting to be trimmed is not a dead device. One bounded
@@ -445,6 +449,16 @@ impl Disk {
         self.failures = 0;
         self.degraded = false;
         metrics.resume();
+        // A successful commit also proves health: this is a real degraded ->
+        // healthy transition, so clear the flag here (not inside `resume`, which
+        // runs on ACK/trim too and must not flap health on a broken unlink).
+        metrics.note_healthy();
+    }
+
+    /// Record a *real* health transition, so `degraded_events` counts episodes
+    /// rather than commits. `mark_degraded` already dedupes while degraded.
+    fn note_unhealthy(metrics: &Metrics) {
+        metrics.mark_degraded();
     }
 
     fn mark_poisoned(&mut self, metrics: &Metrics, loss: &LossLedger) {
@@ -608,13 +622,24 @@ impl Disk {
                 continue;
             }
             match segments::remove_segment(&self.dir, meta.index) {
-                Ok(()) => released.extend(meta.per_service.iter().copied()),
+                Ok(()) => {
+                    if meta.unlink_failed {
+                        metrics.record_unlink_recovered();
+                    }
+                    released.extend(meta.per_service.iter().copied());
+                }
                 Err(_) => {
                     // The file still occupies disk: keep it tracked and accounted,
                     // and make the condition observable (a non-zero
-                    // `unlink_failures` with bytes still accounted).
-                    metrics.record_unlink_failure();
-                    metrics.mark_degraded();
+                    // `unlink_failures` with bytes still accounted). Count the
+                    // segment as pending **once**: health is derived from that
+                    // set, so a persistent failure is one episode, not one per
+                    // commit.
+                    let mut meta = meta;
+                    if !meta.unlink_failed {
+                        meta.unlink_failed = true;
+                        metrics.record_unlink_failure();
+                    }
                     keep.push(meta);
                 }
             }
@@ -636,6 +661,9 @@ impl Disk {
                 .and_then(|_| self.current.sync_all())
             {
                 Ok(()) => {
+                    if meta.unlink_failed {
+                        metrics.record_unlink_recovered();
+                    }
                     released.extend(meta.per_service.iter().copied());
                     self.current_len = 0;
                     meta.first_seq = 0;
@@ -644,8 +672,10 @@ impl Disk {
                     meta.per_service.clear();
                 }
                 Err(_) => {
-                    metrics.record_unlink_failure();
-                    metrics.mark_degraded();
+                    if !meta.unlink_failed {
+                        meta.unlink_failed = true;
+                        metrics.record_unlink_failure();
+                    }
                 }
             }
         }
@@ -655,6 +685,7 @@ impl Disk {
                 .into_iter()
                 .map(|(id, bytes)| (self.services.name(id).to_owned(), bytes))
                 .collect();
+            metrics.clear_capacity_pressure();
             let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
             account.ack(&per_service);
             metrics

@@ -146,6 +146,9 @@ pub struct SpoolStatus {
     /// Segment unlink/truncate failures during ACK/trim (lifetime). Non-zero with
     /// `bytes` still high means acked data is still occupying disk.
     pub unlink_failures: u64,
+    /// Recovery probe attempts / successes (lifetime).
+    pub probe_attempts: u64,
+    pub probe_successes: u64,
     /// SHA-256 hex of the canonical spool path (never the path itself).
     pub path_hash: String,
 }
@@ -300,32 +303,35 @@ impl CaptureSpool {
         // A persistent append/fsync/quota failure stopped admission (design
         // §9.11). Two things re-open it, both evidence-based and bounded:
         //
-        // 1. ACK/trim on the writer thread (the normal path) — see
-        //    `Disk::note_progress`.
-        // 2. A single probe admission, but only while **nothing is at risk**
-        //    (every durable record is already ACKed, so a failed probe loses no
-        //    protected data). Without this, a halt that happens with nothing
-        //    unacked could never receive the ACK that used to be the only way
-        //    back — the same permanent-darkness deadlock in a different shape.
+        // 1. ACK/trim on the writer thread (the normal path) — `Disk::note_progress`.
+        // 2. A bounded probe admission on this thread. A failed probe **cannot**
+        //    lose pre-existing durable records: `fail_batch` releases only its own
+        //    reservation, `rollback` restores `durable_seq`/`next_seq`, and only
+        //    `commit` publishes `durable_seq`. So the probe does not need "nothing
+        //    is at risk" (which was false in the exact gate state `acked = durable
+        //    - 1`, leaving admission halted forever). It is constrained instead by
+        //    the trickle: one probe in flight per writer cycle, plus a bounded
+        //    backoff after repeated failures.
         //
-        // The probe slot is a single flag: at most one probe is in flight per
-        // writer cycle, so a broken device sees a bounded trickle, never a storm.
-        let mut probing = false;
+        // The claim is an RAII guard, so it is released on every early return and
+        // on panic; leaking it was itself a permanent halt.
+        let mut probe: Option<state::ProbeClaim> = None;
         if self.metrics.halted() {
-            let nothing_at_risk = self.metrics.acked_floor.load(Ordering::Acquire)
-                >= self.metrics.durable_seq.load(Ordering::Acquire);
-            if nothing_at_risk && self.metrics.try_claim_probe() {
-                probing = true;
-            } else {
-                self.metrics.reject_halted();
-                self.loss.record(LossReason::AdmissionHalted, 1);
-                return AdmissionOutcome::QuotaFull;
+            match self.metrics.try_claim_probe() {
+                Some(claim) => probe = Some(claim),
+                None => {
+                    self.metrics.reject_halted();
+                    self.loss.record(LossReason::AdmissionHalted, 1);
+                    return AdmissionOutcome::QuotaFull;
+                }
             }
         }
         let size = (format::RECORD_OVERHEAD + encoded) as u64;
         let service = event.service_id.clone();
         let priority = Priority::of(&event);
         let verdict = {
+            // `probe` is still held here, so this early return releases the claim
+            // through the guard's `Drop` — no leak, no permanent halt.
             let Ok(mut account) = self.account.try_lock() else {
                 self.loss.record(LossReason::AdmissionBusy, 1);
                 return AdmissionOutcome::QueueFull;
@@ -344,14 +350,16 @@ impl CaptureSpool {
                     .as_ref()
                     .is_some_and(|sender| sender.try_send(admission).is_ok());
                 if sent {
+                    // The writer now owns the slot: it clears it on success
+                    // (`note_progress`) or on failure (`record_probe_failure`).
+                    if let Some(claim) = probe.take() {
+                        claim.disarm();
+                    }
                     self.wake.unpark();
                     AdmissionOutcome::Admitted
                 } else {
                     // The channel raced full after the reservation. Undo it with a
                     // bounded spin, never a blocking lock on the relay thread.
-                    if probing {
-                        self.metrics.clear_probe();
-                    }
                     if self.release_reservation(&service, size) {
                         self.loss.record(LossReason::AdmissionQueueFull, 1);
                     } else {
@@ -363,27 +371,18 @@ impl CaptureSpool {
                 }
             }
             admission::Verdict::QueueFull => {
-                if probing {
-                    self.metrics.clear_probe();
-                }
                 self.loss.record(LossReason::AdmissionQueueFull, 1);
                 AdmissionOutcome::QueueFull
             }
             admission::Verdict::Budget => {
                 // Ordinary per-service fairness pressure. This is not a spool
                 // health problem, so it must not mark the spool degraded.
-                if probing {
-                    self.metrics.clear_probe();
-                }
                 self.loss.record(LossReason::AdmissionBudget, 1);
                 AdmissionOutcome::QuotaFull
             }
             admission::Verdict::Full => {
-                if probing {
-                    self.metrics.clear_probe();
-                }
                 self.loss.record(LossReason::SpoolFull, 1);
-                self.metrics.mark_degraded();
+                self.metrics.note_capacity_pressure();
                 AdmissionOutcome::QuotaFull
             }
         }
@@ -526,6 +525,8 @@ impl CaptureSpool {
             degraded_events: self.metrics.degraded_events(),
             halted_ms: self.metrics.halted_ms(),
             unlink_failures: self.metrics.unlink_failures(),
+            probe_attempts: self.metrics.probe_attempts(),
+            probe_successes: self.metrics.probe_successes(),
             path_hash: self.path_hash.clone(),
         }
     }
@@ -683,6 +684,39 @@ impl CaptureSpool {
         self.metrics.probe_state_for_test()
     }
 
+    /// Test-only: hold the byte account so a probe hits the `try_lock` early
+    /// return deterministically.
+    #[cfg(test)]
+    pub fn lock_account_for_test(&self) -> std::sync::MutexGuard<'_, admission::Account> {
+        self.account
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Test-only: queued-but-not-yet-written admissions (count, bytes).
+    #[cfg(test)]
+    pub fn pending_for_test(&self) -> (usize, u64) {
+        self.account
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending()
+    }
+
+    /// Test-only: clear the probe slot so a test can claim it deterministically.
+    #[cfg(test)]
+    pub fn reset_probe_for_test(&self) {
+        self.metrics.reset_probe();
+    }
+
+    /// Test-only: claim the probe slot directly, to prove the guard releases it.
+    #[cfg(test)]
+    pub fn claim_probe_for_test(&self) -> state::ProbeClaim {
+        self.metrics
+            .clone()
+            .try_claim_probe()
+            .expect("probe slot must be free")
+    }
+
     /// Test-only: mark the spool poisoned so `replay`/`tail` fail.
     #[cfg(test)]
     pub fn poison_for_test(&self) {
@@ -714,6 +748,12 @@ impl CaptureSpool {
         self.wake.unpark();
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.metrics.durable_seq.load(Ordering::Acquire) < target {
+            // A halted spool cannot commit, so the remaining accepted events are
+            // deliberately not durable. That is the behaviour under test, not a
+            // flush failure: return once the writer has published its halt.
+            if self.metrics.halted() || self.metrics.poisoned.load(Ordering::Acquire) {
+                return;
+            }
             assert!(
                 Instant::now() < deadline,
                 "capture spool flush timed out at {} of {}",

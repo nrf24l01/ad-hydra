@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Condvar, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64},
     },
 };
@@ -35,6 +35,9 @@ pub struct SegmentMeta {
     pub bytes: u64,
     /// `(service id, record bytes)` for the records this segment still holds.
     pub per_service: Vec<(u32, u64)>,
+    /// A previous unlink/truncate attempt for this segment failed, so it is
+    /// already counted in `unlink_pending` and must not be counted twice.
+    pub unlink_failed: bool,
 }
 
 /// Bounded set of authoritative sequence holes discovered by recovery.
@@ -212,30 +215,66 @@ pub struct Metrics {
     resumes: AtomicU64,
     /// Healthy -> degraded transitions (one per episode, not per event).
     degraded_events: AtomicU64,
-    /// One bounded recovery probe may be in flight while halted and nothing is
-    /// at risk. Prevents both a permanent latch and a retry storm.
+    /// One bounded recovery probe may be in flight while halted. Prevents both a
+    /// permanent latch and a retry storm: at most one probe per writer cycle,
+    /// with a bounded backoff after repeated failures.
     probe_in_flight: AtomicBool,
+    /// Consecutive failed probes. Drives the bounded backoff so a genuinely dead
+    /// disk sees a trickle (not a spin) while a recovered one is found quickly.
+    probe_failures: AtomicU64,
+    /// Epoch-ms before which the next probe is not allowed.
+    probe_not_before_ms: AtomicU64,
+    /// Probe outcomes, so the gate can assert the recovery route really ran.
+    probe_attempts: AtomicU64,
+    probe_successes: AtomicU64,
     /// Segment unlink/truncate failures during ACK/trim. A non-zero value with
     /// `bytes` still high is the observable "acked data still on disk" state.
     unlink_failures: AtomicU64,
+    /// Segments currently known to be un-unlinkable. Non-zero means the spool is
+    /// genuinely degraded regardless of commit success, so health cannot flap.
+    unlink_pending: AtomicU64,
+    /// Last published composite health, for edge-counting transitions.
+    last_degraded: AtomicBool,
+    /// A batch failed to append/fsync and has not since been superseded by a
+    /// successful commit. Part of the composite health, cleared on success.
+    write_failed: AtomicBool,
+    /// Admission was refused because the global quota was exhausted. Cleared only
+    /// when trim actually reclaims space, so steady full-but-committing load does
+    /// not flap the health flag.
+    capacity_pressure: AtomicBool,
 }
 
 impl Metrics {
-    /// Mark the spool degraded, counting one transition per episode.
-    pub fn mark_degraded(&self) {
-        if self
-            .degraded
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
-        {
+    /// Publish composite health and count a real healthy -> degraded episode.
+    ///
+    /// Health is **derived**, not a flag each path may set independently:
+    /// `degraded = halted || unlink_pending > 0`. A persistent unlink failure
+    /// therefore keeps the spool degraded across commits (no flap), and
+    /// `degraded_events` counts episodes rather than commits.
+    fn refresh_degraded(&self) {
+        let now = self.halted.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .unlink_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+            || self.write_failed.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .capacity_pressure
+                .load(std::sync::atomic::Ordering::Acquire);
+        self.degraded
+            .store(now, std::sync::atomic::Ordering::Release);
+        let previous = self
+            .last_degraded
+            .swap(now, std::sync::atomic::Ordering::AcqRel);
+        if now && !previous {
             self.degraded_events
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Recompute health after an external change (a successful trim, a resume).
+    pub fn mark_degraded(&self) {
+        self.refresh_degraded();
     }
 
     pub fn degraded(&self) -> bool {
@@ -260,11 +299,14 @@ impl Metrics {
                 std::sync::atomic::Ordering::Release,
             );
         }
-        self.mark_degraded();
+        self.refresh_degraded();
     }
 
-    /// Re-open admission after real progress (commit, or an ACK/trim the device
-    /// accepted). Clears the degradation with it and accounts the halted time.
+    /// Re-open admission after real progress (commit, an ACK/trim the device
+    /// accepted, or a successful probe). Accounts the halted time and the
+    /// transition. Does **not** clear `degraded` here: health is owned by
+    /// [`Metrics::note_healthy`] so a persistent unlink failure keeps the spool
+    /// degraded instead of flapping on every commit.
     pub fn resume(&self) {
         let was_halted = self.halted.swap(false, std::sync::atomic::Ordering::AcqRel);
         if was_halted {
@@ -281,21 +323,120 @@ impl Metrics {
         }
         self.probe_in_flight
             .store(false, std::sync::atomic::Ordering::Release);
-        self.degraded
+        self.probe_failures
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.probe_not_before_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.refresh_degraded();
+    }
+
+    /// A commit succeeded: the write path is healthy again. An outstanding
+    /// unlink failure still keeps the spool degraded, which is the point of
+    /// deriving health instead of clearing it unconditionally.
+    pub fn note_healthy(&self) {
+        self.write_failed
             .store(false, std::sync::atomic::Ordering::Release);
+        self.refresh_degraded();
+    }
+
+    /// Admission hit the global quota (§9.4: report `capture_spool_degraded`).
+    pub fn note_capacity_pressure(&self) {
+        self.capacity_pressure
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.refresh_degraded();
+    }
+
+    /// Trim reclaimed space, so the spool is no longer capacity-degraded.
+    pub fn clear_capacity_pressure(&self) {
+        if self
+            .capacity_pressure
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.refresh_degraded();
+        }
+    }
+
+    /// A batch failed to append/fsync: the write path is degraded until a
+    /// successful commit proves otherwise.
+    pub fn note_write_failed(&self) {
+        self.write_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.refresh_degraded();
+    }
+
+    /// Count a failed probe and arm the bounded backoff.
+    pub fn record_probe_failure(&self) {
+        let failures = self
+            .probe_failures
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
+        // 50 ms, 100, 200, 400, capped at 1 s: bounded, no unbounded spin, and a
+        // recovered device is still found within a second.
+        let shift = failures.min(5) as u32;
+        let backoff = 50u64
+            .saturating_mul(1u64 << shift.saturating_sub(1))
+            .min(1000);
+        self.probe_not_before_ms.store(
+            (super::format::now_ms().max(1) as u64).saturating_add(backoff),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// True when a probe may be attempted now (respecting the backoff).
+    pub fn probe_allowed(&self) -> bool {
+        let not_before = self
+            .probe_not_before_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        not_before == 0 || (super::format::now_ms().max(1) as u64) >= not_before
+    }
+
+    pub fn probe_attempts(&self) -> u64 {
+        self.probe_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn probe_successes(&self) -> u64 {
+        self.probe_successes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn halted(&self) -> bool {
         self.halted.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Claim the single recovery probe slot. `true` means this caller owns it and
-    /// must call [`Metrics::clear_probe`] once the writer resolved the batch (or
-    /// immediately, if the event never reached the writer).
-    pub fn try_claim_probe(&self) -> bool {
-        !self
+    /// Claim the single recovery probe slot.
+    ///
+    /// Returns a [`ProbeClaim`] guard: dropping it — on every early return, on an
+    /// error path, or while unwinding from a panic — releases the slot. There is
+    /// no way to leak the claim by returning early, which is what made a single
+    /// lost `try_lock` race a permanent halt.
+    pub fn try_claim_probe(self: &Arc<Self>) -> Option<ProbeClaim> {
+        if !self.probe_allowed() {
+            return None;
+        }
+        if self
             .probe_in_flight
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        self.probe_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(ProbeClaim {
+            metrics: self.clone(),
+        })
+    }
+
+    /// Mark this probe as the one that restored service.
+    pub fn record_probe_success(&self) {
+        self.probe_successes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -307,6 +448,26 @@ impl Metrics {
     pub fn record_unlink_failure(&self) {
         self.unlink_failures
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.unlink_pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.refresh_degraded();
+    }
+
+    /// A previously failing segment was finally removed/truncated.
+    pub fn record_unlink_recovered(&self) {
+        let pending = self
+            .unlink_pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        if pending > 0 {
+            self.unlink_pending
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.refresh_degraded();
+    }
+
+    pub fn unlink_pending(&self) -> u64 {
+        self.unlink_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn unlink_failures(&self) -> u64 {
@@ -317,6 +478,17 @@ impl Metrics {
     pub fn clear_probe(&self) {
         self.probe_in_flight
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Test-only: clear the probe slot *and* its backoff so a test can claim it.
+    #[cfg(test)]
+    pub fn reset_probe(&self) {
+        self.probe_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.probe_failures
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.probe_not_before_ms
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 
     /// Count an admission refused because the spool is halted.
@@ -352,6 +524,29 @@ impl Metrics {
         } else {
             total.saturating_add((super::format::now_ms().max(1) as u64).saturating_sub(since))
         }
+    }
+}
+
+/// RAII ownership of the single recovery probe slot.
+///
+/// Releases the slot on `Drop`, which covers every early return, every error path
+/// and unwinding from a panic. `disarm()` is used when the probe was handed to the
+/// writer: the writer then resolves it (`note_progress` clears it on success,
+/// `record_probe_failure` on failure), so the guard must not also release it.
+pub struct ProbeClaim {
+    metrics: Arc<Metrics>,
+}
+
+impl ProbeClaim {
+    /// Hand ownership of the slot to the writer's batch resolution.
+    pub fn disarm(mut self) {
+        self.metrics = Arc::new(Metrics::default());
+    }
+}
+
+impl Drop for ProbeClaim {
+    fn drop(&mut self) {
+        self.metrics.clear_probe();
     }
 }
 

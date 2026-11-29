@@ -302,6 +302,7 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         last_seq: 0,
         bytes: 0,
         per_service: Vec::new(),
+        unlink_failed: false,
     }));
     scan.segments.sort_by_key(|meta| meta.index);
 
@@ -392,6 +393,7 @@ impl Scan {
                 last_seq: 0,
                 bytes: 0,
                 per_service: Vec::new(),
+                unlink_failed: false,
             });
             return Ok(true);
         }
@@ -468,6 +470,7 @@ impl Scan {
             last_seq,
             bytes,
             per_service: segment_services.into_iter().collect(),
+            unlink_failed: false,
         });
         Ok(!self.truncated && !self.poisoned)
     }
