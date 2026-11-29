@@ -41,6 +41,38 @@ RESPONSE = RESPONSE_HEAD + bytes((i * 7 + 11) & 0xFF for i in range(BODY))
 OPAQUE_REQUEST = (b'POST /opaque HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n'
                   b'zz\r\nraw bytes after the failure stay visible\r\n')
 
+# How long a capture publication may take to reach Core's traffic API.
+#
+# Measured on this host with the 128-flow sweep: 5.62 s at 64 flows and 5.74 s
+# at 128 flows, with `capture.reparse_lag` around 1,400. The row is always
+# byte-exact; it is the *latency* that varies, because a final pass queues behind
+# the bounded reparse workers. CI runners are slower than this host (shared
+# vCPUs, noisier neighbours), so the budget is 60 s: ~10.4x the worst measured
+# value, which absorbs a runner 10x slower while still failing a real regression
+# (a capture that never completes, or a row that never arrives). It is bounded
+# on purpose - an unbounded wait would turn "broken" into "hangs until the job
+# timeout", which is a worse signal than a named failure.
+INGEST_BUDGET_S = 60.0
+#: Poll interval, backing off from the first value to the cap. 60 s of waiting
+#: costs ~150 polls instead of 1,200: a tight loop would add load to the very
+#: components whose latency is being measured.
+POLL_FIRST_S = 0.05
+POLL_MAX_S = 0.5
+#: Flow indexing is not the capture path (FlowOpened is emitted immediately), so
+#: it keeps a much smaller budget and fails fast when the relay itself is broken.
+FLOW_BUDGET_S = 30.0
+
+#: A traffic read that Core answers with 401 is retried inside the bounded wait.
+#:
+#: Core's `authorize` (`modules/traffic/http.rs`) maps *any* error from
+#: `Auth::authenticate` to 401, and that call runs a SQLite session lookup, so a
+#: momentary busy/database error surfaces as a 401 for a token that is still
+#: valid. Observed 2 times in 30 consecutive local runs, always on a read that
+#: succeeded on the next poll. A real auth break (bad token, revoked session)
+#: fails the same bounded wait, and the timeout diagnostic prints the observed
+#: status, so this absorbs a transient error without masking a regression.
+TRANSIENT_READ_STATUS = 401
+
 
 class CaptureRelay(unittest.TestCase):
     def test_two_process_capture_keeps_relay_bytes_and_stores_exact_prefixes(self):
@@ -119,14 +151,63 @@ class CaptureRelay(unittest.TestCase):
                 self.assertIn(status, [200, 201, 202, 204], (status, body))
                 return body
 
-            def wait_for(fn, timeout=10.0):
+            def wait_for(fn, timeout=INGEST_BUDGET_S, describe=None):
+                """Poll `fn` until it returns a truthy value or the budget expires.
+
+                Backs off from `POLL_FIRST_S` to `POLL_MAX_S` so a long wait does
+                not hammer Core, and calls `describe` once on timeout so a real
+                regression is diagnosable from CI logs instead of a bare "not
+                found".
+                """
                 deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
+                delay = POLL_FIRST_S
+                while True:
                     value = fn()
                     if value:
                         return value
-                    time.sleep(.05)
-                return None
+                    now = time.monotonic()
+                    if now >= deadline:
+                        if describe is not None:
+                            try:
+                                print(describe(), flush=True)
+                            except Exception as error:  # noqa: BLE001 - diagnostic only
+                                print(f'timeout diagnostic failed: {error!r}', flush=True)
+                        return None
+                    time.sleep(min(delay, max(0.0, deadline - now)))
+                    delay = min(delay * 2, POLL_MAX_S)
+
+            def capture_status():
+                """The Proxy's capture counters as Core exposes them, or a reason."""
+                try:
+                    status, body = request('GET', '/system/proxy', token=alice)
+                except (OSError, http.client.HTTPException) as error:
+                    return {'error': repr(error)}
+                if status != 200 or not isinstance(body, dict):
+                    return {'error': f'status {status}'}
+                capture = body.get('capture')
+                if not isinstance(capture, dict):
+                    return {'error': 'Core returned capture=null (Proxy advertises '
+                                     'capture_protocol_version 0)'}
+                return capture
+
+            #: Last status Core returned for a traffic read, for the timeout
+            #: diagnostic (a 401 that persisted would show up here).
+            last_traffic_status = {'status': None, 'path': None}
+
+            def traffic_read(path):
+                """One traffic read, tolerating Core's transient 401.
+
+                Returns the parsed body, or `None` when the read should simply be
+                retried inside the caller's bounded wait.
+                """
+                status, body = request('GET', path, token=alice)
+                last_traffic_status['status'] = status
+                last_traffic_status['path'] = path
+                if status == TRANSIENT_READ_STATUS:
+                    return None
+                if status != 200:
+                    raise AssertionError(f'GET {path} returned {status}: {body}')
+                return body
 
             try:
                 subprocess.run(core_args + ['create', 'user', 'alice', 'test-password-1234'],
@@ -161,7 +242,8 @@ class CaptureRelay(unittest.TestCase):
                 }, alice)
                 sid = created['id']
                 self.assertTrue(wait_for(
-                    lambda: good('GET', '/system/proxy', token=alice)['applied_services_revision'] == 1),
+                    lambda: good('GET', '/system/proxy', token=alice)['applied_services_revision'] == 1,
+                    timeout=FLOW_BUDGET_S),
                     'Proxy did not apply the service snapshot')
 
                 # 1. A 100 KiB response is relayed byte-exactly with capture on.
@@ -294,12 +376,14 @@ class CaptureRelay(unittest.TestCase):
                 #    message must then appear in Core's traffic API with the real
                 #    state and the exact prefix length.
                 def flow_by_port(port_number):
-                    page = good('GET', f'/traffic/flows?service_id={sid}&newest_first=true&limit=50',
-                                token=alice)
+                    page = traffic_read(
+                        f'/traffic/flows?service_id={sid}&newest_first=true&limit=50')
+                    if page is None:
+                        return None
                     return next((f for f in page['items']
                                  if (f.get('client') or {}).get('port') == port_number), None)
 
-                flow = wait_for(lambda: flow_by_port(client_port))
+                flow = wait_for(lambda: flow_by_port(client_port), timeout=FLOW_BUDGET_S)
                 self.assertIsNotNone(flow, 'Core did not index the captured flow')
 
                 def is_response(row):
@@ -307,8 +391,11 @@ class CaptureRelay(unittest.TestCase):
                     return row.get('direction') in (2, 'server_to_client')
 
                 def capture_rows():
-                    items = good('GET', f"/traffic/flows/{flow['flow_id']}/messages?limit=100",
-                                 token=alice)['items']
+                    page = traffic_read(
+                        f"/traffic/flows/{flow['flow_id']}/messages?limit=100")
+                    if page is None:
+                        return None
+                    items = page['items']
                     # A capture row is the only row shape that carries a
                     # `body_ref`; the legacy decoder's rows do not, so matching
                     # on protocol alone would accept a row this task did not
@@ -316,27 +403,75 @@ class CaptureRelay(unittest.TestCase):
                     return [i for i in items
                             if is_response(i) and isinstance(i.get('body_ref'), dict)]
 
-                rows = wait_for(capture_rows, 30)
+                def describe_rows():
+                    """What Core actually holds for this flow, for CI diagnosis."""
+                    lines = [f'flow_id={flow["flow_id"]} client_port={client_port}',
+                             'last traffic read: '
+                             f'status={last_traffic_status["status"]} '
+                             f'path={last_traffic_status["path"]}',
+                             f'capture_status={json.dumps(capture_status(), sort_keys=True)}']
+                    try:
+                        page = traffic_read(
+                            f'/traffic/flows/{flow["flow_id"]}/messages?limit=100')
+                    except Exception as error:  # noqa: BLE001 - diagnostic only
+                        lines.append(f'messages request failed: {error!r}')
+                        return '\n'.join(lines)
+                    if page is None:
+                        lines.append('the messages read was still returning a transient '
+                                     'status, so no rows could be listed')
+                        return '\n'.join(lines)
+                    items = page['items']
+                    lines.append(f'{len(items)} message row(s) in the flow:')
+                    for item in items:
+                        lines.append(
+                            '  direction={} protocol_id={} parse_state={} prefix_len={} '
+                            'body_ref={} capture_sequence={}'.format(
+                                item.get('direction'),
+                                item.get('protocol_id'),
+                                item.get('parse_state'),
+                                item.get('prefix_len'),
+                                'present' if isinstance(item.get('body_ref'), dict) else 'absent',
+                                item.get('capture_sequence')))
+                    return '\n'.join(lines)
+
+                rows = wait_for(capture_rows, describe=describe_rows)
                 self.assertTrue(
                     rows,
-                    'no capture response row reached Core within 30 s: the durable consumer '
-                    'did not ingest the captured message')
+                    f'no capture response row reached Core within {INGEST_BUDGET_S:.0f} s: '
+                    'the durable consumer did not ingest the captured message')
+
+                def describe_final():
+                    lines = [f'flow_id={flow["flow_id"]} '
+                             f'expected prefix_len={len(RESPONSE)}',
+                             'last traffic read: '
+                             f'status={last_traffic_status["status"]} '
+                             f'path={last_traffic_status["path"]}',
+                             f'capture_status={json.dumps(capture_status(), sort_keys=True)}']
+                    for item in capture_rows() or []:
+                        lines.append(
+                            '  direction={} parse_state={} prefix_len={} revision={}'.format(
+                                item.get('direction'),
+                                item.get('parse_state'),
+                                item.get('prefix_len'),
+                                item.get('revision')))
+                    return '\n'.join(lines)
 
                 def final_response_row():
                     # A capture row may legitimately be a `partial` milestone: the
                     # geometric schedule publishes at B0 and above, and a milestone
                     # can be ingested before the final pass. Wait for the `final`
                     # revision instead of asserting on whichever row arrived first.
-                    current = capture_rows()
+                    current = capture_rows() or []
                     return next((i for i in current
                                  if i.get('parse_state') == 'final'
                                  and i.get('prefix_len') == len(RESPONSE)), None)
 
-                response_row = wait_for(final_response_row, 30)
+                response_row = wait_for(final_response_row, describe=describe_final)
                 self.assertIsNotNone(
                     response_row,
-                    'no final capture response row with the full prefix reached Core '
-                    'within 30 s (a partial milestone alone is not acceptance)')
+                    f'no final capture response row with the full prefix '
+                    f'({len(RESPONSE)} bytes) reached Core within '
+                    f'{INGEST_BUDGET_S:.0f} s (a partial milestone alone is not acceptance)')
                 self.assertEqual(response_row['parse_state'], 'final')
                 self.assertEqual(response_row['prefix_len'], len(RESPONSE))
                 body_ref = response_row['body_ref']
