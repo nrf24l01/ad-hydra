@@ -157,7 +157,22 @@ fn missing_reference_error(
     parse_state: Option<&str>,
     reason: Option<&str>,
     capture_incomplete: Option<bool>,
+    retention_state: Option<&str>,
 ) -> BodyError {
+    // "Is this a capture row at all?" must be answered by a *capture-only*
+    // marker, not by the absence of a boolean. `retention_state` is written
+    // unconditionally by the capture projection and never by the legacy parsed
+    // -message path, so its presence is a positive marker. Absence of
+    // `capture_incomplete` would be unsafe: a legacy row from an older database
+    // that happens to carry a default `false` would then look like a terminal
+    // capture and be reported as permanently evicted.
+    let Some(retention_state) = retention_state else {
+        // No capture metadata at all: a legacy parsed message, which was never
+        // captured. Nothing to serve, and nothing was lost either.
+        return BodyError::NotFound;
+    };
+    let retention_state = retention_state.trim();
+
     let reason = reason.unwrap_or("").trim();
     if is_retention_loss_reason(reason) {
         return BodyError::Evicted(if reason == "expired" {
@@ -168,17 +183,14 @@ fn missing_reference_error(
             "evicted"
         });
     }
-
-    // `capture_incomplete` is written by every capture row and is absent on a
-    // legacy parsed-message row, which was never captured at all. That is the
-    // honest discriminator; `parse_state` cannot be used because legacy rows
-    // also report `final`.
-    let Some(incomplete) = capture_incomplete else {
-        return BodyError::NotFound;
-    };
+    // Retention may have aged the row out even without a producer reason.
+    if retention_state == "expired" {
+        return BodyError::Evicted("expired");
+    }
 
     let state = parse_state.unwrap_or("").trim();
-    let terminal = incomplete || matches!(state, "final" | "aborted" | "incomplete" | "opaque");
+    let terminal = capture_incomplete.unwrap_or(false)
+        || matches!(state, "final" | "aborted" | "incomplete" | "opaque");
     if terminal {
         // The producer finished and no reference exists, so nothing was
         // retained: retrying can never succeed.
@@ -296,7 +308,7 @@ impl Traffic {
             .run(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len'),json_extract(data,'$.parse_state'),json_extract(data,'$.reason'),json_extract(data,'$.capture_incomplete') FROM traffic_messages WHERE id=?1",
+                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len'),json_extract(data,'$.parse_state'),json_extract(data,'$.reason'),json_extract(data,'$.capture_incomplete'),json_extract(data,'$.retention_state') FROM traffic_messages WHERE id=?1",
                         [&target],
                         |r| {
                             Ok((
@@ -308,6 +320,7 @@ impl Traffic {
                                 r.get::<_, Option<String>>(5)?,
                                 r.get::<_, Option<String>>(6)?,
                                 r.get::<_, Option<bool>>(7)?,
+                                r.get::<_, Option<String>>(8)?,
                             ))
                         },
                     )
@@ -325,6 +338,7 @@ impl Traffic {
             parse_state,
             reason,
             capture_incomplete,
+            retention_state,
         ) = row;
         // A row without a raw reference is not one condition but three, and the
         // row itself says which. Reporting them all the same way is what made a
@@ -334,6 +348,7 @@ impl Traffic {
                 parse_state.as_deref(),
                 reason.as_deref(),
                 capture_incomplete,
+                retention_state.as_deref(),
             ));
         };
         if reference_message_id != id {
@@ -748,70 +763,192 @@ mod tests {
 
     /// Pin the whole no-reference classification table in one place so the
     /// permanent/retryable split cannot drift back.
+    ///
+    /// Every case is asserted with `assert_eq!`; the tuple list is data, not a
+    /// substitute for assertions.
     #[test]
     fn missing_reference_classification_table() {
-        let cases: [(&str, Option<&str>, Option<bool>, BodyError); 9] = [
+        // (parse_state, reason, capture_incomplete, retention_state, expected)
+        type Case<'a> = (&'a str, &'a str, Option<bool>, Option<&'a str>, BodyError);
+        let cases: [Case<'_>; 11] = [
             // Retention loss is permanent regardless of parse state.
             (
                 "incomplete",
-                Some("store_evicted"),
+                "store_evicted",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("evicted"),
             ),
             (
                 "incomplete",
-                Some("capture_store_evicted"),
+                "capture_store_evicted",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("evicted"),
             ),
             (
                 "incomplete",
-                Some("store_quota"),
+                "store_quota",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("evicted"),
             ),
             (
                 "incomplete",
-                Some("expired"),
+                "expired",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("expired"),
             ),
             (
                 "incomplete",
-                Some("store_tail_lost"),
+                "store_tail_lost",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("store_tail_lost"),
             ),
             // Terminal capture with no retention reason: nothing was retained.
             (
                 "incomplete",
-                Some(""),
+                "",
                 Some(true),
+                Some("retained"),
                 BodyError::Evicted("evicted"),
             ),
+            (
+                "final",
+                "",
+                Some(false),
+                Some("retained"),
+                BodyError::Evicted("evicted"),
+            ),
+            // Retention aged the row out even without a producer reason.
+            (
+                "final",
+                "",
+                Some(false),
+                Some("expired"),
+                BodyError::Evicted("expired"),
+            ),
             // Still capturing: retryable.
-            ("started", Some(""), Some(false), BodyError::Pending),
-            ("pending", Some(""), Some(false), BodyError::Pending),
+            (
+                "started",
+                "",
+                Some(false),
+                Some("retained"),
+                BodyError::Pending,
+            ),
+            (
+                "pending",
+                "",
+                Some(false),
+                Some("retained"),
+                BodyError::Pending,
+            ),
             // A store fault on a live capture may clear.
             (
                 "started",
-                Some("store_io"),
+                "store_io",
                 Some(false),
+                Some("retained"),
                 BodyError::Unavailable("store_unavailable"),
             ),
         ];
-        for (state, reason, incomplete, expected) in cases {
+        for (state, reason, incomplete, retention, expected) in cases {
             assert_eq!(
-                missing_reference_error(Some(state), reason, incomplete),
+                missing_reference_error(Some(state), Some(reason), incomplete, retention),
                 expected,
-                "state={state} reason={reason:?} incomplete={incomplete:?}"
+                "state={state} reason={reason:?} incomplete={incomplete:?} retention={retention:?}"
             );
         }
-        // No capture metadata at all: a legacy parsed-message row.
+    }
+
+    /// A legacy parsed-message row must never be reported as a capture loss.
+    ///
+    /// The discriminator is the presence of `retention_state`, a capture-only
+    /// marker. Crucially this also holds for old rows that carry a stale or
+    /// default `capture_incomplete`: absence of a boolean would misclassify
+    /// them, and a `false` plus `parse_state: "final"` would look like a
+    /// terminal capture.
+    #[test]
+    fn legacy_rows_are_not_misclassified_even_with_a_default_capture_incomplete() {
+        // The ordinary legacy shape: no capture fields at all.
         assert_eq!(
-            missing_reference_error(Some("final"), Some(""), None),
+            missing_reference_error(Some("final"), Some(""), None, None),
             BodyError::NotFound
         );
+        // An older database that also stored a default `capture_incomplete`.
+        for incomplete in [Some(false), Some(true)] {
+            assert_eq!(
+                missing_reference_error(Some("final"), Some(""), incomplete, None),
+                BodyError::NotFound,
+                "legacy row with capture_incomplete={incomplete:?}"
+            );
+        }
+        // A stale eviction-looking reason on a legacy row is still not a
+        // capture row: there was never any captured byte to lose.
+        assert_eq!(
+            missing_reference_error(Some("final"), Some("store_evicted"), None, None),
+            BodyError::NotFound
+        );
+        // Sanity: the same shape *with* the capture marker is a capture row.
+        assert_eq!(
+            missing_reference_error(Some("final"), Some("store_evicted"), None, Some("retained")),
+            BodyError::Evicted("evicted")
+        );
+    }
+
+    /// Read path, not just the classifier: a legacy row stored with a default
+    /// `capture_incomplete` must still answer 404, because it carries no capture
+    /// marker. This is the case that was misclassified as `410 Gone` before the
+    /// discriminator became `retention_state`.
+    #[tokio::test]
+    async fn stored_legacy_row_with_default_capture_incomplete_is_not_found() {
+        let (traffic, path) = setup().await;
+        for (id, row) in [
+            (
+                "legacy-default",
+                serde_json::json!({
+                    "message_id": "legacy-default",
+                    "parse_state": "final",
+                    "producer_state": "final",
+                    "capture_incomplete": false,
+                    "reason": ""
+                }),
+            ),
+            (
+                "legacy-evicted-looking",
+                serde_json::json!({
+                    "message_id": "legacy-evicted-looking",
+                    "parse_state": "final",
+                    "capture_incomplete": true,
+                    "reason": "store_evicted"
+                }),
+            ),
+        ] {
+            let id = id.to_owned();
+            let inserted = id.clone();
+            traffic
+                .auth
+                .db
+                .run(move |db| {
+                    db.execute(
+                        "INSERT INTO traffic_messages(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,?5)",
+                        rusqlite::params![inserted, "flow", "svc", 1_700_000_000_000i64, row.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = traffic
+                .capture_body(id.clone(), None, 0, 64, actor(), "r".into())
+                .await
+                .unwrap_err();
+            assert_eq!(error, BodyError::NotFound, "{id}");
+            assert_eq!(error.status(), StatusCode::NOT_FOUND, "{id}");
+        }
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
