@@ -9,7 +9,10 @@ mod text;
 mod visibility;
 mod ws;
 pub use http::TrafficApi;
-pub use repository::{IngestResult, LiveCounters, LiveSockets, Page, Query, Traffic};
+pub use repository::{
+    DurableBatch, DurableOutcome, IngestResult, LiveCounters, LiveSockets, LossRow, Page, Query,
+    Traffic,
+};
 pub use search::{SearchCoverage, SearchCursor, SearchKind, SearchPage, SearchQuery, SearchScope};
 
 /// Traffic routes. The page-scoped WS lives here beside the unchanged SSE route.

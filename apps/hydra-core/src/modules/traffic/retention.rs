@@ -1,8 +1,166 @@
 use rusqlite::{OptionalExtension, Transaction, params};
 pub(super) const SERVICE_BYTES: i64 = 256 * 1024 * 1024;
+/// Victims deleted by one bounded maintenance pass.
+pub(super) const VICTIMS_PER_PASS: usize = 64;
 
-/// Only the over-budget service is rotated. Whole closed sessions go together;
-/// active sessions keep their cards and a bounded tail rather than becoming orphans.
+/// What one bounded retention pass achieved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum QuotaDisposition {
+    /// Already within the limit; nothing was done.
+    WithinBudget,
+    /// Freed enough bytes.
+    Freed,
+    /// The remaining rows are protected (favourites); the service is over its
+    /// limit and cannot be trimmed further without violating the pin contract.
+    /// The caller must reject only this service's incoming data and let the
+    /// durable cursor advance.
+    QuotaExhausted {
+        service_id: String,
+        blocking_reason: &'static str,
+    },
+}
+
+/// Bounded maintenance pass for the ingest hot path.
+///
+/// Deletes at most [`VICTIMS_PER_PASS`] rows and never loops until the budget is
+/// met. A service whose remaining rows are all protected is reported as
+/// [`QuotaDisposition::QuotaExhausted`] with one loss disposition, so the caller
+/// can keep the transaction, the cursor and every healthy neighbour instead of
+/// rolling the whole batch back.
+pub(super) fn enforce_bounded(
+    tx: &Transaction<'_>,
+    limit: i64,
+    epoch: &str,
+) -> anyhow::Result<QuotaDisposition> {
+    let services = {
+        let mut q = tx.prepare("SELECT service_id FROM traffic_service_budget WHERE bytes>?1")?;
+        q.query_map([limit], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if services.is_empty() {
+        return Ok(QuotaDisposition::WithinBudget);
+    }
+    // The live path has no spool epoch; record the disposition under an explicit
+    // marker rather than inventing one.
+    let epoch = if epoch.is_empty() { "live" } else { epoch };
+    let mut disposition = QuotaDisposition::Freed;
+    for service in services {
+        let used: i64 = tx.query_row(
+            "SELECT bytes FROM traffic_service_budget WHERE service_id=?1",
+            [&service],
+            |r| r.get(0),
+        )?;
+        let mut deleted = 0usize;
+        // Whole closed sessions first: they free the most bytes per victim.
+        let victims = {
+            let mut q = tx.prepare(
+                "SELECT f.id FROM traffic_flows f WHERE f.service_id=?1 AND json_type(f.data,'$.closed')='object' AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=f.id) ORDER BY f.seq LIMIT ?2",
+            )?;
+            q.query_map(params![service, VICTIMS_PER_PASS as i64], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for id in victims {
+            if deleted >= VICTIMS_PER_PASS || within_budget(tx, &service, limit)? {
+                break;
+            }
+            tx.execute(
+                "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2",
+                params![service, id],
+            )?;
+            tx.execute(
+                "DELETE FROM traffic_messages_zstd WHERE service_id=?1 AND flow_id=?2",
+                params![service, id],
+            )?;
+            tx.execute(
+                "DELETE FROM traffic_flows_zstd WHERE service_id=?1 AND id=?2",
+                params![service, id],
+            )?;
+            deleted += 1;
+        }
+        // Then individual messages, still bounded.
+        if !within_budget(tx, &service, limit)? && deleted < VICTIMS_PER_PASS {
+            let messages = {
+                let mut q = tx.prepare(
+                    "SELECT m.id,m.flow_id,m.data FROM traffic_messages_zstd m WHERE m.service_id=?1 AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=m.flow_id) ORDER BY m.seq LIMIT ?2",
+                )?;
+                q.query_map(
+                    params![service, VICTIMS_PER_PASS as i64 - deleted as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            for (id, flow, data) in messages {
+                if deleted >= VICTIMS_PER_PASS || within_budget(tx, &service, limit)? {
+                    break;
+                }
+                // The marker is keyed by the message, so it is deleted coherently.
+                tx.execute("DELETE FROM traffic_messages_zstd WHERE id=?1", [&id])?;
+                let marker = super::repository::terminal_event_id(&id);
+                tx.execute(
+                    "DELETE FROM traffic_events_zstd WHERE event_id=?1",
+                    [&marker],
+                )?;
+                tx.execute(
+                    "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2 AND kind='capture_terminal'",
+                    params![service, flow],
+                )?;
+                mark_incomplete(tx, &flow)?;
+                deleted += 1;
+                let _ = data;
+            }
+        }
+        if !within_budget(tx, &service, limit)? {
+            // Cannot free more within this pass. Record the disposition and stop;
+            // the caller decides to reject only this service's new data.
+            let remaining: i64 = tx.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id=?1",
+                [&service],
+                |r| r.get(0),
+            )?;
+            super::repository::write_loss(
+                tx,
+                &super::repository::LossRow {
+                    service_id: service.clone(),
+                    epoch: epoch.to_owned(),
+                    reason: "quota_exhausted".into(),
+                    first_seq: 0,
+                    last_seq: 0,
+                    count: 1,
+                    bytes_rejected: remaining.max(0) as u64,
+                },
+            )?;
+            tx.execute(
+                "INSERT INTO traffic_quota_state(service_id,exhausted,bytes,reason,updated_ms) VALUES(?1,1,?2,'protected_rows',?3) ON CONFLICT(service_id) DO UPDATE SET exhausted=1,bytes=excluded.bytes,reason=excluded.reason,updated_ms=excluded.updated_ms",
+                params![service, remaining, used],
+            )?;
+            disposition = QuotaDisposition::QuotaExhausted {
+                service_id: service,
+                blocking_reason: "protected_rows",
+            };
+        } else {
+            // Cleared once a pass fits the budget again.
+            tx.execute(
+                "DELETE FROM traffic_quota_state WHERE service_id=?1",
+                [&service],
+            )?;
+        }
+    }
+    Ok(disposition)
+}
+
+/// Exhaustive rotation for explicit control paths and tests.
+///
+/// The ingest hot path uses [`enforce_bounded`]; this keeps the original
+/// loop-until-under-budget semantics for callers that may block.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn enforce(tx: &Transaction<'_>, limit: i64) -> anyhow::Result<()> {
     let services = {
         let mut q = tx.prepare("SELECT service_id FROM traffic_service_budget WHERE bytes>?1")?;

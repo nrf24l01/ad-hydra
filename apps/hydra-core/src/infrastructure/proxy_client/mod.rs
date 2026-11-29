@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod critical;
 use anyhow::{Context, ensure};
 use hydra_domain::ServiceSnapshot;
@@ -53,6 +54,11 @@ pub async fn apply(
         .into_inner())
 }
 pub async fn events(channel: Channel) -> anyhow::Result<tonic::Streaming<v1::EventBatch>> {
+    // The lifecycle/legacy stream stays on protocol version 0 on purpose: the
+    // Proxy answers a capture-capable subscriber with the durable spool stream
+    // *instead of* the live broadcast, so claiming version 1 here would silently
+    // drop `flow_opened`/`flow_closed`/`rule_hit`. Capture is consumed by
+    // `capture::CaptureConsumer` on its own version-1 stream.
     Ok(ProxyTelemetryClient::new(channel)
         .stream_telemetry(v1::StreamTelemetryRequest {
             max_events_per_batch: 64,
@@ -60,6 +66,45 @@ pub async fn events(channel: Channel) -> anyhow::Result<tonic::Streaming<v1::Eve
         })
         .await?
         .into_inner())
+}
+
+/// Real durable-capture ACK: advances the Proxy spool floor only after Core's
+/// SQLite transaction committed (the caller guarantees the ordering).
+pub struct ProxyCaptureAck {
+    channel: Channel,
+    actor: v1::Actor,
+}
+
+impl ProxyCaptureAck {
+    pub fn new(channel: Channel) -> Self {
+        Self {
+            channel,
+            actor: system_actor(),
+        }
+    }
+}
+
+impl capture::CaptureAck for ProxyCaptureAck {
+    fn ack(&self, epoch: String, through_sequence: u64) -> capture::AckFuture<'_> {
+        Box::pin(async move {
+            let reply = ProxyControlClient::new(self.channel.clone())
+                .ack_capture(request(v1::AckCaptureRequest {
+                    proxy_epoch_id: epoch,
+                    through_sequence,
+                    actor: Some(self.actor.clone()),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                }))
+                .await?
+                .into_inner();
+            // A floor below the request means the spool trimmed differently; it
+            // is not data loss, but a foreign epoch is a real inconsistency.
+            anyhow::ensure!(
+                reply.acknowledged_through >= through_sequence || through_sequence == 0,
+                "capture ack floor regressed below the committed sequence"
+            );
+            Ok(())
+        })
+    }
 }
 pub async fn load_snapshot(path: &Path) -> anyhow::Result<ServiceSnapshot> {
     ensure!(
@@ -96,6 +141,49 @@ pub async fn reconcile(
         }
         tokio::select! {_=shutdown.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
     }
+}
+
+/// Spawn the durable capture consumer beside the control/telemetry session.
+///
+/// It is a separate stream and a separate task on purpose: capture delivery must
+/// never block, or be blocked by, control-plane reconciliation. It resumes from
+/// Core's committed cursor and only ACKs a batch after that batch's SQLite
+/// transaction committed.
+pub fn spawn_capture_consumer(
+    socket: PathBuf,
+    traffic: crate::modules::traffic::Traffic,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            // Reconnect creates a fresh channel, so a rotated Proxy socket is
+            // picked up with the same version-1 request and committed cursor.
+            match connect(&socket).await {
+                Ok(channel) => {
+                    let consumer = capture::CaptureConsumer::new(
+                        traffic.clone(),
+                        socket.clone(),
+                        std::sync::Arc::new(ProxyCaptureAck::new(channel)),
+                        shutdown.clone(),
+                        capture::ConsumerConfig::default(),
+                    );
+                    // `run` supervises its own reconnects and returns only on
+                    // shutdown; returning early means the socket is gone.
+                    consumer.run().await;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "capture consumer connect failed; retrying");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+            }
+        }
+    })
 }
 async fn sync(channel: Channel, control: &crate::modules::services::Control) -> anyhow::Result<()> {
     let desired = control.desired().await?;

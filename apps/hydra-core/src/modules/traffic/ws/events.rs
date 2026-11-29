@@ -42,6 +42,23 @@ pub(super) async fn handle_event(t: &Traffic, session: &mut Session, out: &Outbo
                 }),
             );
         }
+        "message_update" => {
+            // A committed capture milestone. It replaces the in-progress entry by
+            // `message_id` + `revision`; it is never a new conversation row and it
+            // carries no raw bytes. Filtered by the same subscription scope as a
+            // final `message` so a milestone cannot leak an out-of-scope flow.
+            if session.selected.as_deref() != Some(flow_id.as_str()) {
+                return;
+            }
+            if !event_matches(t, session.query.as_ref(), &event).await {
+                return;
+            }
+            session.counters.messages_seen += 1;
+            out.emit(
+                generation,
+                message_update_frame(generation, &flow_id, event),
+            );
+        }
         "flag_detected" => {
             // Updates `has_flag` in place; never inserted as a flow. Filtered by
             // the same subscription scope as every other event.
@@ -110,4 +127,36 @@ pub(super) async fn handle_event(t: &Traffic, session: &mut Session, out: &Outbo
         }
         _ => {}
     }
+}
+
+/// The additive `message_update` frame (design §11.3).
+///
+/// Only merge inputs are copied: the client keys on `message_id` + `revision` and
+/// keeps its own decoded fields, so this frame never re-sends the whole row and
+/// never carries raw bytes.
+fn message_update_frame(generation: u64, flow_id: &str, event: Value) -> Value {
+    let mut frame = serde_json::Map::new();
+    frame.insert("type".into(), "message_update".into());
+    frame.insert("generation".into(), generation.into());
+    frame.insert("flow_id".into(), flow_id.into());
+    for key in [
+        "message_id",
+        "revision",
+        "direction",
+        "state",
+        "prefix_len",
+        "body_bytes_seen",
+        "has_body_length",
+        "body_length",
+        "preview_mode",
+        "preview",
+        "preview_offset",
+        "preview_truncated",
+        "entire_parse",
+    ] {
+        if let Some(value) = event.get(key) {
+            frame.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(frame)
 }

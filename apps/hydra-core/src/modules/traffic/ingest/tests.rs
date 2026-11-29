@@ -515,3 +515,337 @@ async fn legacy_parsed_message_stays_a_final_revision_one_row() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// `convert` measures the *complete* stored text, including `occurred_at`.
+///
+/// The earlier bug added `occurred_at` after the cap check, so a borderline row
+/// passed `convert` and then tripped `hydra_zstd`'s input cap inside the
+/// transaction, aborting the whole batch. This pins the invariant directly.
+#[test]
+fn the_measured_legacy_text_already_contains_occurred_at() {
+    let event = proto::Event {
+        event_id: "e".into(),
+        flow_id: "flow".into(),
+        service_id: "svc".into(),
+        occurred_at: Some({
+            let mut stamp = proto::Event::default().occurred_at.unwrap_or_default();
+            stamp.seconds = 1_700_000_000;
+            stamp
+        }),
+        payload: Some(Payload::RuleHit(proto::RuleHit {
+            rule_id: "r".into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let row = crate::modules::traffic::repository::convert(event).unwrap();
+    let stored: serde_json::Value = serde_json::from_str(row.stored_text()).unwrap();
+    assert_eq!(stored["occurred_at"], "2023-11-14T22:13:20.000Z");
+    // The stored text is what the encoder will see: it is already complete.
+    assert!(row.stored_text().len() <= 65_536);
+}
+
+/// A row that cannot fit is poison for itself on the live path: the batch still
+/// commits its healthy neighbour and never returns an error.
+#[tokio::test]
+async fn an_unfittable_legacy_row_is_poison_and_never_aborts_the_batch() {
+    let (traffic, path) = setup().await;
+    let oversized = proto::Event {
+        event_id: "poison".into(),
+        flow_id: "flow-bad".into(),
+        service_id: "svc".into(),
+        payload: Some(Payload::RuleHit(proto::RuleHit {
+            rule_id: "r".repeat(70_000),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let healthy = capture_event("good", "flow", "svc", capture_message("flow", 4, 1));
+    let result = traffic
+        .ingest(batch(vec![oversized, healthy]))
+        .await
+        .expect("a poison row must never fail the batch");
+    assert_eq!(result.accepted, 1, "the healthy neighbour is stored");
+    assert_eq!(
+        result.rejected, 1,
+        "the oversized row is counted, not retried"
+    );
+    assert!(traffic.message("flow:2:1".into()).await.unwrap().is_some());
+    assert!(
+        traffic
+            .flows(Query::default())
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|flow| flow["flow_id"] != "flow-bad")
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// On the durable path the spool stamp is added after conversion, so a row that
+/// only just fits can still overflow. It must be poison, never a batch abort, and
+/// the cursor must still advance past it.
+#[tokio::test]
+async fn a_row_that_only_overflows_after_the_spool_stamp_is_poison() {
+    let (traffic, path) = setup().await;
+    // Find the largest rule id `convert` still accepts.
+    let mut fits = None;
+    for extra in (0..4096).rev() {
+        let event = proto::Event {
+            event_id: "durable-poison".into(),
+            flow_id: "flow-bad".into(),
+            service_id: "svc".into(),
+            payload: Some(Payload::RuleHit(proto::RuleHit {
+                rule_id: "r".repeat(65_000 + extra),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        if crate::modules::traffic::repository::convert(event).is_ok() {
+            fits = Some(65_000 + extra);
+            break;
+        }
+    }
+    let rule_id_len = fits.expect("a near-cap rule id must exist");
+    // A long epoch pushes the re-measured row over the cap.
+    let epoch = "e".repeat(128);
+    let oversized = proto::Event {
+        event_id: "durable-poison".into(),
+        flow_id: "flow-bad".into(),
+        service_id: "svc".into(),
+        capture_sequence: 1,
+        spool_epoch_id: epoch.clone(),
+        payload: Some(Payload::RuleHit(proto::RuleHit {
+            rule_id: "r".repeat(rule_id_len),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut healthy = capture_event("good", "flow", "svc", capture_message("flow", 4, 1));
+    healthy.capture_sequence = 2;
+    healthy.spool_epoch_id = epoch.clone();
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: epoch.clone(),
+            through_sequence: 2,
+            events: vec![oversized, healthy],
+            losses: Vec::new(),
+        })
+        .await
+        .expect("a poison row must never fail the durable commit");
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.rejected, 1);
+    // The poison is committed as a rejection, so the spool is not wedged behind it.
+    assert_eq!(outcome.committed_sequence, 2);
+    assert_eq!(
+        traffic.capture_cursor(epoch.clone()).await.unwrap(),
+        Some(2)
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The live channel carries a `message_update` per committed milestone and one
+/// authoritative `message` on the terminal revision — and nothing for a
+/// duplicate or stale revision.
+#[tokio::test]
+async fn committed_capture_revisions_are_published_live() {
+    let (traffic, path) = setup().await;
+    let mut live = traffic.events.subscribe();
+    let mut take = || {
+        let mut frames = Vec::new();
+        while let Ok(frame) = live.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    };
+
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1",
+            "flow",
+            "svc",
+            capture_message("flow", 1, 1),
+        )]))
+        .await
+        .unwrap();
+    let frames = take();
+    assert_eq!(frames.len(), 1, "one frame per committed revision");
+    assert_eq!(frames[0]["kind"], "message_update");
+    assert_eq!(frames[0]["message_id"], "flow:2:1");
+    assert_eq!(frames[0]["state"], "started");
+    assert_eq!(frames[0]["revision"], 1);
+    assert_eq!(frames[0]["prefix_len"], 27);
+    // A milestone frame carries merge inputs only: no parsed body, no raw bytes.
+    assert!(frames[0].get("fields").is_none());
+    assert!(frames[0].get("body_ref").is_none());
+
+    // The same revision again is a duplicate: no frame at all.
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1",
+            "flow",
+            "svc",
+            capture_message("flow", 1, 1),
+        )]))
+        .await
+        .unwrap();
+    assert!(take().is_empty(), "a duplicate publishes nothing");
+
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e2",
+            "flow",
+            "svc",
+            capture_message("flow", 3, 2),
+        )]))
+        .await
+        .unwrap();
+    let frames = take();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["kind"], "message_update");
+    assert_eq!(frames[0]["state"], "partial");
+    assert_eq!(frames[0]["revision"], 2);
+
+    // The terminal revision is the authoritative row, exactly like a decoded
+    // message, so the conversation replaces the in-progress entry.
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e3",
+            "flow",
+            "svc",
+            capture_message("flow", 4, 3),
+        )]))
+        .await
+        .unwrap();
+    let frames = take();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["kind"], "message");
+    assert_eq!(frames[0]["parse_state"], "final");
+    assert_eq!(frames[0]["revision"], 3);
+    assert_eq!(frames[0]["entire_parse"], true);
+    // The frame matches the committed readback, so a client merge cannot diverge.
+    let stored = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    for key in ["revision", "parse_state", "prefix_len", "entire_parse"] {
+        assert_eq!(frames[0][key], stored[key], "frame/stored {key}");
+    }
+
+    // An older revision is stale: no frame.
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e4",
+            "flow",
+            "svc",
+            capture_message("flow", 3, 2),
+        )]))
+        .await
+        .unwrap();
+    assert!(take().is_empty(), "a stale revision publishes nothing");
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// One stable lifecycle row per message that follows the authoritative terminal.
+#[tokio::test]
+async fn the_terminal_marker_is_stable_and_follows_a_later_terminal() {
+    let (traffic, path) = setup().await;
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1",
+            "flow",
+            "svc",
+            capture_message("flow", 5, 1),
+        )]))
+        .await
+        .unwrap();
+    // A second, higher-revision terminal supersedes the first.
+    let mut late = capture_message("flow", 4, 2);
+    late.reason = "final_after_abort".into();
+    traffic
+        .ingest(batch(vec![capture_event("e2", "flow", "svc", late)]))
+        .await
+        .unwrap();
+
+    let markers = traffic
+        .auth
+        .db
+        .run(|db| {
+            // `traffic_events` is the decoding view: `data` is already text.
+            let mut statement = db.prepare(
+                "SELECT event_id,data FROM traffic_events WHERE flow_id='flow' AND kind='capture_terminal' ORDER BY seq",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(markers.len(), 1, "one marker per message, never two");
+    assert_eq!(markers[0].0, "capture_terminal:flow:2:1");
+    let data: serde_json::Value = serde_json::from_str(&markers[0].1).unwrap();
+    assert_eq!(data["parse_state"], "final", "marker follows the terminal");
+    assert_eq!(data["revision"], 2);
+    assert_eq!(data["reason"], "final_after_abort");
+    // The row names its own marker, so retention can delete it coherently.
+    let row = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    assert_eq!(row["terminal_event_id"], "capture_terminal:flow:2:1");
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A terminal at the same revision still clears an inferred overlay.
+#[tokio::test]
+async fn an_equal_revision_terminal_clears_an_inferred_overlay() {
+    let (traffic, path) = setup().await;
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1",
+            "flow",
+            "svc",
+            capture_message("flow", 3, 5),
+        )]))
+        .await
+        .unwrap();
+    // Task 12 will write this overlay; simulate it at the storage layer.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "UPDATE traffic_messages SET data=json_set(data,'$.inferred_state','incomplete','$.inferred_reason','flow_closed_before_final') WHERE id='flow:2:1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // An authoritative terminal at the same producer revision wins.
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e2",
+            "flow",
+            "svc",
+            capture_message("flow", 4, 5),
+        )]))
+        .await
+        .unwrap();
+    let row = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    assert!(row["inferred_state"].is_null(), "overlay is cleared");
+    assert!(row["inferred_reason"].is_null());
+    assert_eq!(
+        row["producer_revision"], 5,
+        "producer revision is unchanged"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

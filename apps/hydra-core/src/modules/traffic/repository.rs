@@ -135,6 +135,10 @@ pub struct Page {
     pub items: Vec<Value>,
     pub next_cursor: Option<i64>,
 }
+/// One batch of slack above the hard per-service cap: overshoot is bounded by a
+/// single precise batch and never accumulates across passes.
+const MAX_BATCH_BYTES: i64 = 256 * 1024;
+
 #[derive(Default)]
 pub struct IngestResult {
     pub accepted: usize,
@@ -143,6 +147,9 @@ pub struct IngestResult {
     pub rejected: usize,
     /// Capture revisions older than the stored revision.
     pub stale: usize,
+    /// Set when a service cannot free protected rows; only that service's new
+    /// data is refused, and the durable cursor still advances.
+    pub quota_exhausted: Option<String>,
 }
 impl Traffic {
     pub async fn open(auth: AuthState) -> anyhow::Result<Self> {
@@ -162,6 +169,13 @@ impl Traffic {
             .migrate(
                 25,
                 include_str!("../../../../../migrations/0025_decoded_service_zstd.sql"),
+            )
+            .await?;
+        // Durable capture spool state: ACK cursor, floors, tombstones, loss ledger.
+        auth.db
+            .migrate(
+                28,
+                include_str!("../../../../../migrations/0028_capture_spool_state.sql"),
             )
             .await?;
         let (events, _) = broadcast::channel(128);
@@ -230,7 +244,7 @@ impl Traffic {
         let mut prepared = Vec::with_capacity(batch.events.len());
         let mut rejected = 0usize;
         for event in batch.events {
-            match super::ingest::prepare(event) {
+            match super::ingest::prepare(event, None) {
                 Ok(item) => prepared.push(item),
                 Err(error) => {
                     rejected += 1;
@@ -260,7 +274,16 @@ impl Traffic {
                         published.push(data);
                     }
                 }
-                super::retention::enforce(&tx, super::retention::SERVICE_BYTES)?;
+                // Bounded maintenance, not an unbounded per-batch rotation: only a
+                // service over the hard cap plus one batch of slack is touched, at
+                // most `VICTIMS_PER_PASS` rows per pass. A service whose remaining
+                // rows are all protected is reported instead of failing the batch.
+                let admission = super::retention::SERVICE_BYTES + MAX_BATCH_BYTES;
+                if let super::retention::QuotaDisposition::QuotaExhausted { service_id, .. } =
+                    super::retention::enforce_bounded(&tx, admission, "")?
+                {
+                    result.quota_exhausted = Some(service_id);
+                }
                 // Hydrate lifecycle notifications from committed indexes to preserve that state.
                 // Keep this to lifecycle kinds only: `message` events are also the canonical SSE
                 // payload and must stay byte-identical to `message()` readback. Streams derives
@@ -591,6 +614,21 @@ pub(super) struct Row {
     client: String,
     message_id: String,
     data: String,
+    /// Durable spool position, absent on the live path.
+    sequence: Option<(u64, String)>,
+}
+
+impl Row {
+    /// Stamp the durable spool position this row was committed at.
+    pub(super) fn set_sequence(&mut self, sequence: Option<(u64, String)>) {
+        self.sequence = sequence;
+    }
+
+    /// The complete stored JSON text, for size-bound tests.
+    #[cfg(test)]
+    pub(super) fn stored_text(&self) -> &str {
+        &self.data
+    }
 }
 pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     anyhow::ensure!(
@@ -669,11 +707,17 @@ pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     object.insert("flow_id".into(), event.flow_id.clone().into());
     object.insert("service_id".into(), event.service_id.clone().into());
     object.insert("occurred_ms".into(), at.into());
+    // Include every stored metadata field *before* the size check. Adding
+    // `occurred_at` afterwards would push a borderline row past the encoder cap
+    // inside the transaction, where it can only fail the whole batch.
+    object.insert(
+        "occurred_at".into(),
+        super::ingest::projection::iso8601_ms(at).into(),
+    );
     object.insert("kind".into(), kind.into());
     let data = serde_json::to_string(&data)?;
-    // Keep this aligned with the SQLite CHECK constraints in migrations 0003
-    // and 0005. INSERT OR IGNORE treats a CHECK violation as an ignored row,
-    // which would otherwise be misreported as a duplicate event.
+    // Aligned with `hydra_zstd`'s 65,536-byte input cap and the base-table CHECK.
+    // This is the *complete* stored text, so nothing added later can grow it.
     anyhow::ensure!(data.len() <= 65536, "event row exceeds 64 KiB");
     Ok(Row {
         event_id: event.event_id,
@@ -684,6 +728,7 @@ pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
         client,
         message_id,
         data,
+        sequence: None,
     })
 }
 /// Write one validated event inside the batch transaction.
@@ -708,16 +753,22 @@ fn ingest_legacy(
         }
         return Ok(published);
     }
-    let at: Option<String> = tx.query_row(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",
-        [row.at],
-        |r| r.get(0),
-    )?;
     let mut data: Value = serde_json::from_str(&row.data)?;
-    data["occurred_at"] = at
-        .ok_or_else(|| anyhow::anyhow!("event time outside supported range"))?
-        .into();
+    // A durable row records its spool position so floors, gap detection and
+    // late-after-floor checks survive a restart. The live path records nothing.
+    if let Some((sequence, epoch)) = &row.sequence {
+        data["capture_sequence"] = (*sequence).into();
+        data["spool_epoch_id"] = epoch.as_str().into();
+    }
     row.data = serde_json::to_string(&data)?;
+    // The stored text is re-measured after the only field added post-conversion.
+    // A row that cannot fit is poison for *itself*: rejecting it here keeps a
+    // single malformed event from failing the batch (and from reaching
+    // `hydra_zstd`'s input cap, which would abort the transaction).
+    if row.data.len() > 65536 {
+        result.rejected += 1;
+        return Ok(None);
+    }
     // Uniqueness-only conflict handling: a CHECK violation is a poison row, not
     // a duplicate event, so it must never be reported as `duplicates`.
     let inserted = match tx.execute(
@@ -725,7 +776,16 @@ fn ingest_legacy(
         params![row.event_id, row.flow_id, row.kind, row.data, row.service_id],
     ) {
         Ok(inserted) => inserted,
+        // A CHECK violation is this row's own defect: poison, not duplicate.
         Err(error) if is_constraint_check(&error) => {
+            result.rejected += 1;
+            return Ok(None);
+        }
+        // The encoder refuses exactly one deterministic shape: text above its
+        // 64 KiB input cap. That is also this row's own defect, so it is poison
+        // rather than a batch abort. Any other error is a real storage failure
+        // and must propagate: never swallow an arbitrary database error.
+        Err(error) if is_encoder_oversize(&error) => {
             result.rejected += 1;
             return Ok(None);
         }
@@ -789,12 +849,114 @@ fn ingest_capture(
         return pinned_incomplete(tx, flow_id, service_id);
     }
     let revision = row["revision"].as_u64().unwrap_or(0);
-    match upsert_capture(tx, capture, revision)? {
+    let outcome = upsert_capture(tx, capture, revision)?;
+    match outcome {
         UpsertOutcome::Inserted | UpsertOutcome::Updated => result.accepted += 1,
         UpsertOutcome::Duplicate => result.duplicates += 1,
         UpsertOutcome::Stale => result.stale += 1,
     }
-    Ok(None)
+    // Only a committed insert/update is published. A duplicate or stale revision
+    // must never re-emit a frame the UI already has (or one that is older).
+    if matches!(outcome, UpsertOutcome::Duplicate | UpsertOutcome::Stale) {
+        return Ok(None);
+    }
+    Ok(Some(capture_frame(row)?))
+}
+
+/// Build the live frame for one committed capture revision.
+///
+/// A terminal revision is the authoritative row, published as `kind: "message"`
+/// exactly like a legacy decoded message so the conversation replaces the
+/// in-progress entry. A milestone is a bounded `kind: "message_update"` carrying
+/// only the fields the UI merges (design §11.3) — never the whole row, and never
+/// raw bytes.
+fn capture_frame(row: &Value) -> anyhow::Result<Value> {
+    let terminal = capture_is_terminal(row["parse_state"].as_str().unwrap_or(""));
+    let mut frame = serde_json::Map::new();
+    for key in [
+        "event_id",
+        "flow_id",
+        "service_id",
+        "occurred_ms",
+        "occurred_at",
+        "message_id",
+        "direction",
+        "revision",
+        "producer_state",
+        "producer_revision",
+        "parse_state",
+    ] {
+        if let Some(value) = row.get(key) {
+            frame.insert(key.to_owned(), value.clone());
+        }
+    }
+    if terminal {
+        // The authoritative row, same shape as a decoded message row.
+        frame.insert("kind".into(), "message".into());
+        for key in [
+            "protocol_id",
+            "message_type",
+            "fields",
+            "headers",
+            "trailers",
+            "preview",
+            "preview_mode",
+            "preview_offset",
+            "preview_truncated",
+            "headers_truncated",
+            "trailers_truncated",
+            "fields_truncated",
+            "generation",
+            "prefix_len",
+            "durable_prefix",
+            "wire_bytes",
+            "entity_bytes",
+            "parsed_through",
+            "reparse_count",
+            "bytes_reparsed",
+            "body_bytes_seen",
+            "has_body_length",
+            "body_length",
+            "entire_parse",
+            "entire_parse_supported",
+            "content_decoded",
+            "amplification",
+            "retention_state",
+            "capture_incomplete",
+            "terminal_unknown",
+            "reason",
+            "opaque_offset",
+            "body_ref",
+            "terminal_event_id",
+            "inferred_state",
+            "inferred_reason",
+            "inferred_at_ms",
+        ] {
+            if let Some(value) = row.get(key) {
+                frame.insert(key.to_owned(), value.clone());
+            }
+        }
+    } else {
+        // Milestone update: exactly the additive `message_update` payload.
+        frame.insert("kind".into(), "message_update".into());
+        frame.insert("state".into(), row["parse_state"].clone());
+        for key in [
+            "prefix_len",
+            "body_bytes_seen",
+            "has_body_length",
+            "body_length",
+            "preview_mode",
+            "preview",
+            "preview_offset",
+            "preview_truncated",
+            "entire_parse",
+        ] {
+            if let Some(value) = row.get(key) {
+                frame.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(Value::Object(frame))
 }
 
 /// Favourite pin state `(decoded bytes, message count)`, when the flow is pinned.
@@ -884,6 +1046,20 @@ fn merge_flow_stub(
 /// `SQLITE_CONSTRAINT_CHECK`: the row itself is invalid, not a duplicate.
 pub(super) const SQLITE_CONSTRAINT_CHECK: i32 = 275;
 
+/// The scalar-function error `hydra_zstd` raises for input above its cap.
+///
+/// This is deterministic on the row's own bytes, so it is a per-row defect and
+/// never a reason to fail a batch. Matched by message text so an unrelated user
+/// function error is still propagated.
+fn is_encoder_oversize(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::UserFunctionError(inner) => {
+            inner.to_string() == "decoded record exceeds 64 KiB"
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn is_constraint_check(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -943,13 +1119,17 @@ pub fn upsert_capture(
         )
         .optional()?;
     let previous: Option<Value> = existing.as_deref().map(serde_json::from_str).transpose()?;
-    let was_terminal = previous
-        .as_ref()
-        .is_some_and(|old| capture_is_terminal(old["parse_state"].as_str().unwrap_or("")));
     let terminal = capture_is_terminal(state);
+    // A terminal marker is keyed by the message, so it is written on every
+    // authoritative terminal and updated in place: it always matches the row.
+    let marker_id = terminal.then(|| terminal_event_id(message_id));
     let outcome = match previous {
         None => {
-            let changed = tx.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![message_id,flow_id,service_id,occurred_ms,serde_json::to_string(row)?])?;
+            let mut stored = row.clone();
+            if let (Some(object), Some(marker)) = (stored.as_object_mut(), marker_id.as_ref()) {
+                object.insert("terminal_event_id".into(), marker.as_str().into());
+            }
+            let changed = tx.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![message_id,flow_id,service_id,occurred_ms,serde_json::to_string(&stored)?])?;
             if changed == 0 {
                 return Ok(UpsertOutcome::Duplicate);
             }
@@ -961,6 +1141,26 @@ pub fn upsert_capture(
                 return Ok(UpsertOutcome::Stale);
             }
             if revision == stored {
+                // An authoritative terminal at the same revision still clears an
+                // inferred overlay (design §8.2/§8.3); nothing else is rewritten.
+                if terminal && has_overlay(&previous) {
+                    let mut merged = previous.clone();
+                    if let Some(object) = merged.as_object_mut() {
+                        for key in ["inferred_state", "inferred_reason", "inferred_at_ms"] {
+                            object.insert(key.to_owned(), Value::Null);
+                        }
+                        object.insert(
+                            "terminal_event_id".into(),
+                            marker_id.clone().unwrap_or_default().into(),
+                        );
+                    }
+                    tx.execute(
+                        "UPDATE traffic_messages_zstd SET data=hydra_zstd(?2) WHERE id=?1",
+                        params![message_id, serde_json::to_string(&merged)?],
+                    )?;
+                    write_terminal_event(tx, &merged)?;
+                    return Ok(UpsertOutcome::Duplicate);
+                }
                 return Ok(UpsertOutcome::Duplicate);
             }
             let mut merged = row.clone();
@@ -980,10 +1180,22 @@ pub fn upsert_capture(
                         }
                     }
                 }
+                // A stable marker id so retention and the loss ledger can name
+                // the one lifecycle row for this message.
+                let marker = marker_id.clone().or_else(|| {
+                    previous
+                        .get("terminal_event_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                if let Some(marker) = marker {
+                    object.insert("terminal_event_id".into(), marker.into());
+                }
             }
+            let merged = rebound(merged)?;
             let changed = tx.execute(
                 "UPDATE traffic_messages_zstd SET flow_id=?2,service_id=?3,data=hydra_zstd(?4) WHERE id=?1 AND COALESCE(json_extract(hydra_text(data),'$.revision'),0) < ?5",
-                params![message_id, flow_id, service_id, serde_json::to_string(&merged)?, revision as i64],
+                params![message_id, flow_id, service_id, merged, revision as i64],
             )?;
             if changed == 0 {
                 return Ok(UpsertOutcome::Stale);
@@ -992,10 +1204,39 @@ pub fn upsert_capture(
         }
     };
     ensure_flow_stub(tx, row)?;
-    if terminal && !was_terminal {
-        write_terminal_event(tx, row)?;
+    if terminal {
+        // Re-read the committed row so the marker describes what is stored, not
+        // the incoming revision that a concurrent guard may have rejected.
+        let committed: String = tx.query_row(
+            "SELECT hydra_text(data) FROM traffic_messages_zstd WHERE id=?1",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        let committed: Value = serde_json::from_str(&committed)?;
+        write_terminal_event(tx, &committed)?;
     }
     Ok(outcome)
+}
+
+/// True when a stored row carries a non-null inferred overlay.
+fn has_overlay(row: &Value) -> bool {
+    ["inferred_state", "inferred_reason"]
+        .iter()
+        .any(|key| row.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+/// Re-apply the row size chain after merging stored metadata.
+///
+/// The merged row can only grow by the fixed-width time fields, the stable
+/// marker id and an overlay, but a merged row above the cap would fail the whole
+/// batch at the encoder, so it is measured again here.
+fn rebound(row: Value) -> anyhow::Result<String> {
+    let text = serde_json::to_string(&row)?;
+    anyhow::ensure!(
+        text.len() <= super::ingest::projection::MAX_ROW_BYTES,
+        "merged capture row exceeds the row cap"
+    );
+    Ok(text)
 }
 
 /// A capture message can arrive before its `flow_opened`. Create an explicit,
@@ -1024,17 +1265,33 @@ fn ensure_flow_stub(tx: &Transaction<'_>, row: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One bounded lifecycle row per message terminal, deduplicated by `event_id`.
+/// Stable `event_id` of the one lifecycle row for a message.
+///
+/// Keying the marker by the message (not by the producer event that happened to
+/// be the first terminal) keeps it singular, addressable and coherent when a
+/// later, higher-revision terminal supersedes it.
+pub fn terminal_event_id(message_id: &str) -> String {
+    format!("capture_terminal:{message_id}")
+}
+
+/// Upsert the one bounded lifecycle row for a message terminal.
+///
+/// The marker follows the authoritative terminal: a later revision replaces the
+/// state and reason in place, guarded by the same revision predicate as the
+/// message row, so it can never lag behind or be orphaned by a re-key.
 fn write_terminal_event(tx: &Transaction<'_>, row: &Value) -> anyhow::Result<()> {
+    let message_id = text(row, "message_id")?;
+    let event_id = terminal_event_id(message_id);
+    let revision = row["revision"].as_i64().unwrap_or(0);
     let data = json!({
-        "event_id": row["event_id"],
+        "event_id": event_id,
         "flow_id": row["flow_id"],
         "service_id": row["service_id"],
         "occurred_ms": row["occurred_ms"],
         "kind": "capture_terminal",
-        "message_id": row["message_id"],
+        "message_id": message_id,
         "parse_state": row["parse_state"],
-        "revision": row["revision"],
+        "revision": revision,
         "reason": row["reason"],
         "terminal_unknown": row["terminal_unknown"],
         "prefix_len": row["prefix_len"],
@@ -1042,15 +1299,251 @@ fn write_terminal_event(tx: &Transaction<'_>, row: &Value) -> anyhow::Result<()>
         "entire_parse": row["entire_parse"],
     });
     let text = serde_json::to_string(&data)?;
-    match tx.execute("INSERT INTO traffic_events_zstd(event_id,flow_id,kind,service_id,data) VALUES(?1,?2,'capture_terminal',?3,hydra_zstd(?4)) ON CONFLICT(event_id) DO NOTHING",params![text_value(row,"event_id")?,text_value(row,"flow_id")?,text_value(row,"service_id")?,text]) {
+    // Insert once, then replace in place while the stored revision is older.
+    let updated = tx.execute(
+        "UPDATE traffic_events_zstd SET flow_id=?2,service_id=?3,data=hydra_zstd(?4) WHERE event_id=?1 AND COALESCE(json_extract(hydra_text(data),'$.revision'),0) < ?5",
+        params![event_id, text_value(row, "flow_id")?, text_value(row, "service_id")?, text, revision],
+    )?;
+    if updated > 0 {
+        return Ok(());
+    }
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_events_zstd WHERE event_id=?1)",
+        [&event_id],
+        |r| r.get(0),
+    )?;
+    if present {
+        // A same-or-newer marker is already authoritative; nothing to do.
+        return Ok(());
+    }
+    match tx.execute("INSERT INTO traffic_events_zstd(event_id,flow_id,kind,service_id,data) VALUES(?1,?2,'capture_terminal',?3,hydra_zstd(?4)) ON CONFLICT(event_id) DO NOTHING",params![event_id,text_value(row,"flow_id")?,text_value(row,"service_id")?,text]) {
         Ok(_) => Ok(()),
-        Err(error) if is_constraint_check(&error) => Ok(()),
+        // A CHECK violation here is a defect in this marker, never a duplicate:
+        // report it so it is counted rather than silently dropped.
+        Err(error) if is_constraint_check(&error) => Err(anyhow::anyhow!(
+            "capture_terminal marker for {message_id} violates a constraint"
+        )),
         Err(error) => Err(error.into()),
     }
 }
 
 fn text_value(row: &Value, key: &str) -> anyhow::Result<String> {
     Ok(text(row, key)?.to_owned())
+}
+
+/// One bounded loss/gap disposition for the durable capture path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LossRow {
+    pub service_id: String,
+    pub epoch: String,
+    pub reason: String,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub count: u64,
+    pub bytes_rejected: u64,
+}
+
+/// One durable spool batch: contiguous, already-ordered events plus the loss
+/// dispositions the reader proved for the same range.
+#[derive(Clone, Debug)]
+pub struct DurableBatch {
+    /// Spool epoch these sequences belong to. Empty is rejected.
+    pub epoch: String,
+    /// Every sequence in `[after_sequence + 1 ..= through_sequence]` is either
+    /// present in `events` or covered by a `losses` entry.
+    pub through_sequence: u64,
+    /// Events in ascending sequence order; each carries `capture_sequence`.
+    pub events: Vec<proto::Event>,
+    pub losses: Vec<LossRow>,
+}
+
+/// What one durable commit actually wrote.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DurableOutcome {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub stale: usize,
+    pub losses: usize,
+    /// Cursor committed in the same transaction as the rows above.
+    pub committed_sequence: u64,
+}
+
+impl Traffic {
+    /// The epoch Core last committed against, so a restart resumes with it
+    /// instead of asking the spool for an unspecified epoch.
+    pub async fn capture_epoch(&self) -> anyhow::Result<Option<String>> {
+        self.auth
+            .db
+            .run(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT spool_epoch_id FROM capture_ack ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// The durable cursor Core committed for `epoch`, if any.
+    pub async fn capture_cursor(&self, epoch: String) -> anyhow::Result<Option<u64>> {
+        anyhow::ensure!(!epoch.is_empty() && epoch.len() <= 128, "invalid epoch");
+        self.auth
+            .db
+            .run(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT last_committed_sequence FROM capture_ack WHERE spool_epoch_id=?1",
+                        [epoch],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .map(|sequence| sequence.max(0) as u64))
+            })
+            .await
+    }
+
+    /// Commit one durable batch **and** its cursor in a single transaction.
+    ///
+    /// The caller may ACK `through_sequence` only after this returns `Ok`: the
+    /// rows, the poison/gap aggregates and `capture_ack` all become durable in
+    /// the same `COMMIT`, so an ACK can never outrun the data it covers.
+    pub async fn commit_durable(&self, batch: DurableBatch) -> anyhow::Result<DurableOutcome> {
+        anyhow::ensure!(!batch.epoch.is_empty(), "durable batch needs an epoch");
+        anyhow::ensure!(batch.epoch.len() <= 128, "invalid epoch");
+        anyhow::ensure!(batch.events.len() <= 256, "batch exceeds 256 events");
+        let DurableBatch {
+            epoch,
+            through_sequence,
+            events,
+            losses,
+        } = batch;
+        // Validate and project before the transaction: one poison event is
+        // counted and dropped, never a whole batch.
+        let mut prepared = Vec::with_capacity(events.len());
+        let mut rejected = 0usize;
+        let mut highest = 0u64;
+        for event in events {
+            let sequence = event.capture_sequence;
+            if sequence == 0 {
+                // A live-only event carries no durable position and must never
+                // advance the cursor.
+                rejected += 1;
+                continue;
+            }
+            anyhow::ensure!(sequence <= through_sequence, "sequence beyond batch");
+            highest = highest.max(sequence);
+            match super::ingest::prepare(event, Some((sequence, &epoch))) {
+                Ok(item) => prepared.push(item),
+                Err(error) => {
+                    rejected += 1;
+                    tracing::debug!(%error, sequence, "durable event rejected as poison");
+                }
+            }
+        }
+        let losses_for_write = losses.clone();
+        let (outcome, published) = self
+            .auth
+            .db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                let mut result = IngestResult {
+                    rejected,
+                    ..IngestResult::default()
+                };
+                let mut published = Vec::new();
+                for item in prepared {
+                    let event = match item {
+                        Prepared::Legacy(row) => ingest_legacy(&tx, row, &mut result)?,
+                        Prepared::Capture(capture) => ingest_capture(&tx, &capture, &mut result)?,
+                    };
+                    if let Some(data) = event {
+                        published.push(data);
+                    }
+                }
+                for loss in &losses_for_write {
+                    write_loss(&tx, loss)?;
+                }
+                // The cursor commits with the rows it describes.
+                tx.execute(
+                    "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) VALUES(?1,?2,?3) ON CONFLICT(spool_epoch_id) DO UPDATE SET last_committed_sequence=MAX(last_committed_sequence,excluded.last_committed_sequence),updated_ms=excluded.updated_ms",
+                    params![epoch, through_sequence as i64, now_ms()],
+                )?;
+                tx.commit()?;
+                Ok((
+                    DurableOutcome {
+                        accepted: result.accepted,
+                        duplicates: result.duplicates,
+                        rejected: result.rejected,
+                        stale: result.stale,
+                        losses: losses_for_write.len(),
+                        committed_sequence: through_sequence,
+                    },
+                    published,
+                ))
+            })
+            .await?;
+        for event in published {
+            let _ = self.events.send(event);
+        }
+        Ok(outcome)
+    }
+}
+
+/// Write one bounded loss/gap aggregate, merging into a neighbouring row for the
+/// same service, epoch and reason so a hot loop cannot grow the ledger.
+pub(super) fn write_loss(tx: &Transaction<'_>, loss: &LossRow) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !loss.service_id.is_empty()
+            && !loss.epoch.is_empty()
+            && !loss.reason.is_empty()
+            && loss.reason.len() <= 128
+            && loss.service_id.len() <= 128,
+        "invalid loss disposition"
+    );
+    anyhow::ensure!(
+        loss.last_seq >= loss.first_seq,
+        "invalid loss sequence range"
+    );
+    let merged = tx.execute(
+        "UPDATE capture_loss SET last_seq=MAX(last_seq,?5),count=count+?6,bytes_rejected=bytes_rejected+?7,updated_ms=?8 WHERE service_id=?1 AND epoch=?2 AND reason=?3 AND first_seq=?4",
+        params![
+            loss.service_id,
+            loss.epoch,
+            loss.reason,
+            loss.first_seq as i64,
+            loss.last_seq as i64,
+            loss.count as i64,
+            loss.bytes_rejected as i64,
+            now_ms()
+        ],
+    )?;
+    if merged == 0 {
+        tx.execute(
+            "INSERT INTO capture_loss(service_id,epoch,reason,first_seq,last_seq,count,bytes_rejected,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                loss.service_id,
+                loss.epoch,
+                loss.reason,
+                loss.first_seq as i64,
+                loss.last_seq as i64,
+                loss.count as i64,
+                loss.bytes_rejected as i64,
+                now_ms()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Wall-clock receipt time in milliseconds, for cursor/loss bookkeeping only.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 pub(super) fn field(

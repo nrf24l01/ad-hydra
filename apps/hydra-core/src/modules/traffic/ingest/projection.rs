@@ -573,7 +573,7 @@ fn truncate_text(value: &str, max: usize) -> String {
 
 /// ISO-8601 UTC with milliseconds, matching SQLite's
 /// `strftime('%Y-%m-%dT%H:%M:%fZ', ?/1000.0, 'unixepoch')`.
-fn iso8601_ms(ms: i64) -> String {
+pub(crate) fn iso8601_ms(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
     let days = seconds.div_euclid(86_400);

@@ -234,6 +234,14 @@ pub async fn run() -> anyhow::Result<()> {
                 traffic.clone(),
                 flags.clone(),
             ));
+            // Durable capture is its own stream and task: it must never block, or
+            // be blocked by, control-plane reconciliation, and it only ACKs after
+            // its SQLite commit returned.
+            let capture_task = proxy::spawn_capture_consumer(
+                args.socket.clone(),
+                traffic.clone(),
+                shutdown.clone(),
+            );
             let signal = shutdown.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -311,6 +319,7 @@ pub async fn run() -> anyhow::Result<()> {
             };
             shutdown.cancel();
             task.await?;
+            capture_task.await?;
             submitter_task.await??;
             farm_task.await?;
             result?;

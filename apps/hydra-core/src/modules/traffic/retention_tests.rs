@@ -321,3 +321,138 @@ async fn event_only_active_raw_sessions_can_rotate_without_stalling_ingest() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A bounded pass never loops until the budget is met, and a service whose rows
+/// are all protected reports exhaustion instead of failing the transaction.
+#[tokio::test]
+async fn a_protected_service_reports_exhaustion_instead_of_failing_the_batch() {
+    let (traffic, path) = setup().await;
+    // One pinned flow holds every byte of the service budget.
+    traffic
+        .ingest(p::EventBatch {
+            events: vec![
+                opening("pinned", "aquarius"),
+                message("pinned", "aquarius"),
+                closing("pinned", "aquarius"),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO traffic_favorites(flow_id,raw_history_state) VALUES('pinned','saved')",
+                [],
+            )?;
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='aquarius'",
+                [],
+                |r| r.get(0),
+            )?;
+            // Demand less than what is stored: only the pinned row can be freed,
+            // and it must not be evicted.
+            let tx = db.transaction()?;
+            let disposition = super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            assert_eq!(
+                disposition,
+                super::retention::QuotaDisposition::QuotaExhausted {
+                    service_id: "aquarius".into(),
+                    blocking_reason: "protected_rows",
+                }
+            );
+            // The pinned session is untouched.
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_flows WHERE id='pinned'", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            // One explicit, bounded disposition and a visible service flag.
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM capture_loss WHERE service_id='aquarius' AND reason='quota_exhausted'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT exhausted FROM traffic_quota_state WHERE service_id='aquarius'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A healthy, unpinned service still ingests: no global rollback.
+    traffic
+        .ingest(p::EventBatch {
+            events: vec![
+                opening("healthy", "ark"),
+                message("healthy", "ark"),
+                closing("healthy", "ark"),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        traffic.flow("healthy".into()).await.unwrap().is_some(),
+        "another service is unaffected by the exhausted one"
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The maintenance pass is bounded: one call removes at most `VICTIMS_PER_PASS`
+/// rows even when the service stays over budget.
+#[tokio::test]
+async fn a_maintenance_pass_is_bounded_in_victims() {
+    let (traffic, path) = setup().await;
+    let mut events = vec![opening("big", "aquarius")];
+    for i in 0..(super::retention::VICTIMS_PER_PASS + 20) {
+        let mut event = message("big", "aquarius");
+        event.event_id = format!("bounded-{i}");
+        if let Some(Payload::Message(m)) = &mut event.payload {
+            m.message_id = format!("bounded-{i}");
+        }
+        events.push(event);
+    }
+    // The flow stays active, so the pass can only use the individual-message
+    // branch: the victim bound is then exact rather than one whole session.
+    traffic
+        .ingest(p::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let removed = traffic
+        .auth
+        .db
+        .run(|db| {
+            let before: i64 =
+                db.query_row("SELECT count(*) FROM traffic_messages", [], |r| r.get(0))?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, 1, "epoch")?;
+            tx.commit()?;
+            let after: i64 =
+                db.query_row("SELECT count(*) FROM traffic_messages", [], |r| r.get(0))?;
+            Ok(before - after)
+        })
+        .await
+        .unwrap();
+    assert!(
+        removed <= super::retention::VICTIMS_PER_PASS as i64,
+        "one pass removed {removed} rows"
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

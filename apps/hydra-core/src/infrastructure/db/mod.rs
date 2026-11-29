@@ -1,4 +1,5 @@
 mod compression;
+pub mod read_pool;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,16 +13,28 @@ use tokio::sync::Semaphore;
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
     slots: Arc<Semaphore>,
+    /// Canonical file path, so read-only siblings open the same database.
+    path: Option<std::path::PathBuf>,
 }
 impl Database {
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_owned();
         tokio::task::spawn_blocking(move || {
             protect_storage(&path)?;
-            let mut connection = Connection::open(path)?;
+            let mut connection = Connection::open(&path)?;
             compression::register(&connection)?;
             connection.busy_timeout(std::time::Duration::from_secs(3))?;
             connection.pragma_update(None,"journal_mode","WAL")?;
+            // A capture ACK is only meaningful if the commit it covers is
+            // crash-durable, so ask for FULL explicitly instead of trusting the
+            // build default (WAL does not imply it), then read it back.
+            connection.pragma_update(None,"synchronous","FULL")?;
+            let synchronous: i32 =
+                connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+            anyhow::ensure!(
+                synchronous == 2,
+                "SQLite refused synchronous=FULL (effective {synchronous})"
+            );
             connection.pragma_update(None,"foreign_keys",true)?;
             // Do not impose an application-wide page ceiling: retained audit
             // records must not prevent authentication from writing sessions.
@@ -57,7 +70,7 @@ impl Database {
                 }
             }
             tx.commit()?;
-            Ok(Self {connection:Arc::new(Mutex::new(connection)), slots:Arc::new(Semaphore::new(32))})
+            Ok(Self {connection:Arc::new(Mutex::new(connection)), slots:Arc::new(Semaphore::new(32)), path:Some(path.clone())})
         }).await?
     }
     pub async fn run<T, F>(&self, operation: F) -> anyhow::Result<T>
@@ -106,6 +119,27 @@ impl Database {
             Ok(())
         })
         .await
+    }
+
+    /// Effective `PRAGMA synchronous` of the writer connection. `2` is FULL, the
+    /// value a durable capture ACK depends on. Read back rather than assumed.
+    pub async fn synchronous(&self) -> anyhow::Result<i32> {
+        self.run(|db| Ok(db.query_row("PRAGMA synchronous", [], |row| row.get(0))?))
+            .await
+    }
+
+    /// Path-independent read-only pool for list/detail queries, so a long read
+    /// never queues behind the writer.
+    pub async fn read_pool(&self, connections: usize) -> anyhow::Result<read_pool::ReadPool> {
+        let path = self.path()?;
+        read_pool::ReadPool::open(&path, connections).await
+    }
+
+    /// Database file path, captured at open time for read-only siblings.
+    fn path(&self) -> anyhow::Result<std::path::PathBuf> {
+        self.path
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("database path unavailable"))
     }
 }
 
