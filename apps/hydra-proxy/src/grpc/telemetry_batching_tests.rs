@@ -35,7 +35,7 @@
 //! sleep that a fix could win a race against.
 
 use crate::grpc::Rpc;
-use crate::grpc::telemetry::{CORE_EVENT_BUDGET, MAX_BATCH_BYTES};
+use crate::grpc::telemetry::{CORE_EVENT_BUDGET, MAX_BATCH_BYTES, MAX_BATCH_EVENTS};
 use hydra_wire::v1::{self, event::Payload, proxy_telemetry_server::ProxyTelemetry};
 use prost::Message;
 use std::{
@@ -726,4 +726,576 @@ async fn lag_marker_shares_a_byte_capped_batch_and_count_cap_is_not_the_limiter(
         "largest lag batch encodes only {fullest} bytes, well below the \
          {MAX_BATCH_BYTES}-byte cap"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Capture protocol v1: durable replay + continuous tail
+// ---------------------------------------------------------------------------
+//
+// Contract under test (`capture_protocol_version >= 1` with a running spool):
+//   * durable capture is delivered by spool sequence, replay and tail on one
+//     ordered stream, each sequence exactly once;
+//   * every durable event carries `capture_sequence > 0` and the spool epoch;
+//   * live non-capture telemetry keeps flowing with `capture_sequence = 0` and
+//     can never advance the durable cursor or enter gap detection;
+//   * a live capture copy is never forwarded, so a capture message is not
+//     delivered twice;
+//   * a missing range is reported **only** when the spool proves it (trimmed
+//     floor or a recovered hole), never because an event was late;
+//   * a protocol-0 subscriber keeps the legacy broadcast behaviour and never
+//     touches the spool.
+
+use crate::inspection::capture::workers::CaptureEvent;
+use crate::telemetry::capture_spool::{CaptureSpool, CaptureSpoolConfig};
+use hydra_domain::capture::{
+    CaptureCounters, CaptureDirection, CaptureMessage, CapturePlacement, CaptureState, PreviewMode,
+};
+
+fn capture_message(message_id: &str, state: CaptureState) -> CaptureMessage {
+    CaptureMessage {
+        message_id: message_id.into(),
+        flow_id: "flow-capture".into(),
+        service_id: "svc".into(),
+        direction: CaptureDirection::ClientToServer,
+        protocol_id: "http".into(),
+        message_type: "request".into(),
+        state,
+        revision: 1,
+        generation: 0,
+        prefix_len: 0,
+        ordinal: 0,
+        entire_parse: state == CaptureState::Final,
+        entire_parse_supported: true,
+        headers: Vec::new(),
+        trailers: Vec::new(),
+        headers_truncated: false,
+        trailers_truncated: false,
+        preview_mode: PreviewMode::None,
+        preview: Vec::new(),
+        preview_offset: 0,
+        preview_truncated: false,
+        fields: std::collections::BTreeMap::new(),
+        fields_truncated: false,
+        reason: String::new(),
+        opaque_offset: None,
+        counters: CaptureCounters::default(),
+        placement: CapturePlacement::Ram,
+        body_ref: None,
+    }
+}
+
+/// Durable-path event as the relay would hand it to `try_admit`.
+fn durable_event(service: &str, message_id: &str) -> v1::Event {
+    v1::Event {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        occurred_at: Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }),
+        service_id: service.into(),
+        flow_id: "flow-capture".into(),
+        payload: Some(Payload::Capture(v1::CaptureMessage {
+            message_id: message_id.into(),
+            flow_id: "flow-capture".into(),
+            state: 4,
+            revision: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+/// Same state as [`harness`], plus a real spool on disk. Returned as separate
+/// values (not a `Drop` struct) so a test can drop the spool before the temp
+/// directory it lives in.
+async fn harness_v1() -> (
+    Rpc,
+    Arc<crate::telemetry::Telemetry>,
+    Arc<CaptureSpool>,
+    PathBuf,
+) {
+    use hydra_domain::ServiceSnapshot;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("hydra-batching-v1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let telemetry = crate::telemetry::Telemetry::new(16);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let manager = crate::transport::Manager::new(
+        crate::config::Limits::default(),
+        telemetry.clone(),
+        shutdown.clone(),
+    );
+    let state = crate::state::State::start(
+        dir.join("state"),
+        ServiceSnapshot::default(),
+        manager,
+        telemetry.clone(),
+    )
+    .await
+    .unwrap();
+    let protocols = crate::inspection::protocols::Protocols::open(dir.join("plugins"))
+        .await
+        .unwrap();
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    telemetry.install_capture_spool(spool.clone());
+    let rpc = Rpc {
+        diagnostics: Arc::new(tokio::sync::Semaphore::new(1)),
+        protocols,
+        state,
+        shutdown,
+    };
+    (rpc, telemetry, spool, dir)
+}
+
+fn cleanup_v1(
+    rpc: Rpc,
+    telemetry: Arc<crate::telemetry::Telemetry>,
+    spool: Arc<CaptureSpool>,
+    dir: PathBuf,
+) {
+    drop(spool);
+    drop(telemetry);
+    drop(rpc);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[allow(clippy::result_large_err)] // tonic trait boundary uses Status by value.
+async fn open_v1(
+    rpc: &Rpc,
+    max_events_per_batch: u32,
+    epoch: &str,
+    after_sequence: u64,
+) -> Result<Stream, Status> {
+    rpc.stream_telemetry(Request::new(v1::StreamTelemetryRequest {
+        max_events_per_batch,
+        capture_protocol_version: 1,
+        spool_epoch_id: epoch.into(),
+        after_sequence,
+    }))
+    .await
+    .map(tonic::Response::into_inner)
+}
+
+fn capture_sequences(batch: &v1::EventBatch) -> Vec<u64> {
+    batch
+        .events
+        .iter()
+        .filter(|event| matches!(event.payload, Some(Payload::Capture(_))))
+        .map(|event| event.capture_sequence)
+        .collect()
+}
+
+fn loss_markers(batch: &v1::EventBatch) -> Vec<v1::EventLoss> {
+    batch
+        .events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Some(Payload::Loss(loss)) => Some(loss.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reads frames until `pred` is satisfied; returns every frame read.
+async fn drain_until(
+    stream: &mut Stream,
+    mut pred: impl FnMut(&[v1::EventBatch]) -> bool,
+) -> Vec<v1::EventBatch> {
+    let mut batches = Vec::new();
+    while !pred(&batches) {
+        match tokio::time::timeout(READ_TIMEOUT, stream.next())
+            .await
+            .expect("timed out waiting for a v1 telemetry batch")
+        {
+            Some(Ok(batch)) => batches.push(batch),
+            Some(Err(status)) => panic!("v1 telemetry stream errored: {status}"),
+            None => panic!("v1 telemetry stream ended early: {batches:?}"),
+        }
+    }
+    batches
+}
+
+#[tokio::test]
+async fn v1_stream_replays_durable_capture_in_sequence_then_tails_appends() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    let mut ids = Vec::new();
+    for index in 0..10 {
+        let message_id = format!("m{index:03}");
+        ids.push(message_id.clone());
+        assert_eq!(
+            spool.try_admit(durable_event("svc", &message_id)),
+            crate::telemetry::capture_spool::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let first = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 10
+    })
+    .await;
+
+    // Replay delivered every durable record exactly once, in sequence order.
+    let sequences: Vec<u64> = first.iter().flat_map(capture_sequences).collect();
+    assert_eq!(sequences, (1..=10).collect::<Vec<_>>());
+    for batch in &first {
+        assert_eq!(
+            batch.proxy_epoch_id, epoch,
+            "durable batch carries the spool epoch"
+        );
+        assert!(!batch.critical);
+        assert!(batch.events.len() <= MAX_BATCH_EVENTS as usize);
+        assert!(
+            batch.encoded_len() <= MAX_BATCH_BYTES || batch.events.len() == 1,
+            "durable batch exceeded the wire byte cap"
+        );
+        for event in &batch.events {
+            assert_eq!(event.spool_epoch_id, epoch);
+            assert!(
+                event.capture_sequence > 0,
+                "durable events are never live-only"
+            );
+        }
+    }
+    let delivered: Vec<String> = first
+        .iter()
+        .flat_map(|batch| batch.events.iter())
+        .filter_map(|event| match &event.payload {
+            Some(Payload::Capture(message)) => Some(message.message_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, ids);
+
+    // Tail: a record appended after the replay boundary arrives on the same
+    // stream, with the next sequence and no repeat of anything already sent.
+    assert_eq!(
+        spool.try_admit(durable_event("svc", "m010")),
+        crate::telemetry::capture_spool::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    let tail = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 1
+    })
+    .await;
+    let tail_sequences: Vec<u64> = tail.iter().flat_map(capture_sequences).collect();
+    assert_eq!(tail_sequences, vec![11]);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn v1_stream_reports_a_proven_trimmed_range_before_replaying() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..8 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    // Core committed through 5; the spool trims those records.
+    assert_eq!(spool.ack(&epoch, 5).await.unwrap(), 5);
+    assert_eq!(spool.earliest_seq(), 6);
+
+    let mut stream = open_v1(&rpc, 128, &epoch, 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 3
+    })
+    .await;
+
+    // The first frame is the definitive marker for the trimmed range, with the
+    // exact proto fields and a positive sequence so Core treats it as proof.
+    let first = &frames[0];
+    let losses = loss_markers(first);
+    assert_eq!(losses.len(), 1, "expected one gap marker, got {first:?}");
+    assert_eq!(losses[0].reason, "spool_trimmed");
+    assert_eq!(losses[0].first_sequence, 1);
+    assert_eq!(losses[0].last_sequence, 5);
+    assert_eq!(losses[0].count, 5);
+    assert_eq!(losses[0].spool_epoch_id, epoch);
+    assert_eq!(first.proxy_epoch_id, epoch);
+    let marker = &first.events[0];
+    assert_eq!(marker.spool_epoch_id, epoch);
+    assert!(marker.capture_sequence > 0);
+
+    let sequences: Vec<u64> = frames.iter().flat_map(capture_sequences).collect();
+    assert_eq!(sequences, vec![6, 7, 8]);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn v1_stream_proves_a_recovery_hole_and_keeps_tailing() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..5 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 5);
+    drop(spool);
+
+    // A torn tail: the last record is no longer durable. Recovery truncates it
+    // and remembers the hole, so the next append is sequence 6.
+    let segment = std::fs::read_dir(dir.join("capture-spool").join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let len = std::fs::metadata(&segment).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap();
+    file.set_len(len - 8).unwrap();
+    drop(file);
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    assert_eq!(spool.epoch(), epoch);
+    assert_eq!(spool.status().durable_seq, 4);
+    telemetry.install_capture_spool(spool.clone());
+
+    // Core resumes from the last sequence it committed (4).
+    let mut stream = open_v1(&rpc, 128, &epoch, 4).await.unwrap();
+    // A new append lands; the missing 5 must be proven before 6 is delivered,
+    // otherwise Core's reorder window would wait for it forever.
+    spool.try_admit(durable_event("svc", "m005"));
+    spool.flush_for_test();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 1
+    })
+    .await;
+
+    let losses: Vec<v1::EventLoss> = frames.iter().flat_map(loss_markers).collect();
+    assert_eq!(losses.len(), 1, "expected one hole marker: {frames:?}");
+    assert_eq!(losses[0].reason, "spool_gap");
+    assert_eq!(losses[0].first_sequence, 5);
+    assert_eq!(losses[0].last_sequence, 5);
+    assert_eq!(losses[0].spool_epoch_id, epoch);
+    let sequences: Vec<u64> = frames.iter().flat_map(capture_sequences).collect();
+    assert_eq!(
+        sequences,
+        vec![6],
+        "the tail continues past the proven hole"
+    );
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn v1_live_lifecycle_is_delivered_once_with_sequence_zero() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    assert!(telemetry.capture_capable());
+
+    // A capture event is admitted durably and must arrive exactly once, by
+    // sequence, from the spool.
+    assert!(telemetry.capture(CaptureEvent {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        message: capture_message("durable-once", CaptureState::Final),
+        terminal: true,
+    }));
+    // A capture copy placed straight on the live ring must never be forwarded:
+    // the durable stream is the only delivery channel, so a stray live copy can
+    // never become a duplicate row (or a live-only row that looks replayable).
+    telemetry.emit(
+        "svc",
+        "flow-live",
+        Payload::Capture(v1::CaptureMessage {
+            message_id: "live-copy".into(),
+            state: 4,
+            revision: 1,
+            ..Default::default()
+        }),
+    );
+    // A lifecycle event travels the live lane and is never durable.
+    telemetry.emit(
+        "svc",
+        "flow-live",
+        Payload::FlowClosed(v1::FlowClosed {
+            bytes_client_to_server: 10,
+            bytes_server_to_client: 20,
+            reason: "closed".into(),
+            history_truncated: false,
+        }),
+    );
+    spool.flush_for_test();
+
+    let frames = drain_until(&mut stream, |batches| {
+        let lifecycle = batches
+            .iter()
+            .flat_map(|batch| batch.events.iter())
+            .any(|event| matches!(event.payload, Some(Payload::FlowClosed(_))));
+        let captured = batches
+            .iter()
+            .map(|batch| capture_sequences(batch).len())
+            .sum::<usize>()
+            >= 1;
+        lifecycle && captured
+    })
+    .await;
+
+    let mut lifecycle = 0;
+    let mut captured = Vec::new();
+    for event in frames.iter().flat_map(|batch| batch.events.iter()) {
+        match &event.payload {
+            Some(Payload::FlowClosed(_)) => {
+                lifecycle += 1;
+                assert_eq!(event.capture_sequence, 0, "live events are never durable");
+                assert!(
+                    event.spool_epoch_id.is_empty(),
+                    "a live event carries no spool epoch"
+                );
+            }
+            Some(Payload::Capture(message)) => {
+                assert!(
+                    event.capture_sequence > 0,
+                    "a live capture copy must never be forwarded: {message:?}"
+                );
+                assert_eq!(event.spool_epoch_id, epoch);
+                captured.push(message.message_id.clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lifecycle, 1, "the lifecycle event must not be lost");
+    assert_eq!(
+        captured,
+        vec!["durable-once".to_string()],
+        "only the durable copy is delivered, never a live duplicate"
+    );
+    for batch in &frames {
+        assert_eq!(
+            batch.proxy_epoch_id, epoch,
+            "live batches must carry the spool epoch so Core never resets its cursor"
+        );
+    }
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn v1_batches_respect_the_requested_count_cap_and_wire_byte_cap() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    for index in 0..40 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+
+    let mut stream = open_v1(&rpc, 8, "", 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 40
+    })
+    .await;
+    for batch in &frames {
+        assert!(
+            batch.events.len() <= 8,
+            "requested cap 8 exceeded with {} events",
+            batch.events.len()
+        );
+        assert!(
+            batch.encoded_len() <= MAX_BATCH_BYTES || batch.events.len() == 1,
+            "batch exceeded the wire byte cap"
+        );
+    }
+    let sequences: Vec<u64> = frames.iter().flat_map(capture_sequences).collect();
+    assert_eq!(sequences, (1..=40).collect::<Vec<_>>());
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn protocol_zero_subscriber_keeps_legacy_behaviour_and_never_touches_the_spool() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let process_epoch = telemetry.epoch.clone();
+    let mut stream = open(&rpc, 64).await.unwrap();
+    for index in 0..3 {
+        emit_message(&telemetry, index);
+    }
+    let frames = drain_events(&mut stream, 3).await;
+    assert_eq!(flat_message_ids(&frames), expected_ids(0..3));
+    for batch in &frames {
+        assert_eq!(batch.proxy_epoch_id, process_epoch);
+        for event in &batch.events {
+            assert_eq!(event.capture_sequence, 0);
+            assert!(event.spool_epoch_id.is_empty());
+        }
+    }
+    // The legacy subscriber never admits anything into the durable spool.
+    assert_eq!(spool.status().durable_seq, 0);
+    assert_eq!(spool.earliest_seq(), 1);
+    assert!(spool.replay(spool.epoch(), 0, 16).await.unwrap().is_empty());
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+#[tokio::test]
+async fn v1_disconnect_releases_the_subscriber_slot_and_the_capture_claim() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(open_v1(&rpc, 16, "", 0).await.unwrap());
+    }
+    // All four subscriber slots are taken, exactly as for the legacy path.
+    assert_eq!(
+        open_v1(&rpc, 16, "", 0).await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert!(telemetry.capture_capable());
+
+    // Dropping the client streams must let both lanes exit and release the
+    // slot and the capture claim; no leaked permit may survive.
+    drop(streams);
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    while telemetry.subscribers.available_permits() < 4 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subscriber permits were leaked after disconnect"
+        );
+        tokio::task::yield_now().await;
+    }
+    while telemetry.capture_capable() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "capture claim was not released after disconnect"
+        );
+        tokio::task::yield_now().await;
+    }
+    // The slots are reusable.
+    let mut stream = open_v1(&rpc, 16, "", 0).await.unwrap();
+    let _ = drain_until(&mut stream, |batches| !batches.is_empty() || true).await;
+    drop(stream);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
 }
