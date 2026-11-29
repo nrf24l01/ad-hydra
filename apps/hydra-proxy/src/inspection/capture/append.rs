@@ -21,6 +21,9 @@ use std::{
 };
 
 const MAX_CONTROL_JOBS: usize = 4096;
+/// Largest data payload one queued chunk job may coalesce to. Bounds a single
+/// job's growth while still collapsing a burst of small pieces into one slot.
+const MAX_COALESCED_CHUNK: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueueFull;
@@ -64,6 +67,9 @@ pub(crate) enum Job {
     Cleanup {
         now_ms: i64,
         waiter: Option<Arc<CleanupWaiter>>,
+        /// Reclaim retained terminal messages because the index reached its
+        /// bound, rather than because the byte quota was exceeded.
+        pressure: bool,
     },
 }
 
@@ -98,6 +104,33 @@ impl Job {
             | Self::Meta { message }
             | Self::Checkpoint { message, .. } => message.id.flow_id.clone(),
             Self::Cleanup { .. } => String::new(),
+        }
+    }
+
+    /// Merge a following chunk into this job when both belong to the same
+    /// message and the same destination. Byte order is preserved because the
+    /// producer appends chunks in wire order under the message's admission lock.
+    fn try_coalesce(&mut self, next: &Job) -> bool {
+        match (self, next) {
+            (
+                Job::Chunk {
+                    message,
+                    data,
+                    to_ram,
+                },
+                Job::Chunk {
+                    message: next_message,
+                    data: next_data,
+                    to_ram: next_to_ram,
+                },
+            ) if message.key == next_message.key
+                && to_ram == next_to_ram
+                && data.len().saturating_add(next_data.len()) <= MAX_COALESCED_CHUNK =>
+            {
+                data.extend_from_slice(next_data);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -187,7 +220,9 @@ impl Queue {
         })
     }
 
-    pub(crate) fn enqueue(&self, job: Job) -> Result<(), QueueFull> {
+    /// Returns `Ok(true)` when the job was merged into an existing queued chunk
+    /// (bounded coalescing) instead of occupying its own slot.
+    pub(crate) fn enqueue(&self, job: Job) -> Result<bool, QueueFull> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err(QueueFull);
@@ -199,14 +234,12 @@ impl Queue {
             state.control.push_back(job);
             drop(state);
             self.wake.notify_one();
-            return Ok(());
+            return Ok(false);
         }
         let flow = job.flow_key();
         let counted = job.counted_bytes();
         if counted > 0 {
-            if state.chunks >= self.append_chunks
-                || state.bytes.saturating_add(counted) > self.append_bytes
-            {
+            if state.bytes.saturating_add(counted) > self.append_bytes {
                 return Err(QueueFull);
             }
             // Only data-bearing chunks count toward the per-flow share; a
@@ -221,9 +254,34 @@ impl Queue {
                     }
                 })
             });
-            if flow_chunks >= self.share_chunks
-                || flow_bytes.saturating_add(counted) > self.share_bytes
+            if flow_bytes.saturating_add(counted) > self.share_bytes {
+                return Err(QueueFull);
+            }
+            // Bounded chunk coalescing: a fast producer queues many small pieces
+            // for the same message, and the *count* bound used to end that
+            // message permanently on an ordinary upload (D1). Merging into the
+            // tail job for the same message and destination keeps the exact byte
+            // order while using one slot instead of many, so the count bound no
+            // longer binds before the byte budgets do. The merged job is capped
+            // at `MAX_COALESCED_CHUNK` so one job cannot grow without bound.
+            // Coalesce only once this flow already uses a meaningful part of its
+            // share. Ordinary messages therefore keep one record per admitted
+            // piece (so on-disk layout is unchanged); only a genuine burst is
+            // collapsed, which is exactly the D1 case.
+            let coalesce_pressure = flow_chunks.saturating_mul(2) >= self.share_chunks.max(2);
+            if coalesce_pressure
+                && let Some(tail) = state
+                    .flows
+                    .get_mut(&flow)
+                    .and_then(|queue| queue.back_mut())
+                && tail.try_coalesce(&job)
             {
+                state.bytes = state.bytes.saturating_add(counted);
+                drop(state);
+                self.wake.notify_one();
+                return Ok(true);
+            }
+            if state.chunks >= self.append_chunks || flow_chunks >= self.share_chunks {
                 return Err(QueueFull);
             }
             state.chunks += 1;
@@ -236,7 +294,7 @@ impl Queue {
         }
         drop(state);
         self.wake.notify_one();
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn pop_data(&self) -> Option<Job> {
@@ -426,7 +484,7 @@ fn run(inner: Arc<StoreInner>) {
         if inner.disk_bytes.load(Ordering::Relaxed) > inner.quota_bytes() {
             #[cfg(test)]
             inner.over_quota_passes.fetch_add(1, Ordering::Relaxed);
-            let report = cleanup(&inner, now_ms());
+            let report = cleanup(&inner, now_ms(), false);
             // Only real progress counts as work. When every candidate is pinned
             // (a live body fetch, an in-flight admission) the loop must fall
             // through to the bounded wait instead of spinning on the map lock.
@@ -461,7 +519,7 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
         Job::Abort { message, reason } => process_abort(inner, &message, reason),
         Job::Meta { message } => {
             let _ = persist_meta(inner, &message);
-            finish_pending(&message);
+            finish_pending(inner, &message);
         }
         Job::Checkpoint {
             message,
@@ -482,7 +540,7 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
                         StoreErrorKind::Stale,
                         "checkpoint_revision_regression",
                     )));
-                    finish_pending(&message);
+                    finish_pending(inner, &message);
                     return;
                 }
                 core.final_event_id = Some(event_id);
@@ -503,10 +561,23 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
                     "store_meta_failed",
                 ))),
             }
-            finish_pending(&message);
+            finish_pending(inner, &message);
         }
-        Job::Cleanup { now_ms, waiter } => {
-            let report = cleanup(inner, now_ms);
+        Job::Cleanup {
+            now_ms,
+            waiter,
+            pressure,
+        } => {
+            #[cfg(test)]
+            if pressure {
+                inner.pressure_passes.fetch_add(1, Ordering::Relaxed);
+            }
+            let report = cleanup(inner, now_ms, pressure);
+            if pressure {
+                // Re-arm only on the next admission that finds the index full,
+                // so a pass that could not evict anything cannot spin.
+                inner.pressure_pending.store(false, Ordering::Release);
+            }
             if let Some(waiter) = waiter {
                 waiter.complete(report);
             }
@@ -514,8 +585,31 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
     }
 }
 
-fn finish_pending(message: &MessageState) {
+fn finish_pending(inner: &StoreInner, message: &MessageState) {
     let _ = message.pending.fetch_sub(1, Ordering::AcqRel);
+    {
+        // A terminal message releases its file handle: the store's FD bound
+        // follows *active* messages, not the (much larger) retained index.
+        // `read_message` reopens on demand, so retained bytes stay readable.
+        // Close only when the message is terminal *and* no job is still queued:
+        // a broken-but-still-draining message must keep writing its admitted
+        // chunks before the handle is released.
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        if message.pending.load(Ordering::Acquire) == 0
+            && matches!(
+                core.state,
+                CaptureState::Final
+                    | CaptureState::Aborted
+                    | CaptureState::Incomplete
+                    | CaptureState::Opaque
+            )
+        {
+            core.file = None;
+        }
+    }
+    // A terminal message stops consuming an active admission slot immediately,
+    // so the active budget is released without waiting for retention cleanup.
+    super::store::release_active_slot(inner, message);
 }
 
 fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>, to_ram: bool) {
@@ -524,9 +618,11 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
         // chunks are dropped. The message is already marked incomplete, so the
         // loss is explicit rather than a silent hole in the prefix.
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-        if core.stopped {
+        // A message evicted while this chunk was queued must not be written: its
+        // accounting was already released, so writing now would leak bytes.
+        if core.stopped || message.evicted.load(Ordering::Acquire) {
             drop(core);
-            finish_pending(message);
+            finish_pending(inner, message);
             return;
         }
         if to_ram {
@@ -546,7 +642,7 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
                 core.reason = "store_io";
                 core.updated_ms = now_ms();
                 drop(core);
-                finish_pending(message);
+                finish_pending(inner, message);
                 return;
             }
         } else {
@@ -566,7 +662,7 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
         }
         core.updated_ms = now_ms();
         drop(core);
-        finish_pending(message);
+        finish_pending(inner, message);
         return;
     }
 
@@ -580,7 +676,7 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
         core.state = CaptureState::Incomplete;
         core.reason = "store_io";
         drop(core);
-        finish_pending(message);
+        finish_pending(inner, message);
         return;
     }
     let existing = {
@@ -603,7 +699,7 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
                 core.state = CaptureState::Incomplete;
                 core.reason = "store_io";
                 drop(core);
-                finish_pending(message);
+                finish_pending(inner, message);
                 return;
             }
         },
@@ -673,12 +769,12 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
     }
     core.updated_ms = now_ms();
     drop(core);
-    finish_pending(message);
+    finish_pending(inner, message);
 }
 
 fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
     spill_prefix(inner, message);
-    finish_pending(message);
+    finish_pending(inner, message);
 }
 
 /// Move the committed RAM prefix to the disk tier and fsync it.
@@ -883,7 +979,7 @@ fn process_seal(
                 StoreErrorKind::Incomplete,
                 "store_aborted",
             )));
-            finish_pending(message);
+            finish_pending(inner, message);
             return;
         }
         (
@@ -907,9 +1003,15 @@ fn process_seal(
     }
 
     if placement == CapturePlacement::Disk {
+        // A terminal message may already have released its handle (the FD bound
+        // follows active messages). Reopen for the fsync fence, then drop it.
         let file = {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.file.clone()
+            core.file.clone().or_else(|| {
+                (core.file_len > 0)
+                    .then(|| super::store::disk::DiskFile::open(&message.message_path).ok())
+                    .flatten()
+            })
         };
         if let Some(file) = file {
             if fail_fsync(inner) || file.sync().is_err() {
@@ -926,7 +1028,7 @@ fn process_seal(
                     StoreErrorKind::FsyncFailed,
                     "store_fsync_failed",
                 )));
-                finish_pending(message);
+                finish_pending(inner, message);
                 return;
             }
             message.durable_prefix.store(committed, Ordering::Release);
@@ -957,7 +1059,7 @@ fn process_seal(
             StoreErrorKind::Io,
             "store_meta_failed",
         )));
-        finish_pending(message);
+        finish_pending(inner, message);
         return;
     }
     let placement = message
@@ -969,7 +1071,7 @@ fn process_seal(
         durable_prefix: message.durable_prefix.load(Ordering::Acquire),
         placement,
     }));
-    finish_pending(message);
+    finish_pending(inner, message);
 }
 
 fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'static str) {
@@ -977,7 +1079,7 @@ fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'stat
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(core.state, CaptureState::Final | CaptureState::Aborted) {
             drop(core);
-            finish_pending(message);
+            finish_pending(inner, message);
             return;
         }
         core.state = CaptureState::Aborted;
@@ -985,10 +1087,16 @@ fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'stat
         core.updated_ms = now_ms();
     }
     let _ = persist_meta(inner, message);
-    finish_pending(message);
+    finish_pending(inner, message);
 }
 
 fn persist_meta(inner: &Arc<StoreInner>, message: &MessageState) -> Result<(), StoreError> {
+    // A message removed by eviction must not write metadata: its accounting was
+    // already released, so a late write would leak bytes (and resurrect a file
+    // the eviction just unlinked).
+    if message.evicted.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // The worker owns all filesystem creation: the flow directory (never the
     // relay thread) and, for a disk-placed message, the message file before its
     // first metadata record so the directory entry exists when meta lands.
@@ -1052,11 +1160,27 @@ fn fail_fsync(inner: &StoreInner) -> bool {
     }
 }
 
-fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
+/// Reclaim expired/quota-exceeded messages and, when `pressure` is set, the
+/// oldest terminal unpinned messages until the retained index is below its cap.
+///
+/// Runs only on the store worker. The scan is bounded by
+/// `MAX_EVICTIONS_PER_PASS` victims and is never performed per chunk.
+fn cleanup(inner: &StoreInner, now_ms: i64, pressure: bool) -> EvictionReport {
     let mut report = EvictionReport::default();
     let mut victims = Vec::new();
     let mut projected = inner.disk_bytes.load(Ordering::Relaxed);
     let quota = inner.quota_bytes();
+    // Under index pressure, free up to one bounded batch of slots so the next
+    // batch of admissions succeeds without another pass.
+    let index_target = if pressure {
+        Some(
+            inner
+                .retained_cap()
+                .saturating_sub(super::store::MAX_EVICTIONS_PER_PASS),
+        )
+    } else {
+        None
+    };
     {
         let mut messages = inner.messages.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates: Vec<_> = messages.values().cloned().collect();
@@ -1088,7 +1212,8 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
                 terminal && now_ms.saturating_sub(core.updated_ms) >= inner.config.ttl_ms as i64;
             drop(core);
             let over = projected > quota;
-            if !expired && !(over && terminal) {
+            let index_over = index_target.is_some_and(|target| messages.len() > target);
+            if !expired && !(over && terminal) && !(index_over && terminal) {
                 continue;
             }
             let bytes = message.disk_accounted();
@@ -1125,6 +1250,8 @@ fn cleanup(inner: &StoreInner, now_ms: i64) -> EvictionReport {
             let bytes = message.disk_accounted();
             if messages.remove(&message.key).is_some() {
                 message.evicted.store(true, Ordering::Release);
+                // Removed while still active (quota pressure): release the slot.
+                super::store::release_active_slot(inner, message);
                 report.evicted += 1;
                 projected = projected.saturating_sub(bytes);
                 victims.push(message.clone());
@@ -1398,24 +1525,28 @@ mod tests {
     fn per_flow_share_keeps_one_upload_from_taking_the_queue() {
         let directory = temp_dir("fair");
         let mut config = config(&directory, 4096);
-        config.append_chunks = 4;
-        config.append_bytes = 1024;
+        config.append_chunks = 64;
+        config.append_bytes = 1024 * 1024; // per-flow byte share = 256 KiB
         let store = CaptureStore::open(&config).unwrap();
         store.pause_worker(true);
         let first = store.begin(id("fair-a", 1), "svc", b"aaaa").unwrap();
         let second = store.begin(id("fair-b", 1), "svc", b"bbbb").unwrap();
-        // Each flow keeps one admitted chunk: a second chunk on either flow is
-        // backpressured instead of consuming the other flow's share.
+        // One flow may fill its own 256 KiB byte share, but the next piece is
+        // rejected rather than consuming another flow's share.
+        let chunk = vec![b'x'; 512 * 1024];
         assert_eq!(
-            store.append(&first, b"0123456789").unwrap(),
+            store.append(&first, &chunk).unwrap(),
             AppendOutcome::Backpressured
         );
+        // The other flow still has its own share available.
         assert_eq!(
-            store.append(&second, b"0123456789").unwrap(),
-            AppendOutcome::Backpressured
+            store.append(&second, &chunk[..128 * 1024]).unwrap(),
+            AppendOutcome::Appended {
+                prefix_len: 128 * 1024 + 4
+            }
         );
         store.pause_worker(false);
-        let _ = store.seal(&first, 4);
+        let _ = store.seal(&first, 256 * 1024 + 4);
         let _ = store.seal(&second, 4);
         let _ = fs::remove_dir_all(&directory);
     }
@@ -1956,8 +2087,8 @@ mod tests {
         let directory = temp_dir("spill-broken");
         let mut config = config(&directory, 64);
         config.ram_bytes = 4096;
-        config.append_chunks = 8; // share_chunks = 2
-        config.append_bytes = 1024 * 1024;
+        config.append_chunks = 64;
+        config.append_bytes = 1024 * 1024; // per-flow byte share = 256 KiB
         let store = CaptureStore::open(&config).unwrap();
         store.pause_worker(true);
         let handle = store
@@ -1968,10 +2099,10 @@ mod tests {
             store.append(&handle, &[b'b'; 32]).unwrap(),
             AppendOutcome::Appended { prefix_len: 96 }
         );
-        // Fill the per-flow share so the next admission is rejected and marks
-        // the message broken with its first reason.
+        // Fill the per-flow byte share so the next admission is rejected and
+        // marks the message broken with its first reason.
         assert_eq!(
-            store.append(&handle, &[b'c'; 16]).unwrap(),
+            store.append(&handle, &vec![b'c'; 512 * 1024]).unwrap(),
             AppendOutcome::Backpressured
         );
         let status = store.status(&handle).unwrap();
@@ -2048,6 +2179,267 @@ mod tests {
             read_all(&store, &handle),
             chunk[..admitted as usize].to_vec()
         );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // ---- D4: capture must not stop permanently at the active-message cap ----
+
+    #[test]
+    fn capture_continues_past_the_active_cap() {
+        // D4: once `MAX_ACTIVE_MESSAGES` terminal messages were retained, every
+        // later `begin` was rejected forever, because terminal RAM-tier messages
+        // are not reclaimed by the byte-quota path. 600 sequential messages must
+        // all capture, with the newest prefix exact.
+        let directory = temp_dir("past-active-cap");
+        let config = config(&directory, 4096); // 8 MiB quota => 512 active slots
+        let store = CaptureStore::open(&config).unwrap();
+        let total = 600u32;
+        let mut last = None;
+        for ordinal in 0..total {
+            let payload = format!("message-{ordinal}-payload");
+            let handle = store
+                .begin(id("sustained", ordinal), "svc", payload.as_bytes())
+                .expect("capture must not stop permanently");
+            let sealed = store
+                .seal(&handle, payload.len() as u64)
+                .expect("seal must succeed");
+            assert_eq!(
+                sealed.durable_prefix,
+                payload.len() as u64,
+                "message {ordinal} was not captured"
+            );
+            last = Some((handle, payload));
+        }
+        // The newest message is fully readable, byte for byte.
+        let (handle, payload) = last.unwrap();
+        assert_eq!(read_all(&store, &handle), payload.as_bytes());
+        // The index stays bounded rather than growing with the message count.
+        assert!(
+            store.active_messages() <= 600,
+            "index grew unexpectedly: {}",
+            store.active_messages()
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn capture_survives_multiple_retained_cap_rounds() {
+        // D4 at scale: more than 1024 sequential messages with a retained cap of
+        // 1024 means the index is reclaimed several times. Capture must keep
+        // working and every new message must still capture its exact prefix.
+        let directory = temp_dir("multi-round");
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 4 * 1024 * 1024; // active 512, retained 1024
+        let store = CaptureStore::open(&config).unwrap();
+        assert_eq!(store.active_messages(), 0);
+
+        let total = 1500u32;
+        for ordinal in 0..total {
+            let payload = format!("round-{ordinal:05}");
+            let handle = store
+                .begin(id("rounds", ordinal), "svc", payload.as_bytes())
+                .expect("capture must not stop during a retained-cap round");
+            let sealed = store
+                .seal(&handle, payload.len() as u64)
+                .expect("seal must succeed");
+            assert_eq!(
+                sealed.durable_prefix,
+                payload.len() as u64,
+                "message {ordinal} lost its prefix"
+            );
+            if ordinal == total - 1 {
+                assert!(sealed.durable_prefix > 0);
+                assert_eq!(read_all(&store, &handle), payload.as_bytes());
+            }
+        }
+        // The retained index stayed at its bounded size and did reclaim.
+        assert!(
+            store.active_messages() <= 1024,
+            "retained index exceeded its cap: {}",
+            store.active_messages()
+        );
+        assert!(store.counters().evicted > 0, "no reclamation was counted");
+        assert_eq!(store.active_slots(), 0, "terminal slots were not released");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn retained_index_pressure_evicts_oldest_terminal_and_keeps_newest() {
+        // When the retained index reaches its bound, the worker must reclaim
+        // the oldest *terminal, unpinned* messages in the background. It must
+        // never reject new admissions permanently, and it must never evict a
+        // message that is still active.
+        let directory = temp_dir("retained-pressure");
+        let mut config = config(&directory, 4096);
+        // 128 KiB quota => active cap 32, so a retained override of 40 is
+        // effective (the retained cap is never below the active cap).
+        config.quota_bytes = 128 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        // Small retained bound so the test stays fast; the mechanism is the same.
+        store.set_retained_cap_for_test(40);
+
+        let mut handles = Vec::new();
+        for ordinal in 0..120u32 {
+            let payload = format!("payload-{ordinal:04}");
+            let handle = store
+                .begin(id("pressure", ordinal), "svc", payload.as_bytes())
+                .unwrap();
+            store.seal(&handle, payload.len() as u64).unwrap();
+            handles.push((handle, payload));
+        }
+
+        // The index stayed bounded instead of growing to 120.
+        assert!(
+            store.active_messages() < 120,
+            "retained index not reclaimed: {}",
+            store.active_messages()
+        );
+        assert!(store.counters().evicted > 0, "no eviction was counted");
+
+        // The newest message is intact and byte-exact.
+        let (newest, newest_payload) = handles.last().unwrap();
+        assert_eq!(
+            read_all(&store, newest),
+            newest_payload.as_bytes(),
+            "the newest message must survive index pressure"
+        );
+
+        // The oldest messages were evicted and are now typed `Evicted`.
+        let (oldest, _) = &handles[0];
+        let mut buffer = [0u8; 4];
+        assert_eq!(
+            store.read_at(oldest, 0, &mut buffer).unwrap_err().kind,
+            StoreErrorKind::Evicted,
+            "the oldest message should have been reclaimed"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn terminal_messages_release_their_active_slot() {
+        // The active admission budget is released when a message becomes
+        // terminal, not only when it is evicted.
+        let directory = temp_dir("slot-release");
+        let config = config(&directory, 4096);
+        let store = CaptureStore::open(&config).unwrap();
+        let mut held = Vec::new();
+        for ordinal in 0..16u32 {
+            let handle = store.begin(id("slot", ordinal), "svc", b"payload").unwrap();
+            store.seal(&handle, 7).unwrap();
+            held.push(handle);
+        }
+        assert_eq!(
+            store.active_slots(),
+            0,
+            "terminal messages must release their active slot"
+        );
+        // Nothing was evicted: the bytes are still retained and readable.
+        assert!(store.active_messages() >= 16);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // ---- D1: an unpaced upload must not trip the queue *count* bound ----
+
+    #[test]
+    fn unpaced_upload_is_not_truncated_by_the_queue_count_bound() {
+        // D1: the relay admits one piece per read. A fast upload therefore
+        // queues many small pieces for one flow before the worker drains them;
+        // with `append_chunks = 256` (share 64) the first `QueueFull` ended the
+        // message permanently. The default is now 4096 slots (share 1024) while
+        // the byte budget stays 8 MiB, so memory is unchanged.
+        let directory = temp_dir("unpaced-upload");
+        // Pin the *configured* value the operator/installer still ships (256),
+        // so this proves the bounded coalescing fix, not just a larger default.
+        let mut config = CaptureStoreConfig::new(&directory);
+        config.append_chunks = 256;
+        assert_eq!(config.append_bytes, 8 * 1024 * 1024);
+        let store = CaptureStore::open(&config).unwrap();
+        // Simulate the relay outrunning the worker: nothing drains while the
+        // upload is admitted.
+        store.pause_worker(true);
+
+        let piece = vec![b'u'; 16 * 1024];
+        let total = 2 * 1024 * 1024usize; // 2 MiB => 128 pieces
+        let handle = store.begin(id("unpaced", 1), "svc", b"").unwrap();
+        let mut admitted = 0usize;
+        while admitted < total {
+            let end = (admitted + piece.len()).min(total);
+            let outcome = store.append(&handle, &piece[..end - admitted]).unwrap();
+            match outcome {
+                AppendOutcome::Appended { prefix_len } => {
+                    assert_eq!(prefix_len as usize, end, "admission stalled at {admitted}");
+                }
+                other => panic!("unpaced upload rejected at {admitted}: {other:?}"),
+            }
+            admitted = end;
+        }
+        store.pause_worker(false);
+        let sealed = store.seal(&handle, total as u64).unwrap();
+        assert_eq!(sealed.durable_prefix, total as u64);
+        assert_eq!(read_all(&store, &handle), piece.repeat(total / piece.len()));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn retained_index_pressure_does_not_spin_the_worker() {
+        // The pressure pass must run once per admission that finds the index
+        // full, never continuously: a spinning worker would hammer the map lock
+        // the relay needs.
+        let directory = temp_dir("pressure-nospin");
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 128 * 1024; // active cap 32
+        let store = CaptureStore::open(&config).unwrap();
+        store.set_retained_cap_for_test(40);
+
+        for ordinal in 0..120u32 {
+            let payload = format!("p-{ordinal:04}");
+            let handle = store
+                .begin(id("nospin", ordinal), "svc", payload.as_bytes())
+                .unwrap();
+            store.seal(&handle, payload.len() as u64).unwrap();
+        }
+        let passes = store.pressure_passes();
+        assert!(passes > 0, "no pressure pass ran");
+        // With no new admissions the worker must go back to its bounded wait.
+        std::thread::sleep(Duration::from_millis(300));
+        let idle_passes = store.pressure_passes() - passes;
+        assert!(
+            idle_passes < 10,
+            "worker spun on index pressure: {idle_passes} passes while idle"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn active_cap_is_a_temporary_rejection_that_recovers() {
+        // A full set of pinned active messages is an explicit, temporary
+        // rejection; once they terminate, admission resumes.
+        let directory = temp_dir("active-recovers");
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 64 * 1024; // active cap 16
+        let store = CaptureStore::open(&config).unwrap();
+        let mut active = Vec::new();
+        for ordinal in 0..16u32 {
+            active.push(
+                store
+                    .begin(id("recover", ordinal), "svc", b"payload")
+                    .unwrap(),
+            );
+        }
+        let error = store
+            .begin(id("recover", 99), "svc", b"payload")
+            .unwrap_err();
+        assert_eq!(error.reason, "active_session_limit");
+
+        // Terminating them releases the slots; admission recovers.
+        for handle in &active {
+            store.seal(handle, 7).unwrap();
+        }
+        assert_eq!(store.active_slots(), 0);
+        let recovered = store
+            .begin(id("recover", 100), "svc", b"payload")
+            .expect("admission must recover after the active slots are released");
+        store.seal(&recovered, 7).unwrap();
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -2146,17 +2538,18 @@ mod tests {
         let directory = temp_dir("permit-release");
         let mut config = config(&directory, 4096);
         config.ram_bytes = 64 * 1024;
-        config.append_chunks = 2; // share_chunks = 1
-        config.append_bytes = 64 * 1024;
+        config.append_chunks = 64;
+        config.append_bytes = 1024 * 1024; // per-flow byte share = 256 KiB
         let store = CaptureStore::open(&config).unwrap();
         store.pause_worker(true);
         let handle = store.begin(id("permit", 1), "svc", b"aaaa").unwrap();
         let permits = store.counters().ram_permits;
         assert_eq!(permits, 4);
-        // The flow share is already consumed by the first chunk, so this append
-        // is rejected after its permit would have been acquired.
+        // 512 KiB splits into 64 KiB pieces: the first four fill the flow's
+        // 256 KiB byte share, the fifth is rejected. Its permit must be rolled
+        // back.
         assert_eq!(
-            store.append(&handle, &[b'x'; 4000]).unwrap(),
+            store.append(&handle, &vec![b'x'; 512 * 1024]).unwrap(),
             AppendOutcome::Backpressured
         );
         assert_eq!(

@@ -99,6 +99,10 @@ pub(crate) struct MessageState {
     /// Set by eviction while it holds the map lock, so an in-flight admission
     /// observes the removal without taking the map lock again.
     pub(crate) evicted: AtomicBool,
+    /// True while this message holds an active admission slot. Cleared exactly
+    /// once when the message becomes terminal (or is evicted), so the active
+    /// budget is released without waiting for retention cleanup.
+    pub(crate) active_slot: AtomicBool,
     pub(crate) admission: Mutex<()>,
     pub(crate) core: Mutex<MsgCore>,
 }
@@ -132,6 +136,7 @@ impl MessageState {
             readers: AtomicUsize::new(0),
             pending: AtomicU64::new(0),
             evicted: AtomicBool::new(false),
+            active_slot: AtomicBool::new(true),
             admission: Mutex::new(()),
             core: Mutex::new(MsgCore {
                 placement,
@@ -218,6 +223,26 @@ impl MessageState {
             final_revision: core.final_revision,
             final_context: core.final_context.clone(),
         }
+    }
+}
+
+/// Release the message's active admission slot once it is terminal (or gone).
+///
+/// Idempotent: the `active_slot` flag is cleared with a single atomic swap, so
+/// concurrent worker/relay paths cannot double-decrement the budget.
+pub(crate) fn release_active_slot(inner: &StoreInner, message: &MessageState) {
+    if !message.active_slot.load(Ordering::Acquire) {
+        return;
+    }
+    if !message.is_terminal() && !message.evicted.load(Ordering::Acquire) {
+        return;
+    }
+    if message.active_slot.swap(false, Ordering::AcqRel) {
+        let _ = inner
+            .active_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |slots| {
+                Some(slots.saturating_sub(1))
+            });
     }
 }
 

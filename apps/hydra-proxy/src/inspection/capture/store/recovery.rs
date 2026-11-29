@@ -32,14 +32,19 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
     let mut report = RecoveryReport::default();
     let mut disk_bytes = 0u64;
     let mut active = 0u64;
-    let max_active = inner.max_active();
+    // The index bound is the retained cache cap (active + retained terminal),
+    // not the active-slot cap: recovery rebuilds the whole retained index.
+    let retained_cap = inner.retained_cap();
     // Index entries (one `.meta` per message) the scan will index.
-    let meta_bound = max_active as u64;
+    let meta_bound = retained_cap as u64;
     // Hard work budget over *all* directory entries. A message legitimately has
     // one `.msg` and one `.meta`, and a live store may hold a stray temp file,
     // so this must accept a full store (2 entries per message) while still
     // bounding the scan. It never collects a directory into a `Vec`.
-    let entry_budget = (max_active as u64).saturating_mul(3).max(64).min(1_000_000);
+    let entry_budget = (retained_cap as u64)
+        .saturating_mul(3)
+        .max(64)
+        .min(1_000_000);
 
     let root = match fs::read_dir(&inner.epoch_dir) {
         Ok(root) => root,
@@ -140,7 +145,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 return finish(inner, report, disk_bytes, active);
             }
             report.scanned += 1;
-            if active as usize >= max_active {
+            if active as usize >= retained_cap {
                 report.truncated = true;
                 return finish(inner, report, disk_bytes, active);
             }
@@ -191,6 +196,9 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 CaptureState::Incomplete,
                 "store_unavailable",
             );
+            // A recovered message is terminal on arrival, so it must not hold an
+            // active admission slot (recovery rebuilds the retained index only).
+            message.active_slot.store(false, Ordering::Release);
             {
                 let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
                 core.meta_bytes = meta_bytes;
@@ -248,10 +256,14 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                                     "store_recovered_partial",
                                 );
                             }
-                            if let Ok(file) = DiskFile::open(&message_path) {
+                            // Verify the bytes are readable, then drop the handle:
+                            // a recovered message is terminal, and keeping one
+                            // open file per retained entry would blow the FD
+                            // bound. `read_message` reopens on demand.
+                            if DiskFile::open(&message_path).is_ok() {
                                 let mut core =
                                     message.core.lock().unwrap_or_else(|e| e.into_inner());
-                                core.file = Some(file);
+                                core.file = None;
                                 core.file_len = scanned.file_len;
                                 core.chunk_ends = scanned.chunk_ends;
                                 core.last_sync_len = data_len;

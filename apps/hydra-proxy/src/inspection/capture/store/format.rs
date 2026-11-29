@@ -470,7 +470,7 @@ mod tests {
             config.ram_threshold,
             hydra_domain::capture::RAM_MESSAGE_THRESHOLD
         );
-        assert_eq!(config.append_chunks, 256);
+        assert_eq!(config.append_chunks, 4096);
         assert_eq!(config.append_bytes, 8 * 1024 * 1024);
     }
 }

@@ -4,6 +4,7 @@
 //! prefix, so bytes below the observed length never change. Disk reads use
 //! positional I/O across chunk records and never seek the writer.
 
+use super::disk::DiskFile;
 use super::format::CHUNK_OVERHEAD;
 use super::message::MessageState;
 use super::{CapturePlacement, MessageHandle, StoreError, StoreErrorKind};
@@ -59,7 +60,15 @@ pub(crate) fn read_message(
                 return Ok(finish - start);
             }
             CapturePlacement::Disk => {
-                let Some(file) = core.file.clone() else {
+                // A terminal message releases its file handle so the store's FD
+                // bound follows *active* messages, not retained ones. Reopen on
+                // demand for reads; the handle is dropped again immediately.
+                let file = match core.file.clone() {
+                    Some(file) => Some(file),
+                    None if core.file_len > 0 => DiskFile::open(&message.message_path).ok(),
+                    None => None,
+                };
+                let Some(file) = file else {
                     return Err(StoreError::new(
                         StoreErrorKind::Unavailable,
                         "store_unavailable",

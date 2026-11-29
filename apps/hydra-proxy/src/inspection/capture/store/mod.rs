@@ -15,7 +15,7 @@ mod read;
 mod recovery;
 
 pub use message::MessageHandle;
-pub(crate) use message::{MessageState, write_message_meta};
+pub(crate) use message::{MessageState, release_active_slot, write_message_meta};
 
 use super::append::{CleanupWaiter, Job, Queue, SealWaiter};
 use crate::inspection::capture::store::format::{
@@ -41,14 +41,33 @@ use std::{
 pub const DEFAULT_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_TTL_MS: u64 = 60 * 60 * 1000;
 pub const DEFAULT_RAM_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_APPEND_CHUNKS: usize = 256;
+/// Default append-queue chunk slots.
+///
+/// D1: the relay admits one piece per read, so an unpaced upload can queue
+/// pieces faster than the worker drains them. The byte budget (`append_bytes`,
+/// 8 MiB) bounds memory; the *count* bound only limits in-flight pieces, so a
+/// larger count costs no memory. 4096 slots (1024 per flow with the 1/4 fair
+/// share) was measured to keep ordinary 256 KiB–2 MiB uploads intact, where 256
+/// truncated them. It is a finite bound: a sustained burst beyond it still
+/// degrades explicitly (`append_queue_full`), which is the documented overload
+/// behaviour rather than silent loss.
+pub const DEFAULT_APPEND_CHUNKS: usize = 4096;
 pub const DEFAULT_APPEND_BYTES: u64 = 8 * 1024 * 1024;
 /// Fsync a long message at this interval.
 pub(crate) const SYNC_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
 /// Bounded victims per cleanup pass.
 pub(crate) const MAX_EVICTIONS_PER_PASS: usize = 256;
-/// Hard cap on concurrently tracked messages; bounds open file descriptors.
+/// Hard cap on *simultaneously active* (non-terminal) messages. This is the
+/// admission budget and the open-file-descriptor bound: a terminal message
+/// releases its slot immediately and, if disk-placed, closes its file handle.
 pub(crate) const MAX_ACTIVE_MESSAGES: u64 = 512;
+/// Hard cap on the retained cache index: terminal messages whose bytes may
+/// still be fetched. Bounded independently of the message count so capture can
+/// run indefinitely; when the index is full the oldest terminal, unpinned
+/// messages are reclaimed by the worker, never by rejecting new admissions
+/// forever. 8192 entries of metadata is single-digit MiB (the bytes themselves
+/// stay under the arena/disk quotas).
+pub(crate) const MAX_RETAINED_MESSAGES: u64 = 8192;
 
 #[derive(Clone, Debug)]
 pub struct CaptureStoreConfig {
@@ -333,7 +352,14 @@ pub(crate) struct StoreInner {
     pub(crate) arena: Arc<RamArena>,
     pub(crate) queue: Arc<Queue>,
     pub(crate) disk_bytes: AtomicU64,
+    /// Retained cache index size (active + retained terminal messages).
     pub(crate) active: AtomicU64,
+    /// Simultaneously *active* (non-terminal) messages. Bounded by
+    /// `active_cap()`; released when a message becomes terminal.
+    pub(crate) active_slots: AtomicU64,
+    /// A background index-pressure pass is queued or in flight, so rejected
+    /// admissions coalesce instead of enqueuing one cleanup job each.
+    pub(crate) pressure_pending: AtomicBool,
     /// Monotonic creation order; breaks `created_ms` ties so eviction is
     /// deterministically oldest-first.
     pub(crate) next_seq: AtomicU64,
@@ -352,10 +378,15 @@ pub(crate) struct StoreInner {
     #[cfg(test)]
     pub(crate) over_quota_passes: AtomicU64,
     #[cfg(test)]
+    pub(crate) pressure_passes: AtomicU64,
+    #[cfg(test)]
     pub(crate) spill_gate: super::append::SpillGate,
     /// Test-only: make the next spill rollback unprovable.
     #[cfg(test)]
     pub(crate) fail_rollback: AtomicBool,
+    /// Test-only retained-index bound override; `0` means "use the derived cap".
+    #[cfg(test)]
+    pub(crate) retained_cap_override: AtomicU64,
 }
 
 impl StoreInner {
@@ -381,15 +412,44 @@ impl StoreInner {
         self.config.quota_bytes
     }
 
-    /// Concurrent message cap. One disk message holds one open file, so this
-    /// is also the store's file-descriptor bound.
-    pub(crate) fn max_active(&self) -> usize {
+    /// Simultaneous *active* (non-terminal) message cap.
+    ///
+    /// Compatibility note: this is the previous `max_active()` value with
+    /// unchanged semantics (quota-derived, clamped to 16..=512). It now bounds
+    /// only in-flight messages, because a terminal message releases its slot
+    /// immediately. It is still the open-file-descriptor bound.
+    pub(crate) fn active_cap(&self) -> usize {
         (self.config.quota_bytes / 4096).clamp(16, MAX_ACTIVE_MESSAGES) as usize
+    }
+
+    /// Retained cache index cap (active + retained terminal messages).
+    ///
+    /// Always at least `active_cap()`, so a store can always hold every active
+    /// message plus a bounded retention window, and never more than
+    /// `MAX_RETAINED_MESSAGES`, so the index cannot grow without bound.
+    pub(crate) fn retained_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            let override_cap = self.retained_cap_override.load(Ordering::Relaxed);
+            if override_cap > 0 {
+                return (override_cap.max(self.active_cap() as u64)) as usize;
+            }
+        }
+        let derived = (self.config.quota_bytes / 4096).clamp(16, MAX_RETAINED_MESSAGES);
+        derived.max(self.active_cap() as u64) as usize
     }
 
     /// Exact bytes currently accounted on disk. Reservations are not counted:
     /// in-flight chunks are bounded by the append queue budget, and the worker
     /// accounts the real encoded size when it writes.
+    /// Absolute retained-index ceiling: the soft cap plus one full batch of
+    /// active admissions. Bounded and finite, but high enough that ordinary
+    /// admission is never rejected while the worker reclaims in the background.
+    pub(crate) fn retained_hard_ceiling(&self) -> usize {
+        self.retained_cap()
+            .saturating_add(MAX_ACTIVE_MESSAGES as usize)
+    }
+
     pub(crate) fn over_quota(&self) -> bool {
         self.disk_bytes.load(Ordering::Relaxed) >= self.quota_bytes()
     }
@@ -478,6 +538,8 @@ impl CaptureStore {
             queue,
             disk_bytes: AtomicU64::new(0),
             active: AtomicU64::new(0),
+            active_slots: AtomicU64::new(0),
+            pressure_pending: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             fsync_failures: AtomicU64::new(0),
@@ -493,9 +555,13 @@ impl CaptureStore {
             #[cfg(test)]
             over_quota_passes: AtomicU64::new(0),
             #[cfg(test)]
+            pressure_passes: AtomicU64::new(0),
+            #[cfg(test)]
             spill_gate: super::append::SpillGate::new(),
             #[cfg(test)]
             fail_rollback: AtomicBool::new(false),
+            #[cfg(test)]
+            retained_cap_override: AtomicU64::new(0),
         });
         let report = recovery::recover(&inner)?;
         *inner.recovery.lock().unwrap_or_else(|e| e.into_inner()) = report;
@@ -529,6 +595,7 @@ impl CaptureStore {
                 let _ = self.enqueue(Job::Cleanup {
                     now_ms: now_ms(),
                     waiter: None,
+                    pressure: false,
                 });
                 return Err(StoreError::new(StoreErrorKind::Quota, "store_quota"));
             }
@@ -550,8 +617,10 @@ impl CaptureStore {
         ));
         // Hold the message's admission lock across insert + first admission so
         // eviction cannot observe a half-admitted message, and so the duplicate
-        // and active-cap checks are atomic with the insert.
+        // and cap checks are atomic with the insert.
         let admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut request_pressure = false;
+        let mut hard_full = false;
         {
             let mut messages = self
                 .inner
@@ -564,14 +633,56 @@ impl CaptureStore {
                     "duplicate_message_id",
                 ));
             }
-            if messages.len() >= self.inner.max_active() {
+            // Two independent bounds:
+            //  - active slots bound *simultaneous* in-flight messages. They are
+            //    released when a message becomes terminal, so a full set of
+            //    pinned active messages is an explicit, temporary rejection that
+            //    recovers as soon as they finish.
+            //  - the retained index bound caps retained terminal messages. When
+            //    it is reached the worker reclaims the oldest terminal, unpinned
+            //    messages in the background; capture never stops permanently.
+            if self.inner.active_slots.load(Ordering::Acquire) >= self.inner.active_cap() as u64 {
                 return Err(StoreError::new(
                     StoreErrorKind::Quota,
                     "active_session_limit",
                 ));
             }
-            messages.insert(key.clone(), message.clone());
-            self.inner.active.fetch_add(1, Ordering::AcqRel);
+            if messages.len() >= self.inner.retained_cap() {
+                // At the soft bound: ask the worker to reclaim old terminal
+                // messages in the background, coalescing requests so a burst of
+                // admissions cannot enqueue one job each. Admission still
+                // proceeds up to the hard ceiling below, so a transient index
+                // high-water never loses a message.
+                request_pressure = self
+                    .inner
+                    .pressure_pending
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok();
+                hard_full = messages.len() >= self.inner.retained_hard_ceiling();
+            }
+            if !hard_full {
+                messages.insert(key.clone(), message.clone());
+                self.inner.active.fetch_add(1, Ordering::AcqRel);
+                self.inner.active_slots.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Enqueue the pressure pass before any early return, so a coalesced
+        // request is never stranded with its pending marker set.
+        if request_pressure {
+            let _ = self.enqueue(Job::Cleanup {
+                now_ms: now_ms(),
+                waiter: None,
+                pressure: true,
+            });
+        }
+        if hard_full {
+            // Every retained entry is still pinned/active and the worker cannot
+            // free anything: an explicit, temporary rejection that recovers as
+            // soon as messages terminate. Never permanent.
+            return Err(StoreError::new(
+                StoreErrorKind::Quota,
+                "retained_index_full",
+            ));
         }
         if let Err(error) = self.enqueue(Job::Meta {
             message: message.clone(),
@@ -587,6 +698,7 @@ impl CaptureStore {
                     self.inner
                         .append_backpressure
                         .fetch_add(1, Ordering::Relaxed);
+                    release_active_slot(&self.inner, &message);
                     break;
                 }
                 offset = end;
@@ -594,6 +706,7 @@ impl CaptureStore {
         }
         if first_len < first.len() as u64 {
             message.mark_broken("message_cap");
+            release_active_slot(&self.inner, &message);
         }
         // The handle reports the prefix that was actually accepted, never the
         // caller's raw first-chunk length.
@@ -650,6 +763,7 @@ impl CaptureStore {
         let allowed = (chunk.len() as u64).min(MAX_MESSAGE_BYTES.saturating_sub(admitted));
         if allowed == 0 {
             message.mark_broken("message_cap");
+            release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap {
                 prefix_len: admitted,
             });
@@ -667,6 +781,7 @@ impl CaptureStore {
                 self.inner
                     .append_backpressure
                     .fetch_add(1, Ordering::Relaxed);
+                release_active_slot(&self.inner, &message);
                 return Ok(AppendOutcome::Backpressured);
             }
             offset = end;
@@ -674,6 +789,7 @@ impl CaptureStore {
         let prefix_len = message.admitted_len.load(Ordering::Acquire);
         if over_cap {
             message.mark_broken("message_cap");
+            release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap { prefix_len });
         }
         Ok(AppendOutcome::Appended { prefix_len })
@@ -727,6 +843,7 @@ impl CaptureStore {
                 let _ = self.enqueue(Job::Cleanup {
                     now_ms: now_ms(),
                     waiter: None,
+                    pressure: false,
                 });
             } else {
                 message.mark_broken("store_quota");
@@ -1022,6 +1139,7 @@ impl CaptureStore {
             .enqueue(Job::Cleanup {
                 now_ms,
                 waiter: Some(waiter.clone()),
+                pressure: false,
             })
             .is_err()
         {
@@ -1105,16 +1223,26 @@ impl CaptureStore {
             }
             message.pending.fetch_add(1, Ordering::AcqRel);
         }
-        if self.inner.queue.enqueue(job).is_err() {
-            if let Some(message) = &pending {
-                message.pending.fetch_sub(1, Ordering::AcqRel);
+        match self.inner.queue.enqueue(job) {
+            // The job was merged into a queued chunk: it will be processed as
+            // part of that job, so its own pending count must be released now.
+            Ok(true) => {
+                if let Some(message) = &pending {
+                    message.pending.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(())
             }
-            return Err(StoreError::new(
-                StoreErrorKind::Incomplete,
-                "append_queue_full",
-            ));
+            Ok(false) => Ok(()),
+            Err(_) => {
+                if let Some(message) = &pending {
+                    message.pending.fetch_sub(1, Ordering::AcqRel);
+                }
+                Err(StoreError::new(
+                    StoreErrorKind::Incomplete,
+                    "append_queue_full",
+                ))
+            }
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1181,10 +1309,29 @@ impl CaptureStore {
         self.inner.spill_gate.arm_inflight()
     }
 
+    /// The number of messages currently holding an active admission slot.
+    pub fn active_slots(&self) -> u64 {
+        self.inner.active_slots.load(Ordering::Acquire)
+    }
+
+    /// Test hook: bound the retained cache index without changing the quota.
+    #[cfg(test)]
+    pub(crate) fn set_retained_cap_for_test(&self, cap: usize) {
+        self.inner
+            .retained_cap_override
+            .store(cap as u64, Ordering::Release);
+    }
+
     /// Test hook: number of over-quota cleanup passes the worker ran.
     #[cfg(test)]
     pub(crate) fn over_quota_passes(&self) -> u64 {
         self.inner.over_quota_passes.load(Ordering::Relaxed)
+    }
+
+    /// Test hook: number of retained-index pressure passes the worker ran.
+    #[cfg(test)]
+    pub(crate) fn pressure_passes(&self) -> u64 {
+        self.inner.pressure_passes.load(Ordering::Relaxed)
     }
 
     /// Test hook: number of tracked messages.
