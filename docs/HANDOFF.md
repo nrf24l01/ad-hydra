@@ -56,7 +56,10 @@ default-off, and which gates still block "an operator enables capture and sees t
 **Baseline.** Working tree after `1269d4c` plus uncommitted capture work owned by other agents
 (Core ingest/body route, Proxy relay/spool, proto, `config/proxy.example.json`, migration
 `0028_capture_spool_state.sql`). Re-inspect `git status` and `git log` before relying on any line
-below. Accepted decisions: [`docs/adr/ADR-C-capture-rework.md`](adr/ADR-C-capture-rework.md) and
+below. Approved scope: capture is **opt-in** — the compiled `capture.enabled` default stays `false`
+for legacy and unprivileged development configs, and only the installer's explicit block turns it on
+for a new install. Task 7 owns that source line; confirm the shipped default before release.
+Accepted decisions: [`docs/adr/ADR-C-capture-rework.md`](adr/ADR-C-capture-rework.md) and
 [`DECISIONS.md` 039](../DECISIONS.md). Operator guide:
 [`docs/visible-traffic.md`](visible-traffic.md).
 
@@ -67,16 +70,18 @@ re-reads the prefix from byte 0; relay capture hooks for TCP and UDP; additive
 route; raw-first UI components with an allowlisted state/reason/availability label set; durable
 spool and Core consumer as modules with unit tests.
 
-**Open release gates — a default install does not show captured traffic.**
+**Open release gates — capture is opt-in, and the pipeline is not yet wired end to end.**
 
-1. Capture is **off by default** (`apps/hydra-proxy/src/config/mod.rs:54`), and the installer writes
-   `/etc/hydra/proxy.json` without a `capture` block
-   (`scripts/install-hydra.sh:507`). An installed host shows no capture until an operator adds the
-   block and restarts Proxy.
-2. The default store path `/var/lib/hydra/proxy/capture-store` is outside the installer unit's
-   writable paths (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy`,
-   `scripts/install-hydra.sh:429`). Under the installer the path must be
-   `/var/lib/hydra-proxy/capture-store`.
+1. Capture is **opt-in**: the compiled default stays `false` for legacy and unprivileged development
+   configs, and a **new** install activates it by writing an explicit `capture` block with
+   `enabled: true` and `path: /var/lib/hydra-proxy/capture-store`
+   (`scripts/install-hydra.sh`, `proxy_config`). The installer still never rewrites an existing
+   `proxy.json`, so an upgraded host keeps its settings and stays off until an operator adds the
+   block — documented in [`docs/visible-traffic.md`](visible-traffic.md#enable-capture). Upgrade must
+   not be described as auto-enabling capture.
+2. The store path must be under `/var/lib/hydra-proxy`, which the shipped unit keeps writable
+   (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy`). The installer's
+   fresh config satisfies this; a legacy `/var/lib/hydra/proxy/capture-store` value does not.
 3. At this snapshot the live telemetry subscriber still requests protocol version 0
    (`apps/hydra-core/src/infrastructure/proxy_client/mod.rs:59`), so Proxy counts capture events as
    unsupported and drops them, and `CaptureConsumer::new` appears only in tests. Unless that wiring
@@ -90,11 +95,14 @@ spool and Core consumer as modules with unit tests.
    check exist.
 6. Task 14 harnesses (`tests/e2e/visible_traffic.py`, `tests/performance/capture.py`,
    `tests/resilience/capture_restart.py`, `scripts/check-visible-traffic.sh`) do not exist yet, and
-   `.github/workflows/ci.yml` has no capture job. No CI job has verified this rework.
+   CI has no capture end-to-end job. Do not add a capture E2E hook until that harness passes. The
+   installer-configuration test (`tests/compatibility/installer_config.py`) **is** wired into the
+   `verify` job, but it only checks generated config and units, not capture behaviour.
 
 **Checks that do exist.** `cargo test -p hydra-proxy config::`, `cargo test -p hydra-proxy` capture
-modules, `cargo test -p hydra-core` ingest/body modules, and `scripts/check-contracts.sh`. Run the
-full sequence from [`VERIFICATION.md`](VERIFICATION.md) before any release claim.
+modules, `cargo test -p hydra-core` ingest/body modules, `scripts/check-contracts.sh`, and
+`tests/compatibility/installer_config.py` (rendered config/unit bounds and preservation, in CI). Run
+the full sequence from [`VERIFICATION.md`](VERIFICATION.md) before any release claim.
 
 **Not claimed.** No measured RSS/CPU/load result, no fresh-VM install, no deployment, and no
 enforcement change. The 8 MiB cap is a capture limit, not large-body prevention (PD-1 stays open).

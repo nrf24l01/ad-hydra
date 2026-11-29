@@ -4,12 +4,14 @@ This guide is for an operator who wants to see **what bytes were actually on the
 the parser does not understand the message. Parsed fields are supplemental; the captured raw prefix
 is the primary artifact.
 
-> **Status at this revision.** The installer enables capture on **new** installs at a path the
-> systemd unit can write. Upgrades never rewrite an existing `proxy.json`. The capture pipeline
-> itself is still not wired end to end — capability negotiation, status counters, spool startup and
-> the capture test harnesses remain open, so an enabled store may still show no rows. Gates are
-> listed in [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Decisions and
-> bounds: [ADR-C](adr/ADR-C-capture-rework.md).
+> **Status at this revision.** Capture is **opt-in**: the compiled default is off, and a new install
+> turns it on by writing an explicit `capture` block with a path the systemd unit can write. An
+> upgrade preserves the existing `proxy.json`, so an older host stays off until an operator adds that
+> block. The capture pipeline itself is still not wired end to end — capability negotiation, status
+> counters, spool startup and the capture test harnesses remain open, so an enabled store may still
+> show no rows. Gates are listed in
+> [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Decisions and bounds:
+> [ADR-C](adr/ADR-C-capture-rework.md).
 
 ## What it does and does not do
 
@@ -57,15 +59,19 @@ any file that already exists there.
 
 Capture is configured **only** in the Proxy config file; Core never configures the store path.
 
-- **New install:** the installer writes a `capture` block with `enabled: true` and
-  `path: /var/lib/hydra-proxy/capture-store`, which is inside the unit's writable paths. No manual
-  edit is needed.
-- **Existing install:** the installer never rewrites an existing `/etc/hydra/proxy.json`. A config
-  without a `capture` block keeps the compiled defaults. Add the block yourself if it is missing.
+- **Compiled default: off.** `capture.enabled` defaults to `false`, so a legacy config, an
+  unprivileged development run, or any config without a `capture` block does not capture. This is
+  deliberate: capture is opt-in.
+- **New install:** the installer writes an explicit `capture` block with `enabled: true` and
+  `path: /var/lib/hydra-proxy/capture-store`, which is inside the unit's writable paths. That
+  explicit block — not the compiled default — is what turns the feature on.
+- **Existing install / upgrade:** the installer never rewrites an existing `/etc/hydra/proxy.json`.
+  An upgraded host keeps its own settings, and a config without a `capture` block **stays off**.
+  Enabling it there is an explicit operator step, not an automatic upgrade effect.
 
 1. Back up the database and both binaries (the installer already keeps a root-private rollback
    backup under `/var/backups/hydra/`).
-2. For an upgrade, add a `capture` block to `/etc/hydra/proxy.json`, owned by `hydra-proxy`, mode
+2. On an upgrade, add a `capture` block to `/etc/hydra/proxy.json`, owned by `hydra-proxy`, mode
    `0600`:
 
 ```json
@@ -79,27 +85,29 @@ Capture is configured **only** in the Proxy config file; Core never configures t
 }
 ```
 
-Omitted keys keep their defaults. The remaining keys and their validated ranges:
+Omitted keys keep their compiled defaults. The remaining keys and their validated ranges:
 
 | Key | Compiled default | Installer-written (new installs) | Validated range |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `true` | `true` / `false` |
-| `path` | `/var/lib/hydra/proxy/capture-store` | `/var/lib/hydra-proxy/capture-store` | required, non-empty || `quota_bytes` | 268435456 (256 MiB) | 32 MiB – 2 GiB |
-| `ttl_ms` | 3600000 (1 h) | 1 s – 24 h |
-| `ram_bytes` | 67108864 (64 MiB) | 1 MiB – 1 GiB |
-| `ram_threshold` | 262144 (256 KiB) | 4 KiB – 8 MiB |
-| `append_chunks` | 256 | 1 – 4096 |
-| `append_bytes` | 8388608 (8 MiB) | 64 KiB – 64 MiB |
-| `workers` | 2 | 1 – 4 |
-| `jobs` | 64 | 1 – 1024 |
-| `metadata_bytes` | 8388608 (8 MiB) | 64 KiB – 64 MiB |
-| `gate_ms` | 250 | 0 – 5000 |
+| `path` | `/var/lib/hydra-proxy/capture-store` | `/var/lib/hydra-proxy/capture-store` | required, non-empty |
+| `quota_bytes` | 268435456 (256 MiB) | 268435456 (256 MiB) | 32 MiB – 2 GiB |
+| `ttl_ms` | 3600000 (1 h) | 3600000 (1 h) | 1 s – 24 h |
+| `ram_bytes` | 67108864 (64 MiB) | 67108864 (64 MiB) | 1 MiB – 1 GiB |
+| `ram_threshold` | 262144 (256 KiB) | 262144 (256 KiB) | 4 KiB – 8 MiB |
+| `append_chunks` | 256 | 256 | 1 – 4096 |
+| `append_bytes` | 8388608 (8 MiB) | 8388608 (8 MiB) | 64 KiB – 64 MiB |
+| `workers` | 2 | 2 | 1 – 4 |
+| `jobs` | 64 | 64 | 1 – 1024 |
+| `metadata_bytes` | 8388608 (8 MiB) | 8388608 (8 MiB) | 64 KiB – 64 MiB |
+| `gate_ms` | 250 | 250 | 0 – 5000 |
 
 3. **Keep the path under `/var/lib/hydra-proxy/`.** The installer's unit runs with
-   `ProtectSystem=strict` and only `/var/lib/hydra-proxy` and `/run/hydra-proxy` writable, so the
-   compiled default `/var/lib/hydra/proxy/capture-store` cannot be created on an installed host
-   unless the unit is changed. The installer's fresh config and this guide use
-   `/var/lib/hydra-proxy/capture-store`. The store creates its own directory `0700`, owned by the
+   `ProtectSystem=strict` and only `/var/lib/hydra-proxy` and `/run/hydra-proxy` writable. A legacy
+   path such as `/var/lib/hydra/proxy/capture-store` is outside that set and cannot be created on an
+   installed host unless the unit is changed. The installer's fresh config and this guide use
+   `/var/lib/hydra-proxy/capture-store` (and the event spool defaults to
+   `/var/lib/hydra-proxy/capture-spool`). The store creates its own directory `0700`, owned by the
    Proxy user; a symlinked or foreign-owned path is refused at startup.
 4. Keep `ram_bytes` well under the unit's `MemoryMax=512M`. Config validation does not know about
    the unit limit.
@@ -121,6 +129,11 @@ For capture, **upgrade Core first, then Proxy**; capture delivery is gated by
 capture-specific exception to the general Proxy-first rule in [HANDOFF.md](HANDOFF.md). Roll back in
 the reverse order and keep the database backup: the spool/ACK tables are additive, but a downgrade
 still needs a matching pre-migration backup.
+
+Upgrading does not enable capture. The installer preserves the existing `proxy.json` verbatim, and
+the compiled default stays off, so a host without a `capture` block remains uncaptured until an
+operator adds the block above and restarts Proxy. That explicit step is the intended opt-in, not an
+upgrade side effect.
 
 ## What the operator sees
 
@@ -171,7 +184,7 @@ uses the same permissions as decoded traffic — there is no anonymous or bulk-e
 
 | Symptom | Cause to check |
 | --- | --- |
-| No captured traffic at all | On an upgrade, `capture.enabled` may be false or absent; check the journal for `capture disabled by config`. On a fresh install it is enabled, so check the capability gate below. |
+| No captured traffic at all | Check the journal for `capture disabled by config`. Capture is opt-in: an upgraded host keeps its old `proxy.json`, so it stays off until the `capture` block is added. On a fresh install the installer writes `enabled: true`, so a still-empty console points at the capability gate below. |
 | Proxy fails to start after enabling | Path outside the unit's writable paths, symlinked/foreign-owned directory, or an out-of-range value. The error names the key. |
 | Store opens but the console stays empty | Core/Proxy capture capability negotiation; see the open gates in [HANDOFF.md](HANDOFF.md#capture-rework--in-progress-2026-11-29). |
 | Messages stuck at `Parsing` | Worker queue saturated or a final job could not be admitted; the state carries `worker_queue_full`. |

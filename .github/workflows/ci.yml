@@ -93,6 +93,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python3 tests/compatibility/frontend_build.py
       - run: python3 tests/compatibility/installer.py
+      - run: python3 tests/compatibility/installer_config.py
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
