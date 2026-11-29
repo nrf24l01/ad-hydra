@@ -44,11 +44,16 @@ fn merged_datagram_fields(
 struct Session {
     socket: Arc<UdpSocket>,
     context: Arc<Context>,
+    /// Liveness probe only: the task is owned by the `JoinSet`, and `Drop`
+    /// cancels through `context.stop` instead of aborting.
     task: tokio::task::AbortHandle,
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.task.abort();
+        // Cancel rather than abort: the reply reader owns any datagram it has
+        // already read, so it must reach a checkpoint and count it. The task is
+        // still owned by the `JoinSet` and reaped by `join_next`.
+        self.context.stop.cancel();
     }
 }
 struct Context {
@@ -57,20 +62,81 @@ struct Context {
     last: AtomicU64,
     start: Instant,
     /// Requests forwarded upstream whose reply has not been read yet.
-    ///
-    /// The idle eviction path refuses to remove a mapping with a non-zero
-    /// count, so an answered request is never evicted before its reply.
-    in_flight: AtomicU64,
-    /// Send time (ms since `start`) of the **oldest** outstanding request.
-    ///
-    /// `0` means "nothing outstanding". Lossy UDP can lose a reply forever, so
-    /// this timestamp bounds how long a mapping may pin its socket, flow permit
-    /// and table slot: once it is older than the reply deadline the mapping is
-    /// retired and the outstanding requests are counted as lost. Without it one
-    /// missing reply would leak a permit for the life of the process.
-    oldest_in_flight: AtomicU64,
+    /// Outstanding requests, reply-read state and the retirement flag, under
+    /// one lock so no interleaving can produce a contradictory shape.
+    in_flight: Mutex<InFlight>,
+    /// Asks the reply reader to stop; the reader is the single owner of a
+    /// reply datagram it has already read, so cancellation (not an abort) is
+    /// what lets it account for that datagram exactly once.
+    stop: CancellationToken,
     /// One datagram is one message; the pipeline never concatenates datagrams.
     capture: Option<Arc<crate::inspection::capture::relay::FlowCapture>>,
+}
+
+/// Outstanding-request accounting for one UDP mapping.
+///
+/// "Nothing outstanding" is `oldest: None`, never a magic timestamp value: a
+/// request sent at elapsed 0 ms has a real `Instant`, so it can no longer be
+/// confused with "no request" and silently disable the reply deadline. Count
+/// and stamp live in one struct under one lock, so the request/reply
+/// transitions cannot interleave into a stale stamp.
+#[derive(Debug, Default)]
+struct InFlight {
+    count: u64,
+    /// Send time of the oldest still-unanswered request; `Some` iff `count > 0`.
+    oldest: Option<Instant>,
+    /// A reply datagram has been read from the upstream and not yet forwarded.
+    reply_read: bool,
+    /// The mapping was retired: no further forwarding may happen, and any read
+    /// reply must be counted rather than delivered.
+    retired: bool,
+}
+
+/// Outcome of forwarding one reply datagram.
+enum ReplyForward {
+    Sent,
+    SendFailed,
+    /// The mapping retired before the datagram could be delivered.
+    Abandoned,
+}
+
+impl InFlight {
+    fn request_sent(&mut self, now: Instant) {
+        if self.count == 0 {
+            self.oldest = Some(now);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// One request is no longer awaiting its reply.
+    fn reply_done(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            self.oldest = None;
+        }
+    }
+
+    /// How long the oldest outstanding request has been unanswered.
+    fn age(&self, now: Instant) -> Option<std::time::Duration> {
+        self.oldest
+            .map(|oldest| now.saturating_duration_since(oldest))
+    }
+
+    /// Take the outstanding requests and close the mapping.
+    ///
+    /// Returns `(requests_awaiting_a_reply, a_reply_was_read_but_not_forwarded)`.
+    /// The two are disjoint: a read reply accounts for exactly one of them.
+    fn retire(&mut self) -> (u64, bool) {
+        self.retired = true;
+        let read = std::mem::replace(&mut self.reply_read, false);
+        let count = std::mem::take(&mut self.count);
+        self.oldest = None;
+        let awaiting = if read { count.saturating_sub(1) } else { count };
+        (awaiting, read)
+    }
 }
 impl RelayTransport for Context {
     fn base(&self) -> &RelayBase {
@@ -89,36 +155,18 @@ impl Context {
             .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Mark one forwarded request as answered (saturating at zero).
+    fn state(&self) -> std::sync::MutexGuard<'_, InFlight> {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark one forwarded request as answered.
     ///
-    /// Every reply path calls this exactly once per datagram read from the
-    /// upstream, so a mapping is only evictable once its exchange is complete.
-    /// UDP has no request/reply correlation, so replies are accounted FIFO: the
-    /// last outstanding request clears the oldest-request timestamp.
+    /// Every reply path calls this exactly once per datagram it consumes, so a
+    /// mapping is only evictable once its exchange is complete. UDP carries no
+    /// request/reply identity, so replies are accounted FIFO: the last
+    /// outstanding request clears the oldest-request stamp.
     fn reply_done(&self) {
-        let mut current = self.in_flight.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                // A reply for a retired mapping (or an unsolicited datagram):
-                // nothing to decrement, and it must never resurrect the mapping.
-                return;
-            }
-            let next = current - 1;
-            match self.in_flight.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if next == 0 {
-                        self.oldest_in_flight.store(0, Ordering::Release);
-                    }
-                    return;
-                }
-                Err(actual) => current = actual,
-            }
-        }
+        self.state().reply_done();
     }
 
     /// Record that one request is now awaiting its reply upstream.
@@ -127,39 +175,74 @@ impl Context {
     /// only bump the count, so the deadline is measured from the oldest
     /// unanswered request and a chatty client cannot extend it indefinitely.
     fn request_sent(&self) {
-        let mut current = self.in_flight.load(Ordering::Acquire);
-        loop {
-            match self.in_flight.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if current == 0 {
-                        self.oldest_in_flight
-                            .store(self.start.elapsed().as_millis() as u64, Ordering::Release);
-                    }
-                    return;
-                }
-                Err(actual) => current = actual,
-            }
-        }
+        self.state().request_sent(Instant::now());
+    }
+
+    /// Undo a `request_sent` whose datagram could not be sent upstream.
+    fn request_not_sent(&self) {
+        self.reply_done();
     }
 
     /// Milliseconds the oldest outstanding request has been unanswered.
     ///
-    /// `None` when nothing is outstanding.
+    /// `None` only when nothing is outstanding.
     fn oldest_in_flight_age(&self) -> Option<u64> {
-        if self.in_flight.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let oldest = self.oldest_in_flight.load(Ordering::Acquire);
-        if oldest == 0 {
-            return None;
-        }
-        Some((self.start.elapsed().as_millis() as u64).saturating_sub(oldest))
+        self.state()
+            .age(Instant::now())
+            .map(|age| age.as_millis().min(u64::MAX as u128) as u64)
     }
+
+    fn in_flight_count(&self) -> u64 {
+        self.state().count
+    }
+
+    /// Claim a reply datagram that has just been read from the upstream.
+    ///
+    /// Returns `false` when the mapping is already retired: the caller must then
+    /// count the datagram as abandoned instead of forwarding it, which is what
+    /// keeps a read-but-unforwarded reply from vanishing.
+    fn begin_reply(&self) -> bool {
+        let mut state = self.state();
+        if state.retired {
+            return false;
+        }
+        state.reply_read = true;
+        true
+    }
+
+    /// Account for a reply datagram that was read and will not be forwarded.
+    fn abandon_reply(&self) {
+        let mut state = self.state();
+        state.reply_read = false;
+        state.reply_done();
+    }
+
+    /// Retire the mapping, returning what must be counted as lost.
+    fn retire(&self) -> (u64, bool) {
+        self.state().retire()
+    }
+
+    /// Forward a reply under the accounting lock, so retirement can never
+    /// interleave between "we decided to forward" and "we counted it".
+    ///
+    /// `try_send_to` is non-blocking, so holding the lock across it is safe.
+    fn forward_reply(&self, listener: &UdpSocket, payload: &[u8], expected: usize) -> ReplyForward {
+        let mut state = self.state();
+        if state.retired {
+            // Retirement won: this datagram was read but will not be delivered.
+            state.reply_read = false;
+            state.reply_done();
+            return ReplyForward::Abandoned;
+        }
+        let sent = listener.try_send_to(payload, self.client);
+        state.reply_read = false;
+        state.reply_done();
+        match sent {
+            Ok(sent) if sent == expected => ReplyForward::Sent,
+            _ => ReplyForward::SendFailed,
+        }
+    }
+
     fn inspection_fields(
         &self,
         direction: &str,
@@ -606,7 +689,7 @@ async fn process(
              let mut retire=Vec::new();
              let mut evict=Vec::new();
              for (client,s) in sessions.iter(){
-                 let in_flight=s.context.in_flight.load(Ordering::Acquire);
+                 let in_flight=s.context.in_flight_count();
                  if in_flight>0 {
                      // A pending reply pins the mapping, but only until the
                      // reply deadline: lossy UDP must not leak a socket, a flow
@@ -624,19 +707,21 @@ async fn process(
              for client in evict { sessions.remove(&client); }
              for client in retire {
                  if let Some(dead)=sessions.remove(&client) {
-                     let lost=dead.context.in_flight.swap(0,Ordering::AcqRel);
-                     dead.context.oldest_in_flight.store(0,Ordering::Release);
-                     // Dropping the session aborts its reply reader and drops the
-                     // flow, which releases the permit. A reply that arrives later
-                     // is delivered to the client (it is still its datagram) but
-                     // cannot resurrect this mapping: `reply_done` on a zero count
-                     // is a no-op, so the request is counted exactly once.
-                     if lost>0 {
-                         telemetry.drop_udp_reason(
-                             &telemetry.budget(&dead.context.config),
-                             UdpDrop::ReplyTimeout,
-                             lost,
-                         );
+                     // Ask the reader to stop, then close the mapping. The reader
+                     // is the single owner of a reply it has already read: after
+                     // `retire` it can only count that datagram as abandoned, so
+                     // nothing is forwarded late and nothing is counted twice.
+                     dead.context.stop.cancel();
+                     let (awaiting, abandoned)=dead.context.retire();
+                     let budget=telemetry.budget(&dead.context.config);
+                     if awaiting>0 {
+                         telemetry.drop_udp_reason(&budget,UdpDrop::ReplyTimeout,awaiting);
+                     }
+                     if abandoned {
+                         // A reply arrived but its mapping was already gone: the
+                         // request is lost for a different reason, so it is
+                         // labelled as such instead of as a timeout.
+                         telemetry.drop_udp_reason(&budget,UdpDrop::ReplyAbandoned,1);
                      }
                      if let Some(capture)=&dead.context.capture { capture.finish_all("timeout"); }
                  }
@@ -673,7 +758,7 @@ async fn process(
               flow.protection=Some(lease);
               let decoder=telemetry.protocols.read().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|p|match p.session(&config.id,&config.protocol_id){Ok(s)=>Some(s),Err(_)=>{telemetry.decoder_error(&config.id,&flow.id,"decoder_initialization_failed");None}});
               let capture=crate::inspection::capture::relay::FlowCapture::new(&telemetry,&config,&flow.id);
-              let context=Arc::new(Context{base:RelayBase::new(config.clone(),item.client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,in_flight:AtomicU64::new(0),oldest_in_flight:AtomicU64::new(0),capture});
+              let context=Arc::new(Context{base:RelayBase::new(config.clone(),item.client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,in_flight:Mutex::new(InFlight::default()),stop:CancellationToken::new(),capture});
               let task=replies.spawn(reply(socket.clone(),listener.clone(),context.clone()));
               entry.insert(Session{socket,context,task});
              }
@@ -689,8 +774,12 @@ async fn process(
                  // created for the next datagram) and account for it.
                  telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,1);
                  if let Some(dead)=sessions.remove(&item.client) {
-                     let lost=dead.context.in_flight.swap(0,Ordering::AcqRel);
-                     telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,lost);
+                     dead.context.stop.cancel();
+                     let (awaiting,abandoned)=dead.context.retire();
+                     telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,awaiting);
+                     if abandoned {
+                         telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,1);
+                     }
                  }
                  continue
              }
@@ -711,7 +800,7 @@ async fn process(
              match s.socket.try_send(&payload){
                  Ok(sent)if sent==item.bytes.len()=>{s.context.flow.forwarded(item.bytes.len(),true);},
                  _=>{
-                     s.context.in_flight.fetch_sub(1,Ordering::AcqRel);
+                     s.context.request_not_sent();
                      telemetry.drop_udp_reason(&budget,UdpDrop::SendFailed,1);
                  }
              }
@@ -745,8 +834,9 @@ fn reset_sessions(
     reason: &'static str,
 ) {
     for session in sessions.values() {
-        let lost = session.context.in_flight.swap(0, Ordering::AcqRel);
-        session.context.oldest_in_flight.store(0, Ordering::Release);
+        session.context.stop.cancel();
+        let (awaiting, abandoned) = session.context.retire();
+        let lost = awaiting + u64::from(abandoned);
         if lost > 0 {
             telemetry.drop_udp_reason(
                 &telemetry.budget(&session.context.config),
@@ -765,30 +855,46 @@ fn reset_sessions(
 async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Context>) {
     let mut buf = vec![0u8; 65536];
     loop {
-        let n = match socket.recv(&mut buf).await {
-            Ok(n) => n,
-            Err(error) => {
-                // The reader is gone (for example an ICMP port-unreachable on
-                // the connected socket). Any request still in flight can never
-                // be answered, so count it here and let the processor retire
-                // the mapping instead of forwarding into a black hole.
-                let lost = context.in_flight.swap(0, Ordering::AcqRel);
-                context.telemetry.drop_udp_reason(
-                    &context.telemetry.budget(&context.config),
-                    UdpDrop::MappingLost,
-                    lost,
-                );
-                tracing::debug!(%error, "UDP reply reader ended");
-                return;
-            }
+        // Cancellation, not an abort: a reply datagram this task has already
+        // read is its own to account for, so retirement must reach a checkpoint
+        // instead of dropping the datagram silently.
+        let n = tokio::select! {
+            biased;
+            _ = context.stop.cancelled() => return,
+            received = socket.recv(&mut buf) => match received {
+                Ok(n) => n,
+                Err(error) => {
+                    // The reader is gone (for example an ICMP port-unreachable on
+                    // the connected socket). No further reply can arrive, so the
+                    // outstanding requests are counted here.
+                    let (awaiting, abandoned) = context.retire();
+                    context.telemetry.drop_udp_reason(
+                        &context.telemetry.budget(&context.config),
+                        UdpDrop::MappingLost,
+                        awaiting + u64::from(abandoned),
+                    );
+                    tracing::debug!(%error, "UDP reply reader ended");
+                    return;
+                }
+            },
         };
+        // A reply datagram now exists. From here it is either forwarded or
+        // counted; it can never be dropped silently.
+        if !context.begin_reply() {
+            context.telemetry.drop_udp_reason(
+                &context.telemetry.budget(&context.config),
+                UdpDrop::ReplyAbandoned,
+                1,
+            );
+            return;
+        }
         if !context
             .flow
             .protection
             .as_ref()
             .is_none_or(|lease| lease.0.transfer(n, true))
         {
-            context.reply_done();
+            context.abandon_reply();
             context.telemetry.drop_udp_reason(
                 &context.telemetry.budget(&context.config),
                 UdpDrop::RateLimited,
@@ -798,7 +904,7 @@ async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Co
         }
         context.activity();
         if n > 65535 {
-            context.reply_done();
+            context.abandon_reply();
             context.telemetry.drop_udp_reason(
                 &context.telemetry.budget(&context.config),
                 UdpDrop::Oversize,
@@ -813,7 +919,7 @@ async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Co
         let payload = match rewrite(&context, &buf[..n], true).await {
             Ok(v) => v,
             Err(_) => {
-                context.reply_done();
+                context.abandon_reply();
                 context.telemetry.drop_udp_reason(
                     &context.telemetry.budget(&context.config),
                     UdpDrop::Policy,
@@ -823,21 +929,27 @@ async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Co
             }
         };
         if context.inspect(Direction::ServerToClient, &payload) {
-            context.reply_done();
+            context.abandon_reply();
             continue;
         }
-        let sent = listener.try_send_to(&payload, context.client);
-        context.reply_done();
-        match sent {
-            Ok(sent) if sent == n => {
-                context.flow.forwarded(n, false);
-            }
-            _ => {
+        // The send and its accounting happen under one lock, so a retirement
+        // can never interleave between "decided to forward" and "counted".
+        match context.forward_reply(&listener, &payload, n) {
+            ReplyForward::Sent => context.flow.forwarded(n, false),
+            ReplyForward::SendFailed => {
                 context.telemetry.drop_udp_reason(
                     &context.telemetry.budget(&context.config),
                     UdpDrop::SendFailed,
                     1,
                 );
+            }
+            ReplyForward::Abandoned => {
+                context.telemetry.drop_udp_reason(
+                    &context.telemetry.budget(&context.config),
+                    UdpDrop::ReplyAbandoned,
+                    1,
+                );
+                return;
             }
         }
     }

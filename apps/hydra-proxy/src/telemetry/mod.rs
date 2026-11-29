@@ -54,10 +54,14 @@ pub enum UdpDrop {
     /// is what keeps a lost reply from pinning a socket, a flow permit and a
     /// table slot forever.
     ReplyTimeout,
+    /// A reply was read from the upstream but its mapping retired before it could
+    /// be forwarded. The request is lost for this reason rather than as a
+    /// timeout, and it is counted exactly once.
+    ReplyAbandoned,
 }
 
 impl UdpDrop {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::QueueFull,
         Self::MappingLost,
         Self::SendFailed,
@@ -68,6 +72,7 @@ impl UdpDrop {
         Self::Io,
         Self::ReceiveOverflow,
         Self::ReplyTimeout,
+        Self::ReplyAbandoned,
     ];
 
     /// Stable reason label (tests and diagnostics).
@@ -84,6 +89,7 @@ impl UdpDrop {
             Self::Io => "io",
             Self::ReceiveOverflow => "receive_overflow",
             Self::ReplyTimeout => "reply_timeout",
+            Self::ReplyAbandoned => "reply_abandoned",
         }
     }
 
@@ -99,6 +105,7 @@ impl UdpDrop {
             Self::Io => 7,
             Self::ReceiveOverflow => 8,
             Self::ReplyTimeout => 9,
+            Self::ReplyAbandoned => 10,
         }
     }
 }

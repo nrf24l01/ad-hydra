@@ -68,8 +68,8 @@ async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
         flow,
         last: AtomicU64::new(0),
         start: Instant::now(),
-        in_flight: AtomicU64::new(0),
-        oldest_in_flight: AtomicU64::new(0),
+        in_flight: Mutex::new(InFlight::default()),
+        stop: CancellationToken::new(),
         capture: None,
     };
 
@@ -150,8 +150,8 @@ async fn byte_limits_work_before_udp_decoding_and_keep_directions_separate() {
             flow,
             last: AtomicU64::new(0),
             start: Instant::now(),
-            in_flight: AtomicU64::new(0),
-            oldest_in_flight: AtomicU64::new(0),
+            in_flight: Mutex::new(InFlight::default()),
+            stop: CancellationToken::new(),
             capture: None,
         };
         assert!(!context.inspect(Direction::ClientToServer, &[0xff; 512]));
@@ -405,8 +405,8 @@ async fn capture_records_the_upstream_datagram_before_any_rewrite() {
         flow,
         last: AtomicU64::new(0),
         start: Instant::now(),
-        in_flight: AtomicU64::new(0),
-        oldest_in_flight: AtomicU64::new(0),
+        in_flight: Mutex::new(InFlight::default()),
+        stop: CancellationToken::new(),
     };
 
     // The bytes as they arrive on the upstream socket; a flag substitution
@@ -928,4 +928,286 @@ async fn an_active_exchange_is_never_retired_by_the_reply_deadline() {
     let _ = task.await;
     drop(service_tx);
     echo.abort();
+}
+
+/// N5 RED: an outstanding request whose stamp reads 0 (sent within the first
+/// millisecond of the mapping's life) must still be deadline-bounded.
+///
+/// On the pre-fix code `oldest == 0` also meant "nothing outstanding", so the
+/// deadline was silently disabled and the mapping pinned its socket, flow
+/// permit and table slot forever. This drives the real production method on the
+/// exact state a t=0 ms request produces.
+#[test]
+fn an_outstanding_request_stamped_at_elapsed_zero_still_has_an_age() {
+    let telemetry = Telemetry::new(4);
+    let service = Service {
+        forwarding: None,
+        id: "udp-n5".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: "127.0.0.1:9000".parse().unwrap(),
+        upstream_address: "127.0.0.1:9001".parse().unwrap(),
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    let client = "127.0.0.1:40000".parse().unwrap();
+    let flow = telemetry.open(
+        &service,
+        client,
+        telemetry.permits.clone().try_acquire_owned().unwrap(),
+    );
+    let context = Context {
+        base: RelayBase::new(service, client, telemetry, Mutex::new(None).into()),
+        flow,
+        last: AtomicU64::new(0),
+        start: Instant::now(),
+        in_flight: Mutex::new(InFlight::default()),
+        stop: CancellationToken::new(),
+        capture: None,
+    };
+    // A request sent at the very start of the mapping's life (elapsed 0 ms) is
+    // the exact N5 shape. It must still have an age, so the reply deadline
+    // applies to it.
+    context.request_sent();
+    assert_eq!(context.in_flight_count(), 1);
+    assert_eq!(
+        context.oldest_in_flight_age(),
+        Some(0),
+        "an outstanding request must always have an age, whatever its stamp"
+    );
+    // The state machine cannot represent "outstanding with no stamp".
+    let state = context.state();
+    assert!(state.oldest.is_some(), "oldest is Some iff count > 0");
+}
+
+/// N5 race shape: the request/reply transitions must never leave an outstanding
+/// count without a stamp.
+///
+/// The pre-fix code stamped and cleared the timestamp in a separate store after
+/// a CAS on the count, so a late store from `reply_done` could overwrite a newer
+/// request's stamp with `0` — re-disabling the deadline. With count and stamp in
+/// one struct under one lock that interleaving is unrepresentable; this pins it
+/// deterministically, without sleeps.
+#[test]
+fn request_and_reply_transitions_never_leave_a_stale_stamp() {
+    let base = Instant::now();
+    let mut state = InFlight::default();
+    // The exact old interleaving: request (1 outstanding) -> reply (0) ->
+    // request again (1). The second request must carry a fresh stamp.
+    state.request_sent(base);
+    assert_eq!(state.count, 1);
+    assert!(state.oldest.is_some());
+    state.reply_done();
+    assert_eq!(state.count, 0);
+    assert!(
+        state.oldest.is_none(),
+        "no outstanding request means no stamp"
+    );
+    let later = base + std::time::Duration::from_millis(10);
+    state.request_sent(later);
+    assert_eq!(state.count, 1);
+    assert_eq!(
+        state.age(later),
+        Some(std::time::Duration::ZERO),
+        "the new request's stamp is its own, never a stale zero"
+    );
+    assert_eq!(
+        state.age(base + std::time::Duration::from_secs(6)),
+        Some(std::time::Duration::from_millis(5_990))
+    );
+
+    // Many interleaved transitions: the invariant holds after every step.
+    let mut state = InFlight::default();
+    for round in 0..50u64 {
+        state.request_sent(base + std::time::Duration::from_millis(round));
+        assert!(state.count > 0 && state.oldest.is_some(), "round {round}");
+        state.reply_done();
+        assert_eq!(state.count, 0);
+        assert!(state.oldest.is_none(), "round {round}");
+    }
+
+    // A reply with nothing outstanding is a no-op, never a resurrection.
+    state.reply_done();
+    assert_eq!(state.count, 0);
+    assert!(state.oldest.is_none());
+}
+
+/// A reply that was read but not yet forwarded when the mapping retires must be
+/// counted exactly once, with its own reason, and never as a timeout as well.
+#[test]
+fn a_read_but_unforwarded_reply_is_counted_once_as_abandoned() {
+    let base = Instant::now();
+    // Two requests outstanding; the first reply has been read.
+    let mut state = InFlight::default();
+    state.request_sent(base);
+    state.request_sent(base);
+    state.reply_read = true;
+    let (awaiting, abandoned) = state.retire();
+    assert!(abandoned, "the read reply is the abandoned one");
+    assert_eq!(
+        awaiting, 1,
+        "only the request with no read reply is a timeout"
+    );
+    assert_eq!(
+        awaiting + u64::from(abandoned),
+        2,
+        "both requests are accounted exactly once"
+    );
+    assert!(state.retired);
+    assert_eq!(state.count, 0);
+    assert!(state.oldest.is_none());
+
+    // Retiring twice counts nothing more (no double counting).
+    let (again, abandoned_again) = state.retire();
+    assert_eq!(again, 0);
+    assert!(!abandoned_again);
+
+    // A reply that was read but whose request was already accounted (an
+    // unsolicited datagram) still counts as one abandoned datagram.
+    let mut state = InFlight {
+        reply_read: true,
+        ..InFlight::default()
+    };
+    let (awaiting, abandoned) = state.retire();
+    assert_eq!(awaiting, 0);
+    assert!(abandoned);
+}
+
+/// Post-retirement state, asserted directly: the mapping is closed, releases its
+/// accounting, refuses to forward, and a later reply cannot resurrect it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_mapping_refuses_forwarding_and_cannot_be_resurrected() {
+    let black_hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = black_hole.local_addr().unwrap();
+    let swallow = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while black_hole.recv_from(&mut buf).await.is_ok() {}
+    });
+
+    let telemetry = Telemetry::new(16);
+    let shutdown = CancellationToken::new();
+    let permits_before = telemetry.permits.available_permits();
+    let (listen_addr, task, _service) =
+        listener_with_deadline(upstream, &telemetry, &shutdown, 200).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(listen_addr).await.unwrap();
+    client.send(&[b'p'; 128]).await.unwrap();
+
+    // Wait for the mapping to be opened first, then for the retirement to be
+    // observable (permit released).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while telemetry.permits.available_permits() != permits_before - 1 {
+        assert!(tokio::time::Instant::now() < deadline, "mapping not opened");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while telemetry.permits.available_permits() != permits_before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mapping not retired"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Post-retirement state, read now (not from an earlier snapshot).
+    let reasons = telemetry.udp_drop_snapshot();
+    let count = |name: &str| {
+        reasons
+            .iter()
+            .find(|(reason, _)| *reason == name)
+            .map(|(_, count)| *count)
+            .unwrap_or(0)
+    };
+    assert_eq!(count("reply_timeout"), 1, "the lost request is a timeout");
+    assert_eq!(count("reply_abandoned"), 0, "no reply was read for it");
+    assert_eq!(
+        telemetry.active.load(Ordering::Relaxed),
+        0,
+        "the retired mapping released its flow"
+    );
+
+    // A second datagram opens a *new* mapping: the retired one is not resurrected
+    // and its accounting does not accumulate.
+    client.send(&[b'q'; 128]).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while telemetry.permits.available_permits() != permits_before - 1 {
+        assert!(tokio::time::Instant::now() < deadline, "no new mapping");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after = telemetry.udp_drop_snapshot();
+    let count_after = |name: &str| {
+        after
+            .iter()
+            .find(|(reason, _)| *reason == name)
+            .map(|(_, count)| *count)
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        count_after("reply_timeout"),
+        1,
+        "the new mapping has not timed out yet"
+    );
+
+    shutdown.cancel();
+    let _ = task.await;
+    swallow.abort();
+}
+
+/// The pipeline's own forwarding step must refuse a datagram for a retired
+/// mapping and count it once, rather than delivering it late.
+#[tokio::test]
+async fn forwarding_refuses_after_retirement_and_counts_once() {
+    let telemetry = Telemetry::new(4);
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let service = Service {
+        forwarding: None,
+        id: "udp-retired-forward".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: listener_addr,
+        upstream_address: "127.0.0.1:9".parse().unwrap(),
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    let client = "127.0.0.1:40001".parse().unwrap();
+    let flow = telemetry.open(
+        &service,
+        client,
+        telemetry.permits.clone().try_acquire_owned().unwrap(),
+    );
+    let context = Context {
+        base: RelayBase::new(service, client, telemetry, Mutex::new(None).into()),
+        flow,
+        last: AtomicU64::new(0),
+        start: Instant::now(),
+        in_flight: Mutex::new(InFlight::default()),
+        stop: CancellationToken::new(),
+        capture: None,
+    };
+    context.request_sent();
+    assert!(context.begin_reply(), "a live mapping accepts a reply");
+    // Retire while that reply is still unforwarded.
+    context.stop.cancel();
+    let (awaiting, abandoned) = context.retire();
+    assert_eq!(awaiting, 0, "the read reply accounts for the request");
+    assert!(abandoned);
+    // Forwarding now must not deliver, and must not double count.
+    match context.forward_reply(&listener, b"late", 4) {
+        ReplyForward::Abandoned => {}
+        _ => panic!("a retired mapping must not forward"),
+    }
+    let state = context.state();
+    assert_eq!(state.count, 0);
+    assert!(state.oldest.is_none());
+    assert!(!state.reply_read);
+    assert!(state.retired);
+    drop(state);
+    // begin_reply also refuses, so a datagram read after retirement is counted.
+    assert!(!context.begin_reply());
 }
