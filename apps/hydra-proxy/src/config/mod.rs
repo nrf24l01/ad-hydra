@@ -40,6 +40,10 @@ pub struct CaptureConfig {
     pub ram_threshold: u64,
     pub append_chunks: usize,
     pub append_bytes: u64,
+    pub workers: usize,
+    pub jobs: usize,
+    pub metadata_bytes: u64,
+    pub gate_ms: u64,
 }
 
 impl Default for CaptureConfig {
@@ -55,6 +59,10 @@ impl Default for CaptureConfig {
             ram_threshold: hydra_domain::capture::RAM_MESSAGE_THRESHOLD,
             append_chunks: 256,
             append_bytes: 8 * 1024 * 1024,
+            workers: 2,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 250,
         }
     }
 }
@@ -89,7 +97,32 @@ impl CaptureConfig {
             (64 * 1024..=64 * 1024 * 1024).contains(&self.append_bytes),
             "capture_store.append_bytes must be 64 KiB..64 MiB"
         );
+        ensure!(
+            (1..=4).contains(&self.workers),
+            "capture_store.workers must be 1..4"
+        );
+        ensure!(
+            (1..=1024).contains(&self.jobs),
+            "capture_store.jobs must be 1..1024"
+        );
+        ensure!(
+            (64 * 1024..=64 * 1024 * 1024).contains(&self.metadata_bytes),
+            "capture_store.metadata_bytes must be 64 KiB..64 MiB"
+        );
+        ensure!(
+            self.gate_ms <= 5_000,
+            "capture_store.gate_ms must be 0..5000"
+        );
         Ok(())
+    }
+
+    pub fn workers_config(&self) -> crate::inspection::capture::workers::WorkersConfig {
+        crate::inspection::capture::workers::WorkersConfig {
+            workers: self.workers,
+            jobs: self.jobs,
+            metadata_bytes: self.metadata_bytes,
+            gate_ms: self.gate_ms,
+        }
     }
 
     pub fn store_config(&self) -> crate::inspection::capture::store::CaptureStoreConfig {
@@ -185,13 +218,17 @@ mod tests {
         );
         assert_eq!(capture.append_chunks, 256);
         assert_eq!(capture.append_bytes, 8 * 1024 * 1024);
+        assert_eq!(capture.workers, 2);
+        assert_eq!(capture.jobs, 64);
+        assert_eq!(capture.metadata_bytes, 8 * 1024 * 1024);
+        assert_eq!(capture.gate_ms, 250);
         capture.validate().unwrap();
     }
 
     #[test]
     fn capture_rejects_out_of_range_bounds() {
         type Case = (&'static str, fn(&mut CaptureConfig));
-        let cases: [Case; 6] = [
+        let cases: [Case; 10] = [
             ("quota below 32 MiB", |c| c.quota_bytes = 8 * 1024 * 1024),
             ("quota above 2 GiB", |c| {
                 c.quota_bytes = 4 * 1024 * 1024 * 1024
@@ -202,6 +239,10 @@ mod tests {
             }),
             ("append chunk bound", |c| c.append_chunks = 0),
             ("append byte bound", |c| c.append_bytes = 0),
+            ("worker count", |c| c.workers = 5),
+            ("job count", |c| c.jobs = 0),
+            ("metadata byte bound", |c| c.metadata_bytes = 0),
+            ("gate bound", |c| c.gate_ms = 5_001),
         ];
         for (label, mutate) in cases {
             let mut capture = CaptureConfig::default();
@@ -251,5 +292,21 @@ mod tests {
         assert_eq!(store.ram_threshold, capture.ram_threshold);
         assert_eq!(store.append_chunks, capture.append_chunks);
         assert_eq!(store.append_bytes, capture.append_bytes);
+    }
+
+    #[test]
+    fn capture_maps_to_the_worker_config() {
+        let capture = CaptureConfig {
+            workers: 3,
+            jobs: 32,
+            metadata_bytes: 4 * 1024 * 1024,
+            gate_ms: 100,
+            ..CaptureConfig::default()
+        };
+        let workers = capture.workers_config();
+        assert_eq!(workers.workers, 3);
+        assert_eq!(workers.jobs, 32);
+        assert_eq!(workers.metadata_bytes, 4 * 1024 * 1024);
+        assert_eq!(workers.gate_ms, 100);
     }
 }

@@ -11,3 +11,4 @@
 
 pub(crate) mod append;
 pub mod store;
+pub mod workers;

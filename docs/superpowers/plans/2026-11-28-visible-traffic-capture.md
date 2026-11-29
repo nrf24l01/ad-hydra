@@ -621,12 +621,27 @@ git commit -m "feat(proxy): bounded capture store with RAM tier, disk backing an
   `MessageHandle`; Task 1 `CaptureMessage`, `CaptureState`.
 - Produces:
   - `pub struct WorkersConfig { pub workers: usize, pub jobs: usize, pub metadata_bytes: u64, pub gate_ms: u64 }`
-  - `pub struct CaptureWorkers` with `start(store: Arc<CaptureStore>, publisher: Arc<dyn CapturePublisher>, config: WorkersConfig, shutdown: CancellationToken) -> Arc<Self>`, `submit(ReparseJob) -> SubmitOutcome`, `counters() -> WorkerCounters`
-  - `pub struct ReparseJob { pub message_id: CaptureMessageId, pub service_id: String, pub direction: CaptureDirection, pub generation: u64, pub final_len: Option<u64>, pub start: StartLine, pub framing: BodyFraming, pub placement: CapturePlacement }`
-  - `pub enum SubmitOutcome { Queued, Coalesced, FinalRejected }`
+  - `pub struct CaptureWorkers` with `start(store: Arc<CaptureStore>, publisher: Arc<dyn CapturePublisher>, config: WorkersConfig, shutdown: CancellationToken) -> Arc<Self>`, `submit(ReparseJob) -> SubmitOutcome`, `counters() -> WorkerCounters`, `resume(&RecoveryReport) -> usize`
+  - `pub struct ReparseJob { pub message_id: CaptureMessageId, pub service_id: String, pub direction: CaptureDirection, pub generation: u64, pub final_len: Option<u64>, pub start: StartLine, pub framing: BodyFraming, pub placement: CapturePlacement, pub completion: ParseCompletion, pub recovered: bool, pub checkpoint: Option<FinalCheckpoint>, pub recovery_reason: Option<&'static str> }`
+  - `pub enum SubmitOutcome { Queued, Coalesced, Dropped, FinalRejected }`
   - `pub trait CapturePublisher: Send + Sync { fn publish(&self, event: CaptureEvent); }`
   - `pub struct CaptureEvent { pub event_id: String, pub message: CaptureMessage, pub terminal: bool }`
   - `pub struct WorkerCounters { pub queued: u64, pub dropped_non_final: u64, pub final_rejected: u64, pub stale: u64, pub lag: bool }`
+- Additive interface rulings (recorded in `task-5-report.md`):
+  - `SubmitOutcome::Dropped` distinguishes a queue-full non-final from a coalesced one;
+    returning `Queued`/`Coalesced` for a discarded job would be a false admission.
+  - `ReparseJob::completion` carries Task 3's `ParseCompletion` so a close-delimited final uses
+    `CleanEof` and a reset direction stays `aborted`, never `final`.
+  - `recovered` + `checkpoint` + `recovery_reason` let Task 5 re-enqueue `RecoveryReport.messages`,
+    republish the persisted final `event_id`/`revision` verbatim, and keep a torn recovery tail
+    `incomplete` even if the shortened prefix happens to parse.
+  - Task 4 gains `CaptureStore::handle(&CaptureMessageId)` (typed lookup, no I/O) and
+    `CaptureStore::seal_durable(handle, final_len)`. `seal_durable` spills a RAM prefix to the disk
+    tier and fsyncs before returning a durable fence; `seal` alone is only a process-local RAM
+    fence and is **not** crash durability. Task 5 final jobs use `seal_durable`.
+  - Milestones publish the immutable committed generation; `counters.durable_prefix` remains the
+    separate crash-durability fence (0 until fsync). Only `final` requires
+    `durable_prefix >= final_len`. This matches spec §5.4.3 (`pending` may precede durability).
 
 - [ ] **Step 1: Write failing worker tests**
 

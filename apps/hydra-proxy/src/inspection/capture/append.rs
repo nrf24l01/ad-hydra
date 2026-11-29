@@ -41,6 +41,12 @@ pub(crate) enum Job {
         final_len: u64,
         waiter: Arc<SealWaiter>,
     },
+    /// Crash-durable final fence: spill a RAM prefix to disk first, then seal.
+    SealDurable {
+        message: Arc<MessageState>,
+        final_len: u64,
+        waiter: Arc<SealWaiter>,
+    },
     Abort {
         message: Arc<MessageState>,
         reason: &'static str,
@@ -73,6 +79,7 @@ impl Job {
             }
             Self::Spill { .. } => "spill",
             Self::Seal { .. } => "seal",
+            Self::SealDurable { .. } => "seal-durable",
             Self::Abort { .. } => "abort",
             Self::Meta { .. } => "meta",
             Self::Checkpoint { .. } => "checkpoint",
@@ -85,6 +92,7 @@ impl Job {
             Self::Chunk { message, .. }
             | Self::Spill { message }
             | Self::Seal { message, .. }
+            | Self::SealDurable { message, .. }
             | Self::Abort { message, .. }
             | Self::Meta { message }
             | Self::Checkpoint { message, .. } => message.id.flow_id.clone(),
@@ -104,6 +112,7 @@ impl Job {
             Self::Chunk { message, .. }
             | Self::Spill { message }
             | Self::Seal { message, .. }
+            | Self::SealDurable { message, .. }
             | Self::Abort { message, .. }
             | Self::Meta { message }
             | Self::Checkpoint { message, .. } => Some(message),
@@ -443,6 +452,11 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
             final_len,
             waiter,
         } => process_seal(inner, &message, final_len, &waiter),
+        Job::SealDurable {
+            message,
+            final_len,
+            waiter,
+        } => process_seal_durable(inner, &message, final_len, &waiter),
         Job::Abort { message, reason } => process_abort(inner, &message, reason),
         Job::Meta { message } => {
             let _ = persist_meta(inner, &message);
@@ -647,6 +661,15 @@ fn process_chunk(inner: &Arc<StoreInner>, message: &MessageState, data: Vec<u8>,
 }
 
 fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
+    spill_prefix(inner, message);
+    finish_pending(message);
+}
+
+/// Move the committed RAM prefix to the disk tier and fsync it.
+///
+/// The caller owns the job's pending accounting; this helper never calls
+/// `finish_pending`, so it can also run inside `SealDurable` before sealing.
+fn spill_prefix(inner: &Arc<StoreInner>, message: &MessageState) {
     // Freeze the RAM prefix into a shared view. This *moves* the existing
     // allocation into an `Arc` (no copy, no extra buffer) and leaves its
     // permits attached to the message, so the bytes stay readable and
@@ -655,8 +678,6 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
         let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         if core.ram.is_empty() {
             core.spilling = false;
-            drop(core);
-            finish_pending(message);
             return;
         }
         let frozen: Arc<Vec<u8>> = Arc::new(std::mem::take(&mut core.ram));
@@ -757,7 +778,6 @@ fn process_spill(inner: &Arc<StoreInner>, message: &MessageState) {
     } else {
         let _ = persist_meta(inner, message);
     }
-    finish_pending(message);
 }
 
 /// Truncate a partially written message file back to `original` bytes using a
@@ -774,6 +794,28 @@ fn rollback_file(path: &std::path::Path, original: u64, written: u64) -> bool {
         return false;
     }
     file.len().map(|len| len == original).unwrap_or(false)
+}
+
+/// Crash-durable final fence for a message that may still live in RAM.
+///
+/// The spill writes and fsyncs the RAM prefix, so the following `seal` fences
+/// stable bytes. A failed spill leaves the message `incomplete`; `seal` then
+/// reports the real failure reason and never claims `final`.
+fn process_seal_durable(
+    inner: &Arc<StoreInner>,
+    message: &MessageState,
+    final_len: u64,
+    waiter: &SealWaiter,
+) {
+    let placement = message
+        .core
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .placement;
+    if placement == CapturePlacement::Ram {
+        spill_prefix(inner, message);
+    }
+    process_seal(inner, message, final_len, waiter);
 }
 
 fn process_seal(
@@ -2217,6 +2259,99 @@ mod tests {
             0,
             "eviction must release every accounted byte"
         );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn seal_durable_spills_a_ram_message_and_survives_reopen() {
+        let directory = temp_dir("durable-ram");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store
+            .begin(id("durable", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        wait_committed(&handle, 27);
+        assert_eq!(
+            store.status(&handle).unwrap().placement,
+            CapturePlacement::Ram
+        );
+        let sealed = store.seal_durable(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert_eq!(sealed.placement, CapturePlacement::Disk);
+        drop(store);
+
+        let reopened = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let report = reopened.recovery();
+        assert_eq!(report.messages.len(), 1, "{report:?}");
+        assert_eq!(report.messages[0].durable_prefix, 27);
+        let handle = reopened.handle(&id("durable", 1)).unwrap();
+        assert_eq!(
+            read_all(&reopened, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn seal_alone_is_not_crash_durable_for_a_ram_message() {
+        let directory = temp_dir("ram-seal");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store
+            .begin(id("ram-seal", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        wait_committed(&handle, 27);
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert_eq!(sealed.placement, CapturePlacement::Ram);
+        drop(store);
+
+        // The process-local RAM fence is not crash durability. Recovery must
+        // not resurrect a final or pretend the bytes survived.
+        let reopened = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let report = reopened.recovery();
+        assert!(report.finals.is_empty(), "{report:?}");
+        assert!(
+            report
+                .messages
+                .iter()
+                .all(|message| message.durable_prefix == 0),
+            "{report:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn seal_durable_never_returns_a_non_final_fence() {
+        let directory = temp_dir("durable-fail");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store
+            .begin(id("durable-fail", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        wait_committed(&handle, 27);
+        store.fail_next_fsync(true);
+        let error = store.seal_durable(&handle, 27).unwrap_err();
+        assert_eq!(error.reason, "store_fsync_failed");
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "store_fsync_failed");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn seal_durable_is_idempotent_for_a_final_message() {
+        let directory = temp_dir("durable-twice");
+        let store = CaptureStore::open(&config(&directory, 4096)).unwrap();
+        let handle = store
+            .begin(id("durable-twice", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+        wait_committed(&handle, 27);
+        let first = store.seal_durable(&handle, 27).unwrap();
+        let second = store.seal_durable(&handle, 27).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(second.durable_prefix, 27);
         let _ = fs::remove_dir_all(&directory);
     }
 }

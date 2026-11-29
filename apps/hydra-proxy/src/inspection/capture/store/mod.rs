@@ -802,6 +802,83 @@ impl CaptureStore {
         waiter.wait()
     }
 
+    /// Resolve a handle for an admitted message without performing I/O.
+    ///
+    /// Task 5 workers read immutable generations through this handle; a message
+    /// that was evicted is a typed error, never a silent empty read.
+    pub fn handle(&self, id: &CaptureMessageId) -> Result<MessageHandle, StoreError> {
+        let message = self
+            .inner
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id.as_string())
+            .cloned()
+            .ok_or_else(|| StoreError::new(StoreErrorKind::Evicted, "store_evicted"))?;
+        let (placement, generation) = {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            (core.placement, message.admitted_len.load(Ordering::Acquire))
+        };
+        Ok(MessageHandle {
+            store_id: self.inner.store_id.clone(),
+            id: id.clone(),
+            placement,
+            generation,
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// Flush and fence a message for publication.
+    ///
+    /// Unlike [`CaptureStore::seal`], a RAM-placed message is first spilled to
+    /// the disk tier and fsynced. `seal` alone only fences the process-local RAM
+    /// arena: its `durable_prefix` is not crash-durable. Task 5 final jobs use
+    /// this method so a published `final` is backed by stable bytes.
+    pub fn seal_durable(
+        &self,
+        handle: &MessageHandle,
+        final_len: u64,
+    ) -> Result<SealedMessage, StoreError> {
+        let message = self.inner.message(handle)?;
+        let _admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            // Only a disk-backed Final is already crash-durable. A RAM Final
+            // came from the process-local `seal` fence and must still spill.
+            if core.state == CaptureState::Final && core.placement == CapturePlacement::Disk {
+                return Ok(SealedMessage {
+                    durable_prefix: message.durable_prefix.load(Ordering::Acquire),
+                    placement: core.placement,
+                });
+            }
+            if core.state == CaptureState::Aborted {
+                return Err(StoreError::new(StoreErrorKind::Incomplete, "store_aborted"));
+            }
+        }
+        let waiter = Arc::new(SealWaiter::default());
+        self.enqueue(Job::SealDurable {
+            message: message.clone(),
+            final_len,
+            waiter: waiter.clone(),
+        })?;
+        let sealed = waiter.wait()?;
+        // The worker may have sealed a message whose bytes were not durable
+        // (fsync failure, backpressure, cap). Never hand back a durable-looking
+        // prefix for a non-Final message.
+        let status = self.status(handle)?;
+        if status.state != CaptureState::Final {
+            return Err(StoreError::new(
+                StoreErrorKind::Incomplete,
+                if status.reason.is_empty() {
+                    "store_fsync_failed"
+                } else {
+                    status.reason
+                },
+            ));
+        }
+        Ok(sealed)
+    }
+
     /// Abort a message without making a durability claim. Already admitted
     /// bytes stay readable until TTL/quota eviction.
     pub fn abort(&self, handle: &MessageHandle, reason: &'static str) {

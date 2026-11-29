@@ -1,0 +1,938 @@
+//! Worker/publication integration tests.
+//!
+//! These tests use the real bounded store and a recording publisher. They
+//! never call a network path: Task 5 is deliberately not wired to the relay.
+
+use super::*;
+use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig};
+use hydra_domain::capture::{CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState};
+use hydra_protocol_runtime::http_stream::{BodyFraming, ParseCompletion, StartLine};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+
+struct RecordingPublisher {
+    state: Mutex<Vec<CaptureEvent>>,
+    wake: Condvar,
+}
+
+impl RecordingPublisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn events(&self) -> Vec<CaptureEvent> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn wait_for(&self, count: usize, timeout: Duration) -> Vec<CaptureEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut events = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while events.len() < count {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(events, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            events = guard;
+        }
+        events.clone()
+    }
+}
+
+impl CapturePublisher for RecordingPublisher {
+    fn publish(&self, event: CaptureEvent) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+        self.wake.notify_all();
+    }
+}
+
+/// Publisher that parks inside `publish` until released.
+struct GatePublisher {
+    state: Mutex<GateState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    entered: bool,
+    release: bool,
+    events: Vec<CaptureEvent>,
+}
+
+impl GatePublisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.entered {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+        true
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).release = true;
+        self.wake.notify_all();
+    }
+}
+
+impl CapturePublisher for GatePublisher {
+    fn publish(&self, event: CaptureEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entered = true;
+        state.events.push(event);
+        self.wake.notify_all();
+        while !state.release {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "hydra-capture-workers-{name}-{}",
+        uuid::Uuid::new_v4()
+    ))
+}
+
+fn config(directory: &Path) -> CaptureStoreConfig {
+    let mut config = CaptureStoreConfig::new(directory);
+    config.quota_bytes = 8 * 1024 * 1024;
+    config.ttl_ms = 60_000;
+    config.ram_bytes = 4 * 1024 * 1024;
+    config.ram_threshold = 256 * 1024;
+    config.append_chunks = 64;
+    config.append_bytes = 1024 * 1024;
+    config
+}
+
+fn id(flow: &str, direction: CaptureDirection, ordinal: u32) -> CaptureMessageId {
+    CaptureMessageId::new(flow, direction, ordinal)
+}
+
+fn wait_committed(handle: &MessageHandle, expected: u64) {
+    for _ in 0..400 {
+        if handle.len() >= expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("capture worker did not commit the expected bytes");
+}
+
+fn begin(
+    store: &CaptureStore,
+    flow: &str,
+    direction: CaptureDirection,
+    ordinal: u32,
+    bytes: &[u8],
+) -> MessageHandle {
+    let handle = store
+        .begin(id(flow, direction, ordinal), "svc", bytes)
+        .unwrap();
+    wait_committed(&handle, bytes.len() as u64);
+    handle
+}
+
+fn start(
+    store: Arc<CaptureStore>,
+    publisher: Arc<dyn CapturePublisher>,
+    jobs: usize,
+) -> Arc<CaptureWorkers> {
+    CaptureWorkers::start(
+        store,
+        publisher,
+        WorkersConfig {
+            workers: 1,
+            jobs,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    )
+}
+
+fn find_message_file(directory: &Path) -> PathBuf {
+    let mut stack = vec![directory.to_owned()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("msg") {
+                return path;
+            }
+        }
+    }
+    panic!("message file not found");
+}
+
+fn request_start() -> StartLine {
+    StartLine {
+        method: Some("GET".to_owned()),
+        target: Some("/".to_owned()),
+        version: "HTTP/1.1".to_owned(),
+        message_type: "request",
+        ..StartLine::default()
+    }
+}
+
+fn final_job(handle: &MessageHandle, len: u64, completion: ParseCompletion) -> ReparseJob {
+    ReparseJob::final_pass(
+        handle.id.clone(),
+        "svc",
+        len,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+        completion,
+    )
+}
+
+#[test]
+fn milestone_parses_exactly_its_generation_and_publishes_partial() {
+    let directory = temp_dir("milestone");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    // Two pipelined requests: a pass that reads past generation 27 would see
+    // the second request and fail with `body_overrun`.
+    let bytes = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\n\r\n";
+    let handle = begin(
+        &store,
+        "milestone",
+        CaptureDirection::ClientToServer,
+        1,
+        bytes,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let job = ReparseJob::milestone(
+        handle.id.clone(),
+        "svc",
+        27,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    assert_eq!(workers.submit(job), SubmitOutcome::Queued);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let message = &events[0].message;
+    assert_eq!(message.state, CaptureState::Partial);
+    assert!(!events[0].terminal);
+    assert!(!message.entire_parse);
+    assert_eq!(message.prefix_len, 27);
+    assert_eq!(message.revision, 1);
+    assert_eq!(message.counters.parsed_through, 27);
+    assert_eq!(message.counters.reparse_count, 1);
+    assert_eq!(
+        message.fields.get("http.method"),
+        Some(&hydra_domain::FieldValue::String("GET".to_owned()))
+    );
+    let body = message.body_ref.as_ref().expect("raw prefix reference");
+    assert_eq!(body.generation, 27);
+    assert_eq!(body.prefix_len, 27);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn final_requires_the_durable_fence_and_checkpoints_before_publishing() {
+    let directory = temp_dir("final");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "final",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Final);
+    assert!(event.message.entire_parse);
+    assert_eq!(event.message.prefix_len, 27);
+    assert_eq!(event.message.counters.durable_prefix, 27);
+    assert_eq!(event.message.revision, 1);
+    assert!(event.message.body_ref.is_some());
+    let event_id = event.event_id.clone();
+    drop(workers);
+    drop(store);
+
+    // The final checkpoint was persisted before publication: recovery knows the
+    // exact event identity and can republish it idempotently.
+    let reopened = CaptureStore::open(&config(&directory)).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.finals.len(), 1, "{report:?}");
+    assert_eq!(report.finals[0].event_id, event_id);
+    assert_eq!(report.finals[0].revision, 1);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn stale_generation_is_discarded_without_publication() {
+    let directory = temp_dir("stale");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\n\r\n";
+    let handle = begin(&store, "stale", CaptureDirection::ClientToServer, 1, bytes);
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let key = handle.id.as_string();
+    workers
+        .shared
+        .index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ensure(&key, bytes.len() as u64)
+        .unwrap();
+    // Process an older generation directly: a newer one is already known.
+    let job = ReparseJob::milestone(
+        handle.id.clone(),
+        "svc",
+        27,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    process_job(&workers.shared, job);
+    assert!(publisher.events().is_empty());
+    assert_eq!(workers.counters().stale, 1);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn final_job_not_admitted_marks_incomplete() {
+    let directory = temp_dir("queue-full");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "queue-full",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let shared = Arc::new(Shared {
+        store: store.clone(),
+        publisher: publisher.clone(),
+        queue: Mutex::new(JobQueue::new(1, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        index: Mutex::new(ActiveIndex::new(256)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        alive: AtomicUsize::new(1),
+    });
+    let filler = ReparseJob::milestone(
+        id("filler", CaptureDirection::ClientToServer, 2),
+        "svc",
+        27,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    assert_eq!(submit_shared(&shared, filler), SubmitOutcome::Queued);
+    assert_eq!(
+        submit_shared(&shared, final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::FinalRejected
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Incomplete);
+    assert_eq!(event.message.reason, "worker_queue_full");
+    assert!(event.message.body_ref.is_some());
+    assert_eq!(
+        shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+            .final_rejected,
+        1
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn final_fence_refuses_a_short_prefix_and_never_claims_final() {
+    let directory = temp_dir("short");
+    let mut config = config(&directory);
+    config.append_chunks = 2;
+    config.append_bytes = 64;
+    let store = CaptureStore::open(&config).unwrap();
+    store.pause_worker(true);
+    let handle = store
+        .begin(
+            id("short", CaptureDirection::ClientToServer, 1),
+            "svc",
+            b"0123456789",
+        )
+        .unwrap();
+    assert_eq!(
+        store.append(&handle, &[b'x'; 100]).unwrap(),
+        crate::inspection::capture::store::AppendOutcome::Backpressured
+    );
+    store.pause_worker(false);
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(&handle, 110, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_ne!(event.message.state, CaptureState::Final);
+    assert!(!event.message.entire_parse);
+    assert!(event.message.body_ref.is_some());
+    assert_eq!(event.message.prefix_len, 10);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn parse_failure_preserves_the_raw_body_reference() {
+    let directory = temp_dir("parse-fail");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"GET / HTTP/1.1\r\nBad Header\r\n\r\n";
+    let handle = begin(
+        &store,
+        "parse-fail",
+        CaptureDirection::ClientToServer,
+        1,
+        bytes,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(
+            &handle,
+            bytes.len() as u64,
+            ParseCompletion::CleanEof
+        )),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Opaque);
+    assert!(!event.message.entire_parse);
+    assert!(event.message.headers.is_empty());
+    let body = event.message.body_ref.as_ref().expect("raw bytes visible");
+    assert_eq!(body.prefix_len, bytes.len() as u64);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn aborted_final_is_never_final() {
+    let directory = temp_dir("aborted");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "aborted",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::Aborted)),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Aborted);
+    assert!(!event.message.entire_parse);
+    assert!(event.message.body_ref.is_some());
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn close_delimited_final_uses_clean_eof() {
+    let directory = temp_dir("close");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"HTTP/1.1 200 OK\r\n\r\nhello";
+    let clean = begin(&store, "close", CaptureDirection::ServerToClient, 1, bytes);
+    let open = begin(&store, "close", CaptureDirection::ServerToClient, 2, bytes);
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let response_start = StartLine {
+        status: Some(200),
+        version: "HTTP/1.1".to_owned(),
+        reason: Some("OK".to_owned()),
+        message_type: "response",
+        ..StartLine::default()
+    };
+    assert_eq!(
+        workers.submit(ReparseJob::final_pass(
+            clean.id.clone(),
+            "svc",
+            bytes.len() as u64,
+            response_start.clone(),
+            BodyFraming::CloseDelimited,
+            CapturePlacement::Ram,
+            ParseCompletion::CleanEof,
+        )),
+        SubmitOutcome::Queued
+    );
+    assert_eq!(
+        workers.submit(ReparseJob::final_pass(
+            open.id.clone(),
+            "svc",
+            bytes.len() as u64,
+            response_start,
+            BodyFraming::CloseDelimited,
+            CapturePlacement::Ram,
+            ParseCompletion::Open,
+        )),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(2, Duration::from_secs(2));
+    assert_eq!(events.len(), 2, "{events:?}");
+    let clean_event = events
+        .iter()
+        .find(|event| event.message.ordinal == 1)
+        .expect("clean eof event");
+    let open_event = events
+        .iter()
+        .find(|event| event.message.ordinal == 2)
+        .expect("open event");
+    assert_eq!(clean_event.message.state, CaptureState::Final);
+    assert!(clean_event.message.entire_parse);
+    assert_eq!(open_event.message.state, CaptureState::Incomplete);
+    assert!(!open_event.message.entire_parse);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn recovery_republishes_the_exact_final_event_id_and_revision() {
+    let directory = temp_dir("recover-final");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "recover-final",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let sealed = store.seal_durable(&handle, 27).unwrap();
+    assert_eq!(sealed.durable_prefix, 27);
+    store
+        .record_final_checkpoint(&handle, "recovered-event", 7)
+        .unwrap();
+    drop(store);
+
+    let reopened = CaptureStore::open(&config(&directory)).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.finals.len(), 1, "{report:?}");
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.event_id, "recovered-event");
+    assert_eq!(event.message.revision, 7);
+    assert_eq!(event.message.state, CaptureState::Final);
+    assert!(event.terminal);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn recovery_reparses_a_durable_partial() {
+    let directory = temp_dir("recover-partial");
+    let mut config = config(&directory);
+    config.ram_threshold = 4;
+    let store = CaptureStore::open(&config).unwrap();
+    let handle = store
+        .begin(
+            id("recover-partial", CaptureDirection::ClientToServer, 1),
+            "svc",
+            REQUEST,
+        )
+        .unwrap();
+    wait_committed(&handle, 27);
+    drop(store);
+
+    let reopened = CaptureStore::open(&config).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.messages.len(), 1, "{report:?}");
+    assert!(report.finals.is_empty());
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.message.state, CaptureState::Final);
+    assert!(event.message.entire_parse);
+    assert_eq!(event.message.prefix_len, 27);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_torn_recovery_tail_is_incomplete_not_final() {
+    let directory = temp_dir("recover-torn");
+    let mut config = config(&directory);
+    config.ram_threshold = 4;
+    let store = CaptureStore::open(&config).unwrap();
+    let handle = store
+        .begin(
+            id("recover-torn", CaptureDirection::ClientToServer, 1),
+            "svc",
+            b"GET / HTTP/1.1\r\n",
+        )
+        .unwrap();
+    store.append(&handle, b"Host: x\r\n\r\n").unwrap();
+    wait_committed(&handle, 27);
+    drop(store);
+    let path = find_message_file(&directory);
+    let bytes = std::fs::read(&path).unwrap();
+    // Drop the last chunk record's data. The first chunk stays valid, so
+    // recovery reports a shortened durable prefix plus a lost tail.
+    std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap();
+
+    let reopened = CaptureStore::open(&config).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.messages.len(), 1, "{report:?}");
+    assert_eq!(report.messages[0].reason, Some("store_tail_lost"));
+    assert!(report.messages[0].durable_prefix < 27);
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.message.state, CaptureState::Incomplete);
+    assert_eq!(event.message.reason, "store_tail_lost");
+    assert!(!event.message.entire_parse);
+    assert!(event.message.body_ref.is_some());
+    assert!(event.message.prefix_len < 27);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_failed_milestone_does_not_bump_the_revision() {
+    let directory = temp_dir("milestone-fail");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "milestone-fail",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let partial = ReparseJob::milestone(
+        handle.id.clone(),
+        "svc",
+        10,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    process_job(&workers.shared, partial);
+    assert!(publisher.events().is_empty());
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].message.revision, 1);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn aborted_final_with_a_malformed_prefix_stays_aborted() {
+    let directory = temp_dir("aborted-malformed");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"GET / HTTP/1.1\r\nBad Header\r\n\r\n";
+    let handle = begin(
+        &store,
+        "aborted-malformed",
+        CaptureDirection::ClientToServer,
+        1,
+        bytes,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(
+            &handle,
+            bytes.len() as u64,
+            ParseCompletion::Aborted
+        )),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].message.state, CaptureState::Aborted);
+    assert_eq!(events[0].message.reason, "aborted");
+    assert!(events[0].message.body_ref.is_some());
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_later_publication_retains_prior_parsed_through() {
+    let directory = temp_dir("counters");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "counters",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        )),
+        SubmitOutcome::Queued
+    );
+    let first = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].message.counters.parsed_through, 27);
+    assert_eq!(first[0].message.counters.reparse_count, 1);
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(2, Duration::from_secs(2));
+    assert_eq!(events.len(), 2, "{events:?}");
+    let final_event = events
+        .iter()
+        .find(|event| event.message.state == CaptureState::Final)
+        .expect("final event");
+    assert_eq!(final_event.message.counters.parsed_through, 27);
+    assert_eq!(final_event.message.counters.reparse_count, 2);
+    assert!(final_event.message.counters.bytes_reparsed >= 54);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_milestone_on_a_broken_store_is_terminal_not_partial() {
+    let directory = temp_dir("milestone-broken");
+    let mut config = config(&directory);
+    config.append_chunks = 2;
+    config.append_bytes = 64;
+    let store = CaptureStore::open(&config).unwrap();
+    store.pause_worker(true);
+    let handle = store
+        .begin(
+            id("milestone-broken", CaptureDirection::ClientToServer, 1),
+            "svc",
+            REQUEST,
+        )
+        .unwrap();
+    // Overrun the bounded append queue: the message is now terminal
+    // (`append_queue_full`) even though the first 27 bytes are valid.
+    assert_eq!(
+        store.append(&handle, &[b'x'; 100]).unwrap(),
+        crate::inspection::capture::store::AppendOutcome::Backpressured
+    );
+    store.pause_worker(false);
+    wait_committed(&handle, 27);
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        )),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert!(event.terminal);
+    assert_eq!(event.message.state, CaptureState::Incomplete);
+    assert_eq!(event.message.reason, "append_queue_full");
+    assert!(event.message.body_ref.is_some());
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn worker_config_clamps_to_the_approved_bounds() {
+    let directory = temp_dir("clamp");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let workers = CaptureWorkers::start(
+        store,
+        publisher,
+        WorkersConfig {
+            workers: 99,
+            jobs: 0,
+            metadata_bytes: 0,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    );
+    assert_eq!(
+        workers
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        4
+    );
+    assert_eq!(workers.counters(), WorkerCounters::default());
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn shutdown_drops_queued_jobs_and_joins_bounded() {
+    struct SlowPublisher;
+    impl CapturePublisher for SlowPublisher {
+        fn publish(&self, _event: CaptureEvent) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let directory = temp_dir("shutdown");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "shutdown",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        Arc::new(SlowPublisher),
+        WorkersConfig {
+            workers: 1,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    );
+    for ordinal in 0..32 {
+        let mut job = ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        );
+        job.message_id.ordinal = ordinal;
+        let _ = workers.submit(job);
+    }
+    let started = Instant::now();
+    drop(workers);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn publication_does_not_hold_a_store_lock() {
+    let directory = temp_dir("publish-lock");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "publish-lock",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let other = begin(
+        &store,
+        "publish-lock",
+        CaptureDirection::ClientToServer,
+        2,
+        REQUEST,
+    );
+    let publisher = GatePublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    assert!(publisher.wait_entered(Duration::from_secs(2)));
+    // While the publisher is parked, the store must still be usable from
+    // another thread: no store lock may be held across emit.
+    let (sender, receiver) = mpsc::channel();
+    let probe_store = store.clone();
+    let probe_handle = other.clone();
+    std::thread::spawn(move || {
+        let status = probe_store.status(&probe_handle);
+        let read = probe_store.append(&probe_handle, b"");
+        let _ = sender.send((status.is_ok(), read.is_ok()));
+    });
+    let result = receiver.recv_timeout(Duration::from_secs(2));
+    publisher.release();
+    assert_eq!(result, Ok((true, true)));
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
