@@ -4,12 +4,12 @@ This guide is for an operator who wants to see **what bytes were actually on the
 the parser does not understand the message. Parsed fields are supplemental; the captured raw prefix
 is the primary artifact.
 
-> **Status at this revision.** The feature is implemented in the tree but **off by default** and not
-> yet released end to end. A stock install shows no captured traffic. Open gates — capability
-> negotiation, status counters, spool wiring, and the missing capture test harnesses — are listed in
-> [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Read that section before
-> promising this capability to anyone. Decisions and bounds:
-> [ADR-C](adr/ADR-C-capture-rework.md).
+> **Status at this revision.** The installer enables capture on **new** installs at a path the
+> systemd unit can write. Upgrades never rewrite an existing `proxy.json`. The capture pipeline
+> itself is still not wired end to end — capability negotiation, status counters, spool startup and
+> the capture test harnesses remain open, so an enabled store may still show no rows. Gates are
+> listed in [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Decisions and
+> bounds: [ADR-C](adr/ADR-C-capture-rework.md).
 
 ## What it does and does not do
 
@@ -42,14 +42,31 @@ Other sources, upgrade and rollback behaviour, and the console tunnel are docume
 [INSTALL.md](INSTALL.md). First credentials are written root-only to
 `/root/hydra-install-credentials.json`.
 
+To review exactly what the installer will write without touching the host (no root, no network):
+
+```bash
+bash install-hydra.sh --config-only /tmp/hydra-config
+# optional: render allowed_core_uid without a hydra-core account
+HYDRA_CONFIG_CORE_UID=1001 bash install-hydra.sh --config-only /tmp/hydra-config
+```
+
+This writes `proxy.json`, `operations.json` and both unit files into the directory and preserves
+any file that already exists there.
+
 ## Enable capture
 
 Capture is configured **only** in the Proxy config file; Core never configures the store path.
-A default install has no `capture` block, so it is disabled.
+
+- **New install:** the installer writes a `capture` block with `enabled: true` and
+  `path: /var/lib/hydra-proxy/capture-store`, which is inside the unit's writable paths. No manual
+  edit is needed.
+- **Existing install:** the installer never rewrites an existing `/etc/hydra/proxy.json`. A config
+  without a `capture` block keeps the compiled defaults. Add the block yourself if it is missing.
 
 1. Back up the database and both binaries (the installer already keeps a root-private rollback
    backup under `/var/backups/hydra/`).
-2. Add a `capture` block to `/etc/hydra/proxy.json`, owned by `hydra-proxy`, mode `0600`:
+2. For an upgrade, add a `capture` block to `/etc/hydra/proxy.json`, owned by `hydra-proxy`, mode
+   `0600`:
 
 ```json
 {
@@ -64,11 +81,10 @@ A default install has no `capture` block, so it is disabled.
 
 Omitted keys keep their defaults. The remaining keys and their validated ranges:
 
-| Key | Default | Validated range |
-| --- | --- | --- |
-| `enabled` | `false` | `true` / `false` |
-| `path` | `/var/lib/hydra/proxy/capture-store` | required, non-empty |
-| `quota_bytes` | 268435456 (256 MiB) | 32 MiB – 2 GiB |
+| Key | Compiled default | Installer-written (new installs) | Validated range |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `true` | `true` / `false` |
+| `path` | `/var/lib/hydra/proxy/capture-store` | `/var/lib/hydra-proxy/capture-store` | required, non-empty || `quota_bytes` | 268435456 (256 MiB) | 32 MiB – 2 GiB |
 | `ttl_ms` | 3600000 (1 h) | 1 s – 24 h |
 | `ram_bytes` | 67108864 (64 MiB) | 1 MiB – 1 GiB |
 | `ram_threshold` | 262144 (256 KiB) | 4 KiB – 8 MiB |
@@ -79,14 +95,16 @@ Omitted keys keep their defaults. The remaining keys and their validated ranges:
 | `metadata_bytes` | 8388608 (8 MiB) | 64 KiB – 64 MiB |
 | `gate_ms` | 250 | 0 – 5000 |
 
-3. **Use a path under `/var/lib/hydra-proxy/`.** The installer's unit runs with
+3. **Keep the path under `/var/lib/hydra-proxy/`.** The installer's unit runs with
    `ProtectSystem=strict` and only `/var/lib/hydra-proxy` and `/run/hydra-proxy` writable, so the
-   example path `/var/lib/hydra/proxy/capture-store` cannot be created on an installed host. The
-   store creates its own directory `0700`, owned by the Proxy user; a symlinked or foreign-owned
-   path is refused at startup.
+   compiled default `/var/lib/hydra/proxy/capture-store` cannot be created on an installed host
+   unless the unit is changed. The installer's fresh config and this guide use
+   `/var/lib/hydra-proxy/capture-store`. The store creates its own directory `0700`, owned by the
+   Proxy user; a symlinked or foreign-owned path is refused at startup.
 4. Keep `ram_bytes` well under the unit's `MemoryMax=512M`. Config validation does not know about
    the unit limit.
-5. Restart Proxy and check the journal:
+5. Restart Proxy (skip on a fresh install, where the installer already restarted it) and check the
+   journal:
 
 ```bash
 sudo systemctl restart hydra-proxy
@@ -153,7 +171,7 @@ uses the same permissions as decoded traffic — there is no anonymous or bulk-e
 
 | Symptom | Cause to check |
 | --- | --- |
-| No captured traffic at all | `capture.enabled` is false or absent (default); the installer does not add the block. |
+| No captured traffic at all | On an upgrade, `capture.enabled` may be false or absent; check the journal for `capture disabled by config`. On a fresh install it is enabled, so check the capability gate below. |
 | Proxy fails to start after enabling | Path outside the unit's writable paths, symlinked/foreign-owned directory, or an out-of-range value. The error names the key. |
 | Store opens but the console stays empty | Core/Proxy capture capability negotiation; see the open gates in [HANDOFF.md](HANDOFF.md#capture-rework--in-progress-2026-11-29). |
 | Messages stuck at `Parsing` | Worker queue saturated or a final job could not be admitted; the state carries `worker_queue_full`. |

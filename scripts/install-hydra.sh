@@ -21,16 +21,22 @@ while (($#)); do
     --archive) [[ $# -ge 2 ]] || { echo '--archive needs a path' >&2; exit 2; }; archive=$2; shift 2 ;;
     --source) [[ $# -ge 2 ]] || { echo '--source needs s3, github, or github-auth' >&2; exit 2; }; source_kind=$2; shift 2 ;;
     --download-only) [[ $# -ge 2 ]] || { echo '--download-only needs a new directory' >&2; exit 2; }; mode=download; output=$2; shift 2 ;;
+    --config-only) [[ $# -ge 2 ]] || { echo '--config-only needs a directory' >&2; exit 2; }; mode=config; output=$2; shift 2 ;;
     -h|--help)
       cat <<'HELP'
 Usage: sudo bash install-hydra.sh [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip]
        bash install-hydra.sh --download-only NEW_DIRECTORY [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip]
+       bash install-hydra.sh --config-only DIRECTORY
 Default source is S3: enter endpoint, region, bucket, access key ID, secret key
 and optional session token on stdin. --source github selects the latest eligible
 main-branch GitHub Release, without credentials. --source github-auth selects
 the latest Actions archive and requires a repository read token. Set
 HYDRA_GITHUB_REPOSITORY to select a fork. --archive installs a downloaded archive without a network
 source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
+--config-only renders proxy.json, operations.json and both systemd units into
+DIRECTORY for review; it needs no root, no network and changes nothing on the
+host. Existing files in DIRECTORY are preserved unchanged. Set
+HYDRA_CONFIG_CORE_UID to render allowed_core_uid without a hydra-core account.
 Missing prerequisites are installed automatically as root. No Git/AWS CLI.
 Installs on x86_64 Linux with systemd; no Rust, Node or Docker is needed.
 Initial credentials are written to /root/hydra-install-credentials.json (0600).
@@ -42,6 +48,9 @@ HELP
 done
 if [[ -n "$archive" && -n "$source_kind" ]]; then
   echo '--archive cannot be combined with --source' >&2; exit 2
+fi
+if [[ "$mode" == config && ( -n "$archive" || -n "$source_kind" || -n "$DOWNLOAD_URL" ) ]]; then
+  echo '--config-only renders configuration only; it cannot be combined with --source, --archive or HYDRA_DOWNLOAD_URL' >&2; exit 2
 fi
 if [[ -n "$source_kind" && "$source_kind" != s3 && "$source_kind" != github && "$source_kind" != github-auth ]]; then
   echo '--source must be s3, github, or github-auth' >&2; exit 2
@@ -355,6 +364,74 @@ def write_new(path,content,user,mode=0o600):
         target.write(content);os.fchmod(target.fileno(),mode)
     account=pwd.getpwnam(user);os.chown(path,account.pw_uid,account.pw_gid)
 
+def write_plain(path,content,mode=0o600):
+    # Offline rendering has no service accounts to chown to; ownership is
+    # applied later by the real install path.
+    path=pathlib.Path(path)
+    if path.exists() or path.is_symlink(): return False
+    descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
+    with os.fdopen(descriptor,'w') as target:
+        target.write(content);os.fchmod(target.fileno(),mode)
+    return True
+
+# Visible-traffic capture store. The path must stay inside the Proxy unit's
+# ReadWritePaths (/var/lib/hydra-proxy) or the store cannot be created on an
+# installed host. 8 MiB is the per-message cap; the rest are the approved
+# bounded defaults from docs/adr/ADR-C-capture-rework.md.
+CAPTURE_PATH='/var/lib/hydra-proxy/capture-store'
+CAPTURE_DEFAULTS={
+    'enabled':True,
+    'path':CAPTURE_PATH,
+    'quota_bytes':256*1024*1024,
+    'ttl_ms':3600000,
+    'ram_bytes':64*1024*1024,
+    'ram_threshold':256*1024,
+    'append_chunks':256,
+    'append_bytes':8*1024*1024,
+    'workers':2,
+    'jobs':64,
+    'metadata_bytes':8*1024*1024,
+    'gate_ms':250,
+}
+
+def proxy_config(core_uid):
+    return json.dumps({
+        'flag_pattern':'[A-Z0-9]{31}=',
+        'socket':SOCKET,
+        'state_file':'/var/lib/hydra-proxy/last-good.json',
+        'allowed_core_uid':core_uid,
+        'socket_mode':0o660,
+        'capture':dict(CAPTURE_DEFAULTS),
+    },indent=2)+'\n'
+
+def operations_config(uv_path):
+    return json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'sandbox':None,'execution_mode':'sandbox','host_runtime':{'uv':uv_path,'work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
+
+def render_config(directory):
+    """Render the generated files for review; never mutate host state."""
+    override=os.environ.get('HYDRA_CONFIG_CORE_UID','').strip()
+    if override:
+        require(re.fullmatch(r'[0-9]{1,10}',override),'HYDRA_CONFIG_CORE_UID must be a numeric uid')
+        core_uid=int(override)
+    else:
+        try: core_uid=pwd.getpwnam('hydra-core').pw_uid
+        except KeyError: core_uid=os.getuid()
+    directory=pathlib.Path(directory)
+    require(not directory.is_symlink(),'Refusing symlink config directory: '+str(directory))
+    require(not directory.exists() or directory.is_dir(),'Config output must be a directory: '+str(directory))
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(directory,0o700)
+    files=[('proxy.json',proxy_config(core_uid),0o600),
+           ('operations.json',operations_config('/usr/local/bin/uv'),0o600),
+           ('hydra-core.service',CORE_UNIT,0o644),
+           ('hydra-proxy.service',PROXY_UNIT,0o644)]
+    created=[];preserved=[]
+    for name,content,mode in files:
+        (created if write_plain(directory/name,content,mode) else preserved).append(name)
+    report('Rendered Hydra configuration in: '+str(directory), '32')
+    if created: report('Created: '+', '.join(created))
+    if preserved: report('Preserved unchanged: '+', '.join(preserved))
+    report('Capture is enabled for new installs at '+CAPTURE_PATH+'; existing proxy.json files are never rewritten.')
+
 
 def prepare_uv(directory):
     for path in ['/usr/local/bin/uv','/usr/bin/uv']:
@@ -426,6 +503,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# Capture store and event spool live under /var/lib/hydra-proxy; keep this path
+# writable or capture cannot create its directory (docs/visible-traffic.md).
 ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy
 LimitNOFILE=16384
 TasksMax=64
@@ -504,8 +583,8 @@ def install(bundle,directory):
         if not ROOT.exists():
             ROOT.mkdir(parents=True,mode=0o755);os.chmod(ROOT,0o755)
         owned_dir(ROOT/'core-settings','hydra-core');owned_dir(DATA/'farm-host','hydra-core')
-        write_new(ROOT/'proxy.json',json.dumps({'flag_pattern':'[A-Z0-9]{31}=','socket':SOCKET,'state_file':'/var/lib/hydra-proxy/last-good.json','allowed_core_uid':pwd.getpwnam('hydra-core').pw_uid,'socket_mode':0o660},indent=2)+'\n','hydra-proxy')
-        write_new(ROOT/'core-settings/operations.json',json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'sandbox':None,'execution_mode':'sandbox','host_runtime':{'uv':uv_path,'work_dir':str(DATA/'farm-host')}},indent=2)+'\n','hydra-core')
+        write_new(ROOT/'proxy.json',proxy_config(pwd.getpwnam('hydra-core').pw_uid),'hydra-proxy')
+        write_new(ROOT/'core-settings/operations.json',operations_config(uv_path),'hydra-core')
         require((ROOT/'tls.key').exists()==(ROOT/'tls.crt').exists(),'Incomplete existing TLS certificate pair')
         if not (ROOT/'tls.key').exists():
             run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','365','-keyout',str(ROOT/'tls.key'),'-out',str(ROOT/'tls.crt'),'-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1')
@@ -573,6 +652,13 @@ def install(bundle,directory):
 def interrupted(signum,frame): raise RuntimeError('Installation interrupted')
 signal.signal(signal.SIGTERM,interrupted)
 signal.signal(signal.SIGINT,interrupted)
+
+if mode=='config':
+    # Offline review path: no root, no network, no host mutation.
+    try: render_config(output)
+    except Exception as error:
+        report('Hydra installer: '+str(error), '31', sys.stderr);sys.exit(1)
+    sys.exit(0)
 
 try:
     with tempfile.TemporaryDirectory(prefix='hydra-install-') as temporary:
