@@ -61,6 +61,14 @@ struct Context {
     /// The idle eviction path refuses to remove a mapping with a non-zero
     /// count, so an answered request is never evicted before its reply.
     in_flight: AtomicU64,
+    /// Send time (ms since `start`) of the **oldest** outstanding request.
+    ///
+    /// `0` means "nothing outstanding". Lossy UDP can lose a reply forever, so
+    /// this timestamp bounds how long a mapping may pin its socket, flow permit
+    /// and table slot: once it is older than the reply deadline the mapping is
+    /// retired and the outstanding requests are counted as lost. Without it one
+    /// missing reply would leak a permit for the life of the process.
+    oldest_in_flight: AtomicU64,
     /// One datagram is one message; the pipeline never concatenates datagrams.
     capture: Option<Arc<crate::inspection::capture::relay::FlowCapture>>,
 }
@@ -85,19 +93,72 @@ impl Context {
     ///
     /// Every reply path calls this exactly once per datagram read from the
     /// upstream, so a mapping is only evictable once its exchange is complete.
+    /// UDP has no request/reply correlation, so replies are accounted FIFO: the
+    /// last outstanding request clears the oldest-request timestamp.
     fn reply_done(&self) {
         let mut current = self.in_flight.load(Ordering::Acquire);
-        while current > 0 {
+        loop {
+            if current == 0 {
+                // A reply for a retired mapping (or an unsolicited datagram):
+                // nothing to decrement, and it must never resurrect the mapping.
+                return;
+            }
+            let next = current - 1;
             match self.in_flight.compare_exchange_weak(
                 current,
-                current - 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if next == 0 {
+                        self.oldest_in_flight.store(0, Ordering::Release);
+                    }
+                    return;
+                }
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Record that one request is now awaiting its reply upstream.
+    ///
+    /// The first outstanding request stamps the oldest-send time; later ones
+    /// only bump the count, so the deadline is measured from the oldest
+    /// unanswered request and a chatty client cannot extend it indefinitely.
+    fn request_sent(&self) {
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if current == 0 {
+                        self.oldest_in_flight
+                            .store(self.start.elapsed().as_millis() as u64, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Milliseconds the oldest outstanding request has been unanswered.
+    ///
+    /// `None` when nothing is outstanding.
+    fn oldest_in_flight_age(&self) -> Option<u64> {
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let oldest = self.oldest_in_flight.load(Ordering::Acquire);
+        if oldest == 0 {
+            return None;
+        }
+        Some((self.start.elapsed().as_millis() as u64).saturating_sub(oldest))
     }
     fn inspection_fields(
         &self,
@@ -273,6 +334,26 @@ pub async fn listen(
     telemetry: Arc<Telemetry>,
     shutdown: CancellationToken,
 ) {
+    listen_with_reply_deadline(
+        listener,
+        service,
+        limits,
+        telemetry,
+        shutdown,
+        UDP_REPLY_DEADLINE_MS,
+    )
+    .await
+}
+
+/// `listen` with an explicit reply deadline (tests use a short one).
+pub(crate) async fn listen_with_reply_deadline(
+    listener: Arc<UdpSocket>,
+    service: watch::Receiver<Option<Service>>,
+    limits: Limits,
+    telemetry: Arc<Telemetry>,
+    shutdown: CancellationToken,
+    reply_deadline_ms: u64,
+) {
     if listener.writable().await.is_err() {
         return;
     }
@@ -289,6 +370,7 @@ pub async fn listen(
         telemetry.clone(),
         shutdown.clone(),
         queued_bytes.clone(),
+        reply_deadline_ms,
     ));
 
     // One extra byte detects oversized datagrams instead of forwarding a truncated prefix.
@@ -335,6 +417,20 @@ pub async fn listen(
 
 /// Datagrams drained per wake after the first readiness event.
 const UDP_DRAIN_BATCH: usize = 64;
+/// How long one unanswered upstream request may pin its mapping.
+///
+/// Protocol reality: a UDP request/response exchange that a real application is
+/// still waiting for resolves in well under a second on a LAN and within a few
+/// seconds across the internet; DNS and TFTP-class protocols retransmit from
+/// ~1 s and give up by ~5-8 s. Five seconds is therefore a generous upper bound
+/// on "this reply is still coming": past it the reply is lost, not slow. The
+/// value is deliberately not a config knob — a larger value only lengthens how
+/// long a lost reply can hold a socket, a flow permit and a table slot.
+///
+/// The deadline is evaluated on the maintenance tick (at most 1 s), so a
+/// mapping retires within deadline + 1 s of its oldest unanswered request.
+const UDP_REPLY_DEADLINE_MS: u64 = 5_000;
+
 /// How often the kernel's per-socket receive-drop counter is sampled.
 const KERNEL_DROP_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -467,6 +563,7 @@ fn sample_kernel_drops(
 
 /// Per-datagram processing: session lifecycle, inspection, capture and
 /// forwarding. Single task, so datagram order per client is unchanged.
+#[allow(clippy::too_many_arguments)] // One call site; explicit beats a bundle struct.
 async fn process(
     listener: Arc<UdpSocket>,
     mut inbound: tokio::sync::mpsc::Receiver<Inbound>,
@@ -475,6 +572,7 @@ async fn process(
     telemetry: Arc<Telemetry>,
     shutdown: CancellationToken,
     queued_bytes: Arc<AtomicU64>,
+    reply_deadline_ms: u64,
 ) {
     let start = Instant::now();
     let mut sessions: HashMap<SocketAddr, Session> = HashMap::new();
@@ -503,12 +601,46 @@ async fn process(
          _=tick.tick()=>{
              let now=start.elapsed().as_millis() as u64;
              let idle=limits.udp_idle_ms;
-             sessions.retain(|_,s|{
+             // Two passes: decide, then mutate. `retain` cannot report what it
+             // removed, and every removal must be accounted.
+             let mut retire=Vec::new();
+             let mut evict=Vec::new();
+             for (client,s) in sessions.iter(){
+                 let in_flight=s.context.in_flight.load(Ordering::Acquire);
+                 if in_flight>0 {
+                     // A pending reply pins the mapping, but only until the
+                     // reply deadline: lossy UDP must not leak a socket, a flow
+                     // permit and a table slot for a reply that will never come.
+                     if s.context.oldest_in_flight_age().is_some_and(|age|age>=reply_deadline_ms) {
+                         retire.push(*client);
+                     }
+                     continue
+                 }
                  let finished=s.task.is_finished();
                  let expired=now.saturating_sub(s.context.last.load(Ordering::Relaxed))
                      >= s.context.flow.protection.as_ref().map_or(idle,|l|l.0.idle(idle));
-                 !should_evict(finished,expired,s.context.in_flight.load(Ordering::Acquire))
-             });
+                 if should_evict(finished,expired,in_flight) { evict.push(*client); }
+             }
+             for client in evict { sessions.remove(&client); }
+             for client in retire {
+                 if let Some(dead)=sessions.remove(&client) {
+                     let lost=dead.context.in_flight.swap(0,Ordering::AcqRel);
+                     dead.context.oldest_in_flight.store(0,Ordering::Release);
+                     // Dropping the session aborts its reply reader and drops the
+                     // flow, which releases the permit. A reply that arrives later
+                     // is delivered to the client (it is still its datagram) but
+                     // cannot resurrect this mapping: `reply_done` on a zero count
+                     // is a no-op, so the request is counted exactly once.
+                     if lost>0 {
+                         telemetry.drop_udp_reason(
+                             &telemetry.budget(&dead.context.config),
+                             UdpDrop::ReplyTimeout,
+                             lost,
+                         );
+                     }
+                     if let Some(capture)=&dead.context.capture { capture.finish_all("timeout"); }
+                 }
+             }
          },
          _=replies.join_next(),if !replies.is_empty()=>{},
          item=inbound.recv()=>{
@@ -541,7 +673,7 @@ async fn process(
               flow.protection=Some(lease);
               let decoder=telemetry.protocols.read().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|p|match p.session(&config.id,&config.protocol_id){Ok(s)=>Some(s),Err(_)=>{telemetry.decoder_error(&config.id,&flow.id,"decoder_initialization_failed");None}});
               let capture=crate::inspection::capture::relay::FlowCapture::new(&telemetry,&config,&flow.id);
-              let context=Arc::new(Context{base:RelayBase::new(config.clone(),item.client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,in_flight:AtomicU64::new(0),capture});
+              let context=Arc::new(Context{base:RelayBase::new(config.clone(),item.client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,in_flight:AtomicU64::new(0),oldest_in_flight:AtomicU64::new(0),capture});
               let task=replies.spawn(reply(socket.clone(),listener.clone(),context.clone()));
               entry.insert(Session{socket,context,task});
              }
@@ -574,7 +706,8 @@ async fn process(
              };
              // Mark the request in flight *before* it can be answered, so the
              // eviction path can never remove a mapping with a pending reply.
-             s.context.in_flight.fetch_add(1,Ordering::AcqRel);
+             // The first outstanding request also stamps the reply deadline.
+             s.context.request_sent();
              match s.socket.try_send(&payload){
                  Ok(sent)if sent==item.bytes.len()=>{s.context.flow.forwarded(item.bytes.len(),true);},
                  _=>{
@@ -595,10 +728,12 @@ async fn process(
 
 /// Whether an idle/finished mapping may be removed.
 ///
-/// A mapping with a reply still in flight is never evicted: removing it would
-/// abort the reply task and silently drop an answered request. It is retried on
-/// the next tick, so the table stays bounded (idle timeout still applies as soon
-/// as the reply lands) without ever cutting off an in-flight exchange.
+/// A mapping with a reply still in flight is not idle-evicted: removing it would
+/// abort the reply task and drop an answered request. It is retried on the next
+/// tick, so the table stays bounded (the idle timeout applies as soon as the
+/// reply lands) without cutting off a live exchange. The separate, bounded
+/// reply deadline in the maintenance tick is what retires a mapping whose reply
+/// never arrives, so "pinned while in flight" is never unbounded.
 fn should_evict(finished: bool, expired: bool, in_flight: u64) -> bool {
     (finished || expired) && in_flight == 0
 }
@@ -611,6 +746,7 @@ fn reset_sessions(
 ) {
     for session in sessions.values() {
         let lost = session.context.in_flight.swap(0, Ordering::AcqRel);
+        session.context.oldest_in_flight.store(0, Ordering::Release);
         if lost > 0 {
             telemetry.drop_udp_reason(
                 &telemetry.budget(&session.context.config),

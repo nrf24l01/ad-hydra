@@ -49,10 +49,15 @@ pub enum UdpDrop {
     /// only drop that happens before `recv_from` returns, so it must be
     /// sampled from the socket rather than observed per datagram.
     ReceiveOverflow,
+    /// An upstream reply never arrived within the bounded reply deadline, so the
+    /// mapping was retired and its outstanding requests were counted here. This
+    /// is what keeps a lost reply from pinning a socket, a flow permit and a
+    /// table slot forever.
+    ReplyTimeout,
 }
 
 impl UdpDrop {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::QueueFull,
         Self::MappingLost,
         Self::SendFailed,
@@ -62,6 +67,7 @@ impl UdpDrop {
         Self::Rejected,
         Self::Io,
         Self::ReceiveOverflow,
+        Self::ReplyTimeout,
     ];
 
     /// Stable reason label (tests and diagnostics).
@@ -77,6 +83,7 @@ impl UdpDrop {
             Self::Rejected => "rejected",
             Self::Io => "io",
             Self::ReceiveOverflow => "receive_overflow",
+            Self::ReplyTimeout => "reply_timeout",
         }
     }
 
@@ -91,6 +98,7 @@ impl UdpDrop {
             Self::Rejected => 6,
             Self::Io => 7,
             Self::ReceiveOverflow => 8,
+            Self::ReplyTimeout => 9,
         }
     }
 }

@@ -69,6 +69,7 @@ async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
         last: AtomicU64::new(0),
         start: Instant::now(),
         in_flight: AtomicU64::new(0),
+        oldest_in_flight: AtomicU64::new(0),
         capture: None,
     };
 
@@ -150,6 +151,7 @@ async fn byte_limits_work_before_udp_decoding_and_keep_directions_separate() {
             last: AtomicU64::new(0),
             start: Instant::now(),
             in_flight: AtomicU64::new(0),
+            oldest_in_flight: AtomicU64::new(0),
             capture: None,
         };
         assert!(!context.inspect(Direction::ClientToServer, &[0xff; 512]));
@@ -201,6 +203,8 @@ async fn saved_udp_sessions_keep_clients_binary_empty_datagrams_and_idle_closure
     let mut events = telemetry.events.subscribe();
     *telemetry.history.write().unwrap() = Some(store.clone());
     store.apply_services(std::slice::from_ref(&service));
+    // The sender must outlive the test: dropping it closes the service watch,
+    // which correctly shuts the listener down.
     let (_sender, receiver) = watch::channel(Some(service));
     let stop = CancellationToken::new();
     let task = tokio::spawn(listen(
@@ -402,6 +406,7 @@ async fn capture_records_the_upstream_datagram_before_any_rewrite() {
         last: AtomicU64::new(0),
         start: Instant::now(),
         in_flight: AtomicU64::new(0),
+        oldest_in_flight: AtomicU64::new(0),
     };
 
     // The bytes as they arrive on the upstream socket; a flag substitution
@@ -526,6 +531,8 @@ async fn no_udp_datagram_is_discarded_without_a_counted_reason() {
         protection: None,
         tls: None,
     };
+    // The sender must outlive the test: dropping it closes the service watch,
+    // which correctly shuts the listener down.
     let (_sender, receiver) = watch::channel(Some(service));
     let task = tokio::spawn(listen(
         listener,
@@ -669,4 +676,256 @@ fn an_in_flight_mapping_is_never_evicted_before_its_reply() {
         !should_evict(false, false, 0),
         "a live, active mapping is kept"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Bounded reply deadline: a lost upstream reply must not pin a mapping (and its
+// socket, flow permit and table slot) for the life of the process.
+// ---------------------------------------------------------------------------
+
+/// Start a Proxy listener with an explicit reply deadline.
+async fn listener_with_deadline(
+    upstream: std::net::SocketAddr,
+    telemetry: &Arc<Telemetry>,
+    shutdown: &CancellationToken,
+    reply_deadline_ms: u64,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    watch::Sender<Option<Service>>,
+) {
+    let listener = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let listen_addr = listener.local_addr().unwrap();
+    let service = Service {
+        forwarding: None,
+        id: "udp-reply-deadline".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: listen_addr,
+        upstream_address: upstream,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    // The sender must outlive the test: dropping it closes the service watch,
+    // which correctly shuts the listener down.
+    let (sender, receiver) = watch::channel(Some(service));
+    // A short idle interval keeps the maintenance tick frequent, so the test
+    // does not depend on the production 1 s tick cadence.
+    let limits = Limits {
+        udp_idle_ms: 200,
+        ..Limits::default()
+    };
+    let task = tokio::spawn(listen_with_reply_deadline(
+        listener,
+        receiver,
+        limits,
+        telemetry.clone(),
+        shutdown.clone(),
+        reply_deadline_ms,
+    ));
+    (listen_addr, task, sender)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mapping_with_no_reply_retires_within_the_deadline_and_releases_its_permit() {
+    // An upstream that swallows every datagram and never answers: the reply is
+    // lost, which is exactly the case that used to pin a mapping forever.
+    let black_hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = black_hole.local_addr().unwrap();
+    let swallow = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while black_hole.recv_from(&mut buf).await.is_ok() {}
+    });
+
+    let telemetry = Telemetry::new(16);
+    let shutdown = CancellationToken::new();
+    let permits_before = telemetry.permits.available_permits();
+    let flows_before = telemetry.active.load(Ordering::Relaxed);
+    let dropped_before = telemetry.udp_dropped.load(Ordering::Relaxed);
+
+    let (listen_addr, task, _service) =
+        listener_with_deadline(upstream, &telemetry, &shutdown, 200).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(listen_addr).await.unwrap();
+    client.send(&vec![b'q'; 256]).await.unwrap();
+
+    // The mapping must exist first: the permit and the flow are held while the
+    // reply is outstanding.
+    let mut saw_mapping = false;
+    for _ in 0..100 {
+        if telemetry.permits.available_permits() == permits_before - 1 {
+            saw_mapping = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_mapping, "the request should have opened a mapping");
+    assert_eq!(
+        telemetry.active.load(Ordering::Relaxed),
+        flows_before + 1,
+        "the mapping holds one flow while its reply is outstanding"
+    );
+
+    // Within deadline + tick slack the mapping retires, the permit comes back
+    // and the request is counted as lost.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if telemetry.permits.available_permits() == permits_before
+            && telemetry.udp_dropped.load(Ordering::Relaxed) > dropped_before
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mapping was not retired within the reply deadline \
+             (permits {} of {}, drops {})",
+            telemetry.permits.available_permits(),
+            permits_before,
+            telemetry.udp_dropped.load(Ordering::Relaxed) - dropped_before
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The permit and the flow are released, so the table is back to baseline.
+    assert_eq!(
+        telemetry.permits.available_permits(),
+        permits_before,
+        "the retired mapping must release its flow permit"
+    );
+    assert_eq!(
+        telemetry.active.load(Ordering::Relaxed),
+        flows_before,
+        "the retired mapping must release its flow"
+    );
+    let reasons = telemetry.udp_drop_snapshot();
+    let timed_out = reasons
+        .iter()
+        .find(|(reason, _)| *reason == "reply_timeout")
+        .map(|(_, count)| *count)
+        .unwrap_or(0);
+    assert_eq!(timed_out, 1, "the lost request is counted as reply_timeout");
+    assert_eq!(
+        telemetry.udp_dropped.load(Ordering::Relaxed) - dropped_before,
+        1,
+        "exactly one drop is counted for one lost reply"
+    );
+
+    // A late reply must not resurrect the mapping or double count.
+    client.send(&vec![b'r'; 256]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        reasons
+            .iter()
+            .find(|(reason, _)| *reason == "reply_timeout")
+            .map(|(_, count)| *count),
+        Some(1),
+        "a second request is a new mapping, not a resurrection of the retired one"
+    );
+
+    shutdown.cancel();
+    let _ = task.await;
+    swallow.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_active_exchange_is_never_retired_by_the_reply_deadline() {
+    // A slow-but-alive upstream: the reply takes 400 ms, which is longer than
+    // the 200 ms maintenance tick (so a tick fires while the exchange is in
+    // flight) but well inside the 1 s reply deadline. The mapping must survive:
+    // the deadline is about a *lost* reply, never about a slow one.
+    let backend = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let upstream = backend.local_addr().unwrap();
+    let echo_backend = backend.clone();
+    let echo = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = echo_backend.recv_from(&mut buf).await {
+            let reply = buf[..n].to_vec();
+            let sender = echo_backend.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = sender.send_to(&reply, from).await;
+            });
+        }
+    });
+
+    let telemetry = Telemetry::new(16);
+    let shutdown = CancellationToken::new();
+    let permits_before = telemetry.permits.available_permits();
+    let dropped_before = telemetry.udp_dropped.load(Ordering::Relaxed);
+    let listener = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let listen_addr = listener.local_addr().unwrap();
+    let service = Service {
+        forwarding: None,
+        id: "udp-slow-reply".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: listen_addr,
+        upstream_address: upstream,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        // A long idle timeout keeps the mapping alive across the exchanges; the
+        // tick stays fast through `udp_idle_ms` below.
+        protection: Some(hydra_domain::ServiceProtection {
+            max_active_flows: 8,
+            tcp_connections_per_second: 0,
+            udp_datagrams_per_second: 0,
+            bytes_per_second: 0,
+            idle_timeout_ms: 5_000,
+        }),
+        tls: None,
+    };
+    let (service_tx, receiver) = watch::channel(Some(service));
+    let limits = Limits {
+        udp_idle_ms: 200,
+        ..Limits::default()
+    };
+    let task = tokio::spawn(listen_with_reply_deadline(
+        listener,
+        receiver,
+        limits,
+        telemetry.clone(),
+        shutdown.clone(),
+        1_000,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(listen_addr).await.unwrap();
+    let mut buf = vec![0u8; 65536];
+    for round in 0..3u8 {
+        let payload = vec![round; 128];
+        client.send(&payload).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(3), client.recv(&mut buf)).await;
+        assert!(
+            matches!(read, Ok(Ok(n)) if buf[..n] == payload[..]),
+            "exchange {round} must be answered byte-exactly (a slow reply is not a lost one)"
+        );
+    }
+    assert_eq!(
+        telemetry.udp_dropped.load(Ordering::Relaxed),
+        dropped_before,
+        "an answered exchange is never counted as a lost reply"
+    );
+    assert_eq!(
+        telemetry.permits.available_permits(),
+        permits_before - 1,
+        "the live mapping keeps its permit"
+    );
+    assert_eq!(
+        telemetry
+            .udp_drop_snapshot()
+            .iter()
+            .find(|(reason, _)| *reason == "reply_timeout")
+            .map(|(_, count)| *count),
+        Some(0)
+    );
+
+    shutdown.cancel();
+    let _ = task.await;
+    drop(service_tx);
+    echo.abort();
 }
