@@ -60,6 +60,20 @@ const RECOVERY_BACKLOG_MAX: usize = 4096;
 /// Hard bound on the rejection lane: finals that could not be admitted are
 /// published by a worker, never on the caller's thread.
 const REJECTION_LANE_MAX: usize = 256;
+/// Bound on a protocol id carried by a terminal event (matches the SDK's
+/// 128-byte protocol-name bound).
+const TERMINAL_PROTOCOL_ID_MAX: usize = 128;
+
+/// A protocol id must be non-empty, bounded, and limited to `[A-Za-z0-9._-]`
+/// so it can never bloat the event or smuggle control bytes.
+fn is_bounded_protocol_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= TERMINAL_PROTOCOL_ID_MAX
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// Bounded wait for the store worker to commit an admitted prefix before an L1
 /// terminal is published. Worker-thread only; never on the relay.
 const TERMINAL_FLUSH_MAX_MS: u64 = 2_000;
@@ -136,6 +150,13 @@ pub struct TerminalOutcome {
     /// Byte offset of the failure when L1 knows it (`opaque` only). `None`
     /// means "unknown", never a fabricated `0`.
     pub opaque_offset: Option<u64>,
+    /// Protocol identity of the message (`http`, `raw`, `utf8`, or a plugin id).
+    /// Defaults to native HTTP, the only protocol the L2 parser handles.
+    pub protocol_id: &'static str,
+    /// Whether a whole-prefix reparse is supported for this protocol. Native
+    /// HTTP is; raw/UTF-8/WASM are not, and a terminal for them must not claim
+    /// otherwise.
+    pub entire_parse_supported: bool,
 }
 
 impl TerminalOutcome {
@@ -153,7 +174,37 @@ impl TerminalOutcome {
             state,
             reason,
             opaque_offset: None,
+            protocol_id: "http",
+            entire_parse_supported: true,
         }
+    }
+
+    /// Describe the message's protocol and reparse capability.
+    ///
+    /// `protocol_id` is an untrusted plugin identifier: it is bounded and
+    /// sanitized here, once per terminal (never per read), so a hostile value
+    /// cannot grow the event or carry control bytes.
+    pub fn with_protocol(
+        mut self,
+        protocol_id: &'static str,
+        entire_parse_supported: bool,
+    ) -> Self {
+        self.protocol_id = protocol_id;
+        self.entire_parse_supported = entire_parse_supported;
+        self
+    }
+
+    /// Bounded, sanitized protocol id. Unknown/oversized ids collapse to `raw`
+    /// with no reparse claim.
+    fn normalized_protocol(&self) -> (&'static str, bool) {
+        if !is_bounded_protocol_id(self.protocol_id) {
+            return ("raw", false);
+        }
+        // Only native HTTP can claim a whole-prefix reparse.
+        if self.protocol_id != "http" && self.entire_parse_supported {
+            return (self.protocol_id, false);
+        }
+        (self.protocol_id, self.entire_parse_supported)
     }
 
     pub fn with_opaque_offset(mut self, offset: Option<u64>) -> Self {
@@ -933,6 +984,8 @@ fn process_milestone(
             terminal: false,
             checkpoint: None,
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         },
     );
 }
@@ -947,18 +1000,29 @@ fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHand
     let Some(outcome) = job.terminal else {
         return;
     };
-    // Read the store state **before** `abort`: aborting would replace a store
-    // breakage (`append_queue_full`) with a generic `aborted` and hide the fact
-    // that the readable prefix is short.
+    // Validate the untrusted protocol metadata once, for this terminal only.
+    let (protocol_id, supported) = outcome.normalized_protocol();
+    // Flush barrier first, for **every** terminal (healthy or already broken).
+    //
+    // The admitted prefix may still be queued for the store worker, and a
+    // broken message is not a stopped one: its queued chunks still commit. So
+    // waiting here is what makes the published prefix readable instead of a
+    // transient zero that would hide accepted bytes forever.
+    let committed = wait_for_committed(shared, handle, job.generation);
+
+    // Snapshot the store **after** the barrier, immediately before emit: a store
+    // failure that happened while waiting must win over the L1 semantic reason,
+    // and the prefix must be the length that is readable at publish time.
     let status = store_status(shared, handle, job);
     let store_broken = matches!(
         status.state,
         CaptureState::Incomplete | CaptureState::Aborted
     );
-    let (state, reason, generation) = if store_broken {
-        // The store already knows the message can never be complete. Report the
-        // store's first failure, not the L1 semantic reason, and the prefix that
-        // is actually readable.
+    let generation = committed.min(job.generation);
+    let (state, reason) = if store_broken {
+        // The store knows the message can never be complete. Report its first
+        // failure (preserved by `mark_broken`), never the parse-only reason, so
+        // a storage gap is not disguised as `opaque`.
         (
             CaptureState::Incomplete,
             if status.reason.is_empty() {
@@ -966,19 +1030,13 @@ fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHand
             } else {
                 status.reason
             },
-            handle.len().min(job.generation),
         )
+    } else if committed >= job.generation {
+        (outcome.state, outcome.reason)
     } else {
-        // Healthy: the admitted prefix may still be queued for the store
-        // worker. Flush it (bounded, worker thread only) so the published
-        // prefix is readable and the accepted raw tail is not lost.
-        let committed = wait_for_committed(shared, handle, job.generation);
-        if committed >= job.generation {
-            (outcome.state, outcome.reason, job.generation)
-        } else {
-            // Not readable in time: never claim bytes that cannot be served.
-            (CaptureState::Incomplete, "store_tail_lost", committed)
-        }
+        // Healthy but the tail was not readable in time: never claim bytes that
+        // cannot be served.
+        (CaptureState::Incomplete, "store_tail_lost")
     };
     // Terminal for retention/eviction only; bytes stay readable.
     shared.store.abort(handle, reason);
@@ -997,6 +1055,8 @@ fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHand
             terminal: true,
             checkpoint: None,
             opaque_offset: outcome.opaque_offset,
+            protocol_id: Some(protocol_id),
+            entire_parse_supported: Some(supported),
         },
     );
 }
@@ -1161,6 +1221,8 @@ fn process_final(
                     terminal: true,
                     checkpoint: job.checkpoint.clone(),
                     opaque_offset: None,
+                    protocol_id: None,
+                    entire_parse_supported: None,
                 },
             );
         }
@@ -1208,6 +1270,8 @@ fn publish_terminal(
             terminal: true,
             checkpoint: job.checkpoint.clone(),
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         },
     );
 }
@@ -1235,6 +1299,8 @@ fn publish_unavailable(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static 
             terminal: true,
             checkpoint: job.checkpoint.clone(),
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         },
     );
 }
@@ -1278,6 +1344,8 @@ fn publish_rejected(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str
             // published state is not the payload that identity describes.
             checkpoint: None,
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         },
     );
 }
@@ -1307,6 +1375,9 @@ struct PublicationRequest<'a> {
     /// Explicit opaque failure offset from L1. `None` falls back to the
     /// existing behaviour (`Some(0)` for an `opaque` parse failure).
     opaque_offset: Option<u64>,
+    /// Terminal-only protocol metadata; `None` keeps the native-HTTP defaults.
+    protocol_id: Option<&'static str>,
+    entire_parse_supported: Option<bool>,
 }
 
 /// Decide the revision, record the terminal state, then emit — under a
@@ -1443,6 +1514,8 @@ fn publish_event(
         revision,
         terminal,
         opaque_offset: request.opaque_offset,
+        protocol_id: request.protocol_id,
+        entire_parse_supported: request.entire_parse_supported,
     });
     // A misbehaving sink must not take a worker (and its terminal state) down.
     let emitted = catch_unwind(AssertUnwindSafe(|| shared.publisher.publish(event)));

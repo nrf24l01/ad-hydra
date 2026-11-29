@@ -42,6 +42,13 @@ pub(crate) struct EventParts<'a> {
     /// Explicit L1 opaque failure offset. When absent, an `opaque` event still
     /// reports presence (`Some(0)`) rather than silently dropping the axis.
     pub(crate) opaque_offset: Option<u64>,
+    /// Protocol identity for a **terminal** job (L1 knows whether the message
+    /// was HTTP, raw, UTF-8 or a plugin). `None` keeps the native-HTTP default
+    /// used by milestone/final passes.
+    pub(crate) protocol_id: Option<&'a str>,
+    /// Whole-prefix reparse capability. A terminal for a raw/UTF-8/WASM message
+    /// must report `false`: the worker did not reparse the whole message.
+    pub(crate) entire_parse_supported: Option<bool>,
 }
 
 /// Assemble one `CaptureMessage` from a successful or failed pass.
@@ -87,7 +94,10 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         flow_id: parts.job.message_id.flow_id.clone(),
         service_id: parts.job.service_id.clone(),
         direction: parts.job.direction,
-        protocol_id: "http".to_owned(),
+        protocol_id: parts
+            .protocol_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| "http".to_owned()),
         message_type: parts.job.start.message_type.to_owned(),
         state: parts.state,
         revision: parts.revision,
@@ -95,7 +105,7 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         prefix_len: parts.generation,
         ordinal: parts.job.message_id.ordinal,
         entire_parse: parts.entire_parse,
-        entire_parse_supported: true,
+        entire_parse_supported: parts.entire_parse_supported.unwrap_or(true),
         headers,
         trailers,
         headers_truncated: false,
@@ -190,6 +200,8 @@ mod tests {
             revision: 4,
             terminal: true,
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         });
         assert!(event.terminal);
         assert_eq!(event.message.state, CaptureState::Opaque);
@@ -229,6 +241,8 @@ mod tests {
             revision: 1,
             terminal: true,
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         });
         assert!(event.message.body_ref.is_none());
         assert_eq!(event.message.state, CaptureState::Incomplete);
@@ -282,6 +296,8 @@ mod tests {
             revision: 2,
             terminal: true,
             opaque_offset: None,
+            protocol_id: None,
+            entire_parse_supported: None,
         });
         assert!(event.terminal);
         assert_eq!(event.message.state, CaptureState::Final);

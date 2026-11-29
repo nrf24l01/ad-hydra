@@ -2192,7 +2192,10 @@ fn broken_store_reason_wins_over_the_l1_terminal_reason() {
         crate::inspection::capture::store::AppendOutcome::Backpressured
     );
     store.pause_worker(false);
-    let publisher = RecordingPublisher::new();
+    // Deterministic: the publisher snapshots what the store reported and what
+    // was readable **at publish time**, so the assertion cannot race a later
+    // store commit.
+    let publisher = ReadableAtPublish::new(store.clone(), handle.clone());
     let workers = start(store.clone(), publisher.clone(), 64);
     let accepted = store.admitted_prefix(&handle).unwrap();
     assert_eq!(
@@ -2208,9 +2211,9 @@ fn broken_store_reason_wins_over_the_l1_terminal_reason() {
         ),
         SubmitOutcome::Queued
     );
-    let events = publisher.wait_for(1, Duration::from_secs(5));
-    assert_eq!(events.len(), 1, "{events:?}");
-    let event = &events[0];
+    let published = publisher.wait(1, Duration::from_secs(5));
+    assert_eq!(published.len(), 1, "{published:?}");
+    let (readable_at_publish, event) = &published[0];
     assert_eq!(
         event.message.state,
         CaptureState::Incomplete,
@@ -2220,18 +2223,19 @@ fn broken_store_reason_wins_over_the_l1_terminal_reason() {
         event.message.reason, "append_queue_full",
         "the store's first failure reason must be preserved"
     );
+    // The flush barrier must have drained the accepted tail before publishing,
+    // so the claimed prefix is the readable prefix and covers every accepted byte.
     assert_eq!(
-        event.message.prefix_len,
-        store
-            .status(&handle)
-            .map(|_| handle.len())
-            .unwrap_or(0)
-            .min(accepted),
-        "only the readable prefix may be claimed"
+        *readable_at_publish, accepted,
+        "the terminal claimed a prefix that was not readable at publish time"
     );
-    assert!(event.message.prefix_len <= accepted);
+    assert_eq!(
+        event.message.prefix_len, accepted,
+        "every accepted byte must be published, not a transient zero"
+    );
     assert_eq!(event.message.counters.wire_bytes, accepted + 100);
     assert!(event.message.body_ref.is_some());
+    assert!(!event.message.entire_parse);
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -2273,6 +2277,177 @@ fn terminal_outcome_cannot_claim_final() {
     // No final checkpoint was persisted for a non-final terminal.
     let report = store.recovery();
     assert!(report.finals.is_empty(), "{report:?}");
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// N1: a terminal for a non-HTTP message must not claim HTTP semantics. The
+/// protocol id is the real one and no whole-prefix reparse is claimed; native
+/// HTTP keeps its capability (while `entire_parse` stays false for a terminal).
+#[test]
+fn terminal_reports_the_real_protocol_and_never_claims_http_reparse() {
+    let directory = temp_dir("terminal-protocol");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+
+    // raw, utf8 and a plugin id: real id, no reparse claim.
+    for (ordinal, protocol) in [(1u32, "raw"), (2, "utf8"), (3, "crypter-wasm")] {
+        let handle = begin(
+            &store,
+            "terminal-protocol",
+            CaptureDirection::ClientToServer,
+            ordinal,
+            REQUEST,
+        );
+        assert_eq!(
+            workers.observe_terminal(
+                handle.id.clone(),
+                "svc",
+                27,
+                27,
+                request_start(),
+                BodyFraming::None,
+                CapturePlacement::Ram,
+                TerminalOutcome::new(CaptureState::Opaque, "unsupported_protocol")
+                    .with_protocol(protocol, false),
+            ),
+            SubmitOutcome::Queued
+        );
+    }
+    // Native HTTP terminal: capability true, but the terminal never claims a
+    // full parse.
+    let http = begin(
+        &store,
+        "terminal-protocol",
+        CaptureDirection::ClientToServer,
+        4,
+        REQUEST,
+    );
+    assert_eq!(
+        workers.observe_terminal(
+            http.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "body_level_failure"),
+        ),
+        SubmitOutcome::Queued
+    );
+
+    let events = publisher.wait_for(4, Duration::from_secs(2));
+    assert_eq!(events.len(), 4, "{events:?}");
+    for (event, expected) in events.iter().zip(["raw", "utf8", "crypter-wasm", "http"]) {
+        assert_eq!(
+            event.message.protocol_id, expected,
+            "a terminal must report the real protocol, not a hardcoded http"
+        );
+        assert!(!event.message.entire_parse);
+        // Raw/UTF-8/WASM cannot be whole-prefix reparsed by the native parser.
+        let expected_supported = expected == "http";
+        assert_eq!(
+            event.message.entire_parse_supported, expected_supported,
+            "{expected}: reparse capability must match the protocol"
+        );
+        // Raw visibility is unaffected by the metadata.
+        assert!(event.message.body_ref.is_some());
+        assert_eq!(event.message.prefix_len, 27);
+    }
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// N1 safety: an untrusted/oversized protocol id is bounded and downgraded, and
+/// a plugin can never claim HTTP reparse support.
+#[test]
+fn terminal_sanitizes_untrusted_protocol_ids() {
+    let directory = temp_dir("terminal-protocol-bad");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+
+    // A plugin that claims reparse support it cannot have.
+    let liar = begin(
+        &store,
+        "terminal-protocol-bad",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    assert_eq!(
+        workers.observe_terminal(
+            liar.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "unsupported_protocol")
+                .with_protocol("evil-plugin", true),
+        ),
+        SubmitOutcome::Queued
+    );
+    // An oversized id collapses to `raw`.
+    let huge = begin(
+        &store,
+        "terminal-protocol-bad",
+        CaptureDirection::ClientToServer,
+        2,
+        REQUEST,
+    );
+    let oversized = Box::leak("x".repeat(4096).into_boxed_str());
+    assert_eq!(
+        workers.observe_terminal(
+            huge.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "unsupported_protocol")
+                .with_protocol(oversized, false),
+        ),
+        SubmitOutcome::Queued
+    );
+    // An id with control/space bytes collapses to `raw`.
+    let hostile = begin(
+        &store,
+        "terminal-protocol-bad",
+        CaptureDirection::ClientToServer,
+        3,
+        REQUEST,
+    );
+    assert_eq!(
+        workers.observe_terminal(
+            hostile.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "unsupported_protocol")
+                .with_protocol("bad id\nwith space", true),
+        ),
+        SubmitOutcome::Queued
+    );
+
+    let events = publisher.wait_for(3, Duration::from_secs(2));
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0].message.protocol_id, "evil-plugin");
+    assert!(
+        !events[0].message.entire_parse_supported,
+        "a non-HTTP protocol can never claim whole-prefix reparse"
+    );
+    assert_eq!(events[1].message.protocol_id, "raw");
+    assert!(!events[1].message.entire_parse_supported);
+    assert_eq!(events[2].message.protocol_id, "raw");
+    assert!(!events[2].message.entire_parse_supported);
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
 }
