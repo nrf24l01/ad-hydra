@@ -179,6 +179,27 @@ test('re-auths within 50 seconds and refreshes the token once it is no longer fr
   live.close()
 })
 
+test('session generation still discards stale message_update frames while capture_generation is preserved', async () => {
+  const { live, frames } = await connect()
+  const ws = socket()
+  ws.serverOpen()
+  ws.serverSend(ready)
+  const subscribe = ws.framesOfType('subscribe').at(-1)
+  ws.serverSend({ type: 'snapshot', request_id: subscribe?.request_id, generation: 2, items: [], next_cursor: null, query })
+
+  // Outer `generation` is the WS session generation and still gates stale frames.
+  ws.serverSend({ type: 'message_update', generation: 1, capture_generation: 65536, flow_id: 'flow-1', message_id: 'flow-1:1:0', revision: 2, state: 'partial', prefix_len: 65536 })
+  expect(frames.filter(frame => frame.type === 'message_update')).toHaveLength(0)
+
+  ws.serverSend({ type: 'message_update', generation: 2, capture_generation: 65536, flow_id: 'flow-1', message_id: 'flow-1:1:0', revision: 2, state: 'partial', prefix_len: 65536 })
+  const accepted = frames.filter(frame => frame.type === 'message_update')
+  expect(accepted).toHaveLength(1)
+  // Both values survive parsing as distinct keys; the session one is not the capture one.
+  expect(accepted[0]).toMatchObject({ generation: 2, capture_generation: 65536 })
+
+  live.close()
+})
+
 test('turns a loss frame into a resync and accepts the fresh snapshot generation', async () => {
   const { live, frames } = await connect()
   const ws = socket()

@@ -58,18 +58,25 @@ silently lose lifecycle events and filtered sockets do not receive out-of-scope 
 - `message_update` is the additive live capture milestone (not a second conversation row):
 
   ```json
-  {"type":"message_update","generation":1,"flow_id":"...","message_id":"...","revision":7,
-   "state":"partial","direction":1,"prefix_len":8192,"body_bytes_seen":8192,
-   "has_body_length":true,"body_length":1048576,"preview_mode":"delta","preview":"...",
-   "preview_offset":4096,"preview_truncated":false,"entire_parse":false}
+  {"type":"message_update","generation":1,"capture_generation":8192,"flow_id":"...",
+   "message_id":"...","revision":7,"state":"partial","direction":1,"prefix_len":8192,
+   "body_bytes_seen":8192,"has_body_length":true,"body_length":1048576,"preview_mode":"delta",
+   "preview":"...","preview_offset":4096,"preview_truncated":false,"entire_parse":false}
   ```
 
-  Clients merge it by `message_id` and keep the row with the highest `revision`; a lower or equal
-  revision never replaces newer truth (equal revision may fill display-only annotations). It never
-  appends a row per milestone. `state` is the capture parse state (`started`, `pending`, `partial`,
-  `final`, `incomplete`, `opaque`, `aborted`); it is independent of body availability and retention.
-  `preview` is a display-only string and is never parsed as HTML or fed back as parser input. The
-  final authoritative row still arrives as a `message` frame; `message_update` does not replace it.
+  The two generation fields are different values and must never be interchanged: `generation` is the
+  WS session/selection generation used only for the socket's stale-frame guard, while
+  `capture_generation` is the exact capture-store generation and is the **only** value a client may
+  send as the body-fetch `generation` guard. A client that receives no `capture_generation` (an older
+  Producer) must keep the row's existing capture generation and must not copy the session value or
+  infer one from `prefix_len`. REST message rows keep their own `generation` = captured prefix.
+  Clients merge the frame by `message_id` and keep the row with the highest `revision`; a lower or
+  equal revision never replaces newer truth (equal revision may fill display-only annotations). It
+  never appends a row per milestone. `state` is the capture parse state (`started`, `pending`,
+  `partial`, `final`, `incomplete`, `opaque`, `aborted`); it is independent of body availability and
+  retention. `preview` is a display-only string and is never parsed as HTML or fed back as parser
+  input. The final authoritative row still arrives as a `message` frame; `message_update` does not
+  replace it.
 - Raw bytes are fetched with the authenticated bounded route
   `GET /api/v1/traffic/messages/{id}/body?offset=&limit=&generation=` (`limit` ≤262144, default
   65536). It returns `application/octet-stream` with `X-Hydra-Total-Len`, `X-Hydra-Generation` and

@@ -299,6 +299,63 @@ test('captureBytesProps threads every approved counter and completeness indicato
  expect(clean.entireParse).toBe(true)
 })
 
+test('live milestone keeps the WS session generation out of the capture body guard', () => {
+ const prior = message({
+  message_id: 'f1:1:0', flow_id: 'f1', direction: 1, revision: 1, parse_state: 'partial',
+  generation: 4096, prefix_len: 4096, body_ref: { generation: 4096, prefix_len: 4096, placement: 'ram' },
+ })
+ const update: MessageUpdate = {
+  type: 'message_update', generation: 7, capture_generation: 65536, flow_id: 'f1',
+  message_id: 'f1:1:0', revision: 2, state: 'partial', direction: 1, prefix_len: 65536,
+ }
+ const merged = receiveMessageUpdate([prior], update, 'f1', undefined)
+ expect(merged).toHaveLength(1)
+ expect(merged[0]).toMatchObject({ generation: 65536, prefix_len: 65536, revision: 2 })
+ expect(merged[0]!.generation).not.toBe(7)
+ const props = captureBytesProps(merged[0]!)
+ expect(props.generation).toBe(65536)
+ const path = captureBodyPath({ messageId: props.messageId, generation: props.generation })
+ expect(path).toContain('generation=65536')
+ expect(path).not.toContain('generation=7')
+})
+
+test('a milestone without capture_generation retains the row generation and never uses the session one', () => {
+ const prior = message({
+  message_id: 'f1:1:0', flow_id: 'f1', revision: 1, parse_state: 'partial',
+  generation: 4096, prefix_len: 4096, body_ref: { generation: 4096, prefix_len: 4096 },
+ })
+ const legacyUpdate: MessageUpdate = {
+  type: 'message_update', generation: 7, flow_id: 'f1', message_id: 'f1:1:0',
+  revision: 2, state: 'partial', prefix_len: 8192,
+ }
+ const merged = receiveMessageUpdate([prior], legacyUpdate, 'f1', undefined)
+ // Not the session generation, and not invented from prefix_len.
+ expect(merged[0]!.generation).toBe(4096)
+ expect(merged[0]).toMatchObject({ prefix_len: 8192, revision: 2 })
+ expect(captureBytesProps(merged[0]!).generation).toBe(4096)
+ // A brand-new row from a legacy milestone must not invent a capture generation either.
+ const created = receiveMessageUpdate([], legacyUpdate, 'f1', undefined)
+ expect(created).toHaveLength(1)
+ expect(created[0]!.generation).toBeUndefined()
+ expect(captureView(created[0]).showBytes).toBe(true)
+})
+
+test('parseServerFrame keeps the WS session generation and the capture generation separate', () => {
+ const frame = parseServerFrame(JSON.stringify({ type: 'message_update', generation: 7, capture_generation: 65536, flow_id: 'f1', message_id: 'f1:1:0', revision: 2, state: 'partial', prefix_len: 65536 }))
+ expect(frame).toMatchObject({ type: 'message_update', generation: 7, capture_generation: 65536 })
+ const legacy = parseServerFrame(JSON.stringify({ type: 'message_update', generation: 7, flow_id: 'f1', message_id: 'f1:1:0' }))
+ expect(legacy).toMatchObject({ type: 'message_update', generation: 7, capture_generation: undefined })
+})
+
+test('a REST capture row keeps its own generation even when it carries a session-like value', () => {
+ const row = message({
+  message_id: 'f1:1:0', flow_id: 'f1', parse_state: 'final',
+  generation: 65536, capture_generation: 65536, prefix_len: 65536, wire_bytes: 65536,
+ })
+ expect(captureBytesProps(row).generation).toBe(65536)
+ expect(captureBodyPath({ messageId: row.message_id, generation: captureBytesProps(row).generation })).toContain('generation=65536')
+})
+
 test('conversation counters separate captured messages from decoded fields', () => {
  expect(captureCounters([])).toMatchObject({ captured: 0, fields: 0, label: '0 captured messages · 0 decoded fields' })
  const one = captureCounters([{ fields: { a: {} } }])

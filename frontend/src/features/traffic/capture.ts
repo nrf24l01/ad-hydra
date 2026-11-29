@@ -23,7 +23,10 @@ export type CaptureBytesMode = 'hex' | 'utf8' | 'ascii'
 /** Additive `message_update` WS frame (docs/traffic-ws-frame-contract.md). */
 export interface MessageUpdate {
   type: 'message_update'
+  /** WS session/selection generation. Never used as the capture body guard. */
   generation?: number
+  /** Exact capture-store generation for this milestone; the body-fetch guard. */
+  capture_generation?: number
   flow_id?: string
   message_id?: string
   revision?: number
@@ -241,7 +244,9 @@ export function captureView(input: unknown): CaptureView {
   const reason = text(source.reason)
   const wireBytes = count(source.wire_bytes)
   const prefixLen = count(source.prefix_len) ?? count(bodyRef.prefix_len)
-  const generation = count(source.generation) ?? count(bodyRef.generation)
+  // Capture generation only. A WS `message_update` carries the session generation separately
+  // as `capture_generation`, so the session value can never become the body-fetch guard.
+  const generation = count(source.capture_generation) ?? count(source.generation) ?? count(bodyRef.generation)
   const hasCapture = parseState !== '' || bodyAvailability !== '' || retentionState !== '' || reason !== '' ||
     wireBytes !== undefined || prefixLen !== undefined || generation !== undefined ||
     count(source.durable_prefix) !== undefined || flag(source.entire_parse) !== undefined ||
@@ -557,6 +562,11 @@ export function mergeCaptureMessage(current: Message | undefined, incoming: Mess
   merged.direction = incoming.direction ?? current.direction
   merged.truncated = incoming.truncated || current.truncated
   merged.blocked = incoming.blocked || current.blocked
+  // A milestone without an exact capture generation must not clobber the previous one.
+  if (incoming.generation === undefined) {
+    merged.generation = current.generation
+    if (current.capture_generation !== undefined) merged.capture_generation = current.capture_generation
+  }
   return merged as unknown as Message
 }
 
@@ -568,7 +578,10 @@ export function messageUpdateMessage(update: MessageUpdate): Message | undefined
     flow_id: update.flow_id,
     revision: update.revision,
     parse_state: update.state,
-    generation: update.generation,
+    // Only the exact capture generation may become the row's body-fetch guard. The frame's
+    // top-level `generation` is the WS session generation and is deliberately never copied.
+    generation: update.capture_generation,
+    capture_generation: update.capture_generation,
     prefix_len: update.prefix_len,
     body_bytes_seen: update.body_bytes_seen,
     has_body_length: update.has_body_length,
