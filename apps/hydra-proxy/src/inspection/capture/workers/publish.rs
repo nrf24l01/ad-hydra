@@ -111,9 +111,10 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         // Presence, not absence: an `opaque` message always reports an offset.
         // L1 supplies the real failure offset when it knows one; an L2 parse
         // failure has no byte offset, so it reports 0 (opaque from the start).
-        opaque_offset: parts
-            .opaque_offset
-            .or((parts.state == CaptureState::Opaque).then_some(0)),
+        // The offset axis is opaque-only: an `incomplete`/`aborted` event never
+        // carries it, even if the caller supplied one.
+        opaque_offset: (parts.state == CaptureState::Opaque)
+            .then(|| parts.opaque_offset.unwrap_or(0)),
         counters: parts.counters,
         placement: parts.status.placement,
         body_ref,

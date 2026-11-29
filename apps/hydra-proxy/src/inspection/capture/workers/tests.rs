@@ -2044,3 +2044,235 @@ fn l1_terminal_rejected_by_a_full_queue_is_incomplete() {
     assert_eq!(facade(shared.clone()).counters().final_rejected, 1);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+// ---------------------------------------------------------------------------
+// Task 7 helper fix round 1: terminal prefix reconciliation (I1/I2)
+// ---------------------------------------------------------------------------
+
+/// Publisher that records how much of the message was readable **at publish
+/// time**, so a terminal that claims uncommitted bytes is caught deterministically.
+struct ReadableAtPublish {
+    store: Arc<CaptureStore>,
+    handle: MessageHandle,
+    state: Mutex<Vec<(u64, CaptureEvent)>>,
+    wake: Condvar,
+}
+
+impl ReadableAtPublish {
+    fn new(store: Arc<CaptureStore>, handle: MessageHandle) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            handle,
+            state: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn wait(&self, count: usize, timeout: Duration) -> Vec<(u64, CaptureEvent)> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.len() < count {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+        state.clone()
+    }
+}
+
+impl CapturePublisher for ReadableAtPublish {
+    fn publish(&self, event: CaptureEvent) {
+        let mut buf = [0u8; 64 * 1024];
+        let readable = self.store.read_at(&self.handle, 0, &mut buf).unwrap_or(0) as u64;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((readable, event));
+        self.wake.notify_all();
+    }
+}
+
+/// I1: a healthy terminal must flush the queued store tail before publishing, so
+/// the published prefix is readable and the accepted raw bytes are not lost.
+/// Deterministic: the append worker is paused, so `admitted > committed` while
+/// the terminal job runs; the publisher records what was readable at publish.
+#[test]
+fn healthy_terminal_flushes_the_admitted_prefix_before_publishing() {
+    let directory = temp_dir("terminal-flush");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    store.pause_worker(true);
+    let handle = store
+        .begin(
+            id("terminal-flush", CaptureDirection::ClientToServer, 1),
+            "svc",
+            REQUEST,
+        )
+        .unwrap();
+    // Admitted but not committed: the append worker is paused.
+    assert_eq!(store.admitted_prefix(&handle).unwrap(), 27);
+    assert_eq!(handle.len(), 0, "nothing committed yet");
+
+    let publisher = ReadableAtPublish::new(store.clone(), handle.clone());
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let accepted = store.admitted_prefix(&handle).unwrap();
+    assert_eq!(
+        workers.observe_terminal(
+            handle.id.clone(),
+            "svc",
+            accepted,
+            accepted,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "body_level_failure"),
+        ),
+        SubmitOutcome::Queued
+    );
+    // The terminal job is now waiting for the store tail. Give it a moment to
+    // reach the barrier, then release the append worker.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        publisher
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "the terminal published before the queued tail was flushed"
+    );
+    store.pause_worker(false);
+    let published = publisher.wait(1, Duration::from_secs(5));
+    assert_eq!(published.len(), 1, "{published:?}");
+    let (readable_at_publish, event) = &published[0];
+    assert_eq!(
+        *readable_at_publish, accepted,
+        "the terminal claimed a prefix that was not readable at publish time"
+    );
+    assert_eq!(
+        event.message.prefix_len, accepted,
+        "the published prefix must cover every accepted byte, not 0"
+    );
+    assert_eq!(event.message.counters.wire_bytes, accepted);
+    assert_eq!(event.message.state, CaptureState::Opaque);
+    assert!(!event.message.entire_parse);
+    let body = event.message.body_ref.as_ref().expect("raw prefix");
+    assert_eq!(body.prefix_len, accepted);
+    // RAM placement makes no durability claim.
+    assert_eq!(event.message.counters.durable_prefix, 0);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// I2: when the store already broke (`append_queue_full`), the terminal must
+/// report the storage gap, not the L1 semantic reason, and publish only the
+/// readable prefix.
+#[test]
+fn broken_store_reason_wins_over_the_l1_terminal_reason() {
+    let directory = temp_dir("terminal-store-gap");
+    let mut config = config(&directory);
+    config.append_chunks = 2;
+    config.append_bytes = 64;
+    let store = CaptureStore::open(&config).unwrap();
+    store.pause_worker(true);
+    let handle = store
+        .begin(
+            id("terminal-store-gap", CaptureDirection::ClientToServer, 1),
+            "svc",
+            b"0123456789",
+        )
+        .unwrap();
+    // Overrun the bounded append queue: the store marks the message incomplete.
+    assert_eq!(
+        store.append(&handle, &[b'x'; 100]).unwrap(),
+        crate::inspection::capture::store::AppendOutcome::Backpressured
+    );
+    store.pause_worker(false);
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let accepted = store.admitted_prefix(&handle).unwrap();
+    assert_eq!(
+        workers.observe_terminal(
+            handle.id.clone(),
+            "svc",
+            accepted,
+            accepted + 100,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Opaque, "body_level_failure"),
+        ),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(5));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(
+        event.message.state,
+        CaptureState::Incomplete,
+        "a storage gap must not be published as a parse-only opaque"
+    );
+    assert_eq!(
+        event.message.reason, "append_queue_full",
+        "the store's first failure reason must be preserved"
+    );
+    assert_eq!(
+        event.message.prefix_len,
+        store
+            .status(&handle)
+            .map(|_| handle.len())
+            .unwrap_or(0)
+            .min(accepted),
+        "only the readable prefix may be claimed"
+    );
+    assert!(event.message.prefix_len <= accepted);
+    assert_eq!(event.message.counters.wire_bytes, accepted + 100);
+    assert!(event.message.body_ref.is_some());
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Safety: `TerminalOutcome` cannot smuggle a `final` past both fences.
+#[test]
+fn terminal_outcome_cannot_claim_final() {
+    let directory = temp_dir("terminal-no-final");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "terminal-no-final",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.observe_terminal(
+            handle.id.clone(),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            TerminalOutcome::new(CaptureState::Final, "sneaky_final"),
+        ),
+        SubmitOutcome::Queued
+    );
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_ne!(event.message.state, CaptureState::Final);
+    assert_eq!(event.message.state, CaptureState::Incomplete);
+    assert_eq!(event.message.reason, "invalid_terminal_state");
+    assert!(!event.message.entire_parse);
+    // No final checkpoint was persisted for a non-final terminal.
+    let report = store.recovery();
+    assert!(report.finals.is_empty(), "{report:?}");
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}

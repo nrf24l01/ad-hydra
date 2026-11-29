@@ -47,7 +47,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +60,10 @@ const RECOVERY_BACKLOG_MAX: usize = 4096;
 /// Hard bound on the rejection lane: finals that could not be admitted are
 /// published by a worker, never on the caller's thread.
 const REJECTION_LANE_MAX: usize = 256;
+/// Bounded wait for the store worker to commit an admitted prefix before an L1
+/// terminal is published. Worker-thread only; never on the relay.
+const TERMINAL_FLUSH_MAX_MS: u64 = 2_000;
+const TERMINAL_FLUSH_STEP_MS: u64 = 2;
 
 /// Fixed worker pool and queue bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +139,15 @@ pub struct TerminalOutcome {
 }
 
 impl TerminalOutcome {
+    /// Only `opaque`/`incomplete`/`aborted` are L1 terminal outcomes. `final`
+    /// must go through [`CaptureWorkers::observe_final`] so both fences run.
+    pub fn is_l1_terminal(&self) -> bool {
+        matches!(
+            self.state,
+            CaptureState::Opaque | CaptureState::Incomplete | CaptureState::Aborted
+        )
+    }
+
     pub fn new(state: CaptureState, reason: &'static str) -> Self {
         Self {
             state,
@@ -520,6 +533,14 @@ impl CaptureWorkers {
         placement: CapturePlacement,
         outcome: TerminalOutcome,
     ) -> SubmitOutcome {
+        // An L1 terminal can never be `final`: that state requires the store
+        // durability fence and a successful full-prefix pass, neither of which
+        // this path performs. Sanitize instead of trusting the caller.
+        let outcome = if outcome.is_l1_terminal() {
+            outcome
+        } else {
+            TerminalOutcome::new(CaptureState::Incomplete, "invalid_terminal_state")
+        };
         let key = message_id.as_string();
         let ensured = {
             // Never hold the index across the rejection lane (lock order).
@@ -926,17 +947,50 @@ fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHand
     let Some(outcome) = job.terminal else {
         return;
     };
-    shared.store.abort(handle, outcome.reason);
+    // Read the store state **before** `abort`: aborting would replace a store
+    // breakage (`append_queue_full`) with a generic `aborted` and hide the fact
+    // that the readable prefix is short.
     let status = store_status(shared, handle, job);
+    let store_broken = matches!(
+        status.state,
+        CaptureState::Incomplete | CaptureState::Aborted
+    );
+    let (state, reason, generation) = if store_broken {
+        // The store already knows the message can never be complete. Report the
+        // store's first failure, not the L1 semantic reason, and the prefix that
+        // is actually readable.
+        (
+            CaptureState::Incomplete,
+            if status.reason.is_empty() {
+                outcome.reason
+            } else {
+                status.reason
+            },
+            handle.len().min(job.generation),
+        )
+    } else {
+        // Healthy: the admitted prefix may still be queued for the store
+        // worker. Flush it (bounded, worker thread only) so the published
+        // prefix is readable and the accepted raw tail is not lost.
+        let committed = wait_for_committed(shared, handle, job.generation);
+        if committed >= job.generation {
+            (outcome.state, outcome.reason, job.generation)
+        } else {
+            // Not readable in time: never claim bytes that cannot be served.
+            (CaptureState::Incomplete, "store_tail_lost", committed)
+        }
+    };
+    // Terminal for retention/eviction only; bytes stay readable.
+    shared.store.abort(handle, reason);
     publish(
         shared,
         PublicationRequest {
             job,
-            generation: job.generation,
+            generation,
             status,
             store_id: Some(&handle.store_id),
-            state: outcome.state,
-            reason: outcome.reason,
+            state,
+            reason,
             entire_parse: false,
             parse: None,
             work_bytes: 0,
@@ -945,6 +999,28 @@ fn process_terminal(shared: &Arc<Shared>, job: &ReparseJob, handle: &MessageHand
             opaque_offset: outcome.opaque_offset,
         },
     );
+}
+
+/// Bounded wait for the store worker to commit `target` bytes of `handle`.
+///
+/// Runs on a blocking capture worker, never on the relay. Returns the committed
+/// prefix observed at the deadline, shutdown, or when the target is reached.
+fn wait_for_committed(shared: &Arc<Shared>, handle: &MessageHandle, target: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_millis(TERMINAL_FLUSH_MAX_MS);
+    loop {
+        let committed = handle.len();
+        if committed >= target
+            || shared.stop.load(Ordering::Acquire)
+            || shared.shutdown.is_cancelled()
+        {
+            return committed;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return committed;
+        }
+        thread::sleep(Duration::from_millis(TERMINAL_FLUSH_STEP_MS));
+    }
 }
 
 fn process_final(
