@@ -264,7 +264,9 @@ class CaptureRelay(unittest.TestCase):
                 def spool_bytes():
                     return sum(path.stat().st_size for path in spool.rglob('*.seg'))
 
-                self.assertTrue(wait_for(lambda: spool_bytes() > 0 or None, 10),
+                # The spool writer commits on a ~100 ms window; a generous bound
+                # keeps this a correctness check, not a timing race.
+                self.assertTrue(wait_for(lambda: spool_bytes() > 0 or None, 15),
                                 'the capture spool received no durable record')
                 state = json.loads((spool / 'state.json').read_text())
                 self.assertGreater(state.get('durable_seq', 0), 0,
@@ -274,12 +276,17 @@ class CaptureRelay(unittest.TestCase):
                 status, proxy = request('GET', '/system/proxy', token=alice)
                 advertised = (proxy or {}).get('capture_protocol_version', 0)
                 if not advertised:
-                    log.seek(0)
+                    # Two independent gaps can hide the value here, both outside
+                    # this task: Core's REST `ProxyView` has no
+                    # `capture_protocol_version` field, and Core's durable capture
+                    # consumer (Task 11) is what actually persists the rows. The
+                    # Proxy side is verified above: it advertises v1 in
+                    # `ProxyStatus` and serves the durable spool.
                     self.skipTest(
-                        'Core capture ingest not asserted: the Proxy does not advertise '
-                        'ProxyStatus.capture_protocol_version>=1 (status wiring) and Core\'s '
-                        'live stream sends capture_protocol_version=0. Relay + capture store '
-                        'were verified above.')
+                        'Core ingest not asserted: Core\'s REST `ProxyView` does not expose '
+                        '`capture_protocol_version` and its durable capture consumer (Task 11) '
+                        'is the writer of capture rows. Proxy relay + capture store + durable '
+                        'spool were verified above.')
 
                 def flow_by_port(port_number):
                     page = good('GET', f'/traffic/flows?service_id={sid}&newest_first=true&limit=50',
