@@ -1299,3 +1299,516 @@ async fn v1_disconnect_releases_the_subscriber_slot_and_the_capture_claim() {
 
     cleanup_v1(rpc, telemetry, spool, dir);
 }
+
+// ---------------------------------------------------------------------------
+// Durable stream fix round (task-11-rpc-review.md R1/R1b–R7, M1, M3)
+// ---------------------------------------------------------------------------
+
+/// Drain one frame or report that the stream ended / errored.
+async fn next_frame(stream: &mut Stream) -> Option<Result<v1::EventBatch, Status>> {
+    tokio::time::timeout(READ_TIMEOUT, stream.next())
+        .await
+        .expect("timed out waiting for a v1 frame")
+}
+
+fn flat_losses(batches: &[v1::EventBatch]) -> Vec<v1::EventLoss> {
+    batches.iter().flat_map(loss_markers).collect()
+}
+
+/// R1b: a recovered hole **inside** the replayed range must be proven before the
+/// record that follows it, not silently skipped.
+#[tokio::test]
+async fn v1_marks_an_interior_hole_before_the_record_that_follows_it() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..6 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 6);
+    drop(spool);
+
+    // Corrupt record 3: recovery truncates from there, so records 1..2 survive and
+    // 3..6 become a proven hole. Then a *later* append makes the hole interior.
+    let segment = std::fs::read_dir(dir.join("capture-spool").join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = crate::telemetry::capture_spool::tests::record_offsets_for_test(&bytes);
+    let mut corrupted = bytes.clone();
+    let index = offsets[2] + 8;
+    corrupted[index] ^= 0xff;
+    std::fs::write(&segment, &corrupted).unwrap();
+
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    assert_eq!(spool.status().durable_seq, 2);
+    assert_eq!(spool.status().resolved_through, 6);
+    telemetry.install_capture_spool(spool.clone());
+
+    // A fresh append gives the stream something to deliver *after* the hole, so
+    // the hole is interior: events on both sides of it.
+    spool.try_admit(durable_event("svc", "m007"));
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 7);
+
+    // Cursor at 0: the replay returns 1,2 then 7. The hole 3..6 must be marked
+    // before 7, otherwise Core holds 7 forever.
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 3
+    })
+    .await;
+
+    let sequences: Vec<u64> = frames.iter().flat_map(capture_sequences).collect();
+    assert_eq!(
+        sequences,
+        vec![1, 2, 7],
+        "present records must all be delivered"
+    );
+    let losses = flat_losses(&frames);
+    assert_eq!(
+        losses.len(),
+        1,
+        "expected one interior hole marker: {frames:?}"
+    );
+    assert_eq!(losses[0].first_sequence, 3);
+    assert_eq!(losses[0].last_sequence, 6);
+    assert_eq!(losses[0].reason, "spool_gap");
+    assert_eq!(losses[0].spool_epoch_id, epoch);
+
+    // The marker is delivered before the record behind the hole.
+    let marker_at = frames
+        .iter()
+        .position(|batch| !loss_markers(batch).is_empty())
+        .expect("marker frame");
+    let after_at = frames
+        .iter()
+        .position(|batch| capture_sequences(batch).contains(&7))
+        .expect("sequence 7 frame");
+    assert!(marker_at < after_at, "the proof must precede the record");
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R3: a recovered hole **above** the valid records is reported with no new
+/// append, so a torn tail cannot stall the durable stream forever.
+#[tokio::test]
+async fn v1_reports_a_torn_tail_hole_without_a_new_append() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..5 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 5);
+    drop(spool);
+
+    let segment = std::fs::read_dir(dir.join("capture-spool").join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let len = std::fs::metadata(&segment).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap();
+    file.set_len(len - 8).unwrap();
+    drop(file);
+
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    assert_eq!(spool.status().durable_seq, 4);
+    assert_eq!(spool.status().resolved_through, 5);
+    telemetry.install_capture_spool(spool.clone());
+
+    // Core resumes at the last sequence it committed (4). Nothing is appended.
+    let mut stream = open_v1(&rpc, 128, &epoch, 4).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| !flat_losses(batches).is_empty()).await;
+    let losses = flat_losses(&frames);
+    assert_eq!(losses.len(), 1, "expected the torn-tail hole: {frames:?}");
+    assert_eq!(losses[0].first_sequence, 5);
+    assert_eq!(losses[0].last_sequence, 5);
+    assert_eq!(losses[0].reason, "spool_gap");
+
+    // Core commits the proof and ACKs the hole above the valid records.
+    assert_eq!(spool.ack(&epoch, 5).await.unwrap(), 5);
+    assert_eq!(spool.status().acked_floor, 5);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R2: `RangeState::Unknown` (incomplete hole index) must never become a marker
+/// and must never move the cursor. The stream ends with a typed error instead.
+#[tokio::test]
+async fn v1_unknown_range_never_marks_a_gap_or_moves_the_cursor() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    for index in 0..6 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // A real recovered hole at 3..6, then a later append so the hole is interior.
+    let segment = std::fs::read_dir(dir.join("capture-spool").join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = crate::telemetry::capture_spool::tests::record_offsets_for_test(&bytes);
+    let mut corrupted = bytes.clone();
+    corrupted[offsets[2] + 8] ^= 0xff;
+    std::fs::write(&segment, &corrupted).unwrap();
+
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    spool.try_admit(durable_event("svc", "m007"));
+    spool.flush_for_test();
+    telemetry.install_capture_spool(spool.clone());
+    // Now the spool cannot prove one category for the hole: every ambiguous range
+    // answers `Unknown`.
+    spool.force_holes_incomplete_for_test();
+    assert_eq!(
+        spool.range_state(3, 6),
+        crate::telemetry::capture_spool::state::RangeState::Unknown
+    );
+
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let mut delivered = Vec::new();
+    let mut ended = false;
+    for _ in 0..12 {
+        match next_frame(&mut stream).await {
+            Some(Ok(batch)) => {
+                assert!(
+                    flat_losses(std::slice::from_ref(&batch)).is_empty(),
+                    "an Unknown range must never be marked: {batch:?}"
+                );
+                delivered.extend(capture_sequences(&batch));
+            }
+            Some(Err(status)) => {
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                ended = true;
+                break;
+            }
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        ended,
+        "an unprovable range must end the stream, not skip it"
+    );
+    // Only the records before the unprovable hole were delivered: the cursor never
+    // jumped over it.
+    assert_eq!(
+        delivered,
+        vec![1, 2],
+        "the cursor must not skip an unproven range"
+    );
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R1: when a hole is present but **unprovable**, the cursor must not advance and
+/// no marker may be invented. The stream ends with a typed error instead, so Core
+/// reconnects and asks again rather than silently skipping the range.
+#[tokio::test]
+async fn v1_unprovable_hole_above_durable_ends_without_advancing() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..5 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // Torn tail: hole at 5 above the valid records, and nothing appended after it.
+    let segment = std::fs::read_dir(dir.join("capture-spool").join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let len = std::fs::metadata(&segment).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap();
+    file.set_len(len - 8).unwrap();
+    drop(file);
+
+    let spool = CaptureSpool::open(&CaptureSpoolConfig {
+        path: dir.join("capture-spool"),
+        quota_bytes: 1024 * 1024,
+    })
+    .unwrap();
+    telemetry.install_capture_spool(spool.clone());
+    // The hole index is incomplete, so even the known hole cannot be proven.
+    spool.force_holes_incomplete_for_test();
+    assert_eq!(
+        spool.range_state(5, 5),
+        crate::telemetry::capture_spool::state::RangeState::Unknown
+    );
+
+    let mut stream = open_v1(&rpc, 128, &epoch, 4).await.unwrap();
+    let mut saw_marker = false;
+    let mut ended = false;
+    for _ in 0..8 {
+        match next_frame(&mut stream).await {
+            Some(Ok(batch)) => {
+                if !loss_markers(&batch).is_empty() {
+                    saw_marker = true;
+                }
+            }
+            Some(Err(status)) => {
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                ended = true;
+                break;
+            }
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    assert!(!saw_marker, "an unprovable hole must never be marked");
+    assert!(
+        ended,
+        "an unprovable hole must end the stream, not advance the cursor"
+    );
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R4: a fatal durable-lane failure ends the whole stream and releases the claim
+/// and permit, so Core reconnects instead of reading live-only forever.
+#[tokio::test]
+async fn v1_fatal_durable_error_ends_both_lanes_and_releases_the_claim() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    spool.try_admit(durable_event("svc", "m000"));
+    spool.flush_for_test();
+
+    let mut stream = open_v1(&rpc, 128, &epoch, 0).await.unwrap();
+    assert!(telemetry.capture_capable());
+    let first = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 1
+    })
+    .await;
+    assert_eq!(
+        first.iter().flat_map(capture_sequences).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Poison the spool: the next `tail` fails.
+    spool.poison_for_test();
+    // Live traffic keeps arriving; the durable half is dead.
+    telemetry.emit(
+        "svc",
+        "flow-live",
+        Payload::FlowClosed(v1::FlowClosed {
+            reason: "closed".into(),
+            ..Default::default()
+        }),
+    );
+
+    let mut ended = false;
+    for _ in 0..12 {
+        match next_frame(&mut stream).await {
+            Some(Err(status)) => {
+                assert_eq!(status.code(), tonic::Code::Unavailable);
+                ended = true;
+                break;
+            }
+            Some(Ok(_)) => continue,
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    assert!(ended, "a fatal durable error must terminate the stream");
+
+    // The claim and the permit are released promptly.
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    while telemetry.capture_capable() || telemetry.subscribers.available_permits() < 4 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "claim/permit leaked after a fatal durable error"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R5: an event above Core's budget stays alone even when a healthy event
+/// follows it.
+#[tokio::test]
+async fn v1_oversized_event_stays_alone_with_a_healthy_successor() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    // A capture message whose preview pushes the encoded event above 49,152.
+    let mut big = durable_event("svc", "m-big");
+    if let Some(Payload::Capture(message)) = &mut big.payload {
+        message.preview = vec![b'x'; 60_000];
+    }
+    assert!(big.encoded_len() > CORE_EVENT_BUDGET);
+    spool.try_admit(big);
+    spool.try_admit(durable_event("svc", "m-small-1"));
+    spool.try_admit(durable_event("svc", "m-small-2"));
+    spool.flush_for_test();
+
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 3
+    })
+    .await;
+    for batch in &frames {
+        let has_big = batch
+            .events
+            .iter()
+            .any(|event| event.encoded_len() > CORE_EVENT_BUDGET);
+        if has_big {
+            assert_eq!(
+                batch.events.len(),
+                1,
+                "an oversized event must travel alone: {} events",
+                batch.events.len()
+            );
+        }
+        assert!(
+            batch.encoded_len() <= MAX_BATCH_BYTES || batch.events.len() == 1,
+            "batch exceeded the wire byte cap"
+        );
+    }
+    let sequences: Vec<u64> = frames.iter().flat_map(capture_sequences).collect();
+    assert_eq!(sequences, vec![1, 2, 3]);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R6: a cursor at 0 on a fully trimmed spool gets its trim proof immediately.
+#[tokio::test]
+async fn v1_cursor_zero_on_a_fully_trimmed_spool_is_proven_not_skipped() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    for index in 0..3 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    spool.ack(&epoch, 3).await.unwrap();
+    assert_eq!(spool.earliest_seq(), 4);
+    assert_eq!(spool.status().bytes, 0, "everything is trimmed");
+
+    // A fresh Core with no cursor asks for everything.
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| !flat_losses(batches).is_empty()).await;
+    let losses = flat_losses(&frames);
+    assert_eq!(losses.len(), 1, "expected the trimmed range: {frames:?}");
+    assert_eq!(losses[0].reason, "spool_trimmed");
+    assert_eq!(losses[0].first_sequence, 1);
+    assert_eq!(losses[0].last_sequence, 3);
+    // One accounting record, not one per wait iteration.
+    assert_eq!(spool.loss().late_after_floor, 0);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// R7: shutdown with a full output channel must not pin the permit/claim.
+#[tokio::test]
+async fn v1_shutdown_releases_the_claim_even_with_a_full_channel() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    let epoch = spool.epoch().to_owned();
+    // More frames than the 16-slot channel can hold, so a sender blocks.
+    for index in 0..80 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+
+    let mut stream = open_v1(&rpc, 1, &epoch, 0).await.unwrap();
+    // Read a couple of frames, then stop reading and shut down.
+    let _ = next_frame(&mut stream).await;
+    rpc.shutdown.cancel();
+
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    while telemetry.capture_capable() || telemetry.subscribers.available_permits() < 4 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shutdown left the claim/permit held"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(stream);
+
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// M1: the byte cap counts the sealed `first_sequence` field exactly.
+#[tokio::test]
+async fn v1_batch_byte_cap_is_exact_for_multi_event_batches() {
+    let (rpc, telemetry, spool, dir) = harness_v1().await;
+    for index in 0..64 {
+        spool.try_admit(durable_event("svc", &format!("m{index:03}")));
+    }
+    spool.flush_for_test();
+    let mut stream = open_v1(&rpc, 128, "", 0).await.unwrap();
+    let frames = drain_until(&mut stream, |batches| {
+        batches
+            .iter()
+            .map(|b| capture_sequences(b).len())
+            .sum::<usize>()
+            >= 64
+    })
+    .await;
+    for batch in &frames {
+        let encoded = batch.encoded_len();
+        assert!(
+            encoded <= MAX_BATCH_BYTES || batch.events.len() == 1,
+            "multi-event batch encodes {encoded} > {MAX_BATCH_BYTES}"
+        );
+    }
+    cleanup_v1(rpc, telemetry, spool, dir);
+}
+
+/// M3: a v1 subscriber on a Proxy without a spool is refused, not silently
+/// downgraded to the lossy live path.
+#[tokio::test]
+async fn v1_without_a_spool_is_refused_explicitly() {
+    let h = harness().await;
+    assert!(h.telemetry.capture_spool().is_none());
+    let error = open_v1(&h.rpc, 16, "", 0).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    // No capture-capability claim was made, so a later v0 Core is not misled.
+    assert!(!h.telemetry.capture_capable());
+    assert_eq!(h.telemetry.subscribers.available_permits(), 4);
+}

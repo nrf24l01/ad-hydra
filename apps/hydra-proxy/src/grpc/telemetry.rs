@@ -76,50 +76,49 @@ fn gap_batch(epoch: &str, first: u64, last: u64, reason: &str) -> v1::EventBatch
 
 /// Classify a range the spool has already shown to be absent.
 ///
-/// `Present`/`NeverDurable` return `None`: the caller then emits no marker, so a
-/// delay or an out-of-order event can never be turned into a gap.
+/// Only `Trimmed` and `Lost` are proofs. `Present` means the records exist (so
+/// skipping them would lose data), `NeverDurable` means they were never
+/// assigned, and `Unknown` means the spool cannot prove one category — none of
+/// those may produce a marker, and none may move the cursor.
 fn gap_reason(spool: &CaptureSpool, first: u64, last: u64) -> Option<&'static str> {
     match spool.range_state(first, last) {
         RangeState::Trimmed => Some(GAP_TRIMMED),
-        // `Lost` is a recovered hole; `Unknown` means the bounded hole list
-        // overflowed, but the record is still absent from the durable index.
-        RangeState::Lost | RangeState::Unknown => Some(GAP_LOST),
-        RangeState::Present | RangeState::NeverDurable => None,
+        RangeState::Lost => Some(GAP_LOST),
+        RangeState::Present | RangeState::NeverDurable | RangeState::Unknown => None,
     }
 }
 
-/// Wrap durable events into wire batches bounded by count **and** encoded bytes.
-///
-/// The spool already batches at 128 events / 256 KiB, but its accounting is the
-/// sum of event bodies; this is the exact `EventBatch` bound Core enforces. An
-/// event above Core's per-event budget travels alone so one oversized message
-/// cannot poison its healthy neighbours.
-fn shape(epoch: &str, events: Vec<v1::Event>, max_events: usize) -> Vec<v1::EventBatch> {
-    let base = v1::EventBatch {
+/// One thing to put on the wire, in stream order.
+enum Out {
+    /// A durable record with a positive `capture_sequence`.
+    Event(Box<v1::Event>),
+    /// A proven missing range, emitted before the record that follows it.
+    Gap {
+        first: u64,
+        last: u64,
+        reason: &'static str,
+    },
+}
+
+/// Exact encoded size of `EventBatch.events` entries plus the sealed batch
+/// header (epoch, `first_sequence`, `critical`).
+fn batch_len(epoch_base: usize, first: u64, events_sum: usize) -> usize {
+    // `first_sequence` (field 2, varint) and `critical` are only emitted when set;
+    // `first_sequence > 0` always holds for a durable batch.
+    let first_field = if first > 0 {
+        1 + prost::encoding::encoded_len_varint(first)
+    } else {
+        0
+    };
+    epoch_base + first_field + events_sum
+}
+
+fn epoch_base(epoch: &str) -> usize {
+    v1::EventBatch {
         proxy_epoch_id: epoch.to_owned(),
         ..Default::default()
     }
-    .encoded_len();
-    let max_events = max_events.clamp(1, MAX_BATCH_EVENTS as usize);
-    let mut out = Vec::new();
-    let mut batch: Vec<v1::Event> = Vec::new();
-    let mut bytes = base;
-    for event in events {
-        let size = event_field_len(&event);
-        let solo = event.encoded_len() > CORE_EVENT_BUDGET;
-        let flush = !batch.is_empty()
-            && (solo || batch.len() >= max_events || bytes.saturating_add(size) > MAX_BATCH_BYTES);
-        if flush {
-            out.push(seal(epoch, std::mem::take(&mut batch)));
-            bytes = base;
-        }
-        bytes = bytes.saturating_add(size);
-        batch.push(event);
-    }
-    if !batch.is_empty() {
-        out.push(seal(epoch, batch));
-    }
-    out
+    .encoded_len()
 }
 
 fn seal(epoch: &str, events: Vec<v1::Event>) -> v1::EventBatch {
@@ -132,6 +131,66 @@ fn seal(epoch: &str, events: Vec<v1::Event>) -> v1::EventBatch {
     }
 }
 
+/// Shape ordered durable items into wire batches bounded by count **and** exact
+/// encoded bytes.
+///
+/// - a proven gap is always its own single-event batch, emitted in place, so the
+///   record after it is never delivered without its proof;
+/// - an event above `CORE_EVENT_BUDGET` travels **alone**, including against a
+///   healthy successor, so one oversized message cannot poison its neighbours;
+/// - the byte accounting includes the sealed `first_sequence` field, so a
+///   boundary batch cannot exceed the documented cap.
+fn shape(epoch: &str, items: Vec<Out>, max_events: usize) -> Vec<v1::EventBatch> {
+    let base = epoch_base(epoch);
+    let max_events = max_events.clamp(1, MAX_BATCH_EVENTS as usize);
+    let mut out = Vec::new();
+    let mut batch: Vec<v1::Event> = Vec::new();
+    let mut events_sum = 0usize;
+    let flush = |batch: &mut Vec<v1::Event>, events_sum: &mut usize, out: &mut Vec<_>| {
+        if !batch.is_empty() {
+            out.push(seal(epoch, std::mem::take(batch)));
+        }
+        *events_sum = 0;
+    };
+    for item in items {
+        match item {
+            Out::Gap {
+                first,
+                last,
+                reason,
+            } => {
+                flush(&mut batch, &mut events_sum, &mut out);
+                out.push(gap_batch(epoch, first, last, reason));
+            }
+            Out::Event(event) => {
+                let event = *event;
+                let size = event_field_len(&event);
+                let solo = event.encoded_len() > CORE_EVENT_BUDGET;
+                if solo {
+                    // Always alone, on both sides.
+                    flush(&mut batch, &mut events_sum, &mut out);
+                    out.push(seal(epoch, vec![event]));
+                    continue;
+                }
+                let first = batch
+                    .first()
+                    .map_or(event.capture_sequence, |head| head.capture_sequence);
+                let full = !batch.is_empty()
+                    && (batch.len() >= max_events
+                        || batch_len(base, first, events_sum.saturating_add(size))
+                            > MAX_BATCH_BYTES);
+                if full {
+                    flush(&mut batch, &mut events_sum, &mut out);
+                }
+                events_sum = events_sum.saturating_add(size);
+                batch.push(event);
+            }
+        }
+    }
+    flush(&mut batch, &mut events_sum, &mut out);
+    out
+}
+
 /// A live event is best-effort: it carries no durable position, so it can never
 /// advance Core's ACK cursor or enter its gap detection.
 fn live_only(mut event: v1::Event) -> v1::Event {
@@ -140,104 +199,182 @@ fn live_only(mut event: v1::Event) -> v1::Event {
     event
 }
 
+/// Send one frame, aborting if the client is gone, the stream is shutting down or
+/// the peer lane failed. Every durable send goes through this, so a full 16-slot
+/// channel can never pin the permit/claim past shutdown.
+async fn send_frame(
+    sender: &mpsc::Sender<Result<v1::EventBatch, Status>>,
+    frame: v1::EventBatch,
+    shutdown: &CancellationToken,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        _ = cancel.cancelled() => false,
+        _ = sender.closed() => false,
+        result = sender.send(Ok(frame)) => result.is_ok(),
+    }
+}
+
 /// Durable lane: replay and tail are the same ordered stream.
 ///
-/// One worker owns the durable cursor. It never blocks a socket on the spool
-/// (the spool is an in-process channel + bounded `Notify` wait), never sleeps to
-/// poll, and exits as soon as the client channel closes.
+/// Invariants this loop keeps, in order of importance:
+///
+/// 1. The cursor moves **only** after a record was actually sent, or after a
+///    proven gap marker (`Trimmed`/`Lost`) was sent. A timeout, a `Present`
+///    range, a `NeverDurable` range or an `Unknown` answer never moves it.
+/// 2. Every returned record is checked for continuity. A hole *inside* the
+///    returned run is proven and marked before the record that follows it, so
+///    Core's reorder window can never hold a sequence that will not arrive.
+/// 3. A hole above the valid records (torn tail) is reported from the spool's
+///    authoritative hole index, so it is delivered even when nothing new is
+///    appended.
+/// 4. Any failure ends the whole stream (see `cancel`), so Core reconnects
+///    instead of consuming a stream whose durable half is dead.
 async fn durable_lane(
     spool: Arc<CaptureSpool>,
     sender: mpsc::Sender<Result<v1::EventBatch, Status>>,
     shutdown: CancellationToken,
+    cancel: CancellationToken,
     mut epoch: String,
     mut after: u64,
     max_events: usize,
 ) {
+    // Clamp a cursor the client claims beyond the spool: design §9.10 says the
+    // missing range is a gap, not a false replay.
+    let resolved = spool.resolved_through();
+    if after > resolved {
+        after = resolved;
+    }
     loop {
-        if shutdown.is_cancelled() || sender.is_closed() {
+        if shutdown.is_cancelled() || cancel.is_cancelled() || sender.is_closed() {
             return;
         }
-        // The cursor is below the earliest retained record: those sequences were
-        // trimmed after Core committed them (or lost before it did). The spool
-        // proves which; a delayed event never produces a marker.
-        if after > 0 {
-            let earliest = spool.earliest_seq();
-            if earliest > after.saturating_add(1) {
-                let first = after + 1;
-                let last = earliest - 1;
-                if let Some(reason) = gap_reason(&spool, first, last)
-                    && sender
-                        .send(Ok(gap_batch(&epoch, first, last, reason)))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
-                after = last;
-            }
-        }
-        let batches = tokio::select! {
-            _ = shutdown.cancelled() => return,
-            result = spool.tail(&epoch, after, max_events) => match result {
-                Ok(batches) => batches,
-                // Durability is uncertain (poisoned spool) or the spool is
-                // gone. End the stream instead of serving a stream that looks
-                // contiguous but is not; Core reconnects.
-                Err(_) => return,
-            },
-        };
-        if batches.is_empty() {
-            // Nothing durable above the cursor. If the spool proves the rest of
-            // the durable range absent, say so: Core's reorder window must never
-            // wait for a sequence that can never arrive.
-            let durable = spool.status().durable_seq;
-            if after < durable {
-                let first = after + 1;
-                if let Some(reason) = gap_reason(&spool, first, durable)
-                    && sender
-                        .send(Ok(gap_batch(&epoch, first, durable, reason)))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
-                after = durable;
-            }
-            continue;
-        }
-        // The spool returns only valid durable records, in sequence order, so a
-        // skip between the cursor and the first delivered record is a proven
-        // hole — the single case where a gap marker is legitimate.
-        let first_delivered = batches
-            .first()
-            .and_then(|batch| batch.events.first())
-            .map_or(after.saturating_add(1), |event| event.capture_sequence);
-        if first_delivered > after.saturating_add(1) {
-            let first = after + 1;
-            let last = first_delivered - 1;
-            if let Some(reason) = gap_reason(&spool, first, last)
-                && sender
-                    .send(Ok(gap_batch(&epoch, first, last, reason)))
-                    .await
-                    .is_err()
+        // (a) Cursor below the durable ACK floor: those sequences were committed
+        // by an earlier Core and trimmed. That is a real loss for *this* consumer,
+        // so it is proven and marked before anything else is sent.
+        let acked = spool.status().acked_floor;
+        if after < acked {
+            let first = after.saturating_add(1);
+            if !send_frame(
+                &sender,
+                gap_batch(&epoch, first, acked, GAP_TRIMMED),
+                &shutdown,
+                &cancel,
+            )
+            .await
             {
                 return;
             }
-            after = last;
+            after = acked;
+            continue;
         }
-        for batch in batches {
-            epoch = batch.proxy_epoch_id.clone();
-            let events = batch.events;
-            if let Some(last) = events.last() {
-                after = after.max(last.capture_sequence);
-            }
-            for out in shape(&epoch, events, max_events) {
-                if sender.send(Ok(out)).await.is_err() {
-                    return;
+        // (b) Tail the ordered stream. `tail` waits (bounded) on the spool's
+        // `Notify`, never a sleep poll.
+        let batches = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = cancel.cancelled() => return,
+            result = spool.tail(&epoch, after, max_events) => match result {
+                Ok(batches) => batches,
+                // Durability is uncertain (poisoned spool) or the spool is gone.
+                Err(_) => return fatal(&sender, &cancel).await,
+            },
+        };
+        if batches.is_empty() {
+            // Nothing is deliverable above the cursor. If the spool has an
+            // authoritative hole there (a torn tail with no new append, or a hole
+            // whose predecessors were already delivered), report it: Core's
+            // reorder window must never wait for a sequence that cannot arrive.
+            if let Some((first, last)) = spool.lost_range_after(after) {
+                match gap_reason(&spool, first, last) {
+                    Some(reason) => {
+                        if !send_frame(
+                            &sender,
+                            gap_batch(&epoch, first, last, reason),
+                            &shutdown,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        after = last;
+                        continue;
+                    }
+                    // `Present` would mean the records exist but replay did not
+                    // return them; `Unknown` means the spool cannot prove one
+                    // category. Neither may advance the cursor: end the stream so
+                    // Core reconnects and asks again.
+                    None => return fatal(&sender, &cancel).await,
                 }
             }
+            continue;
+        }
+        // (c) Walk every returned record with an expected-sequence check, carrying
+        // `expected` across spool batches so a hole on a batch boundary is caught
+        // too. Nothing is sent for a range the spool cannot prove.
+        let mut items: Vec<Out> = Vec::new();
+        let mut expected = after;
+        // Set when a returned record sits behind a range the spool cannot prove.
+        // The records *before* it are still delivered; nothing at or after it is.
+        let mut unprovable = false;
+        'batches: for batch in batches {
+            epoch = batch.proxy_epoch_id.clone();
+            for event in batch.events {
+                let seq = event.capture_sequence;
+                if seq == 0 || seq <= expected {
+                    // Duplicate/stale: never move the cursor backwards.
+                    continue;
+                }
+                if seq > expected.saturating_add(1) {
+                    let first = expected.saturating_add(1);
+                    let last = seq - 1;
+                    match gap_reason(&spool, first, last) {
+                        Some(reason) => items.push(Out::Gap {
+                            first,
+                            last,
+                            reason,
+                        }),
+                        None => {
+                            unprovable = true;
+                            break 'batches;
+                        }
+                    }
+                }
+                expected = seq;
+                items.push(Out::Event(Box::new(event)));
+            }
+        }
+        for frame in shape(&epoch, items, max_events) {
+            // A frame may carry the gap marker plus records: the cursor only
+            // advances when the whole frame was accepted.
+            let first = frame.events.first().map(|event| event.capture_sequence);
+            let last = frame.events.last().map(|event| event.capture_sequence);
+            if !send_frame(&sender, frame, &shutdown, &cancel).await {
+                return;
+            }
+            if let (Some(first), Some(last)) = (first, last)
+                && first > 0
+            {
+                after = after.max(last);
+            }
+        }
+        if unprovable {
+            // Everything before the unproven range was delivered and its cursor
+            // advanced; the range itself is never skipped. End the stream so Core
+            // reconnects and asks again.
+            return fatal(&sender, &cancel).await;
         }
     }
+}
+
+/// Terminate both lanes: cancel the peer and surface a typed stream error so Core
+/// reconnects instead of consuming a stream whose durable half has failed.
+async fn fatal(sender: &mpsc::Sender<Result<v1::EventBatch, Status>>, cancel: &CancellationToken) {
+    cancel.cancel();
+    let _ = sender
+        .send(Err(Status::unavailable("capture spool unavailable")))
+        .await;
 }
 
 /// Live lane: lifecycle, rule, flag, parsed-message and loss events.
@@ -252,6 +389,7 @@ async fn live_lane(
     mut events: tokio::sync::broadcast::Receiver<v1::Event>,
     sender: mpsc::Sender<Result<v1::EventBatch, Status>>,
     shutdown: CancellationToken,
+    cancel: CancellationToken,
     max_events: usize,
 ) {
     let base_bytes = v1::EventBatch {
@@ -269,6 +407,8 @@ async fn live_lane(
             None => {
                 let next = tokio::select! {
                     _ = shutdown.cancelled() => return,
+                    // The durable half failed: stop so the stream really ends.
+                    _ = cancel.cancelled() => return,
                     // The client disconnected: stop and release the permit.
                     _ = sender.closed() => return,
                     event = events.recv() => event,
@@ -304,6 +444,8 @@ async fn live_lane(
                         }
                         let event = live_only(event);
                         let size = event_field_len(&event);
+                        // An event above Core's budget is carried alone, on both
+                        // sides, so it cannot poison a healthy neighbour.
                         if event.encoded_len() > CORE_EVENT_BUDGET
                             || bytes.saturating_add(size) > MAX_BATCH_BYTES
                         {
@@ -341,6 +483,7 @@ async fn live_lane(
         };
         tokio::select! {
             _ = shutdown.cancelled() => return,
+            _ = cancel.cancelled() => return,
             result = sender.send(Ok(out)) => if result.is_err() { return; }
         }
         if closed {
@@ -394,6 +537,19 @@ impl ProxyTelemetry for Rpc {
         let mut events = t.events.subscribe();
         let (sender, receiver) = mpsc::channel(16);
         let shutdown = self.shutdown.clone();
+        // A v1 consumer must not silently fall back to the lossy live path: it
+        // would never ACK and would believe capture is durable. Refuse explicitly,
+        // exactly like `AckCapture`, and make no capture-capability claim.
+        let spool = if capture_capable {
+            match t.capture_spool() {
+                Some(spool) => Some(spool),
+                None => {
+                    return Err(Status::unavailable("capture spool unavailable"));
+                }
+            }
+        } else {
+            None
+        };
         if capture_capable {
             t.capture_stream_opened();
         }
@@ -401,7 +557,7 @@ impl ProxyTelemetry for Rpc {
         // capture by sequence from the spool (replay and tail are one ordered
         // stream, so there is no handoff gap and no duplicate live copy) while a
         // separate lane keeps the lossy live telemetry flowing.
-        if capture_capable && let Some(spool) = t.capture_spool() {
+        if let Some(spool) = spool {
             let max_events = (requested.max(1) as usize).min(MAX_BATCH_EVENTS as usize);
             let epoch = spool.epoch().to_owned();
             let mut after = request.after_sequence;
@@ -411,6 +567,10 @@ impl ProxyTelemetry for Rpc {
                 // prefix instead of replaying a stale cursor.
                 after = 0;
             }
+            // One cancellation token per stream: a fatal durable-lane error ends
+            // the live lane too, so the gRPC stream actually terminates, Core
+            // reconnects, and the permit/claim are released promptly.
+            let cancel = CancellationToken::new();
             // Both lanes must exit before the subscriber slot and the capture
             // capability claim are released, so both hold a clone of each.
             let permit = Arc::new(permit);
@@ -425,10 +585,11 @@ impl ProxyTelemetry for Rpc {
                 let permit = permit.clone();
                 let guard = guard.clone();
                 let epoch = epoch.clone();
+                let cancel = cancel.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _guard = guard;
-                    durable_lane(spool, sender, shutdown, epoch, after, max_events).await;
+                    durable_lane(spool, sender, shutdown, cancel, epoch, after, max_events).await;
                 });
             }
             {
@@ -437,10 +598,14 @@ impl ProxyTelemetry for Rpc {
                 let shutdown = shutdown.clone();
                 let permit = permit.clone();
                 let guard = guard.clone();
+                let cancel = cancel.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _guard = guard;
-                    live_lane(telemetry, epoch, events, sender, shutdown, max_events).await;
+                    live_lane(
+                        telemetry, epoch, events, sender, shutdown, cancel, max_events,
+                    )
+                    .await;
                 });
             }
             drop(sender);
