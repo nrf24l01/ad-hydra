@@ -442,6 +442,23 @@ fn fit(row: &mut Value, truncation: &mut TruncationFlags) -> Result<(), Projecti
     }
 }
 
+/// The one final budget point for a stored capture row.
+///
+/// Every field that is persisted (projection content, `occurred_at`, the durable
+/// spool stamp, a merged inferred overlay) must be present *before* this runs.
+/// Callers that add metadata after [`project_capture`] call this again so the
+/// row is measured as it will actually be stored. Overflow truncates valid
+/// content; only an identity-only row can fail, and the caller then treats that
+/// event as a per-event rejection rather than failing the batch.
+pub fn refit(row: &mut Value, truncation: &mut TruncationFlags) -> Result<(), ProjectionError> {
+    fit(row, truncation)?;
+    set_flag(row, "headers_truncated", truncation.headers);
+    set_flag(row, "trailers_truncated", truncation.trailers);
+    set_flag(row, "preview_truncated", truncation.preview);
+    set_flag(row, "fields_truncated", truncation.fields);
+    Ok(())
+}
+
 fn size(row: &Value) -> Result<usize, ProjectionError> {
     serde_json::to_vec(row)
         .map(|bytes| bytes.len())

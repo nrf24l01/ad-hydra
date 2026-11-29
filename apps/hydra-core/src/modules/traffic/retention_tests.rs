@@ -456,3 +456,139 @@ async fn a_maintenance_pass_is_bounded_in_victims() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Eviction records the trusted extent in the same transaction as the delete, so
+/// a replay cannot resurrect what retention removed.
+#[tokio::test]
+async fn eviction_raises_the_floor_and_watermark_in_the_same_transaction() {
+    let (traffic, path) = setup().await;
+    // A durable capture message at sequence 7, ordinal 4, direction 2.
+    let mut message = crate::modules::traffic::ingest::tests::capture_message("flow", 4, 1);
+    message.ordinal = 4;
+    message.message_id = "flow:2:4".into();
+    message.body_ref.as_mut().unwrap().message_id = "flow:2:4".into();
+    let event = crate::modules::traffic::ingest::tests::capture_event("e1", "flow", "svc", message);
+    let mut event = event;
+    event.capture_sequence = 7;
+    event.spool_epoch_id = "epoch".into();
+    traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 7,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let (floor, watermark, tombstoned) = traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            let floor: i64 = db.query_row(
+                "SELECT evicted_through_seq FROM capture_floor WHERE service_id='svc' AND epoch='epoch'",
+                [],
+                |r| r.get(0),
+            )?;
+            let watermark: i64 = db.query_row(
+                "SELECT max_ordinal FROM flow_message_watermark WHERE flow_id='flow' AND direction=2",
+                [],
+                |r| r.get(0),
+            )?;
+            let tombstoned: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_message_tombstones WHERE message_id='flow:2:4'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((floor, watermark, tombstoned))
+        })
+        .await
+        .unwrap();
+    assert_eq!(floor, 7, "the floor is the evicted row's durable sequence");
+    assert_eq!(
+        watermark, 4,
+        "the ordinal watermark follows the evicted row"
+    );
+    assert_eq!(tombstoned, 1, "a bounded tombstone answers late replays");
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A flow eviction records a flow tombstone and the highest sequence it held.
+#[tokio::test]
+async fn a_flow_eviction_records_a_bounded_flow_tombstone() {
+    let (traffic, path) = setup().await;
+    let mut message = crate::modules::traffic::ingest::tests::capture_message("gone", 4, 1);
+    message.message_id = "gone:2:1".into();
+    message.body_ref.as_mut().unwrap().message_id = "gone:2:1".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e1", "gone", "svc", message);
+    event.capture_sequence = 3;
+    event.spool_epoch_id = "epoch".into();
+    traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 3,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    // A closed session is the flow-victim branch.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "UPDATE traffic_flows SET data=json_set(data,'$.closed',json('{\"reason\":\"eof\"}')) WHERE id='gone'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (floor, tombstoned) = traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            let floor: i64 = db.query_row(
+                "SELECT evicted_through_seq FROM capture_floor WHERE service_id='svc' AND epoch='epoch'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tombstoned: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_flow_tombstones WHERE flow_id='gone'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((floor, tombstoned))
+        })
+        .await
+        .unwrap();
+    assert_eq!(floor, 3);
+    assert_eq!(tombstoned, 1);
+    assert!(
+        traffic.flow("gone".into()).await.unwrap().is_none(),
+        "the evicted flow is gone"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

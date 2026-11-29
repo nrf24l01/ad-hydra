@@ -270,7 +270,11 @@ impl Writer {
     /// Apply one delivered batch: epoch check, reorder, commit, ACK.
     async fn apply(&mut self, batch: v1::EventBatch) -> anyhow::Result<()> {
         let batch_epoch = batch_epoch(&batch);
-        if !batch_epoch.is_empty() && batch_epoch != self.epoch {
+        if self.epoch.is_empty() && !batch_epoch.is_empty() {
+            // A fresh Core has no committed epoch yet: adopt the spool's epoch
+            // without inventing a loss, since nothing was dropped.
+            self.epoch = batch_epoch;
+        } else if !batch_epoch.is_empty() && batch_epoch != self.epoch {
             // Epoch change resets the cursor with an explicit loss row, never a
             // silent renumber (design §9.10).
             let dropped = self.window.reset(0);
@@ -297,6 +301,10 @@ impl Writer {
         }
 
         let mut losses: Vec<LossRow> = Vec::new();
+        // The contiguous run is accumulated as events arrive so an overflow can
+        // commit what is already committable instead of discarding it.
+        let mut run: Vec<v1::Event> = Vec::new();
+        let mut through = self.next_expected.saturating_sub(1);
         for event in batch.events {
             let sequence = event.capture_sequence;
             if sequence == 0 {
@@ -323,38 +331,27 @@ impl Writer {
                 ReorderOutcome::Duplicate => self.counters.duplicates += 1,
                 ReorderOutcome::Contiguous | ReorderOutcome::Held => {}
                 ReorderOutcome::Overflow => {
-                    // Bounded memory wins over completeness, and the loss is
-                    // counted: overflow is not evidence of a gap.
+                    // Bounded memory wins over completeness, but never at the cost
+                    // of committable work or a false loss:
+                    //  1. drain and commit the contiguous prefix that is already
+                    //     eligible, so the cursor advances over real data;
+                    //  2. drop only the not-yet-contiguous remainder, which no ACK
+                    //     has covered, so the spool resends it.
+                    // That is a bounded deferral, not a gap, so no loss row is
+                    // written and the cursor is never left behind real rows.
                     self.counters.overflowed += 1;
-                    let dropped = self.window.overflow();
-                    if !dropped.is_empty() {
-                        losses.push(LossRow {
-                            service_id: "unknown".into(),
-                            epoch: self.epoch.clone(),
-                            reason: "reorder_window_overflow".into(),
-                            first_seq: dropped
-                                .iter()
-                                .map(|event| event.capture_sequence)
-                                .min()
-                                .unwrap_or(self.next_expected),
-                            last_seq: dropped
-                                .iter()
-                                .map(|event| event.capture_sequence)
-                                .max()
-                                .unwrap_or(self.next_expected),
-                            count: dropped.len() as u64,
-                            bytes_rejected: 0,
-                        });
+                    while let Some(event) = self.window.take(through + 1) {
+                        through = through.max(event.capture_sequence);
+                        run.push(event);
                     }
+                    self.window.overflow();
                 }
             }
         }
 
-        // Release the contiguous run above the committed cursor, then apply any
-        // proof the new position reaches, and drain again: a proven gap can
-        // uncover buffered events that become contiguous.
-        let mut run = Vec::new();
-        let mut through = self.next_expected.saturating_sub(1);
+        // Release the rest of the contiguous run, then apply any proof the new
+        // position reaches, and drain again: a proven gap can uncover buffered
+        // events that become contiguous.
         loop {
             while let Some(event) = self.window.take(through + 1) {
                 through = through.max(event.capture_sequence);
@@ -363,7 +360,10 @@ impl Writer {
             let mut progressed = false;
             let mut remaining = Vec::new();
             for (first, last, reason) in std::mem::take(&mut self.proofs) {
-                if first <= through + 1 && last >= through {
+                // `last > through` is required: a range that merely ends at the
+                // committed cursor was already covered, and replaying the same
+                // proof must not inflate the loss count.
+                if first <= through + 1 && last > through {
                     // Provably absent: the cursor may skip it, and the loss is
                     // recorded in the same transaction as the skip.
                     losses.push(LossRow {

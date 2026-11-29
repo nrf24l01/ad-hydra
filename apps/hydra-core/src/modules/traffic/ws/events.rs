@@ -144,6 +144,9 @@ fn message_update_frame(generation: u64, flow_id: &str, event: Value) -> Value {
         "revision",
         "direction",
         "state",
+        // Producer capture generation (the body-route guard). Never the WS
+        // envelope `generation`, which is the session counter.
+        "capture_generation",
         "prefix_len",
         "body_bytes_seen",
         "has_body_length",

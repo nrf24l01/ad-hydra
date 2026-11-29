@@ -421,14 +421,130 @@ async fn an_overflowing_window_drops_bounded_and_never_invents_a_gap() {
         traffic.message("flow2:2:1".into()).await.unwrap().is_none(),
         "an overflowed event must not be stored as if it were committed"
     );
-    // The overflow is recorded as an explicit, bounded loss disposition.
-    let reason: String = traffic
+    // An overflow is a bounded *deferral*: no ACK covered those sequences, so the
+    // spool resends them. Writing a loss row here would be a false loss.
+    let losses: i64 = traffic
         .auth
         .db
-        .run(|db| Ok(db.query_row("SELECT reason FROM capture_loss LIMIT 1", [], |r| r.get(0))?))
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?))
         .await
         .unwrap();
-    assert_eq!(reason, "reorder_window_overflow");
+    assert_eq!(losses, 0, "an overflow is not a proven loss");
+    assert!(
+        traffic
+            .auth
+            .db
+            .run(|db| Ok(
+                db.query_row("SELECT count(*) FROM traffic_quota_state", [], |r| r
+                    .get::<_, i64>(0))?
+            ))
+            .await
+            .unwrap()
+            == 0
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// An overflow in the middle of a batch must commit the contiguous prefix that is
+/// already eligible instead of discarding it.
+#[tokio::test]
+async fn an_overflow_commits_the_contiguous_prefix_and_keeps_the_cursor_honest() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = Writer {
+        traffic: traffic.clone(),
+        ack: ack.clone(),
+        window: ReorderWindow::new(0, 1, DEFAULT_MAX_BYTES),
+        next_expected: 1,
+        epoch: "epoch".into(),
+        proofs: Vec::new(),
+        counters: ConsumerCounters::default(),
+    };
+    // Sequence 1 is contiguous; 2 fills the window; 3 overflows it.
+    writer
+        .apply(batch(
+            "epoch",
+            vec![
+                event(1, "epoch", "flow1", 4, 1),
+                event(2, "epoch", "flow2", 4, 1),
+                event(3, "epoch", "flow3", 4, 1),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(writer.counters.overflowed, 1);
+    // The contiguous prefix was committed, so the cursor moved over real data.
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+    assert!(
+        traffic.message("flow1:2:1".into()).await.unwrap().is_some(),
+        "the contiguous prefix must not be dropped by an overflow"
+    );
+    assert!(ack.sent().contains(&("epoch".to_string(), 1)));
+    // No false loss row for events the spool will resend.
+    let losses: i64 = traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(losses, 0);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Replaying the same proven-gap record must not inflate the loss count.
+#[tokio::test]
+async fn a_replayed_gap_proof_is_counted_once() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow1", 4, 1)]))
+        .await
+        .unwrap();
+    let proof = proto::Event {
+        event_id: "loss".into(),
+        service_id: "svc".into(),
+        flow_id: String::new(),
+        capture_sequence: 3,
+        spool_epoch_id: "epoch".into(),
+        payload: Some(Payload::Loss(proto::EventLoss {
+            count: 2,
+            reason: "spool_gap".into(),
+            first_sequence: 2,
+            last_sequence: 3,
+            spool_epoch_id: "epoch".into(),
+        })),
+        ..Default::default()
+    };
+    writer
+        .apply(batch("epoch", vec![proof.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(cursor(&traffic, "epoch").await, Some(3));
+    assert_eq!(writer.counters.gaps, 1);
+    // The same record replayed (an ACK failure resends it) is a no-op: the range
+    // now ends at the committed cursor.
+    writer.apply(batch("epoch", vec![proof])).await.unwrap();
+    assert_eq!(writer.counters.gaps, 1, "a replayed proof is not a new gap");
+    let (rows, count): (i64, i64) = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok((
+                db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?,
+                db.query_row("SELECT COALESCE(sum(count),0) FROM capture_loss", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(count, 2, "the missing range is counted exactly once");
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
@@ -502,6 +618,212 @@ async fn a_reader_that_exceeds_the_event_cap_is_a_protocol_error() {
     // The guard is on the read path; it must reject before touching SQLite.
     assert!(consumer.config.max_batch_events == 2);
     assert!(weight(&event(1, "epoch", "flow", 4, 1)) >= 128);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A replayed capture row that is provably inside an evicted range of the same
+/// epoch is dropped: no flow stub, no message row, no resurrection.
+#[tokio::test]
+async fn a_late_replay_below_the_floor_never_resurrects_an_evicted_row() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    for seq in 1..=3 {
+        writer
+            .apply(batch(
+                "epoch",
+                vec![event(seq, "epoch", &format!("flow{seq}"), 4, 1)],
+            ))
+            .await
+            .unwrap();
+    }
+    // Retention evicted everything up to sequence 3 in this epoch.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO capture_floor(service_id,epoch,evicted_through_seq,evicted_ms) VALUES('svc','epoch',3,0)",
+                [],
+            )?;
+            db.execute("DELETE FROM traffic_messages_zstd", [])?;
+            db.execute("DELETE FROM traffic_flows_zstd", [])?;
+            db.execute("DELETE FROM traffic_events_zstd", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A replay of 1..=3 arrives again (duplicate delivery after a restart).
+    let outcome = traffic
+        .commit_durable(DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 3,
+            events: (1..=3)
+                .map(|seq| event(seq, "epoch", &format!("flow{seq}"), 4, 1))
+                .collect(),
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 3, "all three are proven evicted");
+    assert_eq!(outcome.accepted, 0);
+    assert!(traffic.message("flow1:2:1".into()).await.unwrap().is_none());
+    assert!(
+        traffic
+            .flows(Query::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty(),
+        "a replay must not recreate a flow stub"
+    );
+    // The cursor still advances: a proven eviction is not a hole.
+    assert_eq!(cursor(&traffic, "epoch").await, Some(3));
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A genuinely newer sequence above the floor is still accepted, even for a flow
+/// whose older rows were evicted.
+#[tokio::test]
+async fn a_newer_sequence_above_the_floor_is_still_retained() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO capture_floor(service_id,epoch,evicted_through_seq,evicted_ms) VALUES('svc','epoch',3,0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let outcome = traffic
+        .commit_durable(DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 4,
+            events: vec![event(4, "epoch", "flow4", 4, 1)],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.late_after_floor, 0);
+    assert!(
+        traffic.message("flow4:2:1".into()).await.unwrap().is_some(),
+        "a legitimate newer row is never dropped by an older floor"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// An active flow's trimmed ordinal is not resurrected by a replay, while a
+/// higher ordinal is.
+#[tokio::test]
+async fn an_active_flow_ordinal_watermark_blocks_only_the_trimmed_ordinal() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    // Ordinal 1 of the flow is retained and then trimmed from an active flow.
+    writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]))
+        .await
+        .unwrap();
+    assert!(traffic.message("flow:2:1".into()).await.unwrap().is_some());
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute("DELETE FROM traffic_messages_zstd WHERE id='flow:2:1'", [])?;
+            db.execute(
+                "INSERT INTO flow_message_watermark(flow_id,direction,max_ordinal,updated_ms) VALUES('flow',2,1,0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A replay of the trimmed ordinal must not come back.
+    let mut replay = capture("flow", 4, 2);
+    replay.ordinal = 1;
+    replay.message_id = "flow:2:1".into();
+    replay.body_ref.as_mut().unwrap().message_id = "flow:2:1".into();
+    let outcome = traffic
+        .commit_durable(DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 5,
+            events: vec![{
+                let mut event = event(5, "epoch", "flow", 4, 2);
+                event.payload = Some(Payload::Capture(replay));
+                event
+            }],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 1);
+    assert!(traffic.message("flow:2:1".into()).await.unwrap().is_none());
+
+    // Ordinal 2 was never trimmed, so it is accepted.
+    let mut fresh = capture("flow", 4, 3);
+    fresh.ordinal = 2;
+    fresh.message_id = "flow:2:2".into();
+    fresh.body_ref.as_mut().unwrap().message_id = "flow:2:2".into();
+    let outcome = traffic
+        .commit_durable(DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 6,
+            events: vec![{
+                let mut event = event(6, "epoch", "flow", 4, 3);
+                event.payload = Some(Payload::Capture(fresh));
+                event
+            }],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.accepted, 1);
+    assert!(traffic.message("flow:2:2".into()).await.unwrap().is_some());
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Floors are epoch-scoped: an older epoch's floor never blocks the current one.
+#[tokio::test]
+async fn a_floor_from_an_older_epoch_does_not_block_the_current_epoch() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO capture_floor(service_id,epoch,evicted_through_seq,evicted_ms) VALUES('svc','old-epoch',99,0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let outcome = traffic
+        .commit_durable(DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 1,
+            events: vec![event(1, "epoch", "flow", 4, 1)],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.late_after_floor, 0);
+
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }

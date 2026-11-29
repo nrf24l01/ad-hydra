@@ -37,7 +37,7 @@ fn typed_uint(value: u64) -> proto::FieldValue {
     }
 }
 
-fn capture_message(flow: &str, state: i32, revision: u64) -> proto::CaptureMessage {
+pub(crate) fn capture_message(flow: &str, state: i32, revision: u64) -> proto::CaptureMessage {
     let message_id = format!("{flow}:2:1");
     proto::CaptureMessage {
         message_id: message_id.clone(),
@@ -74,7 +74,7 @@ fn capture_message(flow: &str, state: i32, revision: u64) -> proto::CaptureMessa
     }
 }
 
-fn capture_event(
+pub(crate) fn capture_event(
     event_id: &str,
     flow: &str,
     service: &str,
@@ -675,14 +675,16 @@ async fn committed_capture_revisions_are_published_live() {
         .unwrap();
     let frames = take();
     assert_eq!(frames.len(), 1, "one frame per committed revision");
-    assert_eq!(frames[0]["kind"], "message_update");
+    // The FIRST revision is a complete row, not an update: a client that has
+    // never seen this message_id has no row to merge an update into, and the raw
+    // bytes must be reachable while the parser is still working.
+    assert_eq!(frames[0]["kind"], "message");
     assert_eq!(frames[0]["message_id"], "flow:2:1");
-    assert_eq!(frames[0]["state"], "started");
+    assert_eq!(frames[0]["parse_state"], "started");
     assert_eq!(frames[0]["revision"], 1);
     assert_eq!(frames[0]["prefix_len"], 27);
-    // A milestone frame carries merge inputs only: no parsed body, no raw bytes.
-    assert!(frames[0].get("fields").is_none());
-    assert!(frames[0].get("body_ref").is_none());
+    assert_eq!(frames[0]["body_ref"]["store_id"], "store");
+    assert_eq!(frames[0]["retention_state"], "retained");
 
     // The same revision again is a duplicate: no frame at all.
     traffic
@@ -845,6 +847,302 @@ async fn an_equal_revision_terminal_clears_an_inferred_overlay() {
         row["producer_revision"], 5,
         "producer revision is unchanged"
     );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A capture row that projects to within a few bytes of the encoder cap must not
+/// wedge replay once the spool stamp is added: it either fits after truncation or
+/// is counted and the cursor still advances.
+#[tokio::test]
+async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
+    use crate::modules::traffic::ingest::project_capture;
+    let (traffic, path) = setup().await;
+    let cap = crate::modules::traffic::ingest::projection::MAX_ROW_BYTES;
+
+    // 16 headers of equal value length: each unit of `value_len` moves the
+    // projected row by exactly 16 bytes. Scan upward to the first size that no
+    // longer fits, so the fixture lands within 16 bytes of the cap — smaller than
+    // the spool stamp, which is the whole point of the regression.
+    let build = |value_len: usize| {
+        let mut message = capture_message("flow", 4, 1);
+        message.headers = (0..16)
+            .map(|index| proto::HeaderField {
+                name: format!("x-header-{index:02}"),
+                value: "x".repeat(value_len),
+            })
+            .collect();
+        message
+    };
+    // `(serialized length, truncated?)`: truncation is the signal that the row no
+    // longer fits, because a truncated row is small again.
+    let measure = |value_len: usize| -> (usize, bool) {
+        let message = build(value_len);
+        let event = capture_event("e", "flow", "svc", message.clone());
+        match project_capture(&event, &message) {
+            Ok(projected) => (
+                serde_json::to_vec(&projected.row).unwrap().len(),
+                projected.truncation != crate::modules::traffic::ingest::TruncationFlags::default(),
+            ),
+            Err(_) => (usize::MAX, true),
+        }
+    };
+    // The first size that truncates marks the boundary; one below is maximal and
+    // therefore within one 16-byte step of the cap.
+    let mut value_len = 0usize;
+    while value_len < 4096 && !measure(value_len + 1).1 {
+        value_len += 1;
+    }
+    let (projected_len, truncated) = measure(value_len);
+    assert!(!truncated, "the maximal fitting row must not be truncated");
+    assert!(
+        projected_len + 64 > cap,
+        "the fixture must land within 64 bytes of the cap (was {projected_len} of {cap})"
+    );
+
+    let mut event = capture_event("near", "flow", "svc", build(value_len));
+    event.capture_sequence = 1;
+    event.spool_epoch_id = "e".repeat(128);
+    let mut healthy = capture_event("good", "flow2", "svc", capture_message("flow2", 4, 1));
+    healthy.capture_sequence = 2;
+    healthy.spool_epoch_id = "e".repeat(128);
+
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "e".repeat(128),
+            through_sequence: 2,
+            events: vec![event, healthy],
+            losses: Vec::new(),
+        })
+        .await
+        .expect("a near-cap capture row must never fail the commit");
+
+    // The cursor reaches the batch end regardless of which branch applied, so the
+    // spool is never stuck behind one message.
+    assert_eq!(outcome.committed_sequence, 2);
+    assert_eq!(
+        traffic.capture_cursor("e".repeat(128)).await.unwrap(),
+        Some(2)
+    );
+    assert!(
+        traffic.message("flow2:2:1".into()).await.unwrap().is_some(),
+        "the healthy neighbour is stored"
+    );
+    // Whatever was stored for the near-cap row fits the encoder cap, and the
+    // spool stamp is present (so it is genuinely the durable row).
+    let stored = traffic.message("flow:2:1".into()).await.unwrap();
+    if let Some(stored) = stored {
+        assert!(serde_json::to_vec(&stored).unwrap().len() <= cap);
+        assert_eq!(stored["capture_sequence"], 1);
+    }
+
+    // The update path must also survive: a higher revision of the same row.
+    let mut event = capture_event("near-2", "flow", "svc", build(value_len));
+    event.capture_sequence = 3;
+    event.spool_epoch_id = "e".repeat(128);
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "e".repeat(128),
+            through_sequence: 3,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .expect("a near-cap capture update must never fail the commit");
+    assert_eq!(outcome.committed_sequence, 3);
+    assert_eq!(
+        traffic.capture_cursor("e".repeat(128)).await.unwrap(),
+        Some(3)
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// An equal-revision terminal must apply the producer state, not just clear the
+/// overlay: `parse_state`, `producer_state`, `entire_parse` and `reason` all move.
+#[tokio::test]
+async fn an_equal_revision_terminal_applies_the_producer_state() {
+    let (traffic, path) = setup().await;
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1",
+            "flow",
+            "svc",
+            capture_message("flow", 3, 5),
+        )]))
+        .await
+        .unwrap();
+    // Task 12 will write this overlay; simulate it at the storage layer.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "UPDATE traffic_messages SET data=json_set(data,'$.inferred_state','incomplete','$.inferred_reason','flow_closed_before_final') WHERE id='flow:2:1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A terminal at the SAME producer revision, with a reason.
+    let mut terminal = capture_message("flow", 4, 5);
+    terminal.reason = "final_after_partial".into();
+    traffic
+        .ingest(batch(vec![capture_event("e2", "flow", "svc", terminal)]))
+        .await
+        .unwrap();
+
+    let row = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    assert_eq!(
+        row["parse_state"], "final",
+        "producer terminal state applies"
+    );
+    assert_eq!(row["producer_state"], "final");
+    assert_eq!(row["entire_parse"], true);
+    assert_eq!(row["reason"], "final_after_partial");
+    assert_eq!(row["producer_revision"], 5, "the revision is not bumped");
+    assert!(row["inferred_state"].is_null(), "overlay is cleared");
+    // The lifecycle marker records the terminal, not the superseded milestone.
+    let marker: String = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT data FROM traffic_events WHERE kind='capture_terminal'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let marker: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(marker["parse_state"], "final");
+
+    // A terminal at the same revision with NO overlay must also apply: the
+    // producer state is authoritative, not only the overlay clear.
+    traffic
+        .ingest(batch(vec![capture_event(
+            "e1b",
+            "flow3",
+            "svc",
+            capture_message("flow3", 3, 7),
+        )]))
+        .await
+        .unwrap();
+    let mut terminal = capture_message("flow3", 4, 7);
+    terminal.reason = "final".into();
+    traffic
+        .ingest(batch(vec![capture_event("e2b", "flow3", "svc", terminal)]))
+        .await
+        .unwrap();
+    let row = traffic.message("flow3:2:1".into()).await.unwrap().unwrap();
+    assert_eq!(row["parse_state"], "final");
+    assert_eq!(row["producer_state"], "final");
+    assert_eq!(row["entire_parse"], true);
+    assert_eq!(row["reason"], "final");
+    assert_eq!(row["producer_revision"], 7);
+
+    // Re-delivering the identical terminal is a no-op, not a repeated rewrite.
+    let mut again = capture_message("flow", 4, 5);
+    again.reason = "final_after_partial".into();
+    let result = traffic
+        .ingest(batch(vec![capture_event("e3", "flow", "svc", again)]))
+        .await
+        .unwrap();
+    assert_eq!(result.duplicates, 1);
+    assert_eq!(
+        traffic.message("flow:2:1".into()).await.unwrap().unwrap()["reason"],
+        "final_after_partial"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A protected service's new capture is refused at admission, so repeated batches
+/// cannot grow the ceiling.
+#[tokio::test]
+async fn a_protected_service_refuses_new_capture_instead_of_growing() {
+    let (traffic, path) = setup().await;
+    // Pin one flow so its bytes can never be freed.
+    traffic
+        .ingest(batch(vec![
+            proto::Event {
+                event_id: "open".into(),
+                flow_id: "pinned".into(),
+                service_id: "svc".into(),
+                payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                    transport: 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            capture_event("e1", "pinned", "svc", capture_message("pinned", 4, 1)),
+        ]))
+        .await
+        .unwrap();
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO traffic_favorites(flow_id,raw_history_state) VALUES('pinned','saved')",
+                [],
+            )?;
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            // A pass below the current usage can only free the pinned row, which
+            // is refused, so the service is marked exhausted.
+            let tx = db.transaction()?;
+            super::super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Two more batches of capture for that service are refused, not written.
+    let mut refused = 0;
+    for revision in 2..=3 {
+        let result = traffic
+            .ingest(batch(vec![capture_event(
+                &format!("r{revision}"),
+                "pinned",
+                "svc",
+                capture_message("pinned", 4, revision),
+            )]))
+            .await
+            .unwrap();
+        refused += result.refused;
+    }
+    assert_eq!(
+        refused, 2,
+        "new capture for an exhausted service is refused"
+    );
+    // The protected row is intact and its budget did not grow with those batches.
+    assert_eq!(
+        traffic.message("pinned:2:1".into()).await.unwrap().unwrap()["revision"],
+        1,
+        "the pinned row was not overwritten by refused data"
+    );
+    // Another service is unaffected.
+    let healthy = traffic
+        .ingest(batch(vec![capture_event(
+            "ok",
+            "other",
+            "other-svc",
+            capture_message("other", 4, 1),
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(healthy.accepted, 1);
+    assert_eq!(healthy.refused, 0);
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();

@@ -147,6 +147,9 @@ pub struct IngestResult {
     pub rejected: usize,
     /// Capture revisions older than the stored revision.
     pub stale: usize,
+    /// Capture refused by the per-service admission gate (protected rows could
+    /// not free space). Distinct from poison: the data is valid, just refused.
+    pub refused: usize,
     /// Set when a service cannot free protected rows; only that service's new
     /// data is refused, and the durable cursor still advances.
     pub quota_exhausted: Option<String>,
@@ -629,6 +632,21 @@ impl Row {
     pub(super) fn stored_text(&self) -> &str {
         &self.data
     }
+
+    /// Durable spool position of this row, if it came from the spool.
+    pub(super) fn sequence_ref(&self) -> Option<(u64, &str)> {
+        self.sequence
+            .as_ref()
+            .map(|(sequence, epoch)| (*sequence, epoch.as_str()))
+    }
+
+    pub(super) fn flow_ref(&self) -> &str {
+        &self.flow_id
+    }
+
+    pub(super) fn service_ref(&self) -> &str {
+        &self.service_id
+    }
 }
 pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     anyhow::ensure!(
@@ -839,6 +857,15 @@ fn ingest_capture(
     let row = &capture.row;
     let flow_id = text(row, "flow_id")?;
     let service_id = text(row, "service_id")?;
+    // Admission control, before anything is written. A service whose remaining
+    // rows are protected cannot free bytes, so its *new* capture is refused here
+    // rather than growing the ceiling by one batch per ingest forever. The event
+    // is counted and the durable cursor still advances; other services and the
+    // flow's protected rows are untouched.
+    if quota_exhausted(tx, service_id)? {
+        result.refused += 1;
+        return Ok(None);
+    }
     let size = serde_json::to_vec(row).map_or(0, |bytes| bytes.len());
     if let Some(state) = pinned(tx, flow_id)?
         && pin_exceeded(state, size, true)
@@ -860,18 +887,24 @@ fn ingest_capture(
     if matches!(outcome, UpsertOutcome::Duplicate | UpsertOutcome::Stale) {
         return Ok(None);
     }
-    Ok(Some(capture_frame(row)?))
+    Ok(Some(capture_frame(row, outcome)?))
 }
 
 /// Build the live frame for one committed capture revision.
 ///
-/// A terminal revision is the authoritative row, published as `kind: "message"`
-/// exactly like a legacy decoded message so the conversation replaces the
-/// in-progress entry. A milestone is a bounded `kind: "message_update"` carrying
-/// only the fields the UI merges (design §11.3) — never the whole row, and never
+/// The first revision of a message and every terminal revision are published as
+/// `kind: "message"` with the complete projected row (including `body_ref`), so a
+/// client can create the conversation entry and show raw bytes even when the
+/// parser has not finished. Only later milestones are bounded
+/// `kind: "message_update"` frames carrying merge inputs (design §11.3) — never
 /// raw bytes.
-fn capture_frame(row: &Value) -> anyhow::Result<Value> {
+fn capture_frame(row: &Value, outcome: UpsertOutcome) -> anyhow::Result<Value> {
     let terminal = capture_is_terminal(row["parse_state"].as_str().unwrap_or(""));
+    // The *first* revision of a message is published as a complete row, not an
+    // update. A client that has never seen this `message_id` has no row to merge
+    // into, so an update-only first frame would leave the message invisible until
+    // a refetch. Every later milestone is a bounded update on top of it.
+    let initial = matches!(outcome, UpsertOutcome::Inserted);
     let mut frame = serde_json::Map::new();
     for key in [
         "event_id",
@@ -890,8 +923,10 @@ fn capture_frame(row: &Value) -> anyhow::Result<Value> {
             frame.insert(key.to_owned(), value.clone());
         }
     }
-    if terminal {
-        // The authoritative row, same shape as a decoded message row.
+    if terminal || initial {
+        // The authoritative row, same shape as a decoded message row. An initial
+        // non-terminal revision carries the same metadata (including `body_ref`)
+        // so the raw bytes are visible while the parser is still working.
         frame.insert("kind".into(), "message".into());
         for key in [
             "protocol_id",
@@ -940,6 +975,11 @@ fn capture_frame(row: &Value) -> anyhow::Result<Value> {
         // Milestone update: exactly the additive `message_update` payload.
         frame.insert("kind".into(), "message_update".into());
         frame.insert("state".into(), row["parse_state"].clone());
+        // The capture generation is the store's prefix generation, which is what
+        // the body route guards on. It must travel in its own field: the WS
+        // envelope's `generation` is the session/subscription counter and the two
+        // are unrelated numbers.
+        frame.insert("capture_generation".into(), row["generation"].clone());
         for key in [
             "prefix_len",
             "body_bytes_seen",
@@ -957,6 +997,18 @@ fn capture_frame(row: &Value) -> anyhow::Result<Value> {
         }
     }
     Ok(Value::Object(frame))
+}
+
+/// True when a bounded maintenance pass could not free this service's budget.
+///
+/// The flag is cleared by the next pass that fits, so a service resumes as soon
+/// as space is freed (for example a favourite being unpinned).
+fn quota_exhausted(tx: &Transaction<'_>, service_id: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_quota_state WHERE service_id=?1 AND exhausted=1)",
+        [service_id],
+        |row| row.get(0),
+    )
 }
 
 /// Favourite pin state `(decoded bytes, message count)`, when the flow is pinned.
@@ -1141,11 +1193,22 @@ pub fn upsert_capture(
                 return Ok(UpsertOutcome::Stale);
             }
             if revision == stored {
-                // An authoritative terminal at the same revision still clears an
-                // inferred overlay (design §8.2/§8.3); nothing else is rewritten.
-                if terminal && has_overlay(&previous) {
-                    let mut merged = previous.clone();
+                // An authoritative terminal at the same revision must *apply* the
+                // producer state, not merely clear the overlay (design §8.2). The
+                // incoming terminal row wins; only the first-observation time is
+                // preserved. Idempotent: an identical terminal re-delivery is a
+                // no-op rather than a repeated rewrite and frame.
+                let state_changed = previous["parse_state"].as_str() != Some(state)
+                    || previous["reason"].as_str() != row["reason"].as_str();
+                if terminal && (has_overlay(&previous) || state_changed) {
+                    let mut merged = row.clone();
                     if let Some(object) = merged.as_object_mut() {
+                        for key in ["occurred_ms", "occurred_at"] {
+                            if let Some(value) = previous.get(key) {
+                                object.insert(key.to_owned(), value.clone());
+                            }
+                        }
+                        // A real terminal is authoritative: the overlay is gone.
                         for key in ["inferred_state", "inferred_reason", "inferred_at_ms"] {
                             object.insert(key.to_owned(), Value::Null);
                         }
@@ -1154,12 +1217,21 @@ pub fn upsert_capture(
                             marker_id.clone().unwrap_or_default().into(),
                         );
                     }
+                    let merged = rebound(merged)?;
                     tx.execute(
                         "UPDATE traffic_messages_zstd SET data=hydra_zstd(?2) WHERE id=?1",
-                        params![message_id, serde_json::to_string(&merged)?],
+                        params![message_id, merged],
                     )?;
-                    write_terminal_event(tx, &merged)?;
-                    return Ok(UpsertOutcome::Duplicate);
+                    // The marker is written from the committed row, so it records
+                    // the terminal state rather than the superseded milestone.
+                    let committed: String = tx.query_row(
+                        "SELECT hydra_text(data) FROM traffic_messages_zstd WHERE id=?1",
+                        [message_id],
+                        |r| r.get(0),
+                    )?;
+                    let committed: Value = serde_json::from_str(&committed)?;
+                    write_terminal_event(tx, &committed)?;
+                    return Ok(UpsertOutcome::Updated);
                 }
                 return Ok(UpsertOutcome::Duplicate);
             }
@@ -1230,13 +1302,27 @@ fn has_overlay(row: &Value) -> bool {
 /// The merged row can only grow by the fixed-width time fields, the stable
 /// marker id and an overlay, but a merged row above the cap would fail the whole
 /// batch at the encoder, so it is measured again here.
-fn rebound(row: Value) -> anyhow::Result<String> {
-    let text = serde_json::to_string(&row)?;
-    anyhow::ensure!(
-        text.len() <= super::ingest::projection::MAX_ROW_BYTES,
-        "merged capture row exceeds the row cap"
-    );
-    Ok(text)
+fn rebound(mut row: Value) -> anyhow::Result<String> {
+    // Re-run the projection's own truncation chain instead of failing: a merged
+    // row that grew by a stable marker id or an overlay must lose supplemental
+    // content, never the whole batch.
+    let mut truncation = super::ingest::TruncationFlags {
+        preview: row["preview_truncated"].as_bool().unwrap_or(false),
+        trailers: row["trailers_truncated"].as_bool().unwrap_or(false),
+        headers: row["headers_truncated"].as_bool().unwrap_or(false),
+        fields: row["fields_truncated"].as_bool().unwrap_or(false),
+    };
+    if super::ingest::projection::refit(&mut row, &mut truncation).is_err() {
+        // Identity-only oversize is unreachable for a projected row (identities
+        // are capped at 128 bytes), but never fail the batch for it.
+        if let Some(object) = row.as_object_mut() {
+            object.insert("preview".into(), String::new().into());
+            object.insert("headers".into(), Value::Array(Vec::new()));
+            object.insert("trailers".into(), Value::Array(Vec::new()));
+            object.insert("fields".into(), Value::Object(serde_json::Map::new()));
+        }
+    }
+    Ok(serde_json::to_string(&row)?)
 }
 
 /// A capture message can arrive before its `flow_opened`. Create an explicit,
@@ -1365,6 +1451,9 @@ pub struct DurableOutcome {
     pub rejected: usize,
     pub stale: usize,
     pub losses: usize,
+    /// Rows dropped because an eviction floor or ordinal watermark proves they
+    /// were already evicted in this epoch. Never re-inserted, never a gap.
+    pub late_after_floor: usize,
     /// Cursor committed in the same transaction as the rows above.
     pub committed_sequence: u64,
 }
@@ -1454,7 +1543,20 @@ impl Traffic {
                     ..IngestResult::default()
                 };
                 let mut published = Vec::new();
+                let mut late_after_floor = 0usize;
                 for item in prepared {
+                    // A replayed row that is provably inside an evicted range of
+                    // this epoch must not be written back. The check uses only the
+                    // trusted sequence/ordinal, never wall-clock time.
+                    if let Some(resurrection) = item.resurrects(&tx, &epoch)? {
+                        late_after_floor += 1;
+                        tracing::debug!(
+                            sequence = item.sequence(),
+                            reason = resurrection.reason(),
+                            "durable capture row already evicted; not resurrected"
+                        );
+                        continue;
+                    }
                     let event = match item {
                         Prepared::Legacy(row) => ingest_legacy(&tx, row, &mut result)?,
                         Prepared::Capture(capture) => ingest_capture(&tx, &capture, &mut result)?,
@@ -1462,6 +1564,14 @@ impl Traffic {
                     if let Some(data) = event {
                         published.push(data);
                     }
+                }
+                // Maintenance runs in the same transaction as the rows it trims,
+                // so the floor and the eviction are atomic.
+                let admission = super::retention::SERVICE_BYTES + MAX_BATCH_BYTES;
+                if let super::retention::QuotaDisposition::QuotaExhausted { service_id, .. } =
+                    super::retention::enforce_bounded(&tx, admission, &epoch)?
+                {
+                    result.quota_exhausted = Some(service_id);
                 }
                 for loss in &losses_for_write {
                     write_loss(&tx, loss)?;
@@ -1479,6 +1589,7 @@ impl Traffic {
                         rejected: result.rejected,
                         stale: result.stale,
                         losses: losses_for_write.len(),
+                        late_after_floor,
                         committed_sequence: through_sequence,
                     },
                     published,
@@ -1544,6 +1655,226 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// How long an eviction tombstone stays useful.
+const TOMBSTONE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Hard row cap per tombstone table; overflow prunes oldest, never unbounded.
+const TOMBSTONE_CAP: i64 = 100_000;
+
+/// Why a replayed row must not be written back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Resurrection {
+    /// `capture_sequence <= capture_floor` for this epoch: the range was evicted.
+    BelowFloor,
+    /// A flow tombstone says the whole flow was evicted in this epoch.
+    FlowEvicted,
+    /// A message ordinal `<= flow_message_watermark` was trimmed from an active
+    /// flow; the row is gone on purpose.
+    OrdinalTrimmed,
+}
+
+impl Resurrection {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::BelowFloor => "late_after_floor",
+            Self::FlowEvicted => "late_after_eviction",
+            Self::OrdinalTrimmed => "late_after_ordinal_trim",
+        }
+    }
+}
+
+/// Decide whether a durable row is a replay of already-evicted data.
+///
+/// Only trusted identifiers are used: the spool-assigned `capture_sequence` and
+/// the producer's per-direction `ordinal`. Wall-clock time is never consulted, so
+/// a clock jump cannot drop a genuinely new row. A row is dropped **only** when
+/// it is provably inside an evicted range in the same epoch.
+pub(super) fn resurrects(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    service_id: &str,
+    sequence: u64,
+    epoch: &str,
+    ordinal: Option<(i64, u64)>,
+) -> anyhow::Result<Option<Resurrection>> {
+    if sequence == 0 || epoch.is_empty() {
+        // The live path has no durable position and no floors.
+        return Ok(None);
+    }
+    let floor: Option<i64> = tx
+        .query_row(
+            "SELECT evicted_through_seq FROM capture_floor WHERE service_id=?1 AND epoch=?2",
+            params![service_id, epoch],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if floor.is_some_and(|floor| sequence <= floor.max(0) as u64) {
+        return Ok(Some(Resurrection::BelowFloor));
+    }
+    // A whole-flow eviction is recorded only when the flow row is gone.
+    let tombstoned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_flow_tombstones WHERE flow_id=?1 AND evicted_ms>=?2)",
+        params![flow_id, now_ms() - TOMBSTONE_TTL_MS],
+        |row| row.get(0),
+    )?;
+    if tombstoned {
+        return Ok(Some(Resurrection::FlowEvicted));
+    }
+    // An ordinal watermark only applies when the row is actually missing, so a
+    // retained message is never dropped by a stale watermark.
+    if let Some((direction, ordinal)) = ordinal {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM traffic_messages_zstd WHERE id=?1)",
+            [format!("{flow_id}:{direction}:{ordinal}")],
+            |row| row.get(0),
+        )?;
+        if !present {
+            let watermark: Option<i64> = tx
+                .query_row(
+                    "SELECT max_ordinal FROM flow_message_watermark WHERE flow_id=?1 AND direction=?2",
+                    params![flow_id, direction],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if watermark.is_some_and(|watermark| ordinal <= watermark.max(0) as u64) {
+                return Ok(Some(Resurrection::OrdinalTrimmed));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Raise the per-service eviction floor in the caller's transaction.
+///
+/// `sequence` is the highest trusted durable sequence of the rows just deleted,
+/// taken from their stored rows. A zero/absent sequence raises nothing: an
+/// unknown position must never create a floor that could drop real data.
+pub(super) fn raise_floor(
+    tx: &Transaction<'_>,
+    service_id: &str,
+    epoch: &str,
+    sequence: u64,
+) -> anyhow::Result<()> {
+    if service_id.is_empty() || epoch.is_empty() || sequence == 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO capture_floor(service_id,epoch,evicted_through_seq,evicted_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(service_id) DO UPDATE SET evicted_through_seq=CASE WHEN epoch=excluded.epoch THEN MAX(evicted_through_seq,excluded.evicted_through_seq) ELSE excluded.evicted_through_seq END, epoch=excluded.epoch,evicted_ms=excluded.evicted_ms",
+        params![service_id, epoch, sequence as i64, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Record that message ordinals up to `ordinal` were trimmed from an active flow.
+pub(super) fn raise_watermark(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    direction: i64,
+    ordinal: u64,
+) -> anyhow::Result<()> {
+    if flow_id.is_empty() || ordinal == 0 || !(1..=2).contains(&direction) {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO flow_message_watermark(flow_id,direction,max_ordinal,updated_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(flow_id,direction) DO UPDATE SET max_ordinal=MAX(max_ordinal,excluded.max_ordinal),updated_ms=excluded.updated_ms",
+        params![flow_id, direction, ordinal as i64, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Record a flow tombstone, keeping both the TTL and the row count bounded.
+pub(super) fn tombstone_flow(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    service_id: &str,
+    reason: &'static str,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    tx.execute(
+        "DELETE FROM traffic_flow_tombstones WHERE evicted_ms<?1",
+        [now - TOMBSTONE_TTL_MS],
+    )?;
+    tx.execute(
+        "INSERT INTO traffic_flow_tombstones(flow_id,service_id,evicted_ms,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(flow_id) DO UPDATE SET evicted_ms=excluded.evicted_ms,reason=excluded.reason",
+        params![flow_id, service_id, now, reason],
+    )?;
+    // Overflow prunes the oldest rows; the table never grows without bound.
+    let excess: i64 = tx.query_row(
+        "SELECT MAX(0,count(*)-?1) FROM traffic_flow_tombstones",
+        [TOMBSTONE_CAP],
+        |row| row.get(0),
+    )?;
+    if excess > 0 {
+        tx.execute(
+            "DELETE FROM traffic_flow_tombstones WHERE flow_id IN (SELECT flow_id FROM traffic_flow_tombstones ORDER BY evicted_ms LIMIT ?1)",
+            [excess],
+        )?;
+    }
+    Ok(())
+}
+
+/// Record a per-message tombstone, bounded the same way.
+pub(super) fn tombstone_message(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    flow_id: &str,
+    reason: &'static str,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    tx.execute(
+        "DELETE FROM traffic_message_tombstones WHERE evicted_ms<?1",
+        [now - TOMBSTONE_TTL_MS],
+    )?;
+    tx.execute(
+        "INSERT INTO traffic_message_tombstones(message_id,flow_id,evicted_ms,reason) VALUES(?1,?2,?3,?4) ON CONFLICT(message_id) DO UPDATE SET evicted_ms=excluded.evicted_ms,reason=excluded.reason",
+        params![message_id, flow_id, now, reason],
+    )?;
+    let excess: i64 = tx.query_row(
+        "SELECT MAX(0,count(*)-?1) FROM traffic_message_tombstones",
+        [TOMBSTONE_CAP],
+        |row| row.get(0),
+    )?;
+    if excess > 0 {
+        tx.execute(
+            "DELETE FROM traffic_message_tombstones WHERE message_id IN (SELECT message_id FROM traffic_message_tombstones ORDER BY evicted_ms LIMIT ?1)",
+            [excess],
+        )?;
+    }
+    Ok(())
+}
+
+/// Trusted durable extent of one flow's stored rows, read from the rows
+/// themselves before they are deleted.
+///
+/// Returns the highest `capture_sequence` and, per direction, the highest
+/// `ordinal`. Missing keys yield zeros, which raise nothing.
+pub(super) fn eviction_extent(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+) -> anyhow::Result<(u64, Vec<(i64, u64)>)> {
+    let sequence: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(v),0) FROM (SELECT json_extract(hydra_text(data),'$.capture_sequence') AS v FROM traffic_events_zstd WHERE flow_id=?1 UNION ALL SELECT json_extract(hydra_text(data),'$.capture_sequence') FROM traffic_messages_zstd WHERE flow_id=?1 UNION ALL SELECT json_extract(hydra_text(data),'$.capture_sequence') FROM traffic_flows_zstd WHERE id=?1) WHERE typeof(v)='integer'",
+        [flow_id],
+        |row| row.get(0),
+    )?;
+    let ordinals = {
+        let mut statement = tx.prepare(
+            "SELECT json_extract(hydra_text(data),'$.direction'),COALESCE(MAX(json_extract(hydra_text(data),'$.ordinal')),0) FROM traffic_messages_zstd WHERE flow_id=?1 AND typeof(json_extract(hydra_text(data),'$.direction'))='integer' AND typeof(json_extract(hydra_text(data),'$.ordinal'))='integer' GROUP BY 1",
+        )?;
+        statement
+            .query_map([flow_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok((
+        sequence.max(0) as u64,
+        ordinals
+            .into_iter()
+            .map(|(direction, ordinal)| (direction, ordinal.max(0) as u64))
+            .collect(),
+    ))
 }
 
 pub(super) fn field(

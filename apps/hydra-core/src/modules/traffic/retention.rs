@@ -65,6 +65,10 @@ pub(super) fn enforce_bounded(
             if deleted >= VICTIMS_PER_PASS || within_budget(tx, &service, limit)? {
                 break;
             }
+            // Read the trusted durable extent *before* deleting, so the floor
+            // reflects the rows that actually existed. Nothing here uses wall
+            // clock time to decide what may be dropped.
+            let (sequence, ordinals) = super::repository::eviction_extent(tx, &id)?;
             tx.execute(
                 "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2",
                 params![service, id],
@@ -77,13 +81,20 @@ pub(super) fn enforce_bounded(
                 "DELETE FROM traffic_flows_zstd WHERE service_id=?1 AND id=?2",
                 params![service, id],
             )?;
+            // Floors and the tombstone commit in this same transaction as the
+            // delete, so a crash cannot evict rows and forget why.
+            super::repository::raise_floor(tx, &service, epoch, sequence)?;
+            for (direction, ordinal) in ordinals {
+                super::repository::raise_watermark(tx, &id, direction, ordinal)?;
+            }
+            super::repository::tombstone_flow(tx, &id, &service, "quota")?;
             deleted += 1;
         }
         // Then individual messages, still bounded.
         if !within_budget(tx, &service, limit)? && deleted < VICTIMS_PER_PASS {
             let messages = {
                 let mut q = tx.prepare(
-                    "SELECT m.id,m.flow_id,m.data FROM traffic_messages_zstd m WHERE m.service_id=?1 AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=m.flow_id) ORDER BY m.seq LIMIT ?2",
+                    "SELECT m.id,m.flow_id,hydra_text(m.data) FROM traffic_messages_zstd m WHERE m.service_id=?1 AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=m.flow_id) ORDER BY m.seq LIMIT ?2",
                 )?;
                 q.query_map(
                     params![service, VICTIMS_PER_PASS as i64 - deleted as i64],
@@ -91,7 +102,7 @@ pub(super) fn enforce_bounded(
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, Vec<u8>>(2)?,
+                            r.get::<_, String>(2)?,
                         ))
                     },
                 )?
@@ -101,6 +112,13 @@ pub(super) fn enforce_bounded(
                 if deleted >= VICTIMS_PER_PASS || within_budget(tx, &service, limit)? {
                     break;
                 }
+                // One individual trim: its own sequence raises the floor and its
+                // own ordinal raises the active-flow watermark, so a replay of
+                // exactly this message cannot resurrect it.
+                let stored: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                let sequence = stored["capture_sequence"].as_u64().unwrap_or(0);
+                let direction = stored["direction"].as_i64().unwrap_or(0);
+                let ordinal = stored["ordinal"].as_u64().unwrap_or(0);
                 // The marker is keyed by the message, so it is deleted coherently.
                 tx.execute("DELETE FROM traffic_messages_zstd WHERE id=?1", [&id])?;
                 let marker = super::repository::terminal_event_id(&id);
@@ -112,9 +130,13 @@ pub(super) fn enforce_bounded(
                     "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2 AND kind='capture_terminal'",
                     params![service, flow],
                 )?;
+                super::repository::raise_floor(tx, &service, epoch, sequence)?;
+                if (1..=2).contains(&direction) {
+                    super::repository::raise_watermark(tx, &flow, direction, ordinal)?;
+                }
+                super::repository::tombstone_message(tx, &id, &flow, "quota")?;
                 mark_incomplete(tx, &flow)?;
                 deleted += 1;
-                let _ = data;
             }
         }
         if !within_budget(tx, &service, limit)? {
