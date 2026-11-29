@@ -1788,3 +1788,49 @@ async fn repeated_halt_resume_cycles_do_not_leak() {
     drop(spool);
     cleanup(&path);
 }
+
+/// D7 diagnostics: poisoning is a *transition*, so repeated failed replays must
+/// not re-log or re-count it. The loss ledger is the observable proxy for "the
+/// error line was emitted once" (both live in `mark_poisoned`), so a regression
+/// that logs per attempt also inflates this counter per attempt.
+#[tokio::test]
+async fn poison_is_recorded_once_not_per_failed_replay() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+
+    // Make the *first* replay genuinely fail by removing the segment underneath
+    // it: that is the real poisoning path (not the test-only shortcut).
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&segment).unwrap();
+
+    let before = spool.loss().spool_write_error;
+    assert!(
+        spool.replay(&epoch, 0, 16).await.is_err(),
+        "the first replay fails"
+    );
+    assert_eq!(
+        spool.loss().spool_write_error - before,
+        1,
+        "the first failure is the poison transition"
+    );
+    // The consumer retries; a poisoned spool refuses without re-counting.
+    for _ in 0..12 {
+        assert!(spool.replay(&epoch, 0, 16).await.is_err());
+    }
+    assert_eq!(
+        spool.loss().spool_write_error - before,
+        1,
+        "poison must be a single transition, not one record per replay attempt"
+    );
+
+    drop(spool);
+    cleanup(&path);
+}

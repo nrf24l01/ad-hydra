@@ -303,6 +303,12 @@ impl Disk {
             }
         }
         if let Some(error) = failure {
+            tracing::warn!(
+                kind = ?error.kind(),
+                seq = self.next_seq,
+                batch = batch.len(),
+                "capture spool commit failed"
+            );
             if !self.rollback(pre, &created) {
                 self.mark_poisoned(metrics, loss);
             }
@@ -432,6 +438,16 @@ impl Disk {
 
         self.failures = self.failures.saturating_add(1);
         if self.failures >= HALT_AFTER_FAILURES {
+            // Log the *transition* only: `failures` stays above the threshold, so
+            // an unguarded log here would emit on every later failure.
+            if !metrics.halted() {
+                tracing::warn!(
+                    failures = self.failures,
+                    durable_seq = self.durable_seq,
+                    acked_floor = self.acked_floor,
+                    "capture spool halted admission after persistent write failures"
+                );
+            }
             metrics.halt();
         }
         // Release the single probe slot: the next halted admission may probe
@@ -462,6 +478,16 @@ impl Disk {
     }
 
     fn mark_poisoned(&mut self, metrics: &Metrics, loss: &LossLedger) {
+        // `mark_poisoned` is re-entered on every failed replay, so log the
+        // transition once. A poisoned spool refuses replay forever, and an
+        // unguarded `error!` here would emit per consumer attempt.
+        if !self.poisoned {
+            tracing::error!(
+                durable_seq = self.durable_seq,
+                acked_floor = self.acked_floor,
+                "capture spool durability uncertain; admission stopped until restart"
+            );
+        }
         self.poisoned = true;
         self.degraded = true;
         metrics.poisoned.store(true, Ordering::Release);
@@ -784,7 +810,10 @@ pub fn run(
                     } else {
                         disk.replay(&epoch, after, max, &loss, late)
                     };
-                    if result.is_err() {
+                    if let Err(error) = &result
+                        && !metrics.poisoned.load(Ordering::Acquire)
+                    {
+                        tracing::warn!(kind = ?error.kind(), "capture spool replay failed");
                         disk.mark_poisoned(&metrics, &loss);
                     }
                     let _ = reply.send(result);
