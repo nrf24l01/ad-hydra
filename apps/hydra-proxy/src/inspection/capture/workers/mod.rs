@@ -280,6 +280,8 @@ struct Shared {
     shutdown: CancellationToken,
     stale: AtomicU64,
     rejection_dropped: AtomicU64,
+    /// Finals rejected outside `JobQueue::submit` (index full / no workers).
+    final_rejected: AtomicU64,
     alive: AtomicUsize,
 }
 
@@ -315,6 +317,7 @@ impl CaptureWorkers {
             shutdown,
             stale: AtomicU64::new(0),
             rejection_dropped: AtomicU64::new(0),
+            final_rejected: AtomicU64::new(0),
             alive: AtomicUsize::new(0),
         });
         let mut threads = Vec::with_capacity(workers);
@@ -378,32 +381,43 @@ impl CaptureWorkers {
 
     /// Production final entry point. Records the mandatory final pass in the
     /// message's schedule, then submits it.
+    ///
+    /// `observed_len` is the raw L1 byte total (`wire_bytes`), which can exceed
+    /// `final_len` for a capped or backpressured message.
     #[allow(clippy::too_many_arguments)] // Mirrors ReparseJob's explicit context fields.
     pub fn observe_final(
         &self,
         message_id: CaptureMessageId,
         service_id: impl Into<String>,
         final_len: u64,
+        observed_len: u64,
         start: StartLine,
         framing: BodyFraming,
         placement: CapturePlacement,
         completion: ParseCompletion,
     ) -> SubmitOutcome {
-        {
+        let key = message_id.as_string();
+        let ensured = {
+            // The index guard must never be held while taking the rejection lane:
+            // that would invert the worker's `serial -> index` order into
+            // `index -> rejections` and can deadlock the relay.
             let mut index = self.shared.index.lock().unwrap_or_else(|e| e.into_inner());
-            let key = message_id.as_string();
-            if index.ensure(&key, final_len).is_err() {
-                let job = ReparseJob::final_pass(
-                    message_id, service_id, final_len, start, framing, placement, completion,
-                );
-                enqueue_rejection(&self.shared, &job, "worker_index_full");
-                return SubmitOutcome::FinalRejected;
+            match index.ensure(&key, final_len) {
+                Ok(()) => {
+                    index.finalize(&key, final_len);
+                    Ok(())
+                }
+                Err(()) => Err(()),
             }
-            index.finalize(&key, final_len);
-        }
+        };
         let job = ReparseJob::final_pass(
             message_id, service_id, final_len, start, framing, placement, completion,
-        );
+        )
+        .with_observed_len(observed_len);
+        if ensured.is_err() {
+            enqueue_rejection(&self.shared, &job, "worker_index_full");
+            return SubmitOutcome::FinalRejected;
+        }
         submit_shared(&self.shared, job)
     }
 
@@ -418,13 +432,16 @@ impl CaptureWorkers {
         let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         let stats = queue.stats();
         let rejection_dropped = self.shared.rejection_dropped.load(Ordering::Relaxed);
+        let final_rejected = stats
+            .final_rejected
+            .saturating_add(self.shared.final_rejected.load(Ordering::Relaxed));
         WorkerCounters {
             queued: stats.queued,
             dropped_non_final: stats.dropped_non_final,
-            final_rejected: stats.final_rejected,
+            final_rejected,
             stale: self.shared.stale.load(Ordering::Relaxed),
             rejection_dropped,
-            lag: stats.dropped_non_final > 0 || stats.final_rejected > 0 || rejection_dropped > 0,
+            lag: stats.dropped_non_final > 0 || final_rejected > 0 || rejection_dropped > 0,
         }
     }
 
@@ -498,6 +515,7 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
 /// Never blocks on the publisher and never takes a store lock: `submit` must be
 /// safe on the relay task (design §5.5.4 "The relay is never blocked").
 fn enqueue_rejection(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str) {
+    shared.final_rejected.fetch_add(1, Ordering::Relaxed);
     let mut lane = shared.rejections.lock().unwrap_or_else(|e| e.into_inner());
     if lane.len() >= REJECTION_LANE_MAX {
         shared.rejection_dropped.fetch_add(1, Ordering::Relaxed);
@@ -592,12 +610,14 @@ fn run_worker(shared: Arc<Shared>) {
         if shared.stop.load(Ordering::Acquire) || shared.shutdown.is_cancelled() {
             break;
         }
-        if let Some(rejection) = shared
-            .rejections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-        {
+        // Scoped: the lane guard is dropped before `publish_rejected`, which
+        // takes the per-message serial and the index. Holding the lane here
+        // would invert lock order and deadlock against `enqueue_rejection`.
+        let rejection = {
+            let mut lane = shared.rejections.lock().unwrap_or_else(|e| e.into_inner());
+            lane.pop_front()
+        };
+        if let Some(rejection) = rejection {
             publish_rejected(&shared, &rejection.job, rejection.reason);
             continue;
         }
@@ -1023,14 +1043,33 @@ struct PublicationRequest<'a> {
     checkpoint: Option<FinalCheckpoint>,
 }
 
-/// Decide the revision, record the terminal state, then emit.
+/// Decide the revision, record the terminal state, then emit — under a
+/// per-message serial lock.
 ///
-/// The index mutex is the single authority: the state transition (including
+/// The serial lock is what makes emission order match revision order: without
+/// it, two workers can reserve N+1 and N+2 and emit out of order, so an older
+/// `partial` could be delivered after a `final`. The index transition (including
 /// `terminal`) happens before the publisher is called, so a panicking sink
 /// cannot let a later milestone publish a `partial` after a terminal event.
-/// No lock is held across `publish`, and `submit` never takes this path.
+///
+/// Only worker threads reach this path. `submit`/`observe` never take the serial
+/// lock and never call the publisher, so a sink that re-enters `submit` cannot
+/// deadlock a worker. Lock order is always serial -> index; no path takes the
+/// serial while holding the index.
 fn publish(shared: &Arc<Shared>, request: PublicationRequest<'_>) {
     let key = request.job.message_id.as_string();
+    let serial = {
+        let mut index = shared.index.lock().unwrap_or_else(|e| e.into_inner());
+        if index.lock_for(&key).is_none() {
+            // Recovery jobs bypass the live queue, so make sure the entry (and
+            // its serial) exists before publication.
+            let _ = index.ensure(&key, request.generation);
+        }
+        index.lock_for(&key)
+    };
+    let _serial = serial
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
     let reservation = {
         let mut index = shared.index.lock().unwrap_or_else(|e| e.into_inner());
         index.reserve(
@@ -1332,6 +1371,9 @@ struct IndexEntry {
     work_bytes: u64,
     terminal: bool,
     schedule: MilestoneSchedule,
+    /// Serializes revision reservation and emission for this message so that
+    /// delivery order matches revision order.
+    serial: Arc<Mutex<()>>,
 }
 
 /// Bounded per-message generation/revision/schedule index.
@@ -1385,9 +1427,14 @@ impl ActiveIndex {
                 work_bytes: 0,
                 terminal: false,
                 schedule: MilestoneSchedule::new(),
+                serial: Arc::new(Mutex::new(())),
             },
         );
         Ok(())
+    }
+
+    fn lock_for(&self, key: &str) -> Option<Arc<Mutex<()>>> {
+        self.entries.get(key).map(|entry| entry.serial.clone())
     }
 
     /// Route an observed prefix through this message's geometric schedule.

@@ -102,6 +102,22 @@ impl GatePublisher {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).release = true;
         self.wake.notify_all();
     }
+
+    /// Release on drop, so a panicking assertion cannot leave a worker parked
+    /// inside `publish` and hang the pool join.
+    fn arm(&self) -> ReleaseGuard<'_> {
+        ReleaseGuard { publisher: self }
+    }
+}
+
+struct ReleaseGuard<'a> {
+    publisher: &'a GatePublisher,
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.publisher.release();
+    }
 }
 
 impl CapturePublisher for GatePublisher {
@@ -376,6 +392,7 @@ fn final_job_not_admitted_marks_incomplete() {
         shutdown: CancellationToken::new(),
         stale: AtomicU64::new(0),
         rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
         alive: AtomicUsize::new(1),
     });
     let filler = ReparseJob::milestone(
@@ -951,6 +968,7 @@ fn publication_does_not_hold_a_store_lock() {
     );
     let publisher = GatePublisher::new();
     let workers = start(store.clone(), publisher.clone(), 64);
+    let guard = publisher.arm();
     assert_eq!(
         workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
         SubmitOutcome::Queued
@@ -967,7 +985,7 @@ fn publication_does_not_hold_a_store_lock() {
         let _ = sender.send((status.is_ok(), read.is_ok()));
     });
     let result = receiver.recv_timeout(Duration::from_secs(2));
-    publisher.release();
+    drop(guard);
     assert_eq!(result, Ok((true, true)));
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
@@ -1146,6 +1164,7 @@ fn submit_does_not_block_on_a_parked_publisher() {
     );
     let publisher = GatePublisher::new();
     let workers = start(store.clone(), publisher.clone(), 64);
+    let guard = publisher.arm();
     assert_eq!(
         workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
         SubmitOutcome::Queued
@@ -1175,7 +1194,7 @@ fn submit_does_not_block_on_a_parked_publisher() {
             | SubmitOutcome::Dropped
             | SubmitOutcome::FinalRejected
     ));
-    publisher.release();
+    drop(guard);
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -1394,6 +1413,288 @@ fn opaque_event_reports_wire_bytes_and_offset_presence() {
     );
     assert_eq!(event.message.prefix_len, bytes.len() as u64);
     assert_eq!(event.message.opaque_offset, Some(0));
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 2 regressions: lock order (ABBA) and per-message emit ordering
+// ---------------------------------------------------------------------------
+
+/// Build a `CaptureWorkers` facade over a `Shared` without spawning threads, so
+/// a test can drive the admission API directly.
+fn facade(shared: Arc<Shared>) -> CaptureWorkers {
+    CaptureWorkers {
+        shared,
+        threads: Mutex::new(Vec::new()),
+    }
+}
+
+/// Critical: while a worker is emitting a rejection, it must hold neither the
+/// rejection lane nor the index. Holding the lane across `publish_rejected`
+/// (which takes the index) inverted lock order against `observe_final`'s
+/// `index -> rejections` path and could deadlock the relay.
+#[test]
+fn publishing_a_rejection_holds_neither_lane_nor_index() {
+    let directory = temp_dir("abba");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(&store, "abba", CaptureDirection::ClientToServer, 1, REQUEST);
+    let publisher = GatePublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let _guard = publisher.arm();
+    // Queue a rejection; the single worker pops it and parks inside the sink.
+    enqueue_rejection(
+        &workers.shared,
+        &final_job(&handle, 27, ParseCompletion::CleanEof),
+        "worker_queue_full",
+    );
+    assert!(
+        publisher.wait_entered(Duration::from_secs(2)),
+        "worker never reached the publisher"
+    );
+    // Both locks must be free while the sink is parked.
+    assert!(
+        workers.shared.rejections.try_lock().is_ok(),
+        "rejection lane held across publish"
+    );
+    assert!(
+        workers.shared.index.try_lock().is_ok(),
+        "index held across publish"
+    );
+    drop(_guard);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Critical: `observe_final` must return promptly when the index is full, and
+/// the rejection must be counted as real loss.
+#[test]
+fn observe_final_with_a_full_index_returns_and_counts_the_rejection() {
+    let directory = temp_dir("index-full");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let shared = Arc::new(Shared {
+        store: store.clone(),
+        publisher,
+        queue: Mutex::new(JobQueue::new(64, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        // Capacity 1 with a live (non-terminal) entry: no eviction candidate.
+        index: Mutex::new(ActiveIndex::new(1)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
+        alive: AtomicUsize::new(1),
+    });
+    {
+        let mut index = shared.index.lock().unwrap_or_else(|e| e.into_inner());
+        index
+            .ensure(
+                &id("resident", CaptureDirection::ClientToServer, 1).as_string(),
+                1,
+            )
+            .unwrap();
+    }
+    let (sender, receiver) = mpsc::channel();
+    let probe_shared = shared.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let outcome = facade(probe_shared).observe_final(
+            id("overflow", CaptureDirection::ClientToServer, 1),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            ParseCompletion::CleanEof,
+        );
+        let _ = sender.send((outcome, started.elapsed()));
+    });
+    let (outcome, elapsed) = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("observe_final must not block on a full index");
+    assert_eq!(outcome, SubmitOutcome::FinalRejected);
+    assert!(elapsed < Duration::from_millis(500), "blocked {elapsed:?}");
+    let counters = facade(shared.clone()).counters();
+    assert_eq!(counters.final_rejected, 1);
+    assert!(counters.lag, "a rejected final is real loss");
+    assert_eq!(
+        shared
+            .rejections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Publisher that parks **before** recording its first event, so a competing
+/// emission that overtakes it is visible in the recorded order.
+struct ParkFirstPublisher {
+    state: Mutex<ParkState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct ParkState {
+    calls: usize,
+    entered: bool,
+    released: bool,
+    events: Vec<CaptureEvent>,
+}
+
+impl ParkFirstPublisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ParkState::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.entered {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+        true
+    }
+
+    fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .released = true;
+        self.wake.notify_all();
+    }
+
+    /// Release on drop so a failing assertion cannot wedge the pool join.
+    fn arm(&self) -> ParkReleaseGuard<'_> {
+        ParkReleaseGuard { publisher: self }
+    }
+
+    fn wait_events(&self, count: usize, timeout: Duration) -> Vec<CaptureEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.events.len() < count {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+        state.events.clone()
+    }
+}
+
+struct ParkReleaseGuard<'a> {
+    publisher: &'a ParkFirstPublisher,
+}
+
+impl Drop for ParkReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.publisher.release();
+    }
+}
+
+impl CapturePublisher for ParkFirstPublisher {
+    fn publish(&self, event: CaptureEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.calls += 1;
+        if state.calls == 1 {
+            state.entered = true;
+            self.wake.notify_all();
+            while !state.released {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        state.events.push(event);
+        self.wake.notify_all();
+    }
+}
+
+/// Important: emission order must match revision order. An in-flight milestone
+/// must finish emitting before a later final, so no `partial` is delivered
+/// after the `final` and the final carries the highest revision.
+#[test]
+fn final_is_emitted_after_the_partial_it_supersedes() {
+    let directory = temp_dir("emit-order");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "emit-order",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = ParkFirstPublisher::new();
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        publisher.clone(),
+        WorkersConfig {
+            workers: 2,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    );
+    let guard = publisher.arm();
+    // Worker A: milestone in flight, parked inside the sink after reserving.
+    assert_eq!(
+        workers.submit(ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        )),
+        SubmitOutcome::Queued
+    );
+    assert!(
+        publisher.wait_entered(Duration::from_secs(2)),
+        "milestone never reached the publisher"
+    );
+    // Worker B: the final is admitted and must wait for A's emission.
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    // Give B a chance to overtake if the serial were missing.
+    std::thread::sleep(Duration::from_millis(150));
+    drop(guard);
+    let events = publisher.wait_events(2, Duration::from_secs(2));
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0].message.state,
+        CaptureState::Partial,
+        "the older partial must be delivered first"
+    );
+    assert_eq!(events[1].message.state, CaptureState::Final);
+    assert!(
+        events[1].message.revision > events[0].message.revision,
+        "final revision {} must exceed partial revision {}",
+        events[1].message.revision,
+        events[0].message.revision
+    );
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
 }
