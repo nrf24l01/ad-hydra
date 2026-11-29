@@ -295,6 +295,20 @@ def run(args) -> tuple[int, dict]:
         },
         "profile": args.profile,
         "host": host_limits(),
+        "conditions": {
+            "enforced_cpus_per_child": args.cpus,
+            "enforced_rss_bytes_per_child": (args.rss_mib * 1024 * 1024) if args.rss_mib else None,
+            "per_child_note": (
+                "sched_setaffinity + RLIMIT_AS are applied to EACH child, so the "
+                "two-process fixture has a 4 vCPU / 4 GiB ceiling in total, not a "
+                "2 vCPU / 2 GiB global one"
+            ),
+            "global_cgroup_limit": host_limits()["cgroup"],
+            "global_cgroup_note": (
+                "the session cgroup sets no memory or cpu limit, so no global "
+                "2 GiB/2 vCPU bound is claimed; only the per-child limits are real"
+            ),
+        },
         "results": [],
     }
     results = report["results"]
