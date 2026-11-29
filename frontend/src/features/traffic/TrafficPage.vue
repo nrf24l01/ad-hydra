@@ -10,6 +10,7 @@ import TrafficQuery from './TrafficQuery.vue'
 import FlowConversation from './FlowConversation.vue'
 import SessionList from './SessionList.vue'
 import GlobalSearch from './GlobalSearch.vue'
+import CaptureStatusBanner from './CaptureStatusBanner.vue'
 import { flowRows,mergeFlows,messageRows,visibleFlows,text,serviceProtocol,type Flow,type Message } from './traffic'
 import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
 import { eventMessage,liveEvent,mergeMessages,receiveMessageUpdate,updateFlows } from './live'
@@ -303,6 +304,7 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
 <template>
  <section id="traffic-workspace" :class="expanded?'fixed inset-0 z-40 flex flex-col gap-3 bg-background p-3':'space-y-3'">
   <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground" :title="countersScopeTitle" aria-describedby="traffic-live-scope">{{liveStateText}}<span id="traffic-loaded-count" :title="loadedScopeTitle"> · {{loadedLabel}}</span><span v-if="selected" id="traffic-selection-message-count" title="Decoded messages currently loaded for the selected session only."> · {{selectionMessageLabel}}</span><span id="traffic-live-scope" class="sr-only">{{statusScopeDescription}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
+  <CaptureStatusBanner />
   <p v-if="liveNotice" role="status" class="text-xs text-muted-foreground">{{liveNotice}}</p>
   <TrafficQuery v-if="advanced" @search="search" />
   <GlobalSearch v-if="searchOpen" :result="searchResult" :loading="searchLoading" :error="searchError" :services="services" @search="receiveSearch" @more="moreSearch" @select="openSearchResult" @clear="clearSearch" />

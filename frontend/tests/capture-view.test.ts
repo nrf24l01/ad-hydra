@@ -28,6 +28,7 @@ import { receiveMessageUpdate } from '../src/features/traffic/live'
 import { messageRows, type Message } from '../src/features/traffic/traffic'
 import { parseServerFrame } from '../src/features/traffic/liveSocket'
 import { captureBodyPath } from '../src/features/traffic/captureClient'
+import { captureHaltView, formatHaltedDuration } from '../src/features/traffic/captureStatus'
 
 function message(row: Record<string, unknown>): Message {
  return messageRows({ items: [row], next_cursor: null })[0]!
@@ -362,4 +363,46 @@ test('conversation counters separate captured messages from decoded fields', () 
  expect(one).toMatchObject({ captured: 1, fields: 1, label: '1 captured message · 1 decoded field' })
  const many = captureCounters([{ fields: { a: {}, b: {} } }, { fields: {} }])
  expect(many.label).toBe('2 captured messages · 2 decoded fields')
+})
+
+test('a halted spool renders the capture-halted indicator with rejections and total halted time', () => {
+ const view = captureHaltView({
+  store_bytes: 1024, store_messages: 2, store_evicted: 0, spool_path_hash: 'a'.repeat(64),
+  spool_durable_sequence: 10, spool_acked_floor: 8, spool_degraded: true,
+  spool_halted: true, spool_halt_rejections: 1234, spool_resumes: 7,
+  spool_degraded_events: 9, spool_halted_ms: 45678, worker_queue_depth: 0,
+  reparse_lag: 0, protocol_version: 1,
+ })
+ expect(view).toMatchObject({ title: 'Capture halted', rejections: '1,234 rejections', haltedFor: '45s' })
+ expect(view?.summary).toContain('1,234 capture admissions have been refused')
+})
+
+test('a healthy, degraded-only, missing or legacy capture block renders no halted indicator', () => {
+ expect(captureHaltView({ spool_halted: false, spool_degraded: true, spool_halt_rejections: 0 })).toBeUndefined()
+ expect(captureHaltView({ spool_halted: false, spool_degraded: false })).toBeUndefined()
+ expect(captureHaltView(null)).toBeUndefined()
+ expect(captureHaltView(undefined)).toBeUndefined()
+ // An old wire without the field must not be mistaken for measured health.
+ expect(captureHaltView({ store_bytes: 10 })).toBeUndefined()
+})
+
+test('a halted spool with missing counters stays honest instead of rendering zero', () => {
+ const view = captureHaltView({ spool_halted: true })
+ expect(view).toBeDefined()
+ expect(view?.rejections).toBeUndefined()
+ expect(view?.haltedFor).toBeUndefined()
+ expect(view?.summary).not.toContain('0')
+ // A zero that the Proxy really measured is shown; absence is not turned into zero.
+ expect(captureHaltView({ spool_halted: true, spool_halt_rejections: 0, spool_halted_ms: 0 }))
+  .toMatchObject({ rejections: '0 rejections', haltedFor: '0 ms' })
+})
+
+test('halted duration is formatted readably', () => {
+ expect(formatHaltedDuration(0)).toBe('0 ms')
+ expect(formatHaltedDuration(999)).toBe('999 ms')
+ expect(formatHaltedDuration(1000)).toBe('1s')
+ expect(formatHaltedDuration(45_678)).toBe('45s')
+ expect(formatHaltedDuration(90_000)).toBe('1m 30s')
+ expect(formatHaltedDuration(3_600_000)).toBe('1h')
+ expect(formatHaltedDuration(3_930_000)).toBe('1h 5m')
 })
