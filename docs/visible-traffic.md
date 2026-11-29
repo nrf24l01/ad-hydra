@@ -7,17 +7,19 @@ is the primary artifact.
 > **Status at this revision.** Capture is **opt-in**: the compiled default is off, and a new install
 > turns it on by writing an explicit `capture` block with a path the systemd unit can write. An
 > upgrade preserves the existing `proxy.json`, so an older host stays off until an operator adds that
-> block. The capture pipeline itself is still not wired end to end — capability negotiation, status
-> counters, spool startup and the capture test harnesses remain open, so an enabled store may still
-> show no rows. Gates are listed in
-> [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Decisions and bounds:
+> block. The pipeline is wired end to end: Proxy advertises capture protocol v1, Core's
+> `CaptureConsumer` reads the durable spool and ACKs only committed batches, `GET
+> /api/v1/system/proxy` reports the store, worker and spool counters, and the spool opens at Proxy
+> startup. Evidence and remaining gaps:
+> [the current handoff](HANDOFF.md#capture-rework--current-state-2026-11-29). Decisions and bounds:
 > [ADR-C](adr/ADR-C-capture-rework.md).
 
 ## What it does and does not do
 
-- **Does:** keep up to **8 MiB of raw bytes per HTTP message** (request or response, per direction)
-  in a bounded Proxy store, re-parse that prefix from byte 0 at geometric milestones and at EOF,
-  and show the raw bytes, parsed fields, and explicit completeness/availability states.
+- **Does:** keep up to **8 MiB of raw bytes per captured message** (HTTP request, response or UDP
+  datagram, per direction) in a bounded Proxy store, re-parse that prefix from byte 0 at geometric
+  milestones and at EOF, and show the raw bytes, parsed fields, and explicit
+  completeness/availability states.
 - **Does not:** block, delay, rewrite, or drop traffic based on capture. Forwarding is unchanged and
   capture limits only end capture, never the connection.
 - **Does not:** prevent large or streamed bodies from being forwarded. That is a separate open
@@ -36,13 +38,14 @@ Hydra ships as two static x86_64 musl binaries with the Vue console embedded. Th
 sudo bash install-hydra.sh --source github
 ```
 
-`--source github` downloads the public `hydra-latest` release archive (no token) and verifies its
-SHA-256 checksums, build commit and static ELF headers. Do **not** omit the flag on a host without
-S3 credentials: the default source is S3 and will prompt for an endpoint, bucket and keys.
+`--source github` downloads the public `hydra-latest` release archive (no token) and verifies the
+release tag, the archive's SHA-256 checksums and the static x86_64 ELF headers. Do **not** omit the
+flag on a host without S3 credentials: the default source is S3 and will prompt for an endpoint,
+bucket and keys (S3 also verifies a build-commit metadata field).
 
-The console listens on `127.0.0.1:8080` by default. If that port is already taken — Docker commonly
-publishes it — pass `--core-port` and the installer uses the new port everywhere (unit, health check,
-console URL):
+The console serves HTTPS on `127.0.0.1:8080` by default (open `https://localhost:8080`). If that port
+is already taken — Docker commonly publishes it — pass `--core-port` and the installer uses the new
+port everywhere (unit, health check, console URL):
 
 ```bash
 sudo bash install-hydra.sh --source github --core-port 18080
@@ -115,6 +118,8 @@ Omitted keys keep their compiled defaults. The remaining keys and their validate
 | `jobs` | 64 | 64 | 1 – 1024 |
 | `metadata_bytes` | 8388608 (8 MiB) | 8388608 (8 MiB) | 64 KiB – 64 MiB |
 | `gate_ms` | 250 | 250 | 0 – 5000 |
+| `spool_path` | `/var/lib/hydra-proxy/capture-spool` | not written | required, non-empty |
+| `spool_quota_bytes` | 67108864 (64 MiB) | not written | 8 MiB – 512 MiB |
 
 3. **Keep the path under `/var/lib/hydra-proxy/`.** The installer's unit runs with
    `ProtectSystem=strict` and only `/var/lib/hydra-proxy` and `/run/hydra-proxy` writable. A legacy
@@ -122,7 +127,10 @@ Omitted keys keep their compiled defaults. The remaining keys and their validate
    installed host unless the unit is changed. The installer's fresh config and this guide use
    `/var/lib/hydra-proxy/capture-store` (and the event spool defaults to
    `/var/lib/hydra-proxy/capture-spool`). The store creates its own directory `0700`, owned by the
-   Proxy user; a symlinked or foreign-owned path is refused at startup.
+   Proxy user; a symlinked or foreign-owned path is refused, and Proxy then logs
+   `capture root is unusable; using the state directory` and falls back to
+   `/var/lib/hydra-proxy/capture`. If the fallback also fails, capture is marked unavailable and the
+   relay continues without it.
 4. Keep `ram_bytes` well under the unit's `MemoryMax=512M`. Config validation does not know about
    the unit limit.
 5. Restart Proxy (skip on a fresh install, where the installer already restarted it) and check the
@@ -133,8 +141,8 @@ sudo systemctl restart hydra-proxy
 sudo journalctl -u hydra-proxy -n 20 | grep -E 'capture store opened|capture disabled by config'
 ```
 
-Capture config is read at startup; there is no hot reload. A rejected value fails startup with the
-key name in the error, rather than silently disabling capture.
+Capture config is read at startup; there is no hot reload. An out-of-range value fails startup
+with the key name in the error (`capture_store.*`); it is never silently ignored.
 
 ## Upgrade order
 
@@ -162,8 +170,8 @@ independent, so a message can be `final` and `evicted` at the same time.
 | Retention | Retained, Partially retained, Expired | Whether the store still holds the record. |
 | Completeness | `entire_parse`, `capture_incomplete`, `capture gap` | Full-prefix parse succeeded; capture stopped early; events were lost. |
 
-Every non-final state carries a **reason** rendered from an allowlisted set (for example
-`message_cap`, `append_queue_full`, `ram_budget`, `store_quota`, `store_tail_lost`,
+A partial, opaque, incomplete or aborted message carries a **reason** rendered from an allowlisted
+set (for example `message_cap`, `append_queue_full`, `ram_budget`, `store_quota`, `store_tail_lost`,
 `worker_queue_full`, `http2_passthrough`, `conflicting_framing`, `evicted`, `expired`). An unknown
 reason is shown as a generic state, never as raw server text. The UI must not show "no decoded
 messages" as if no traffic existed: an `opaque` or `incomplete` message shows its observed bytes
@@ -173,19 +181,32 @@ Byte totals come from the server (`wire_bytes`, `entity_bytes`, `parsed_through`
 `bytes_reparsed`). The UI never infers them from a preview, and never claims completeness it did
 not receive.
 
+The traffic page polls `GET /api/v1/system/proxy` every 5 s (hidden tabs skip) and shows a
+**Capture halted** banner only when the Proxy reports `spool_halted: true`, with lifetime refusals
+(`spool_halt_rejections`) and total halted time (`spool_halted_ms`, all episodes). The status block
+also carries `spool_degraded`, `spool_degraded_events` and `spool_resumes`, but those are not yet
+rendered. A missing `capture` block (older Proxy) or a failed poll shows nothing.
+
 ## Bounded body fetch
 
 Full bodies are never sent over the WebSocket or as one JSON row. They are read through the
 authenticated route `GET /api/v1/traffic/messages/{id}/body?offset=&limit=&generation=` with
-`limit ≤ 262144` bytes per request, chunked by offset. The request must name the expected
-`generation`; a mismatch returns `409` instead of serving a different prefix. Expired/evicted
-returns `410` with a reason, unknown returns `404`, pending returns `409`. Each read is audited and
-uses the same permissions as decoded traffic — there is no anonymous or bulk-export path.
+`limit ≤ 262144` bytes per request (default 65,536), chunked by offset. Pass the row's `generation`
+to pin the prefix the operator is looking at; a mismatch returns `409` instead of serving a
+different prefix. Expired/evicted returns `410` with a reason, unknown returns `404`, pending
+returns `409`. Each read is audited and uses the same permissions as decoded traffic — there is no
+anonymous or bulk-export path.
 
 ## Hard limits
 
 - **8,388,608 bytes per message.** Above it, capture stops, the message is `incomplete`
   (`message_cap`), and forwarding continues unchanged. Exactly at the cap the final parse runs.
+- **512 simultaneously active messages** (admission cap; the quota-derived value is clamped to
+  16–512). Past it, new messages are not captured until active ones finish — a temporary rejection
+  that recovers, never a permanent stop. Forwarding is unaffected.
+- **8,192 retained terminal messages**, plus the 512 active slots (8,704 hard index ceiling). The
+  worker reclaims the oldest terminal, unpinned messages first; at the hard ceiling new messages are
+  refused until slots free.
 - **256 MiB store quota** (default). Oldest finalized messages are evicted first; an active message
   evicted under pressure is marked explicitly.
 - **1 h retention after final**, or earlier under quota pressure.
@@ -198,9 +219,9 @@ uses the same permissions as decoded traffic — there is no anonymous or bulk-e
 
 | Symptom | Cause to check |
 | --- | --- |
-| No captured traffic at all | Check the journal for `capture disabled by config`. Capture is opt-in: an upgraded host keeps its old `proxy.json`, so it stays off until the `capture` block is added. On a fresh install the installer writes `enabled: true`, so a still-empty console points at the capability gate below. |
-| Proxy fails to start after enabling | Path outside the unit's writable paths, symlinked/foreign-owned directory, or an out-of-range value. The error names the key. |
-| Store opens but the console stays empty | Core/Proxy capture capability negotiation; see the open gates in [HANDOFF.md](HANDOFF.md#capture-rework--in-progress-2026-11-29). |
+| No captured traffic at all | Check the journal for `capture disabled by config`. Capture is opt-in: an upgraded host keeps its old `proxy.json`, so it stays off until the `capture` block is added. On a fresh install the installer writes `enabled: true`; if the journal says `capture unavailable; relay continues without capture`, the store or spool could not open and the error names why. |
+| Proxy fails to start after enabling | An out-of-range value in the `capture` block; the error names the key (`capture_store.*` or `capture_spool.*`). A missing or unusable path is not fatal — Proxy falls back and logs a warning instead. |
+| Store opens but the console stays empty | Check the `capture` block on `GET /api/v1/system/proxy`. `store_messages`/`store_bytes` above zero means the Proxy is storing bytes, so the gap is on Core ingest: compare `spool_durable_sequence` with `spool_acked_floor` and check the Core journal. Zero `store_messages` with zero `store_evicted` means nothing reached a captured flow. |
 | Messages stuck at `Parsing` | Worker queue saturated or a final job could not be admitted; the state carries `worker_queue_full`. |
 | Body fetch returns `410` | The record was evicted or expired; the last known byte count is shown, not an empty view. |
 | Body fetch returns `409` | Wrong `generation`, or the message is still pending. Reload and retry with the current generation. |
