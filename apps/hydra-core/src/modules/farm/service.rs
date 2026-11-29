@@ -303,7 +303,8 @@ impl Farm {
                 let tx = db.transaction()?;
                 let sql = match kind.as_str() {
                     "targets" => "DELETE FROM farm_targets WHERE id=?1 AND revision=?2",
-                    "exploits" => "DELETE FROM farm_exploits WHERE id=?1 AND revision=?2",
+                    // Exploits must go through `delete_exploit` so their versions
+                    // and artifact blobs cannot be orphaned.
                     "services" => "DELETE FROM farm_services WHERE id=?1 AND revision=?2",
                     "teams" => "DELETE FROM farm_teams WHERE id=?1 AND revision=?2",
                     _ => anyhow::bail!("invalid resource"),

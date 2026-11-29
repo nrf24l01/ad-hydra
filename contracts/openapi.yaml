@@ -244,6 +244,16 @@ paths:
       responses:
         '200':
           description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
   /api/v1/farm/exploits/{id}/versions:
     get:
       tags:
@@ -358,6 +368,30 @@ paths:
           type: string
       responses:
         '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      tags:
+      - farm
+      summary: Delete exactly one run. The age-based rotate endpoint above is unchanged.
+      operationId: delete_run
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
           description: ''
           content:
             application/json:

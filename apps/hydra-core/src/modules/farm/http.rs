@@ -13,7 +13,12 @@ use serde_json::{Value, json};
 pub(super) struct Error(pub(super) StatusCode, pub(super) String);
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, e.to_string())
+        // A state conflict is not a malformed request; keep 409 distinct.
+        if e.downcast_ref::<super::Conflict>().is_some() {
+            Self(StatusCode::CONFLICT, e.to_string())
+        } else {
+            Self(StatusCode::BAD_REQUEST, e.to_string())
+        }
     }
 }
 impl IntoResponse for Error {
@@ -220,16 +225,22 @@ async fn delete_target(
         .await?;
     Ok(Json(json!({"deleted":true})))
 }
-#[utoipa::path(delete,path="/api/v1/farm/exploits/{id}",params(("id"=String,Path),("revision"=i64,Query)),responses((status=200)),tag="farm")]
+#[utoipa::path(delete,path="/api/v1/farm/exploits/{id}",params(("id"=String,Path),("revision"=i64,Query)),responses((status=200,body=Object),(status=409,body=Object)),tag="farm")]
 async fn delete_exploit(
     State(s): State<Farm>,
     h: HeaderMap,
     Path(id): Path<String>,
     Query(r): Query<Revision>,
 ) -> Result<Json<Value>, Error> {
-    s.delete(actor(&s, &h).await?, "exploits".into(), id, r.revision)
+    let deleted = s
+        .delete_exploit(actor(&s, &h).await?, id, r.revision)
         .await?;
-    Ok(Json(json!({"deleted":true})))
+    Ok(Json(json!({
+        "deleted":true,
+        "versions_removed":deleted.versions,
+        "blobs_removed":deleted.blobs,
+        "runs_retained":deleted.runs_retained
+    })))
 }
 #[utoipa::path(get,path="/api/v1/farm/exploits/{id}/versions",params(("id"=String,Path)),responses((status=200,body=Object)),tag="farm")]
 async fn versions(
@@ -255,6 +266,16 @@ async fn rotate(
         .await?;
     Ok(Json(json!({"deleted":deleted})))
 }
+/// Delete exactly one run. The age-based rotate endpoint above is unchanged.
+#[utoipa::path(delete,path="/api/v1/farm/runs/{id}",params(("id"=String,Path)),responses((status=200,body=Object),(status=409,body=Object)),tag="farm")]
+async fn delete_run(
+    State(s): State<Farm>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    s.delete_run(actor(&s, &h).await?, id).await?;
+    Ok(Json(json!({"deleted":true})))
+}
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(
@@ -271,6 +292,7 @@ async fn rotate(
         logs,
         delete_target,
         delete_exploit,
+        delete_run,
         versions,
         rotate,
         super::effectiveness_http::effectiveness,
@@ -318,7 +340,7 @@ pub fn router(s: Farm) -> Router {
             put(upload).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .route("/api/v1/farm/runs", get(runs).post(run).delete(rotate))
-        .route("/api/v1/farm/runs/{id}", get(details))
+        .route("/api/v1/farm/runs/{id}", get(details).delete(delete_run))
         .route("/api/v1/farm/runs/{id}/logs", get(logs))
         .route("/api/v1/farm/runs/{id}/cancel", post(cancel))
         .route("/api/v1/farm/runs/{id}/retry", post(retry))

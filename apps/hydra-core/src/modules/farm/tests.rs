@@ -21,7 +21,7 @@ pub(super) async fn setup() -> (Farm, std::path::PathBuf) {
         dir,
     )
 }
-fn target() -> Target {
+pub(super) fn target() -> Target {
     Target {
         id: "local".into(),
         name: "authorized toy target".into(),
