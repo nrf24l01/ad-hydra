@@ -25,7 +25,7 @@ use prost::Message;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     os::unix::fs::FileExt,
     path::PathBuf,
     sync::{
@@ -816,6 +816,10 @@ impl Disk {
             match self
                 .current
                 .set_len(0)
+                // Rewind explicitly as well: `set_len` does not move the handle's
+                // file position, and a stale position would write the next records
+                // past a sparse zero hole (unreadable on replay).
+                .and_then(|_| self.current.seek(SeekFrom::Start(0)).map(|_| ()))
                 .and_then(|_| self.current.sync_all())
             {
                 Ok(()) => {

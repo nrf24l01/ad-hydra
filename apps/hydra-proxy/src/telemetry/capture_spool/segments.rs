@@ -91,10 +91,15 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 }
 
 /// Create a new empty segment, refusing to reuse an existing name.
+///
+/// Opened in **append** mode on purpose: every segment handle the writer holds
+/// must place writes at end-of-file, so truncating a segment can never leave the
+/// handle's file position ahead of the data (which silently produced a sparse
+/// zero hole and unreadable records).
 pub fn create_segment(dir: &Path, index: u64) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .write(true)
+        .append(true)
         .create_new(true)
         .mode(0o600)
         .open(format::segment_path(dir, index))

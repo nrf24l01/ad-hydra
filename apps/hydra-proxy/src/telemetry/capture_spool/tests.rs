@@ -2120,3 +2120,58 @@ async fn repeated_record_corruption_stays_bounded_and_never_poisons() {
     drop(spool);
     cleanup(&path);
 }
+
+/// D7: replaying from a lagging cursor while ACK/trim unlinks segments must never
+/// quarantine a live range. This mirrors Core: it replays from its committed
+/// cursor, which lags the proxy's ACK floor.
+#[tokio::test]
+async fn replay_from_a_lagging_cursor_never_quarantines_live_segments() {
+    let (path, config) = temp_config(4 * 1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let epoch = spool.epoch().to_owned();
+
+    let mut committed = 0u64;
+    for round in 0..12 {
+        for _ in 0..80 {
+            assert_eq!(
+                spool.try_admit(event("svc", 3, 700)),
+                super::AdmissionOutcome::Admitted
+            );
+        }
+        spool.flush_for_test();
+
+        // Core replays from its own (lagging) cursor before committing.
+        let batches = spool.replay(&epoch, committed, 256).await.unwrap();
+        let delivered: Vec<u64> = batches
+            .iter()
+            .flat_map(|batch| batch.events.iter())
+            .map(|event| event.capture_sequence)
+            .collect();
+        assert!(
+            !delivered.is_empty(),
+            "round {round}: nothing delivered from cursor {committed}: {:?}",
+            spool.status()
+        );
+
+        // Core commits up to the last delivered sequence, then ACKs.
+        let through = *delivered.last().unwrap();
+        spool.ack(&epoch, through).await.unwrap();
+        committed = through;
+
+        assert_eq!(
+            spool.status().quarantined_ranges,
+            0,
+            "round {round}: a live segment was quarantined: {:?}",
+            spool.status()
+        );
+        assert_eq!(
+            spool.holes_for_test(),
+            Vec::new(),
+            "round {round}: replay invented holes: {:?}",
+            spool.status()
+        );
+    }
+
+    drop(spool);
+    cleanup(&path);
+}
