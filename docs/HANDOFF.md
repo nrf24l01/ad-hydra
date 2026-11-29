@@ -47,3 +47,54 @@ The fixes preceding that run were a TLS fixture using the shared configuration r
 4. Record new evidence and limitations here or in [progress](../PROGRESS.md), and document compatibility decisions. Recheck current Actions after a push; previous success is not evidence for a new commit.
 
 No new feature priority is inferred here. Continue the user's requested work; use unresolved limits above as constraints and investigate a concrete regression before changing behavior.
+
+## Capture rework — IN PROGRESS (2026-11-29)
+
+This section is a working-state note, not a completion claim. It records what exists, what is
+default-off, and which gates still block "an operator enables capture and sees traffic".
+
+**Baseline.** Working tree after `1269d4c` plus uncommitted capture work owned by other agents
+(Core ingest/body route, Proxy relay/spool, proto, `config/proxy.example.json`, migration
+`0028_capture_spool_state.sql`). Re-inspect `git status` and `git log` before relying on any line
+below. Accepted decisions: [`docs/adr/ADR-C-capture-rework.md`](adr/ADR-C-capture-rework.md) and
+[`DECISIONS.md` 039](../DECISIONS.md). Operator guide:
+[`docs/visible-traffic.md`](visible-traffic.md).
+
+**Present in the tree (read, not deployed).** Bounded capture store (RAM threshold, disk backing,
+quota, TTL, recovery); reparse workers with geometric milestones plus a mandatory final pass that
+re-reads the prefix from byte 0; relay capture hooks for TCP and UDP; additive
+`CaptureMessage`/`GetCaptureBody`/`AckCapture` contracts; Core projection, reorder window and body
+route; raw-first UI components with an allowlisted state/reason/availability label set; durable
+spool and Core consumer as modules with unit tests.
+
+**Open release gates — a default install does not show captured traffic.**
+
+1. Capture is **off by default** (`apps/hydra-proxy/src/config/mod.rs:54`), and the installer writes
+   `/etc/hydra/proxy.json` without a `capture` block
+   (`scripts/install-hydra.sh:507`). An installed host shows no capture until an operator adds the
+   block and restarts Proxy.
+2. The default store path `/var/lib/hydra/proxy/capture-store` is outside the installer unit's
+   writable paths (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy`,
+   `scripts/install-hydra.sh:429`). Under the installer the path must be
+   `/var/lib/hydra-proxy/capture-store`.
+3. At this snapshot the live telemetry subscriber still requests protocol version 0
+   (`apps/hydra-core/src/infrastructure/proxy_client/mod.rs:59`), so Proxy counts capture events as
+   unsupported and drops them, and `CaptureConsumer::new` appears only in tests. Unless that wiring
+   lands, enabling capture yields no Core rows. Re-verify before release.
+4. `ProxyStatus` capture fields are declared in the proto but not populated
+   (`apps/hydra-proxy/src/grpc/control.rs:37` uses `..Default::default()`), and Core's
+   `ProxyView`/`hydra-core status` expose no capture counters. Until wired, verify enablement from
+   the Proxy journal (`capture store opened` / `capture disabled by config`), not from status.
+5. The durable spool is not opened at process start (`CaptureSpool::open` appears only in tests and
+   the ack test), so the ACK/replay path is not live even though the code and `synchronous=FULL`
+   check exist.
+6. Task 14 harnesses (`tests/e2e/visible_traffic.py`, `tests/performance/capture.py`,
+   `tests/resilience/capture_restart.py`, `scripts/check-visible-traffic.sh`) do not exist yet, and
+   `.github/workflows/ci.yml` has no capture job. No CI job has verified this rework.
+
+**Checks that do exist.** `cargo test -p hydra-proxy config::`, `cargo test -p hydra-proxy` capture
+modules, `cargo test -p hydra-core` ingest/body modules, and `scripts/check-contracts.sh`. Run the
+full sequence from [`VERIFICATION.md`](VERIFICATION.md) before any release claim.
+
+**Not claimed.** No measured RSS/CPU/load result, no fresh-VM install, no deployment, and no
+enforcement change. The 8 MiB cap is a capture limit, not large-body prevention (PD-1 stays open).

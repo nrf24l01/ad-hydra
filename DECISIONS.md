@@ -537,3 +537,40 @@ capped at 64; the cap no longer decides event boundaries.
   never leaks across messages, and small pre-compaction outputs are unchanged. The decoded
   `Vec<ParsedMessage>` per feed is bounded by `MAX_INPUT` (≤17 messages). No queue,
   gRPC batch, transport or Core validation limit was raised and no data is truncated.
+
+## 039 — Visible traffic capture rework (ADR-C1..C9)
+
+Index entry only. The accepted decisions, adopted §13 bounds, contract deviations and limits live
+in [`docs/adr/ADR-C-capture-rework.md`](docs/adr/ADR-C-capture-rework.md); operator usage is in
+[`docs/visible-traffic.md`](docs/visible-traffic.md). ADR 038 above is unchanged.
+
+- **ADR-C1** hybrid live broadcast plus bounded durable capture spool (best-effort live; durable
+  path with writer-assigned sequence and Core ACK; loss counted, never hidden).
+- **ADR-C2** incremental boundary framing plus scheduled full-message reparse **from byte 0** at
+  geometric milestones (`B0 = 4 KiB`, doubling) and mandatorily at EOF; the 250 ms gate coalesces
+  but never creates a pass; total reparse `< 3n`.
+- **ADR-C3** stable message ids, generation = prefix length, monotonic revisions, stale results
+  discarded.
+- **ADR-C4** bounded spool with writer-assigned sequence, `synchronous=FULL` verified ACK after
+  Core commit, and explicit gaps (a gap means recovery/truncation, not ordinary overflow).
+- **ADR-C5** Core receive/writer decoupling, per-event isolation, bounded epoch/ACK-scoped floors
+  and tombstones.
+- **ADR-C6** additive capability-gated contracts (`capture_protocol_version`); capture rollout is
+  **Core first, then Proxy**. This is a capture-specific exception to the general Proxy-first rule
+  in `docs/HANDOFF.md`.
+- **ADR-C7** capture is observational: no blocking, delay or rewrite of forwarding; large/streamed
+  body *prevention* (PD-1) is not implemented and existing enforcement is unchanged.
+- **ADR-C8** capture store (raw prefixes; 256 KiB RAM threshold, 256 MiB quota, 1 h retention) is
+  separate from the event spool (parsed events; 64 MiB, ACK-trimmed). No redundant full-body copy.
+- **ADR-C9** entire-message reparse is native-first; WASM ABI v1 (64 KiB) is explicitly limited and
+  its parsed fields are marked incomplete above that, while raw bytes stay visible.
+
+Contract deviations, recorded with ADR-C: `CaptureMessage.opaque_offset` is `optional uint64 = 22`
+so a failure at byte 0 is distinguishable from an absent offset; `durable_prefix = 33` and
+`parsed_through = 34` are `optional` where absent means unknown, not zero; `CaptureState` keeps
+`UNSPECIFIED = 0` and `opaque = 6` with no renumbering; `AckCapture` and `GetCaptureBody` are
+additive RPCs.
+
+Capture is **off by default** (`capture.enabled=false`) and a default install does not show captured
+traffic. No RSS/CPU/load guarantee is claimed before measurement. Implementation status and open
+release gates are tracked in `docs/HANDOFF.md`; nothing here asserts that the rework is deployed.

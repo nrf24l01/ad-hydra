@@ -1,0 +1,165 @@
+# Visible traffic capture (raw bytes first)
+
+This guide is for an operator who wants to see **what bytes were actually on the wire**, even when
+the parser does not understand the message. Parsed fields are supplemental; the captured raw prefix
+is the primary artifact.
+
+> **Status at this revision.** The feature is implemented in the tree but **off by default** and not
+> yet released end to end. A stock install shows no captured traffic. Open gates — capability
+> negotiation, status counters, spool wiring, and the missing capture test harnesses — are listed in
+> [the current handoff](HANDOFF.md#capture-rework--in-progress-2026-11-29). Read that section before
+> promising this capability to anyone. Decisions and bounds:
+> [ADR-C](adr/ADR-C-capture-rework.md).
+
+## What it does and does not do
+
+- **Does:** keep up to **8 MiB of raw bytes per HTTP message** (request or response, per direction)
+  in a bounded Proxy store, re-parse that prefix from byte 0 at geometric milestones and at EOF,
+  and show the raw bytes, parsed fields, and explicit completeness/availability states.
+- **Does not:** block, delay, rewrite, or drop traffic based on capture. Forwarding is unchanged and
+  capture limits only end capture, never the connection.
+- **Does not:** prevent large or streamed bodies from being forwarded. That is a separate open
+  product decision (PD-1). Seeing 8 MiB of a message is not the same as blocking it.
+- **Does not:** decrypt TLS, decode HTTP/2 semantics, or decode plugin/WASM messages above the
+  64 KiB ABI limit. Those bytes stay visible; parsed fields stay incomplete.
+- **Does not:** guarantee retention. The store is a bounded cache (quota + TTL), not an archive.
+
+## Install (no Rust, Node, or Git on the target)
+
+Hydra ships as two static x86_64 musl binaries with the Vue console embedded. The target must be
+**x86_64 Linux with a running systemd**; the installer refuses anything else.
+
+```bash
+# copy scripts/install-hydra.sh to the host, then:
+sudo bash install-hydra.sh --source github
+```
+
+`--source github` downloads the public `hydra-latest` release archive (no token) and verifies its
+SHA-256 checksums, build commit and static ELF headers. Do **not** omit the flag on a host without
+S3 credentials: the default source is S3 and will prompt for an endpoint, bucket and keys.
+
+Other sources, upgrade and rollback behaviour, and the console tunnel are documented in
+[INSTALL.md](INSTALL.md). First credentials are written root-only to
+`/root/hydra-install-credentials.json`.
+
+## Enable capture
+
+Capture is configured **only** in the Proxy config file; Core never configures the store path.
+A default install has no `capture` block, so it is disabled.
+
+1. Back up the database and both binaries (the installer already keeps a root-private rollback
+   backup under `/var/backups/hydra/`).
+2. Add a `capture` block to `/etc/hydra/proxy.json`, owned by `hydra-proxy`, mode `0600`:
+
+```json
+{
+  "capture": {
+    "enabled": true,
+    "path": "/var/lib/hydra-proxy/capture-store",
+    "quota_bytes": 268435456,
+    "ttl_ms": 3600000
+  }
+}
+```
+
+Omitted keys keep their defaults. The remaining keys and their validated ranges:
+
+| Key | Default | Validated range |
+| --- | --- | --- |
+| `enabled` | `false` | `true` / `false` |
+| `path` | `/var/lib/hydra/proxy/capture-store` | required, non-empty |
+| `quota_bytes` | 268435456 (256 MiB) | 32 MiB – 2 GiB |
+| `ttl_ms` | 3600000 (1 h) | 1 s – 24 h |
+| `ram_bytes` | 67108864 (64 MiB) | 1 MiB – 1 GiB |
+| `ram_threshold` | 262144 (256 KiB) | 4 KiB – 8 MiB |
+| `append_chunks` | 256 | 1 – 4096 |
+| `append_bytes` | 8388608 (8 MiB) | 64 KiB – 64 MiB |
+| `workers` | 2 | 1 – 4 |
+| `jobs` | 64 | 1 – 1024 |
+| `metadata_bytes` | 8388608 (8 MiB) | 64 KiB – 64 MiB |
+| `gate_ms` | 250 | 0 – 5000 |
+
+3. **Use a path under `/var/lib/hydra-proxy/`.** The installer's unit runs with
+   `ProtectSystem=strict` and only `/var/lib/hydra-proxy` and `/run/hydra-proxy` writable, so the
+   example path `/var/lib/hydra/proxy/capture-store` cannot be created on an installed host. The
+   store creates its own directory `0700`, owned by the Proxy user; a symlinked or foreign-owned
+   path is refused at startup.
+4. Keep `ram_bytes` well under the unit's `MemoryMax=512M`. Config validation does not know about
+   the unit limit.
+5. Restart Proxy and check the journal:
+
+```bash
+sudo systemctl restart hydra-proxy
+sudo journalctl -u hydra-proxy -n 20 | grep -E 'capture store opened|capture disabled by config'
+```
+
+Capture config is read at startup; there is no hot reload. A rejected value fails startup with the
+key name in the error, rather than silently disabling capture.
+
+## Upgrade order
+
+For capture, **upgrade Core first, then Proxy**; capture delivery is gated by
+`capture_protocol_version` so an older Core is never sent capture events. This is the
+capture-specific exception to the general Proxy-first rule in [HANDOFF.md](HANDOFF.md). Roll back in
+the reverse order and keep the database backup: the spool/ACK tables are additive, but a downgrade
+still needs a matching pre-migration backup.
+
+## What the operator sees
+
+The console shows captured traffic as **raw bytes first**: hex is the default view, UTF-8 and ASCII
+are explicit views, and parsed headers/fields appear alongside when a pass succeeds. States are
+independent, so a message can be `final` and `evicted` at the same time.
+
+| Group | Labels | Meaning |
+| --- | --- | --- |
+| Parse state | Capturing, Parsing, Partial, Complete, Opaque, Incomplete, Aborted | How far the re-parse got. `Opaque` means the bytes are visible but not parsed. |
+| Body availability | Available, Evicted, Expired, Unavailable | Whether the raw bytes can be fetched **now**. Evaluated at fetch time, not a promise. |
+| Retention | Retained, Partially retained, Expired | Whether the store still holds the record. |
+| Completeness | `entire_parse`, `capture_incomplete`, `capture gap` | Full-prefix parse succeeded; capture stopped early; events were lost. |
+
+Every non-final state carries a **reason** rendered from an allowlisted set (for example
+`message_cap`, `append_queue_full`, `ram_budget`, `store_quota`, `store_tail_lost`,
+`worker_queue_full`, `http2_passthrough`, `conflicting_framing`, `evicted`, `expired`). An unknown
+reason is shown as a generic state, never as raw server text. The UI must not show "no decoded
+messages" as if no traffic existed: an `opaque` or `incomplete` message shows its observed bytes
+and the cause.
+
+Byte totals come from the server (`wire_bytes`, `entity_bytes`, `parsed_through`, `reparse_count`,
+`bytes_reparsed`). The UI never infers them from a preview, and never claims completeness it did
+not receive.
+
+## Bounded body fetch
+
+Full bodies are never sent over the WebSocket or as one JSON row. They are read through the
+authenticated route `GET /api/v1/traffic/messages/{id}/body?offset=&limit=&generation=` with
+`limit ≤ 262144` bytes per request, chunked by offset. The request must name the expected
+`generation`; a mismatch returns `409` instead of serving a different prefix. Expired/evicted
+returns `410` with a reason, unknown returns `404`, pending returns `409`. Each read is audited and
+uses the same permissions as decoded traffic — there is no anonymous or bulk-export path.
+
+## Hard limits
+
+- **8,388,608 bytes per message.** Above it, capture stops, the message is `incomplete`
+  (`message_cap`), and forwarding continues unchanged. Exactly at the cap the final parse runs.
+- **256 MiB store quota** (default). Oldest finalized messages are evicted first; an active message
+  evicted under pressure is marked explicitly.
+- **1 h retention after final**, or earlier under quota pressure.
+- **64 MiB durable event spool** (separate budget) for parsed events when the spool is active;
+  ACK-trimmed, not a raw archive.
+- These are capture limits. Nothing here retains arbitrary history or produces a complete
+  transcript, and no zero-loss claim is made.
+
+## Troubleshooting
+
+| Symptom | Cause to check |
+| --- | --- |
+| No captured traffic at all | `capture.enabled` is false or absent (default); the installer does not add the block. |
+| Proxy fails to start after enabling | Path outside the unit's writable paths, symlinked/foreign-owned directory, or an out-of-range value. The error names the key. |
+| Store opens but the console stays empty | Core/Proxy capture capability negotiation; see the open gates in [HANDOFF.md](HANDOFF.md#capture-rework--in-progress-2026-11-29). |
+| Messages stuck at `Parsing` | Worker queue saturated or a final job could not be admitted; the state carries `worker_queue_full`. |
+| Body fetch returns `410` | The record was evicted or expired; the last known byte count is shown, not an empty view. |
+| Body fetch returns `409` | Wrong `generation`, or the message is still pending. Reload and retry with the current generation. |
+| Bytes look truncated | `incomplete` with a reason (`message_cap`, `ram_budget`, `append_queue_full`, `store_tail_lost`, …). |
+
+Related references: [traffic view](traffic-view.md), [configuration](CONFIGURATION.md),
+[install](INSTALL.md), [ADR-C](adr/ADR-C-capture-rework.md), [decisions 039](../DECISIONS.md).
