@@ -1,31 +1,15 @@
 /**
  * Capture-spool status as published by Core's `ProxyView.capture`.
  *
- * Field names and semantics mirror `CaptureStatus` in
- * `apps/hydra-core/src/api/mod.rs` exactly. The generated OpenAPI declarations
- * are refreshed separately; this traffic-owned type keeps the operator-facing
- * halt signal available without editing generated files.
+ * The wire shape comes from the generated OpenAPI declarations, which are
+ * derived from `CaptureStatus` in `apps/hydra-core/src/api/mod.rs`. This module
+ * only adds the operator-facing view on top of it; it must not restate the
+ * contract.
  *
  * `capture` is absent (or `null`) for a Proxy that never sent the additive
  * fields, so "not measured" is never rendered as a measured zero.
  */
-export interface CaptureStatus {
-  store_bytes: number
-  store_messages: number
-  store_evicted: number
-  spool_path_hash: string
-  spool_durable_sequence: number
-  spool_acked_floor: number
-  spool_degraded: boolean
-  spool_halted: boolean
-  spool_halt_rejections: number
-  spool_resumes: number
-  spool_degraded_events: number
-  spool_halted_ms: number
-  worker_queue_depth: number
-  reparse_lag: number
-  protocol_version: number
-}
+export type { CaptureStatus } from '@/generated/contracts'
 
 /** Operator-facing "capture is halted" block; `undefined` means nothing to show. */
 export interface CaptureHaltView {

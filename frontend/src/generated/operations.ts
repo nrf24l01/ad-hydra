@@ -56,6 +56,10 @@ export const operations = {
     "method": "DELETE",
     "path": "/api/v1/filters/request-checkers/programs/{program_id}"
   },
+  "delete_run": {
+    "method": "DELETE",
+    "path": "/api/v1/farm/runs/{id}"
+  },
   "delete_service": {
     "method": "DELETE",
     "path": "/api/v1/services/{id}"
@@ -311,6 +315,10 @@ export const operations = {
   "test_protocol": {
     "method": "POST",
     "path": "/api/v1/protocols/{id}/{version}/test"
+  },
+  "traffic_capture_body": {
+    "method": "GET",
+    "path": "/api/v1/traffic/messages/{id}/body"
   },
   "triage": {
     "method": "POST",
