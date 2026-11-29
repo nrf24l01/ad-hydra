@@ -1,6 +1,7 @@
 pub mod diagnostics;
 mod favorites;
 mod http;
+pub mod ingest;
 mod repository;
 mod retention;
 mod search;

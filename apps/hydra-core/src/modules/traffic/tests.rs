@@ -110,7 +110,7 @@ async fn persistent_ingest_deduplicates_and_preserves_typed_fields() {
     std::fs::remove_dir_all(path).unwrap();
 }
 #[tokio::test]
-async fn oversized_batches_and_rows_rejected_without_partial_commit() {
+async fn oversized_batch_is_a_protocol_error_and_poison_rows_are_isolated() {
     let (t, path) = setup().await;
     assert!(
         t.ingest(proto::EventBatch {
@@ -129,14 +129,17 @@ async fn oversized_batches_and_rows_rejected_without_partial_commit() {
         })),
         ..Default::default()
     };
-    assert!(
-        t.ingest(proto::EventBatch {
+    // One unstorable event is poison for itself only; it must not discard the
+    // rest of its batch nor fail the durable write.
+    let result = t
+        .ingest(proto::EventBatch {
             events: vec![event],
             ..Default::default()
         })
         .await
-        .is_err()
-    );
+        .unwrap();
+    assert_eq!(result.rejected, 1);
+    assert_eq!(result.accepted, 0);
     assert!(t.message("m".into()).await.unwrap().is_none());
     drop(t);
     std::fs::remove_dir_all(path).unwrap();

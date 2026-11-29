@@ -157,9 +157,18 @@ async fn session(
             next=stream.message()=>{
                 let batch=next?.context("telemetry stream closed")?;
                 view.write().await.events_received+=batch.events.len() as u64;
-                if let Err(error)=traffic.ingest(batch.clone()).await {
-                    let mut v=view.write().await;let old=v.indexing_dropped;v.indexing_dropped=v.indexing_dropped.saturating_add(batch.events.len() as u64);
-                    if old==0 || old/1000!=v.indexing_dropped/1000 {tracing::warn!(%error,dropped=v.indexing_dropped,"traffic indexing failed; normal telemetry lost");}
+                match traffic.ingest(batch.clone()).await {
+                    Ok(result) if result.rejected>0 => {
+                        // Per-event poison is committed with the batch: it is counted,
+                        // never retried and never allowed to wedge the stream.
+                        let mut v=view.write().await;let old=v.indexing_dropped;v.indexing_dropped=v.indexing_dropped.saturating_add(result.rejected as u64);
+                        if old==0 || old/1000!=v.indexing_dropped/1000 {tracing::warn!(rejected=result.rejected,dropped=v.indexing_dropped,"traffic events rejected as poison; normal telemetry lost");}
+                    }
+                    Ok(_)=>{}
+                    Err(error)=>{
+                        let mut v=view.write().await;let old=v.indexing_dropped;v.indexing_dropped=v.indexing_dropped.saturating_add(batch.events.len() as u64);
+                        if old==0 || old/1000!=v.indexing_dropped/1000 {tracing::warn!(%error,dropped=v.indexing_dropped,"traffic indexing failed; normal telemetry lost");}
+                    }
                 }
 
             },

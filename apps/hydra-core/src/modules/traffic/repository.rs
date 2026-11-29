@@ -1,6 +1,7 @@
+use super::ingest::{Prepared, projection::ProjectedCapture};
 use crate::modules::auth::AuthState;
 use hydra_wire::v1::{self as proto, event::Payload};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -138,6 +139,10 @@ pub struct Page {
 pub struct IngestResult {
     pub accepted: usize,
     pub duplicates: usize,
+    /// Events rejected as poison by per-event validation; never a whole batch.
+    pub rejected: usize,
+    /// Capture revisions older than the stored revision.
+    pub stale: usize,
 }
 impl Traffic {
     pub async fn open(auth: AuthState) -> anyhow::Result<Self> {
@@ -220,53 +225,65 @@ impl Traffic {
     }
     pub async fn ingest(&self, batch: proto::EventBatch) -> anyhow::Result<IngestResult> {
         anyhow::ensure!(batch.events.len() <= 256, "batch exceeds 256 events");
-        // Convert and bound the complete batch before entering its atomic write transaction.
-        let rows = batch
-            .events
-            .into_iter()
-            .map(convert)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let (result,published)=self.auth.db.run(move|db|{let tx=db.transaction()?;
-   let mut result=IngestResult::default();let mut published=Vec::new();
-   for mut row in rows {
-    {
-     let pinned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id=?1)",[&row.flow_id],|r|r.get(0))?;
-     if pinned {
-      let (bytes,count):(i64,i64)=tx.query_row("SELECT bytes,message_count FROM traffic_favorites WHERE flow_id=?1",[&row.flow_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-      if bytes+row.data.len() as i64*2>900000 || (row.kind=="message" && count>=128) {
-       let changed=tx.execute("UPDATE traffic_favorites SET decoded_incomplete=1 WHERE flow_id=?1 AND decoded_incomplete=0",[&row.flow_id])?;
-       if changed>0 {let raw:String=tx.query_row("SELECT raw_history_state FROM traffic_favorites WHERE flow_id=?1",[&row.flow_id],|r|r.get(0))?;published.push(json!({"kind":"favorite_changed","flow_id":row.flow_id,"service_id":row.service_id,"favorite":true,"raw_history_state":raw,"decoded_incomplete":true}));}
-       if row.kind=="flow_closed" {tx.execute("UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",params![row.flow_id,row.data])?;}
-       continue;
-      }
-     }
-    }
-
-    let at:Option<String>=tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",[row.at],|r|r.get(0))?;
-    let mut data:Value=serde_json::from_str(&row.data)?;data["occurred_at"]=at.ok_or_else(||anyhow::anyhow!("event time outside supported range"))?.into();row.data=serde_json::to_string(&data)?;
-    let n=tx.execute("INSERT OR IGNORE INTO traffic_events_zstd(event_id,flow_id,kind,data,service_id) VALUES(?1,?2,?3,hydra_zstd(?4),?5)",params![row.event_id,row.flow_id,row.kind,row.data,row.service_id])?;
-    if n==0 {result.duplicates+=1;continue;}result.accepted+=1;
-    match row.kind {
-     "flow_opened"=>{tx.execute("INSERT OR IGNORE INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5))",params![row.flow_id,row.service_id,row.at,row.client,row.data])?;},
-     "flow_closed"=>{tx.execute("UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",params![row.flow_id,row.data])?;},
-     "message"=>{let inserted=tx.execute("INSERT OR IGNORE INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5))",params![row.message_id,row.flow_id,row.service_id,row.at,row.data])?;if inserted==0{continue}data["stream_sequence"]=tx.last_insert_rowid().into();},_=>{}
-    }
-    // SSE contains parsed fields, never raw sample content.
-    published.push(data);
-   }
-   super::retention::enforce(&tx, super::retention::SERVICE_BYTES)?;
-   // Hydrate lifecycle notifications from committed indexes to preserve that state.
-   // Keep this to lifecycle kinds only: `message` events are also the canonical SSE
-   // payload and must stay byte-identical to `message()` readback. Streams derives
-   // message-level visibility in its own filter/reconciliation path instead.
-   for data in &mut published {
-    if matches!(data["kind"].as_str(), Some("flow_opened" | "flow_closed")) {
-     let sql=format!("SELECT {},EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1)",super::visibility::blocked_sql("?1",None));
-     let (blocked,flagged)=tx.query_row(&sql,[data["flow_id"].as_str().unwrap_or_default()],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?)))?;
-     data["blocked"]=blocked.into();data["has_flag"]=flagged.into();
-    }
-   }
-   tx.commit()?;Ok((result,published))}).await?;
+        // Validate and project each event independently before the transaction:
+        // one poison event is counted and dropped, never a whole batch.
+        let mut prepared = Vec::with_capacity(batch.events.len());
+        let mut rejected = 0usize;
+        for event in batch.events {
+            match super::ingest::prepare(event) {
+                Ok(item) => prepared.push(item),
+                Err(error) => {
+                    rejected += 1;
+                    tracing::debug!(%error, "traffic event rejected as poison");
+                }
+            }
+        }
+        if rejected > 0 {
+            tracing::warn!(rejected, "traffic events rejected as poison");
+        }
+        let (result, published) = self
+            .auth
+            .db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                let mut result = IngestResult {
+                    rejected,
+                    ..IngestResult::default()
+                };
+                let mut published = Vec::new();
+                for item in prepared {
+                    let event = match item {
+                        Prepared::Legacy(row) => ingest_legacy(&tx, row, &mut result)?,
+                        Prepared::Capture(capture) => ingest_capture(&tx, &capture, &mut result)?,
+                    };
+                    if let Some(data) = event {
+                        published.push(data);
+                    }
+                }
+                super::retention::enforce(&tx, super::retention::SERVICE_BYTES)?;
+                // Hydrate lifecycle notifications from committed indexes to preserve that state.
+                // Keep this to lifecycle kinds only: `message` events are also the canonical SSE
+                // payload and must stay byte-identical to `message()` readback. Streams derives
+                // message-level visibility in its own filter/reconciliation path instead.
+                for data in &mut published {
+                    if matches!(data["kind"].as_str(), Some("flow_opened" | "flow_closed")) {
+                        let sql = format!(
+                            "SELECT {},EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1)",
+                            super::visibility::blocked_sql("?1", None)
+                        );
+                        let (blocked, flagged) = tx.query_row(
+                            &sql,
+                            [data["flow_id"].as_str().unwrap_or_default()],
+                            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+                        )?;
+                        data["blocked"] = blocked.into();
+                        data["has_flag"] = flagged.into();
+                    }
+                }
+                tx.commit()?;
+                Ok((result, published))
+            })
+            .await?;
         for event in published {
             let _ = self.events.send(event);
         }
@@ -565,7 +582,7 @@ pub(crate) fn filter_sql(
     (sql, values)
 }
 
-struct Row {
+pub(super) struct Row {
     event_id: String,
     flow_id: String,
     service_id: String,
@@ -575,7 +592,7 @@ struct Row {
     message_id: String,
     data: String,
 }
-fn convert(event: proto::Event) -> anyhow::Result<Row> {
+pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     anyhow::ensure!(
         !event.event_id.is_empty()
             && event.event_id.len() <= 128
@@ -631,7 +648,9 @@ fn convert(event: proto::Event) -> anyhow::Result<Row> {
                 .unwrap_or_default();
             (
                 "message",
-                json!({"message_id":m.message_id,"protocol_id":m.protocol_id,"message_type":m.message_type,"direction":m.direction,"fields":fields,"sample_id":m.sample_id,"original_size":m.original_size,"truncated":m.truncated}),
+                // A legacy parsed message is a final, revision-1 capture row so
+                // every message row carries the same producer axes.
+                json!({"message_id":m.message_id,"protocol_id":m.protocol_id,"message_type":m.message_type,"direction":m.direction,"fields":fields,"sample_id":m.sample_id,"original_size":m.original_size,"truncated":m.truncated,"revision":1,"producer_revision":1,"producer_state":"final","parse_state":"final"}),
             )
         }
         Some(Payload::RuleHit(h)) => (
@@ -667,6 +686,373 @@ fn convert(event: proto::Event) -> anyhow::Result<Row> {
         data,
     })
 }
+/// Write one validated event inside the batch transaction.
+///
+/// Returns the SSE payload when the event is a lifecycle notification. The
+/// caller has already bounded and parsed every field, so a failure here is a
+/// real storage error, not a poison event.
+fn ingest_legacy(
+    tx: &Transaction<'_>,
+    mut row: Row,
+    result: &mut IngestResult,
+) -> anyhow::Result<Option<Value>> {
+    if let Some(state) = pinned(tx, &row.flow_id)?
+        && pin_exceeded(state, row.data.len(), row.kind == "message")
+    {
+        let published = pinned_incomplete(tx, &row.flow_id, &row.service_id)?;
+        if row.kind == "flow_closed" {
+            tx.execute(
+                "UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",
+                params![row.flow_id, row.data],
+            )?;
+        }
+        return Ok(published);
+    }
+    let at: Option<String> = tx.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",
+        [row.at],
+        |r| r.get(0),
+    )?;
+    let mut data: Value = serde_json::from_str(&row.data)?;
+    data["occurred_at"] = at
+        .ok_or_else(|| anyhow::anyhow!("event time outside supported range"))?
+        .into();
+    row.data = serde_json::to_string(&data)?;
+    // Uniqueness-only conflict handling: a CHECK violation is a poison row, not
+    // a duplicate event, so it must never be reported as `duplicates`.
+    let inserted = match tx.execute(
+        "INSERT INTO traffic_events_zstd(event_id,flow_id,kind,data,service_id) VALUES(?1,?2,?3,hydra_zstd(?4),?5) ON CONFLICT(event_id) DO NOTHING",
+        params![row.event_id, row.flow_id, row.kind, row.data, row.service_id],
+    ) {
+        Ok(inserted) => inserted,
+        Err(error) if is_constraint_check(&error) => {
+            result.rejected += 1;
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if inserted == 0 {
+        result.duplicates += 1;
+        return Ok(None);
+    }
+    result.accepted += 1;
+    match row.kind {
+        "flow_opened" => {
+            // A capture stub created before the real open merges instead of
+            // keeping `metadata_missing` forever.
+            if !merge_flow_stub(
+                tx,
+                &row.flow_id,
+                &row.data,
+                &row.service_id,
+                row.at,
+                &row.client,
+            )? {
+                tx.execute("INSERT INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![row.flow_id,row.service_id,row.at,row.client,row.data])?;
+            }
+        }
+        "flow_closed" => {
+            tx.execute(
+                "UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",
+                params![row.flow_id, row.data],
+            )?;
+        }
+        "message" => {
+            let inserted = tx.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![row.message_id,row.flow_id,row.service_id,row.at,row.data])?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            data["stream_sequence"] = tx.last_insert_rowid().into();
+        }
+        _ => {}
+    }
+    // SSE contains parsed fields, never raw sample content.
+    Ok(Some(data))
+}
+
+/// Upsert one projected capture message as the latest revision of its row.
+fn ingest_capture(
+    tx: &Transaction<'_>,
+    capture: &ProjectedCapture,
+    result: &mut IngestResult,
+) -> anyhow::Result<Option<Value>> {
+    let row = &capture.row;
+    let flow_id = text(row, "flow_id")?;
+    let service_id = text(row, "service_id")?;
+    let size = serde_json::to_vec(row).map_or(0, |bytes| bytes.len());
+    if let Some(state) = pinned(tx, flow_id)?
+        && pin_exceeded(state, size, true)
+    {
+        // The favourites budget protects one flow's decoded copy; capture data
+        // for it is refused and reported, never silently kept.
+        result.rejected += 1;
+        return pinned_incomplete(tx, flow_id, service_id);
+    }
+    let revision = row["revision"].as_u64().unwrap_or(0);
+    match upsert_capture(tx, capture, revision)? {
+        UpsertOutcome::Inserted | UpsertOutcome::Updated => result.accepted += 1,
+        UpsertOutcome::Duplicate => result.duplicates += 1,
+        UpsertOutcome::Stale => result.stale += 1,
+    }
+    Ok(None)
+}
+
+/// Favourite pin state `(decoded bytes, message count)`, when the flow is pinned.
+fn pinned(tx: &Transaction<'_>, flow: &str) -> rusqlite::Result<Option<(i64, i64)>> {
+    let pinned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id=?1)",
+        [flow],
+        |r| r.get(0),
+    )?;
+    if !pinned {
+        return Ok(None);
+    }
+    Ok(Some(tx.query_row(
+        "SELECT bytes,message_count FROM traffic_favorites WHERE flow_id=?1",
+        [flow],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?))
+}
+
+fn pin_exceeded((bytes, count): (i64, i64), size: usize, message: bool) -> bool {
+    bytes + size as i64 * 2 > 900_000 || (message && count >= 128)
+}
+
+/// Mark a pinned flow's decoded copy incomplete and publish the change once.
+fn pinned_incomplete(
+    tx: &Transaction<'_>,
+    flow: &str,
+    service: &str,
+) -> anyhow::Result<Option<Value>> {
+    let changed = tx.execute(
+        "UPDATE traffic_favorites SET decoded_incomplete=1 WHERE flow_id=?1 AND decoded_incomplete=0",
+        [flow],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let raw: String = tx.query_row(
+        "SELECT raw_history_state FROM traffic_favorites WHERE flow_id=?1",
+        [flow],
+        |r| r.get(0),
+    )?;
+    Ok(Some(json!({
+        "kind": "favorite_changed",
+        "flow_id": flow,
+        "service_id": service,
+        "favorite": true,
+        "raw_history_state": raw,
+        "decoded_incomplete": true,
+    })))
+}
+
+/// Replace a `metadata_missing` capture stub with real flow metadata.
+fn merge_flow_stub(
+    tx: &Transaction<'_>,
+    flow: &str,
+    data: &str,
+    service: &str,
+    at: i64,
+    client: &str,
+) -> anyhow::Result<bool> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT hydra_text(data) FROM traffic_flows_zstd WHERE id=?1 AND COALESCE(json_extract(hydra_text(data),'$.metadata_missing'),0)=1",
+            [flow],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(existing) = existing else {
+        return Ok(false);
+    };
+    let mut merged: Value = serde_json::from_str(&existing)?;
+    let real: Value = serde_json::from_str(data)?;
+    if let (Some(target), Some(source)) = (merged.as_object_mut(), real.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+        target.remove("metadata_missing");
+        target.remove("synthetic");
+    }
+    tx.execute(
+        "UPDATE traffic_flows_zstd SET service_id=?2,occurred_ms=?3,client_ip=?4,data=hydra_zstd(?5) WHERE id=?1",
+        params![flow, service, at, client, serde_json::to_string(&merged)?],
+    )?;
+    Ok(true)
+}
+
+/// `SQLITE_CONSTRAINT_CHECK`: the row itself is invalid, not a duplicate.
+pub(super) const SQLITE_CONSTRAINT_CHECK: i32 = 275;
+
+pub(super) fn is_constraint_check(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == SQLITE_CONSTRAINT_CHECK
+    )
+}
+
+fn text<'a>(row: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("capture row is missing {key}"))
+}
+
+/// Outcome of one latest-revision message upsert.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpsertOutcome {
+    /// First stored revision of this `message_id`.
+    Inserted,
+    /// A higher producer revision replaced the stored row.
+    Updated,
+    /// An older revision arrived after a newer one; nothing was written.
+    Stale,
+    /// The same revision was already stored; an idempotent no-op.
+    Duplicate,
+}
+
+fn capture_is_terminal(state: &str) -> bool {
+    matches!(state, "final" | "aborted" | "opaque" | "incomplete")
+}
+
+/// Store one capture message as the single latest-revision row for its id.
+///
+/// Milestones replace the row in place, so ingest work is O(1) per message and
+/// never appends one `traffic_events` row per update. Only the transition to a
+/// producer terminal writes one bounded lifecycle row.
+pub fn upsert_capture(
+    tx: &Transaction<'_>,
+    capture: &ProjectedCapture,
+    revision: u64,
+) -> anyhow::Result<UpsertOutcome> {
+    let row = &capture.row;
+    let message_id = text(row, "message_id")?;
+    let flow_id = text(row, "flow_id")?;
+    let service_id = text(row, "service_id")?;
+    let state = text(row, "parse_state")?;
+    let occurred_ms = row["occurred_ms"].as_i64().unwrap_or(0);
+    anyhow::ensure!(
+        row["revision"].as_u64() == Some(revision),
+        "capture revision disagrees with its row"
+    );
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT hydra_text(data) FROM traffic_messages_zstd WHERE id=?1",
+            [message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let previous: Option<Value> = existing.as_deref().map(serde_json::from_str).transpose()?;
+    let was_terminal = previous
+        .as_ref()
+        .is_some_and(|old| capture_is_terminal(old["parse_state"].as_str().unwrap_or("")));
+    let terminal = capture_is_terminal(state);
+    let outcome = match previous {
+        None => {
+            let changed = tx.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![message_id,flow_id,service_id,occurred_ms,serde_json::to_string(row)?])?;
+            if changed == 0 {
+                return Ok(UpsertOutcome::Duplicate);
+            }
+            UpsertOutcome::Inserted
+        }
+        Some(previous) => {
+            let stored = previous["revision"].as_u64().unwrap_or(0);
+            if revision < stored {
+                return Ok(UpsertOutcome::Stale);
+            }
+            if revision == stored {
+                return Ok(UpsertOutcome::Duplicate);
+            }
+            let mut merged = row.clone();
+            if let Some(object) = merged.as_object_mut() {
+                // The first observation keeps its ingestion order and time.
+                for key in ["occurred_ms", "occurred_at"] {
+                    if let Some(value) = previous.get(key) {
+                        object.insert(key.to_owned(), value.clone());
+                    }
+                }
+                // A producer milestone never clears an inferred overlay; a real
+                // terminal is authoritative and does (design §8.2).
+                if !terminal {
+                    for key in ["inferred_state", "inferred_reason", "inferred_at_ms"] {
+                        if let Some(value) = previous.get(key) {
+                            object.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE traffic_messages_zstd SET flow_id=?2,service_id=?3,data=hydra_zstd(?4) WHERE id=?1 AND COALESCE(json_extract(hydra_text(data),'$.revision'),0) < ?5",
+                params![message_id, flow_id, service_id, serde_json::to_string(&merged)?, revision as i64],
+            )?;
+            if changed == 0 {
+                return Ok(UpsertOutcome::Stale);
+            }
+            UpsertOutcome::Updated
+        }
+    };
+    ensure_flow_stub(tx, row)?;
+    if terminal && !was_terminal {
+        write_terminal_event(tx, row)?;
+    }
+    Ok(outcome)
+}
+
+/// A capture message can arrive before its `flow_opened`. Create an explicit,
+/// endpoint-free placeholder so the message is never invisible, and never
+/// invent a client or upstream that was not observed.
+fn ensure_flow_stub(tx: &Transaction<'_>, row: &Value) -> anyhow::Result<()> {
+    let flow_id = text(row, "flow_id")?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_flows_zstd WHERE id=?1)",
+        [flow_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    let data = json!({
+        "flow_id": row["flow_id"],
+        "service_id": row["service_id"],
+        "occurred_ms": row["occurred_ms"],
+        "occurred_at": row["occurred_at"],
+        "synthetic": true,
+        "metadata_missing": true,
+        "decoded_incomplete": false,
+    });
+    tx.execute("INSERT INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES(?1,?2,?3,'',hydra_zstd(?4)) ON CONFLICT(id) DO NOTHING",params![flow_id,text(row,"service_id")?,row["occurred_ms"].as_i64().unwrap_or(0),serde_json::to_string(&data)?])?;
+    Ok(())
+}
+
+/// One bounded lifecycle row per message terminal, deduplicated by `event_id`.
+fn write_terminal_event(tx: &Transaction<'_>, row: &Value) -> anyhow::Result<()> {
+    let data = json!({
+        "event_id": row["event_id"],
+        "flow_id": row["flow_id"],
+        "service_id": row["service_id"],
+        "occurred_ms": row["occurred_ms"],
+        "kind": "capture_terminal",
+        "message_id": row["message_id"],
+        "parse_state": row["parse_state"],
+        "revision": row["revision"],
+        "reason": row["reason"],
+        "terminal_unknown": row["terminal_unknown"],
+        "prefix_len": row["prefix_len"],
+        "durable_prefix": row["durable_prefix"],
+        "entire_parse": row["entire_parse"],
+    });
+    let text = serde_json::to_string(&data)?;
+    match tx.execute("INSERT INTO traffic_events_zstd(event_id,flow_id,kind,service_id,data) VALUES(?1,?2,'capture_terminal',?3,hydra_zstd(?4)) ON CONFLICT(event_id) DO NOTHING",params![text_value(row,"event_id")?,text_value(row,"flow_id")?,text_value(row,"service_id")?,text]) {
+        Ok(_) => Ok(()),
+        Err(error) if is_constraint_check(&error) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn text_value(row: &Value, key: &str) -> anyhow::Result<String> {
+    Ok(text(row, key)?.to_owned())
+}
+
 pub(super) fn field(
     value: proto::FieldValue,
     depth: usize,
