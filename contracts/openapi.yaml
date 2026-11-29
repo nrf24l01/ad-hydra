@@ -2401,6 +2401,76 @@ components:
       properties:
         sample_id:
           type: string
+    CaptureStatus:
+      type: object
+      description: |-
+        Capture and spool status, copied verbatim from `ProxyStatus` fields 21–30.
+
+        Every field is a *measurement*, never a derived guess. `capture_protocol_version`
+        is the Proxy's implemented protocol capability (`1` for a build that supports
+        the durable spool), so it stays `1` while the store/spool counters are `0`
+        because capture is disabled at runtime: a zero counter is not "unsupported".
+
+        The whole block is `None` only for an old Proxy that does not send these
+        fields at all, so a missing measurement is never reported as a zero.
+      required:
+      - store_bytes
+      - store_messages
+      - store_evicted
+      - spool_path_hash
+      - spool_durable_sequence
+      - spool_acked_floor
+      - spool_degraded
+      - worker_queue_depth
+      - reparse_lag
+      - protocol_version
+      properties:
+        protocol_version:
+          type: integer
+          format: int32
+          description: Capture protocol version this Proxy implements.
+          minimum: 0
+        reparse_lag:
+          type: integer
+          format: int64
+          description: Reparse jobs the bounded queue could not keep (honest lag signal).
+          minimum: 0
+        spool_acked_floor:
+          type: integer
+          format: int64
+          description: Highest sequence the Proxy has trimmed after Core's ACK.
+          minimum: 0
+        spool_degraded:
+          type: boolean
+          description: True when the spool is running degraded (write/IO failure, quota).
+        spool_durable_sequence:
+          type: integer
+          format: int64
+          description: Highest durably written spool sequence.
+          minimum: 0
+        spool_path_hash:
+          type: string
+          description: SHA-256 of the spool path. The path itself is never published.
+        store_bytes:
+          type: integer
+          format: int64
+          description: Raw bytes held by the capture store.
+          minimum: 0
+        store_evicted:
+          type: integer
+          format: int64
+          description: Messages the capture store has evicted.
+          minimum: 0
+        store_messages:
+          type: integer
+          format: int64
+          description: Messages currently held by the capture store.
+          minimum: 0
+        worker_queue_depth:
+          type: integer
+          format: int64
+          description: Reparse jobs waiting in the bounded worker queue.
+          minimum: 0
     CheckerConfig:
       oneOf:
       - type: object
@@ -3510,6 +3580,11 @@ components:
           type: integer
           format: int64
           minimum: 0
+        capture:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CaptureStatus'
+            description: Present only when the Proxy reports the additive capture fields.
         connected:
           type: boolean
         critical_dropped:

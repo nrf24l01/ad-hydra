@@ -35,6 +35,39 @@ pub struct ForwardingStats {
     pub restored: u64,
     pub errors: u64,
 }
+/// Capture and spool status, copied verbatim from `ProxyStatus` fields 21–30.
+///
+/// Every field is a *measurement*, never a derived guess. `capture_protocol_version`
+/// is the Proxy's implemented protocol capability (`1` for a build that supports
+/// the durable spool), so it stays `1` while the store/spool counters are `0`
+/// because capture is disabled at runtime: a zero counter is not "unsupported".
+///
+/// The whole block is `None` only for an old Proxy that does not send these
+/// fields at all, so a missing measurement is never reported as a zero.
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
+pub struct CaptureStatus {
+    /// Raw bytes held by the capture store.
+    pub store_bytes: u64,
+    /// Messages currently held by the capture store.
+    pub store_messages: u64,
+    /// Messages the capture store has evicted.
+    pub store_evicted: u64,
+    /// SHA-256 of the spool path. The path itself is never published.
+    pub spool_path_hash: String,
+    /// Highest durably written spool sequence.
+    pub spool_durable_sequence: u64,
+    /// Highest sequence the Proxy has trimmed after Core's ACK.
+    pub spool_acked_floor: u64,
+    /// True when the spool is running degraded (write/IO failure, quota).
+    pub spool_degraded: bool,
+    /// Reparse jobs waiting in the bounded worker queue.
+    pub worker_queue_depth: u64,
+    /// Reparse jobs the bounded queue could not keep (honest lag signal).
+    pub reparse_lag: u64,
+    /// Capture protocol version this Proxy implements.
+    pub protocol_version: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct ProxyView {
     pub request_checker_errors: u64,
@@ -57,6 +90,8 @@ pub struct ProxyView {
     pub dropped_udp_datagrams: u64,
     pub events_received: u64,
     pub indexing_dropped: u64,
+    /// Present only when the Proxy reports the additive capture fields.
+    pub capture: Option<CaptureStatus>,
 }
 impl ProxyView {
     pub fn from_status(s: v1::ProxyStatus) -> Self {
@@ -100,6 +135,25 @@ impl ProxyView {
             dropped_udp_datagrams: s.dropped_udp_datagrams,
             events_received: 0,
             indexing_dropped: 0,
+            // `capture_protocol_version` is the presence signal: proto3 has no
+            // field presence, and a Proxy that implements the durable spool
+            // always advertises >= 1, so `0` means an older wire that never sent
+            // this block. Reporting `None` there keeps "no measurement" distinct
+            // from "measured zero" (capture disabled at runtime).
+            capture: (s.capture_protocol_version >= 1).then(|| CaptureStatus {
+                store_bytes: s.capture_store_bytes,
+                store_messages: s.capture_store_messages,
+                store_evicted: s.capture_store_evicted,
+                // A hash is 64 hex chars; cap defensively so a misbehaving Proxy
+                // cannot turn this display-only field into an unbounded string.
+                spool_path_hash: s.capture_spool_path_hash.chars().take(64).collect(),
+                spool_durable_sequence: s.capture_spool_durable_sequence,
+                spool_acked_floor: s.capture_spool_acked_floor,
+                spool_degraded: s.capture_spool_degraded,
+                worker_queue_depth: s.capture_worker_queue_depth,
+                reparse_lag: s.capture_reparse_lag,
+                protocol_version: s.capture_protocol_version,
+            }),
         }
     }
 }
@@ -279,6 +333,94 @@ mod history_audit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every additive capture field the Proxy reports must reach the HTTP status
+    /// view with its real value. A missing mapping silently reports capture as
+    /// zero bytes / zero messages, which is exactly what made the load numbers
+    /// unmeasurable.
+    #[test]
+    fn proxy_view_copies_every_capture_status_field() {
+        let status = v1::ProxyStatus {
+            capture_store_bytes: 184_000_000,
+            capture_store_messages: 4_242,
+            capture_store_evicted: 17,
+            capture_spool_path_hash: "a".repeat(64),
+            capture_spool_durable_sequence: 90_001,
+            capture_spool_acked_floor: 89_500,
+            capture_spool_degraded: true,
+            capture_worker_queue_depth: 3,
+            capture_reparse_lag: 11,
+            capture_protocol_version: 1,
+            ..Default::default()
+        };
+        let view = ProxyView::from_status(status);
+        let capture = view
+            .capture
+            .clone()
+            .expect("a v1 Proxy reports the capture block");
+        assert_eq!(capture.store_bytes, 184_000_000);
+        assert_eq!(capture.store_messages, 4_242);
+        assert_eq!(capture.store_evicted, 17);
+        assert_eq!(capture.spool_path_hash, "a".repeat(64));
+        assert_eq!(capture.spool_durable_sequence, 90_001);
+        assert_eq!(capture.spool_acked_floor, 89_500);
+        assert!(capture.spool_degraded);
+        assert_eq!(capture.worker_queue_depth, 3);
+        assert_eq!(capture.reparse_lag, 11);
+        assert_eq!(capture.protocol_version, 1);
+
+        // The HTTP contract carries them, not zeros.
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["capture"]["store_bytes"], 184_000_000);
+        assert_eq!(json["capture"]["store_messages"], 4_242);
+        assert_eq!(json["capture"]["store_evicted"], 17);
+        assert_eq!(json["capture"]["spool_durable_sequence"], 90_001);
+        assert_eq!(json["capture"]["spool_acked_floor"], 89_500);
+        assert_eq!(json["capture"]["spool_degraded"], true);
+        assert_eq!(json["capture"]["worker_queue_depth"], 3);
+        assert_eq!(json["capture"]["reparse_lag"], 11);
+        assert_eq!(json["capture"]["protocol_version"], 1);
+        assert_eq!(
+            json["capture"]["spool_path_hash"].as_str().unwrap().len(),
+            64
+        );
+
+        // The schema exposes the block so the API is discoverable.
+        let yaml = openapi_yaml().unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert!(
+            parsed["components"]["schemas"]["CaptureStatus"].is_mapping(),
+            "CaptureStatus must be in the OpenAPI components"
+        );
+    }
+
+    /// A capability-advertising Proxy with capture disabled at runtime reports
+    /// zeros for the counters but still version 1. That is accurate, and the two
+    /// facts must not be conflated.
+    #[test]
+    fn capture_capability_is_not_confused_with_runtime_activity() {
+        let status = v1::ProxyStatus {
+            capture_protocol_version: 1,
+            ..Default::default()
+        };
+        let capture = ProxyView::from_status(status)
+            .capture
+            .expect("capability is still reported");
+        assert_eq!(capture.protocol_version, 1);
+        assert_eq!(capture.store_bytes, 0);
+        assert_eq!(capture.spool_durable_sequence, 0);
+        assert!(!capture.spool_degraded);
+    }
+
+    /// An older Proxy that never sends the block leaves it absent rather than
+    /// reporting every counter as a measured zero.
+    #[test]
+    fn an_old_wire_reports_no_capture_block() {
+        let view = ProxyView::from_status(v1::ProxyStatus::default());
+        assert!(view.capture.is_none());
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json["capture"].is_null());
+    }
+
     #[test]
     fn schema_contains_real_identity_and_control() {
         let yaml = openapi_yaml().unwrap();
