@@ -18,6 +18,110 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
+/// Why a UDP datagram was discarded.
+///
+/// The total is `Telemetry::udp_dropped`, which is the status field
+/// `dropped_udp_datagrams`; the per-reason split is kept for diagnostics and
+/// tests so a drop can never be attributed to the wrong stage. `status()` is
+/// the observable total; a per-reason status field would need a proto change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UdpDrop {
+    /// The bounded inbound queue (count or byte budget) was full.
+    QueueFull,
+    /// The client's session/mapping was gone or reset while its datagram (or
+    /// its pending reply) was still outstanding.
+    MappingLost,
+    /// The socket refused the datagram (`try_send`/`try_send_to` would block or
+    /// returned a short write).
+    SendFailed,
+    /// A rule or the size policy dropped the datagram.
+    Policy,
+    /// The datagram exceeded the 65,535-byte UDP payload bound.
+    Oversize,
+    /// The service's rate/byte budget refused the datagram.
+    RateLimited,
+    /// The flow cap or the service's concurrency cap refused a new session.
+    Rejected,
+    /// A receive/send error on the socket itself.
+    Io,
+    /// The kernel discarded the datagram because the socket receive queue was
+    /// full before userspace could read it (`SK_MEMINFO_DROPS`). This is the
+    /// only drop that happens before `recv_from` returns, so it must be
+    /// sampled from the socket rather than observed per datagram.
+    ReceiveOverflow,
+}
+
+impl UdpDrop {
+    pub const ALL: [Self; 9] = [
+        Self::QueueFull,
+        Self::MappingLost,
+        Self::SendFailed,
+        Self::Policy,
+        Self::Oversize,
+        Self::RateLimited,
+        Self::Rejected,
+        Self::Io,
+        Self::ReceiveOverflow,
+    ];
+
+    /// Stable reason label (tests and diagnostics).
+    #[allow(dead_code)] // The status total is the observable field; labels are for tests/logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::MappingLost => "mapping_lost",
+            Self::SendFailed => "send_failed",
+            Self::Policy => "policy",
+            Self::Oversize => "oversize",
+            Self::RateLimited => "rate_limited",
+            Self::Rejected => "rejected",
+            Self::Io => "io",
+            Self::ReceiveOverflow => "receive_overflow",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::QueueFull => 0,
+            Self::MappingLost => 1,
+            Self::SendFailed => 2,
+            Self::Policy => 3,
+            Self::Oversize => 4,
+            Self::RateLimited => 5,
+            Self::Rejected => 6,
+            Self::Io => 7,
+            Self::ReceiveOverflow => 8,
+        }
+    }
+}
+
+/// Per-reason UDP drop counters.
+#[derive(Debug, Default)]
+pub struct UdpDropCounters([AtomicU64; UdpDrop::ALL.len()]);
+
+impl UdpDropCounters {
+    /// One reason's count.
+    #[allow(dead_code)] // Diagnostics surface; the status field is the total.
+    pub fn get(&self, reason: UdpDrop) -> u64 {
+        self.0[reason.index()].load(Ordering::Relaxed)
+    }
+
+    /// Every reason with its count, for diagnostics and tests.
+    #[allow(dead_code)] // Diagnostics surface; the status field is the total.
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        UdpDrop::ALL
+            .iter()
+            .map(|reason| (reason.as_str(), self.get(*reason)))
+            .collect()
+    }
+
+    fn add(&self, reason: UdpDrop, count: u64) {
+        if count > 0 {
+            self.0[reason.index()].fetch_add(count, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn timestamp() -> prost_types::Timestamp {
     SystemTime::now().into()
 }
@@ -56,6 +160,8 @@ pub struct Telemetry {
     pub dropped: AtomicU64,
     pub rejected: AtomicU64,
     pub udp_dropped: AtomicU64,
+    /// Per-reason split of `udp_dropped`; the total stays the status field.
+    pub udp_drops: UdpDropCounters,
     /// Capture events dropped or refused (capability gate, projection, budget).
     pub capture_unsupported: AtomicU64,
     pub capture_dropped: AtomicU64,
@@ -107,6 +213,7 @@ impl Telemetry {
             dropped: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             udp_dropped: AtomicU64::new(0),
+            udp_drops: UdpDropCounters::default(),
             capture_unsupported: AtomicU64::new(0),
             capture_dropped: AtomicU64::new(0),
             capture_capable: AtomicU64::new(0),
@@ -116,9 +223,40 @@ impl Telemetry {
             subscribers: Arc::new(Semaphore::new(4)),
         })
     }
+    /// Count `count` discarded datagrams against one reason.
+    ///
+    /// Every discard in the UDP path goes through here, so the status total
+    /// `dropped_udp_datagrams` is the sum of all reasons and a datagram can
+    /// never vanish without moving that counter.
+    pub fn drop_udp_reason(
+        &self,
+        budget: &crate::transport::protection::Budget,
+        reason: UdpDrop,
+        count: u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        for _ in 0..count {
+            budget.dropped_datagram();
+        }
+        self.udp_dropped.fetch_add(count, Ordering::Relaxed);
+        self.udp_drops.add(reason, count);
+    }
+
+    /// Count one discarded datagram.
     pub fn drop_udp(&self, budget: &crate::transport::protection::Budget) {
-        budget.dropped_datagram();
-        self.udp_dropped.fetch_add(1, Ordering::Relaxed);
+        self.drop_udp_reason(budget, UdpDrop::Policy, 1);
+    }
+
+    /// Per-reason drop snapshot (diagnostics/tests).
+    ///
+    /// The status-observable total is `udp_dropped` (`dropped_udp_datagrams`);
+    /// a per-reason status field would need a proto change, which this task
+    /// must not make.
+    #[allow(dead_code)]
+    pub fn udp_drop_snapshot(&self) -> Vec<(&'static str, u64)> {
+        self.udp_drops.snapshot()
     }
     pub fn configure_protection(&self, services: &[Service]) {
         let mut budgets = self.budgets.write().unwrap_or_else(|e| e.into_inner());

@@ -68,6 +68,7 @@ async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
         flow,
         last: AtomicU64::new(0),
         start: Instant::now(),
+        in_flight: AtomicU64::new(0),
         capture: None,
     };
 
@@ -148,6 +149,7 @@ async fn byte_limits_work_before_udp_decoding_and_keep_directions_separate() {
             flow,
             last: AtomicU64::new(0),
             start: Instant::now(),
+            in_flight: AtomicU64::new(0),
             capture: None,
         };
         assert!(!context.inspect(Direction::ClientToServer, &[0xff; 512]));
@@ -399,6 +401,7 @@ async fn capture_records_the_upstream_datagram_before_any_rewrite() {
         flow,
         last: AtomicU64::new(0),
         start: Instant::now(),
+        in_flight: AtomicU64::new(0),
     };
 
     // The bytes as they arrive on the upstream socket; a flag substitution
@@ -440,4 +443,230 @@ async fn capture_records_the_upstream_datagram_before_any_rewrite() {
     shutdown.cancel();
     drop(telemetry.take_capture());
     let _ = std::fs::remove_dir_all(directory);
+}
+
+// ---------------------------------------------------------------------------
+// D5: no datagram may be discarded without a counted reason.
+//
+// The receive loop used to create a new client's session inline
+// (`bind`/`connect`/`writable().await`) and run inspection/forwarding on the
+// same task, so the socket was not drained while it worked. At 128 concurrent
+// clients the kernel receive queue overflowed and discarded datagrams that the
+// Proxy never saw: clients timed out while `dropped_udp_datagrams` stayed at 0.
+//
+// The invariant pinned here is the accounting one: every client datagram either
+// gets a byte-exact reply or moves the drop counter. It fails on the old code
+// (measured 57 lost, 0 counted) and holds with the decoupled receive path.
+// ---------------------------------------------------------------------------
+
+const CONCURRENT_CLIENTS: usize = 128;
+const DATAGRAMS_PER_CLIENT: usize = 20;
+const UDP_PAYLOAD: usize = 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_udp_datagram_is_discarded_without_a_counted_reason() {
+    use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig};
+    use crate::inspection::capture::workers::{CaptureWorkers, WorkersConfig};
+
+    // A real loopback echo upstream: it answers every datagram with the same bytes.
+    let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = backend.local_addr().unwrap();
+    let backend_recv = std::sync::Arc::new(AtomicU64::new(0));
+    let backend_counter = backend_recv.clone();
+    let echo = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = backend.recv_from(&mut buf).await {
+            backend_counter.fetch_add(1, Ordering::Relaxed);
+            let _ = backend.send_to(&buf[..n], from).await;
+        }
+    });
+
+    // A deliberately small receive buffer makes the overflow deterministic: the
+    // kernel can hold only a few datagrams, so 128 simultaneous clients must
+    // overflow it. This pins the defect instead of hoping for a race; the fix
+    // is accounting for the overflow, not a bigger buffer.
+    let std_listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    nix::sys::socket::setsockopt(&std_listener, nix::sys::socket::sockopt::RcvBuf, &16_384)
+        .unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listen_addr = std_listener.local_addr().unwrap();
+    let listener = Arc::new(tokio::net::UdpSocket::from_std(std_listener).unwrap());
+    let directory =
+        std::env::temp_dir().join(format!("hydra-udp-accounting-{}", uuid::Uuid::new_v4()));
+    let telemetry = Telemetry::new(1024);
+    let shutdown = CancellationToken::new();
+    // Capture is on: the load gate runs with capture enabled, and capture must
+    // never be the reason a datagram is lost.
+    let store = CaptureStore::open(&CaptureStoreConfig::new(&directory)).unwrap();
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        telemetry.capture_sink(),
+        WorkersConfig {
+            workers: 1,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        shutdown.clone(),
+    );
+    telemetry.install_capture(std::sync::Arc::new(crate::telemetry::CaptureRuntime {
+        store,
+        workers,
+    }));
+
+    let service = Service {
+        forwarding: None,
+        id: "udp-accounting".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: listen_addr,
+        upstream_address: upstream,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    let (_sender, receiver) = watch::channel(Some(service));
+    let task = tokio::spawn(listen(
+        listener,
+        receiver,
+        Limits::default(),
+        telemetry.clone(),
+        shutdown.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let dropped_before = telemetry.udp_dropped.load(Ordering::Relaxed);
+    let mut clients = Vec::with_capacity(CONCURRENT_CLIENTS);
+    for client in 0..CONCURRENT_CLIENTS {
+        clients.push(tokio::spawn(async move {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(listen_addr).await.unwrap();
+            let mut lost = 0usize;
+            let mut mismatched = 0usize;
+            let mut buf = vec![0u8; 65536];
+            for index in 0..DATAGRAMS_PER_CLIENT {
+                // Distinct bytes per datagram so a reply can be matched exactly.
+                let payload: Vec<u8> = (0..UDP_PAYLOAD)
+                    .map(|offset| ((client * 31 + index * 7 + offset) & 0xFF) as u8)
+                    .collect();
+                if socket.send(&payload).await.is_err() {
+                    lost += 1;
+                    continue;
+                }
+                match tokio::time::timeout(Duration::from_millis(500), socket.recv(&mut buf)).await
+                {
+                    Ok(Ok(n)) if buf[..n] == payload[..] => {}
+                    Ok(Ok(_)) => mismatched += 1,
+                    _ => lost += 1,
+                }
+            }
+            (lost, mismatched)
+        }));
+    }
+
+    let mut lost = 0usize;
+    let mut mismatched = 0usize;
+    for client in clients {
+        let (client_lost, client_mismatched) = client.await.unwrap();
+        lost += client_lost;
+        mismatched += client_mismatched;
+    }
+    shutdown.cancel();
+    let _ = task.await;
+    // Counters are read after the listener stops: the final kernel-drop sample
+    // happens on the way out.
+    let dropped = telemetry.udp_dropped.load(Ordering::Relaxed) - dropped_before;
+    let reasons = telemetry.udp_drop_snapshot();
+    drop(telemetry.take_capture());
+    echo.abort();
+    let _ = std::fs::remove_dir_all(directory);
+
+    assert_eq!(mismatched, 0, "a reply changed the payload");
+    assert_eq!(
+        backend_recv.load(Ordering::Relaxed),
+        (CONCURRENT_CLIENTS * DATAGRAMS_PER_CLIENT - lost) as u64,
+        "every datagram the proxy kept reached the upstream"
+    );
+    // The accounting invariant: a client that did not get a reply must be
+    // explained by a counted drop. The old code lost datagrams with 0 counted.
+    eprintln!(
+        "DEBUG backend_recv={} lost={} dropped={}",
+        backend_recv.load(Ordering::Relaxed),
+        lost,
+        dropped
+    );
+    assert!(
+        lost as u64 <= dropped,
+        "{} of {} datagrams were lost with only {} counted drops (reasons: {reasons:?})",
+        lost,
+        CONCURRENT_CLIENTS * DATAGRAMS_PER_CLIENT,
+        dropped
+    );
+    if lost > 0 {
+        // The loss this test forces is receive-queue overflow, and it must be
+        // attributed to that reason rather than to a catch-all.
+        let overflow = reasons
+            .iter()
+            .find(|(reason, _)| *reason == "receive_overflow")
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        assert!(
+            overflow > 0,
+            "receive-queue overflow must be attributed (reasons: {reasons:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_udp_drop_reason_moves_the_status_total() {
+    let telemetry = Telemetry::new(4);
+    let service = Service {
+        forwarding: None,
+        id: "udp-drops".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: "127.0.0.1:9000".parse().unwrap(),
+        upstream_address: "127.0.0.1:9001".parse().unwrap(),
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    let budget = telemetry.budget(&service);
+    let mut expected = 0u64;
+    for reason in crate::telemetry::UdpDrop::ALL {
+        telemetry.drop_udp_reason(&budget, reason, 3);
+        expected += 3;
+        assert_eq!(
+            telemetry.udp_drops.get(reason),
+            3,
+            "{} must be counted per reason",
+            reason.as_str()
+        );
+    }
+    assert_eq!(
+        telemetry.udp_dropped.load(Ordering::Relaxed),
+        expected,
+        "the status total is the sum of every reason"
+    );
+    // The legacy single-arg form is accounted, not silently ignored.
+    telemetry.drop_udp(&budget);
+    assert_eq!(telemetry.udp_dropped.load(Ordering::Relaxed), expected + 1);
+}
+
+#[test]
+fn an_in_flight_mapping_is_never_evicted_before_its_reply() {
+    // Idle or finished mappings are reclaimed (the table stays bounded), but a
+    // reply still in flight pins the mapping for one more tick.
+    assert!(should_evict(true, false, 0), "a dead reader is reclaimed");
+    assert!(should_evict(false, true, 0), "an idle mapping is reclaimed");
+    assert!(should_evict(true, true, 0));
+    assert!(!should_evict(true, false, 1), "a pending reply pins it");
+    assert!(!should_evict(false, true, 1), "a pending reply pins it");
+    assert!(!should_evict(true, true, 3));
+    assert!(
+        !should_evict(false, false, 0),
+        "a live, active mapping is kept"
+    );
 }

@@ -1,11 +1,13 @@
 use crate::{
     config::Limits,
     inspection::domain_value,
-    telemetry::{Flow, Telemetry},
+    telemetry::{Flow, Telemetry, UdpDrop},
     transport::{RelayBase, RelayTransport},
 };
 use hydra_domain::{Action, Service};
+// The `nix::getsockopt_impl!` expansion refers to `libc` unqualified.
 use hydra_protocol_sdk::Direction;
+use nix::libc;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -54,6 +56,11 @@ struct Context {
     flow: Flow,
     last: AtomicU64,
     start: Instant,
+    /// Requests forwarded upstream whose reply has not been read yet.
+    ///
+    /// The idle eviction path refuses to remove a mapping with a non-zero
+    /// count, so an answered request is never evicted before its reply.
+    in_flight: AtomicU64,
     /// One datagram is one message; the pipeline never concatenates datagrams.
     capture: Option<Arc<crate::inspection::capture::relay::FlowCapture>>,
 }
@@ -72,6 +79,25 @@ impl Context {
     fn activity(&self) {
         self.last
             .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Mark one forwarded request as answered (saturating at zero).
+    ///
+    /// Every reply path calls this exactly once per datagram read from the
+    /// upstream, so a mapping is only evictable once its exchange is complete.
+    fn reply_done(&self) {
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        while current > 0 {
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
     fn inspection_fields(
         &self,
@@ -221,9 +247,28 @@ impl Context {
         false
     }
 }
+/// Bounded inbound queue: slot count and byte budget.
+///
+/// The receive loop must never wait on session creation, rule evaluation,
+/// capture admission or forwarding. A new client's first datagram used to
+/// `bind`/`connect`/`writable().await` inline on the receive loop, so the
+/// socket was not drained for the whole session setup and the kernel silently
+/// discarded whatever arrived in that window (measured: 57 of 2560 datagrams at
+/// 128 concurrent clients, `dropped_udp_datagrams` delta 0).
+const UDP_QUEUE_SLOTS: usize = 512;
+/// Hard byte bound for queued datagrams, independent of the slot count so a
+/// flood of maximum-size datagrams cannot grow the queue without limit.
+const UDP_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// One datagram handed from the receive loop to the processor.
+struct Inbound {
+    client: SocketAddr,
+    bytes: Vec<u8>,
+}
+
 pub async fn listen(
     listener: Arc<UdpSocket>,
-    mut service: watch::Receiver<Option<Service>>,
+    service: watch::Receiver<Option<Service>>,
     limits: Limits,
     telemetry: Arc<Telemetry>,
     shutdown: CancellationToken,
@@ -231,76 +276,398 @@ pub async fn listen(
     if listener.writable().await.is_err() {
         return;
     }
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Inbound>(UDP_QUEUE_SLOTS);
+    let queued_bytes = Arc::new(AtomicU64::new(0));
+
+    // The processor owns the session map, the reply tasks and every per-datagram
+    // await, so the receive loop below only ever copies and enqueues.
+    let processor = tokio::spawn(process(
+        listener.clone(),
+        receiver,
+        service.clone(),
+        limits.clone(),
+        telemetry.clone(),
+        shutdown.clone(),
+        queued_bytes.clone(),
+    ));
+
+    // One extra byte detects oversized datagrams instead of forwarding a truncated prefix.
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            received = listener.recv_from(&mut buf) => received,
+        };
+        admit_datagram(
+            received,
+            &buf,
+            &listener,
+            &service,
+            &telemetry,
+            &queued_bytes,
+            &sender,
+        );
+        // Drain everything already queued on the socket before yielding: a
+        // burst of 128 new clients arrives faster than one datagram per wake,
+        // and each skipped drain is a chance for the kernel receive queue to
+        // overflow. Bounded per wake so the other arms still get polled.
+        for _ in 0..UDP_DRAIN_BATCH {
+            match listener.try_recv_from(&mut buf) {
+                Ok(received) => admit_datagram(
+                    Ok(received),
+                    &buf,
+                    &listener,
+                    &service,
+                    &telemetry,
+                    &queued_bytes,
+                    &sender,
+                ),
+                Err(_) => break,
+            }
+        }
+    }
+    // Closing the queue lets the processor drain what is already accepted and
+    // then close every direction honestly.
+    drop(sender);
+    let _ = processor.await;
+}
+
+/// Datagrams drained per wake after the first readiness event.
+const UDP_DRAIN_BATCH: usize = 64;
+/// How often the kernel's per-socket receive-drop counter is sampled.
+const KERNEL_DROP_SAMPLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Reserve `bytes` from the queue byte budget, saturating at the bound.
+///
+/// A CAS loop instead of the deprecated `fetch_update`, so the budget can never
+/// be exceeded by a racing receiver.
+fn try_reserve_bytes(queued: &AtomicU64, bytes: u64) -> bool {
+    let mut current = queued.load(Ordering::Acquire);
+    loop {
+        if current + bytes > UDP_QUEUE_BYTES as u64 {
+            return false;
+        }
+        match queued.compare_exchange_weak(
+            current,
+            current + bytes,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Admit one received datagram to the bounded inbound queue.
+///
+/// Every refusal path counts against a reason, so a datagram can never be
+/// discarded here without moving `dropped_udp_datagrams`.
+#[allow(clippy::too_many_arguments)] // One call site; explicit beats a bundle struct.
+fn admit_datagram(
+    received: std::io::Result<(usize, SocketAddr)>,
+    buf: &[u8],
+    listener: &Arc<UdpSocket>,
+    service: &watch::Receiver<Option<Service>>,
+    telemetry: &Arc<Telemetry>,
+    queued_bytes: &AtomicU64,
+    sender: &tokio::sync::mpsc::Sender<Inbound>,
+) {
+    let (n, client) = match received {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "UDP receive failed");
+            return;
+        }
+    };
+    if n > 65535 {
+        // The oversized datagram is counted against whichever service is
+        // current; it is never forwarded or queued.
+        if let Some(config) = service.borrow().clone() {
+            telemetry.drop_udp_reason(&telemetry.budget(&config), UdpDrop::Oversize, 1);
+        }
+        return;
+    }
+    // Admit against the byte budget first, then the slot count.
+    if !try_reserve_bytes(queued_bytes, n as u64) {
+        if let Some(config) = service.borrow().clone() {
+            telemetry.drop_udp_reason(&telemetry.budget(&config), UdpDrop::QueueFull, 1);
+        }
+        return;
+    }
+    let _ = listener;
+    if sender
+        .try_send(Inbound {
+            client,
+            bytes: buf[..n].to_vec(),
+        })
+        .is_err()
+    {
+        queued_bytes.fetch_sub(n as u64, Ordering::AcqRel);
+        if let Some(config) = service.borrow().clone() {
+            telemetry.drop_udp_reason(&telemetry.budget(&config), UdpDrop::QueueFull, 1);
+        }
+    }
+}
+
+/// Linux `SO_MEMINFO`. `libc` exposes the field offsets but not the option.
+const SO_MEMINFO: std::os::raw::c_int = 55;
+/// `SO_MEMINFO` returns this many `u32` slots (`SK_MEMINFO_VARS`).
+const SK_MEMINFO_VARS: usize = 9;
+
+/// A safe `getsockopt(SO_MEMINFO)` wrapper.
+///
+/// `nix` generates the `unsafe` FFI internally; this crate forbids `unsafe`,
+/// and the workspace lints must not be relaxed for one accounting syscall.
+#[derive(Clone, Copy)]
+struct SocketMeminfo;
+
+nix::getsockopt_impl!(
+    SocketMeminfo,
+    nix::libc::SOL_SOCKET,
+    SO_MEMINFO,
+    [u32; SK_MEMINFO_VARS],
+    nix::sys::socket::sockopt::GetStruct<[u32; SK_MEMINFO_VARS]>
+);
+
+/// Datagrams the kernel discarded because the socket receive queue was full.
+///
+/// A datagram dropped here never reaches `recv_from`, so no per-datagram code
+/// can see it. Linux reports the count per socket through `SO_MEMINFO`
+/// (`SK_MEMINFO_DROPS`), which is the only way to make that loss visible in
+/// `dropped_udp_datagrams` instead of leaving it unexplained.
+fn kernel_receive_drops(socket: &UdpSocket) -> Option<u64> {
+    use nix::sys::socket::getsockopt;
+    let info = getsockopt(socket, SocketMeminfo).ok()?;
+    info.get(nix::libc::SK_MEMINFO_DROPS as usize)
+        .copied()
+        .map(u64::from)
+}
+
+/// Count any kernel receive-queue drops since the previous sample.
+fn sample_kernel_drops(
+    listener: &UdpSocket,
+    telemetry: &Arc<Telemetry>,
+    service: &watch::Receiver<Option<Service>>,
+    previous: &mut u64,
+) {
+    let Some(total) = kernel_receive_drops(listener) else {
+        return;
+    };
+    let delta = total.saturating_sub(*previous);
+    *previous = total;
+    if delta == 0 {
+        return;
+    }
+    if let Some(config) = service.borrow().clone() {
+        telemetry.drop_udp_reason(&telemetry.budget(&config), UdpDrop::ReceiveOverflow, delta);
+    }
+}
+
+/// Per-datagram processing: session lifecycle, inspection, capture and
+/// forwarding. Single task, so datagram order per client is unchanged.
+async fn process(
+    listener: Arc<UdpSocket>,
+    mut inbound: tokio::sync::mpsc::Receiver<Inbound>,
+    mut service: watch::Receiver<Option<Service>>,
+    limits: Limits,
+    telemetry: Arc<Telemetry>,
+    shutdown: CancellationToken,
+    queued_bytes: Arc<AtomicU64>,
+) {
     let start = Instant::now();
     let mut sessions: HashMap<SocketAddr, Session> = HashMap::new();
     let mut replies = JoinSet::new();
-    // One extra byte detects oversized datagrams instead of forwarding a truncated prefix.
-    let mut buf = vec![0u8; 65536];
     let mut tick = tokio::time::interval(limits.udp_idle().min(std::time::Duration::from_secs(1)));
+    // Kernel receive-queue drops are sampled on their own cheap cadence, so the
+    // status total stays within a fraction of a second of reality without a
+    // syscall per datagram.
+    let mut sample = tokio::time::interval(KERNEL_DROP_SAMPLE);
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut kernel_drops = 0u64;
     loop {
         tokio::select! {
          biased;
          _=shutdown.cancelled()=>break,
-         changed=service.changed()=>{sessions.clear();if changed.is_err()||service.borrow().is_none(){break}},
-         _=tick.tick()=>{let now=start.elapsed().as_millis() as u64;sessions.retain(|_,s|!s.task.is_finished()&&now.saturating_sub(s.context.last.load(Ordering::Relaxed))<s.context.flow.protection.as_ref().map_or(limits.udp_idle_ms,|l|l.0.idle(limits.udp_idle_ms)));},
+         _=sample.tick()=>{
+             sample_kernel_drops(&listener,&telemetry,&service,&mut kernel_drops);
+         },
+         changed=service.changed()=>{
+             // A service revision change invalidates every mapping. Count any
+             // datagram still outstanding before dropping the sessions, so the
+             // reset is never a silent loss.
+             reset_sessions(&mut sessions, &telemetry, "service_changed");
+             if changed.is_err()||service.borrow().is_none(){break}
+         },
+         _=tick.tick()=>{
+             let now=start.elapsed().as_millis() as u64;
+             let idle=limits.udp_idle_ms;
+             sessions.retain(|_,s|{
+                 let finished=s.task.is_finished();
+                 let expired=now.saturating_sub(s.context.last.load(Ordering::Relaxed))
+                     >= s.context.flow.protection.as_ref().map_or(idle,|l|l.0.idle(idle));
+                 !should_evict(finished,expired,s.context.in_flight.load(Ordering::Acquire))
+             });
+         },
          _=replies.join_next(),if !replies.is_empty()=>{},
-         received=listener.recv_from(&mut buf)=>{
-          let(n,client)=match received{Ok(v)=>v,Err(error)=>{tracing::warn!(%error,"UDP receive failed");continue}};
-          let Some(config)=service.borrow().clone()else{break};
-          let budget=telemetry.budget(&config);
-          if !budget.transfer(n,true){telemetry.drop_udp(&budget);continue}
-          if n>65535{telemetry.drop_udp(&budget);continue}
-          if let std::collections::hash_map::Entry::Vacant(entry)=sessions.entry(client){
-           let Some(config)=service.borrow().clone()else{break};
-           let Ok(permit)=telemetry.permits.clone().try_acquire_owned()else{budget.reject();telemetry.rejected.fetch_add(1,Ordering::Relaxed);telemetry.drop_udp(&budget);continue};
-           let Some(lease)=budget.admit(false)else{telemetry.rejected.fetch_add(1,Ordering::Relaxed);telemetry.drop_udp(&budget);continue};
-           let bind=if config.effective_upstream().is_ipv4(){"0.0.0.0:0"}else{"[::]:0"};
-           let socket=match UdpSocket::bind(bind).await{Ok(s)=>Arc::new(s),Err(_)=>{telemetry.drop_udp(&budget);continue}};
-           if socket.connect(config.effective_upstream()).await.is_err()||socket.writable().await.is_err(){telemetry.drop_udp(&budget);continue}
-           let mut flow=telemetry.open(&config,client,permit);
-           flow.protection=Some(lease);
-           let decoder=telemetry.protocols.read().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|p|match p.session(&config.id,&config.protocol_id){Ok(s)=>Some(s),Err(_)=>{telemetry.decoder_error(&config.id,&flow.id,"decoder_initialization_failed");None}});
-           let capture=crate::inspection::capture::relay::FlowCapture::new(&telemetry,&config,&flow.id);
-           let context=Arc::new(Context{base:RelayBase::new(config,client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,capture});
-           let task=replies.spawn(reply(socket.clone(),listener.clone(),context.clone()));
-           entry.insert(Session{socket,context,task});
-          }
-          if let Some(s)=sessions.get(&client){
-           s.context.activity();s.context.capture_datagram(Direction::ClientToServer,&buf[..n]);if s.context.inspect(Direction::ClientToServer,&buf[..n]){continue}
-           if !telemetry.request_checks.allow(&config,&buf[..n]).await {telemetry.drop_udp(&budget);continue}
-           let payload=match rewrite(&s.context,&buf[..n],false).await {Ok(v)=>v,Err(_)=>{telemetry.drop_udp(&budget);continue}};
-           match s.socket.try_send(&payload){Ok(sent)if sent==n=>{s.context.flow.forwarded(n,true);},_=>{telemetry.drop_udp(&budget);}}
-          }
+         item=inbound.recv()=>{
+             let Some(item)=item else { break };
+             queued_bytes.fetch_sub(item.bytes.len() as u64, Ordering::AcqRel);
+             let Some(config)=service.borrow().clone()else{break};
+             let budget=telemetry.budget(&config);
+             if !budget.transfer(item.bytes.len(),true){
+                 telemetry.drop_udp_reason(&budget,UdpDrop::RateLimited,1);
+                 continue
+             }
+             if let std::collections::hash_map::Entry::Vacant(entry)=sessions.entry(item.client){
+              let Ok(permit)=telemetry.permits.clone().try_acquire_owned()else{
+                  budget.reject();telemetry.rejected.fetch_add(1,Ordering::Relaxed);
+                  telemetry.drop_udp_reason(&budget,UdpDrop::Rejected,1);continue
+              };
+              let Some(lease)=budget.admit(false)else{
+                  telemetry.rejected.fetch_add(1,Ordering::Relaxed);
+                  telemetry.drop_udp_reason(&budget,UdpDrop::Rejected,1);continue
+              };
+              let bind=if config.effective_upstream().is_ipv4(){"0.0.0.0:0"}else{"[::]:0"};
+              let socket=match UdpSocket::bind(bind).await{
+                  Ok(s)=>Arc::new(s),
+                  Err(_)=>{telemetry.drop_udp_reason(&budget,UdpDrop::Io,1);continue}
+              };
+              if socket.connect(config.effective_upstream()).await.is_err()||socket.writable().await.is_err(){
+                  telemetry.drop_udp_reason(&budget,UdpDrop::Io,1);continue
+              }
+              let mut flow=telemetry.open(&config,item.client,permit);
+              flow.protection=Some(lease);
+              let decoder=telemetry.protocols.read().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|p|match p.session(&config.id,&config.protocol_id){Ok(s)=>Some(s),Err(_)=>{telemetry.decoder_error(&config.id,&flow.id,"decoder_initialization_failed");None}});
+              let capture=crate::inspection::capture::relay::FlowCapture::new(&telemetry,&config,&flow.id);
+              let context=Arc::new(Context{base:RelayBase::new(config.clone(),item.client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,in_flight:AtomicU64::new(0),capture});
+              let task=replies.spawn(reply(socket.clone(),listener.clone(),context.clone()));
+              entry.insert(Session{socket,context,task});
+             }
+             let Some(s)=sessions.get(&item.client)else{
+                 // The mapping vanished between admission and processing. Count
+                 // it instead of forwarding a datagram nobody can answer.
+                 telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,1);
+                 continue
+             };
+             if s.task.is_finished() {
+                 // The reply reader is gone, so forwarding would produce an
+                 // unanswerable request. Drop this session now (a new one is
+                 // created for the next datagram) and account for it.
+                 telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,1);
+                 if let Some(dead)=sessions.remove(&item.client) {
+                     let lost=dead.context.in_flight.swap(0,Ordering::AcqRel);
+                     telemetry.drop_udp_reason(&budget,UdpDrop::MappingLost,lost);
+                 }
+                 continue
+             }
+             s.context.activity();
+             s.context.capture_datagram(Direction::ClientToServer,&item.bytes);
+             if s.context.inspect(Direction::ClientToServer,&item.bytes){continue}
+             if !telemetry.request_checks.allow(&config,&item.bytes).await {
+                 telemetry.drop_udp_reason(&budget,UdpDrop::Policy,1);continue
+             }
+             let payload=match rewrite(&s.context,&item.bytes,false).await {
+                 Ok(v)=>v,
+                 Err(_)=>{telemetry.drop_udp_reason(&budget,UdpDrop::Policy,1);continue}
+             };
+             // Mark the request in flight *before* it can be answered, so the
+             // eviction path can never remove a mapping with a pending reply.
+             s.context.in_flight.fetch_add(1,Ordering::AcqRel);
+             match s.socket.try_send(&payload){
+                 Ok(sent)if sent==item.bytes.len()=>{s.context.flow.forwarded(item.bytes.len(),true);},
+                 _=>{
+                     s.context.in_flight.fetch_sub(1,Ordering::AcqRel);
+                     telemetry.drop_udp_reason(&budget,UdpDrop::SendFailed,1);
+                 }
+             }
          }
         }
     }
+    // Final sample: a burst that overflowed the queue in the last window must
+    // still be counted before the listener stops.
+    sample_kernel_drops(&listener, &telemetry, &service, &mut kernel_drops);
+    reset_sessions(&mut sessions, &telemetry, "shutdown");
+    sessions.clear();
+    replies.shutdown().await;
+}
+
+/// Whether an idle/finished mapping may be removed.
+///
+/// A mapping with a reply still in flight is never evicted: removing it would
+/// abort the reply task and silently drop an answered request. It is retried on
+/// the next tick, so the table stays bounded (idle timeout still applies as soon
+/// as the reply lands) without ever cutting off an in-flight exchange.
+fn should_evict(finished: bool, expired: bool, in_flight: u64) -> bool {
+    (finished || expired) && in_flight == 0
+}
+
+/// Drop every mapping, counting the datagrams still outstanding.
+fn reset_sessions(
+    sessions: &mut HashMap<SocketAddr, Session>,
+    telemetry: &Arc<Telemetry>,
+    reason: &'static str,
+) {
     for session in sessions.values() {
+        let lost = session.context.in_flight.swap(0, Ordering::AcqRel);
+        if lost > 0 {
+            telemetry.drop_udp_reason(
+                &telemetry.budget(&session.context.config),
+                UdpDrop::MappingLost,
+                lost,
+            );
+        }
         if let Some(capture) = &session.context.capture {
             capture.finish_all("eof");
         }
     }
+    let _ = reason;
     sessions.clear();
-    replies.shutdown().await;
 }
+
 async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Context>) {
     let mut buf = vec![0u8; 65536];
-    while let Ok(n) = socket.recv(&mut buf).await {
+    loop {
+        let n = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(error) => {
+                // The reader is gone (for example an ICMP port-unreachable on
+                // the connected socket). Any request still in flight can never
+                // be answered, so count it here and let the processor retire
+                // the mapping instead of forwarding into a black hole.
+                let lost = context.in_flight.swap(0, Ordering::AcqRel);
+                context.telemetry.drop_udp_reason(
+                    &context.telemetry.budget(&context.config),
+                    UdpDrop::MappingLost,
+                    lost,
+                );
+                tracing::debug!(%error, "UDP reply reader ended");
+                return;
+            }
+        };
         if !context
             .flow
             .protection
             .as_ref()
             .is_none_or(|lease| lease.0.transfer(n, true))
         {
-            context
-                .telemetry
-                .drop_udp(&context.telemetry.budget(&context.config));
+            context.reply_done();
+            context.telemetry.drop_udp_reason(
+                &context.telemetry.budget(&context.config),
+                UdpDrop::RateLimited,
+                1,
+            );
             continue;
         }
         context.activity();
         if n > 65535 {
-            context
-                .telemetry
-                .drop_udp(&context.telemetry.budget(&context.config));
+            context.reply_done();
+            context.telemetry.drop_udp_reason(
+                &context.telemetry.budget(&context.config),
+                UdpDrop::Oversize,
+                1,
+            );
             continue;
         }
         // Capture the upstream datagram before any rewrite: with flag
@@ -310,23 +677,31 @@ async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Co
         let payload = match rewrite(&context, &buf[..n], true).await {
             Ok(v) => v,
             Err(_) => {
-                context
-                    .telemetry
-                    .drop_udp(&context.telemetry.budget(&context.config));
+                context.reply_done();
+                context.telemetry.drop_udp_reason(
+                    &context.telemetry.budget(&context.config),
+                    UdpDrop::Policy,
+                    1,
+                );
                 continue;
             }
         };
         if context.inspect(Direction::ServerToClient, &payload) {
+            context.reply_done();
             continue;
         }
-        match listener.try_send_to(&payload, context.client) {
+        let sent = listener.try_send_to(&payload, context.client);
+        context.reply_done();
+        match sent {
             Ok(sent) if sent == n => {
                 context.flow.forwarded(n, false);
             }
             _ => {
-                context
-                    .telemetry
-                    .drop_udp(&context.telemetry.budget(&context.config));
+                context.telemetry.drop_udp_reason(
+                    &context.telemetry.budget(&context.config),
+                    UdpDrop::SendFailed,
+                    1,
+                );
             }
         }
     }
