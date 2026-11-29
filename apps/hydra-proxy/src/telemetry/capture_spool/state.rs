@@ -227,6 +227,14 @@ pub struct Metrics {
     /// Probe outcomes, so the gate can assert the recovery route really ran.
     probe_attempts: AtomicU64,
     probe_successes: AtomicU64,
+    /// Individual records proven corrupt (one lost sequence each). Isolated: the
+    /// spool keeps serving and admission stays open.
+    corrupt_records: AtomicU64,
+    /// Ranges quarantined because their framing was unusable (boundaries
+    /// unknown), truncated to the last valid CRC boundary.
+    quarantined_ranges: AtomicU64,
+    /// Admission re-opened after a quarantine, without a process restart.
+    resumes_after_quarantine: AtomicU64,
     /// Segment unlink/truncate failures during ACK/trim. A non-zero value with
     /// `bytes` still high is the observable "acked data still on disk" state.
     unlink_failures: AtomicU64,
@@ -425,6 +433,39 @@ impl Metrics {
 
     pub fn probe_successes(&self) -> u64 {
         self.probe_successes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count one isolated corrupt record (one lost sequence).
+    pub fn record_corrupt_record(&self) {
+        self.corrupt_records
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn corrupt_records(&self) -> u64 {
+        self.corrupt_records
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count one quarantined range (unusable framing).
+    pub fn record_quarantine(&self) {
+        self.quarantined_ranges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn quarantined_ranges(&self) -> u64 {
+        self.quarantined_ranges
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Count an admission resume that followed a quarantine (no restart needed).
+    pub fn record_resume_after_quarantine(&self) {
+        self.resumes_after_quarantine
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn resumes_after_quarantine(&self) -> u64 {
+        self.resumes_after_quarantine
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

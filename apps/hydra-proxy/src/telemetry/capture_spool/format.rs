@@ -145,64 +145,141 @@ pub struct Record {
     pub event: v1::Event,
 }
 
+/// Why a record could not be decoded, split by whether the caller can still
+/// find the next record boundary.
+///
+/// The distinction is the whole point: a corrupt *body* is one lost sequence and
+/// the spool can keep serving; unusable *framing* means the byte stream can no
+/// longer be walked, so the tail from there is unreadable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordError {
+    /// The header (magic/version/kind/length) is intact, so `total` bytes are
+    /// exactly this record and the next record starts right after it. Only this
+    /// record's payload is unusable (CRC mismatch, undecodable event, identity
+    /// mismatch). The sequence is recoverable from the header for reporting.
+    Body {
+        total: usize,
+        /// Sequence from the header. Untrusted when the CRC failed, so callers
+        /// that know the contiguous position must prefer that instead.
+        seq: u64,
+        reason: &'static str,
+    },
+    /// The file simply ends before this record is complete (a torn tail from a
+    /// crash). Everything before it is valid and nothing follows it, so the
+    /// caller truncates at this offset and continues appending.
+    Tail { reason: &'static str },
+    /// The framing itself is unusable (bad magic/version/kind/length) *within*
+    /// the file: the next boundary cannot be determined, so the range from here
+    /// is unreadable and must be quarantined.
+    Framing { reason: &'static str },
+}
+
+impl RecordError {
+    /// True when the record boundary is still known, so the caller can skip
+    /// exactly one record and continue.
+    pub fn is_isolatable(&self) -> bool {
+        matches!(self, Self::Body { .. })
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Body { reason, .. } | Self::Tail { reason } | Self::Framing { reason } => reason,
+        }
+    }
+
+    /// True when the file ends here: the caller truncates and keeps appending.
+    pub fn is_tail(&self) -> bool {
+        matches!(self, Self::Tail { .. })
+    }
+}
+
 /// Decode exactly one record from `bytes`; returns the record and its length.
 ///
-/// Any mismatch is `InvalidData`; the caller truncates at the record start.
-pub fn decode_record(bytes: &[u8]) -> io::Result<(Record, usize)> {
+/// A `Body` error names the exact record length, so a caller may skip one record
+/// and continue. A `Framing` error means the boundary is unknown and the tail
+/// must be treated as unreadable.
+pub fn decode_record(bytes: &[u8]) -> Result<(Record, usize), RecordError> {
     if bytes.len() < RECORD_OVERHEAD {
-        return Err(invalid("truncated capture record header"));
+        return Err(RecordError::Tail {
+            reason: "truncated capture record header",
+        });
     }
-    let magic = u32::from_le_bytes(
-        bytes[0..4]
-            .try_into()
-            .map_err(|_| invalid("capture record magic"))?,
-    );
+    let magic = u32::from_le_bytes(match bytes[0..4].try_into() {
+        Ok(magic) => magic,
+        Err(_) => {
+            return Err(RecordError::Framing {
+                reason: "capture record magic",
+            });
+        }
+    });
     if magic != RECORD_MAGIC {
-        return Err(invalid("invalid capture record magic"));
+        return Err(RecordError::Framing {
+            reason: "invalid capture record magic",
+        });
     }
     if bytes[4] != RECORD_VERSION {
-        return Err(invalid("unsupported capture record version"));
+        return Err(RecordError::Framing {
+            reason: "unsupported capture record version",
+        });
     }
     if bytes[5] != KIND_CAPTURE {
-        return Err(invalid("unsupported capture record kind"));
+        return Err(RecordError::Framing {
+            reason: "unsupported capture record kind",
+        });
     }
-    let body_len = u32::from_le_bytes(
-        bytes[6..10]
-            .try_into()
-            .map_err(|_| invalid("capture record length"))?,
-    ) as usize;
+    let body_len = u32::from_le_bytes(match bytes[6..10].try_into() {
+        Ok(len) => len,
+        Err(_) => {
+            return Err(RecordError::Framing {
+                reason: "capture record length",
+            });
+        }
+    }) as usize;
     if body_len > EVENT_ENCODED_MAX {
-        return Err(invalid("oversized capture record"));
+        return Err(RecordError::Framing {
+            reason: "oversized capture record",
+        });
     }
     let total = RECORD_OVERHEAD + body_len;
+    // The header is intact from here on: every failure below is isolated to this
+    // record, and `total` is the exact stride to the next one.
+    let seq = u64::from_le_bytes(match bytes[10..18].try_into() {
+        Ok(seq) => seq,
+        Err(_) => {
+            return Err(RecordError::Framing {
+                reason: "capture record sequence",
+            });
+        }
+    });
     if bytes.len() < total {
-        return Err(invalid("truncated capture record"));
+        // Framing is fine but the record is short: the file ends mid-record, so
+        // there is nothing after it to walk. That is a torn tail, not corruption.
+        return Err(RecordError::Tail {
+            reason: "truncated capture record",
+        });
     }
-    let expected = u32::from_le_bytes(
-        bytes[total - RECORD_CRC..total]
-            .try_into()
-            .map_err(|_| invalid("capture record crc"))?,
-    );
+    let body = |reason: &'static str| RecordError::Body { total, seq, reason };
+    let expected = u32::from_le_bytes(match bytes[total - RECORD_CRC..total].try_into() {
+        Ok(crc) => crc,
+        Err(_) => return Err(body("capture record crc")),
+    });
     if crc32c(&bytes[..total - RECORD_CRC]) != expected {
-        return Err(invalid("capture record crc mismatch"));
+        return Err(body("capture record crc mismatch"));
     }
-    let seq = u64::from_le_bytes(
-        bytes[10..18]
-            .try_into()
-            .map_err(|_| invalid("capture record sequence"))?,
-    );
-    let occurred_ms = i64::from_le_bytes(
-        bytes[18..26]
-            .try_into()
-            .map_err(|_| invalid("capture record timestamp"))?,
-    );
-    let tag: [u8; 16] = bytes[26..42]
-        .try_into()
-        .map_err(|_| invalid("capture record tag"))?;
-    let event = v1::Event::decode(&bytes[RECORD_HEADER..RECORD_HEADER + body_len])
-        .map_err(|_| invalid("invalid capture event"))?;
+    let occurred_ms = i64::from_le_bytes(match bytes[18..26].try_into() {
+        Ok(ms) => ms,
+        Err(_) => return Err(body("capture record timestamp")),
+    });
+    let tag: [u8; 16] = match bytes[26..42].try_into() {
+        Ok(tag) => tag,
+        Err(_) => return Err(body("capture record tag")),
+    };
+    let event = match v1::Event::decode(&bytes[RECORD_HEADER..RECORD_HEADER + body_len]) {
+        Ok(event) => event,
+        Err(_) => return Err(body("invalid capture event")),
+    };
     if event_tag(&event.event_id) != tag {
-        return Err(invalid("capture record event identity mismatch"));
+        return Err(body("capture record event identity mismatch"));
     }
     Ok((
         Record {

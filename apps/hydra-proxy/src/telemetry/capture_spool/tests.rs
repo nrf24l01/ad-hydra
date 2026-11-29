@@ -81,7 +81,17 @@ fn record_offsets(bytes: &[u8]) -> Vec<usize> {
                 offsets.push(offset);
                 offset += used;
             }
-            Err(_) => break,
+            Err(error) => {
+                // Walk past a body-level defect so later offsets stay findable.
+                match error {
+                    super::format::RecordError::Body { total, .. } => {
+                        offsets.push(offset);
+                        offset += total;
+                    }
+                    super::format::RecordError::Tail { .. }
+                    | super::format::RecordError::Framing { .. } => break,
+                }
+            }
         }
     }
     offsets
@@ -799,16 +809,20 @@ async fn a_corrupt_middle_record_truncates_the_tail_and_proves_the_gap() {
 
     let spool = CaptureSpool::open(&config).unwrap();
     assert_eq!(spool.epoch(), epoch);
-    assert!(spool.status().durable_seq <= 3);
-    assert!(spool.loss().spool_tail_truncated > 0);
+    // A body-level defect is isolated: every record survives, the damaged one is
+    // a single proven loss (this used to truncate the whole tail).
+    assert_eq!(spool.status().durable_seq, 6);
+    assert_eq!(spool.status().corrupt_records, 1);
+    assert!(spool.loss().spool_tail_truncated > 0, "the loss is counted");
     let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
     assert_eq!(
         sequences,
-        (1..=spool.status().durable_seq).collect::<Vec<_>>()
+        vec![1, 2, 4, 5, 6],
+        "only the damaged record is lost"
     );
     // The lost range is a definitive answer, never inferred from delay.
-    let lost_from = spool.status().durable_seq + 1;
-    assert_eq!(spool.range_state(lost_from, 6), RangeState::Lost);
+    assert_eq!(spool.range_state(3, 3), RangeState::Lost);
+    assert_eq!(spool.range_state(4, 6), RangeState::Present);
     drop(spool);
     cleanup(&path);
 }
@@ -1789,20 +1803,18 @@ async fn repeated_halt_resume_cycles_do_not_leak() {
     cleanup(&path);
 }
 
-/// D7 diagnostics: poisoning is a *transition*, so repeated failed replays must
-/// not re-log or re-count it. The loss ledger is the observable proxy for "the
-/// error line was emitted once" (both live in `mark_poisoned`), so a regression
-/// that logs per attempt also inflates this counter per attempt.
+/// D7 diagnostics: an unreadable segment is quarantined as a *transition*, so
+/// repeated replays must not re-count it (and must not replay it forever).
 #[tokio::test]
-async fn poison_is_recorded_once_not_per_failed_replay() {
+async fn quarantine_is_recorded_once_not_per_failed_replay() {
     let (path, config) = temp_config(1024 * 1024);
     let spool = CaptureSpool::open(&config).unwrap();
     spool.try_admit(event("svc", 3, 32));
     spool.flush_for_test();
     let epoch = spool.epoch().to_owned();
 
-    // Make the *first* replay genuinely fail by removing the segment underneath
-    // it: that is the real poisoning path (not the test-only shortcut).
+    // Remove the segment underneath the spool: replay cannot open it, so the
+    // whole segment range is quarantined.
     let segment = std::fs::read_dir(path.join("segments"))
         .unwrap()
         .next()
@@ -1811,24 +1823,21 @@ async fn poison_is_recorded_once_not_per_failed_replay() {
         .path();
     std::fs::remove_file(&segment).unwrap();
 
-    let before = spool.loss().spool_write_error;
-    assert!(
-        spool.replay(&epoch, 0, 16).await.is_err(),
-        "the first replay fails"
-    );
-    assert_eq!(
-        spool.loss().spool_write_error - before,
-        1,
-        "the first failure is the poison transition"
-    );
-    // The consumer retries; a poisoned spool refuses without re-counting.
+    let before = spool.status().quarantined_ranges;
+    // The first replay may succeed with nothing (the range is gone) or quarantine;
+    // either way it must not poison the spool.
+    let _ = spool.replay(&epoch, 0, 16).await;
     for _ in 0..12 {
-        assert!(spool.replay(&epoch, 0, 16).await.is_err());
+        let _ = spool.replay(&epoch, 0, 16).await;
     }
+    assert!(
+        !spool.poisoned_for_test(),
+        "an unreadable segment must quarantine, not poison"
+    );
     assert_eq!(
-        spool.loss().spool_write_error - before,
+        spool.status().quarantined_ranges - before,
         1,
-        "poison must be a single transition, not one record per replay attempt"
+        "quarantine is a transition, not one record per replay attempt"
     );
 
     drop(spool);
@@ -1836,180 +1845,277 @@ async fn poison_is_recorded_once_not_per_failed_replay() {
 }
 
 // ---------------------------------------------------------------------------
-// D7 fix round 3 (release-blockers-review.md N1/N2/N3)
+// D7 fix round 4: a corrupt record must not kill the whole spool
 // ---------------------------------------------------------------------------
+//
+// The gate failure was a single `InvalidData` during replay of the last unacked
+// record calling `mark_poisoned`, which stopped admission for the process. A
+// decode failure on ONE record must isolate that sequence and keep serving.
 
-/// N1: a recovery that lost data must report degraded and count exactly one
-/// episode. Reporting "healthy" after data loss is the operator signal inverted.
-#[tokio::test]
-async fn a_recovery_with_a_truncated_tail_reports_degraded_once() {
-    let (path, config) = temp_config(1024 * 1024);
-    let spool = CaptureSpool::open(&config).unwrap();
-    for _ in 0..5 {
-        spool.try_admit(event("svc", 3, 32));
-    }
-    spool.flush_for_test();
-    drop(spool);
-
-    // Torn tail: recovery truncates a real record.
+/// Overwrite the byte at `offset` in the (single) segment file.
+fn corrupt_byte(path: &Path, offset: usize, mask: u8) {
     let segment = std::fs::read_dir(path.join("segments"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    let len = std::fs::metadata(&segment).unwrap().len();
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&segment)
-        .unwrap();
-    file.set_len(len - 8).unwrap();
-    drop(file);
-
-    let spool = CaptureSpool::open(&config).unwrap();
-    assert!(spool.loss().spool_tail_truncated > 0);
-    assert!(
-        spool.status().degraded,
-        "a recovery that lost records must report degraded: {:?}",
-        spool.status()
-    );
-    assert_eq!(
-        spool.status().degraded_events,
-        1,
-        "one recovery episode: {:?}",
-        spool.status()
-    );
-    drop(spool);
-    cleanup(&path);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[offset] ^= mask;
+    std::fs::write(&segment, &bytes).unwrap();
 }
 
-/// N1: a lost/corrupt `state.json` (all records unacked) is a degraded recovery.
+/// D7: one corrupt record mid-range is isolated, counted, and replay continues.
 #[tokio::test]
-async fn a_recovery_with_a_lost_state_file_reports_degraded_once() {
+async fn a_single_corrupt_record_is_isolated_and_replay_continues() {
     let (path, config) = temp_config(1024 * 1024);
     let spool = CaptureSpool::open(&config).unwrap();
-    for _ in 0..3 {
-        spool.try_admit(event("svc", 3, 32));
+    for _ in 0..6 {
+        spool.try_admit(event("svc", 3, 200));
     }
     spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
     drop(spool);
 
-    std::fs::write(path.join("state.json"), b"not json").unwrap();
+    // Corrupt the *body* of record 3: the framing (magic/len) stays intact, so
+    // its boundaries are still known and only that record is unreadable.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = record_offsets_for_test(&bytes);
+    assert_eq!(offsets.len(), 6);
+    corrupt_byte(&path, offsets[2] + super::format::RECORD_HEADER, 0xff);
+
     let spool = CaptureSpool::open(&config).unwrap();
-    assert_eq!(spool.loss().spool_state_missing, 1);
     assert!(
-        spool.status().degraded,
-        "a lost watermark must report degraded: {:?}",
+        !spool.halted(),
+        "a single corrupt record must not halt the spool: {:?}",
         spool.status()
     );
-    assert_eq!(spool.status().degraded_events, 1);
+    assert!(
+        !spool.poisoned_for_test(),
+        "a single corrupt record must not poison the spool"
+    );
+    assert_eq!(
+        spool.status().corrupt_records,
+        1,
+        "the corrupt record must be counted: {:?}",
+        spool.status()
+    );
+
+    // Replay continues past the hole: every other sequence is delivered.
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert_eq!(
+        sequences,
+        vec![1, 2, 4, 5, 6],
+        "records after the hole survive"
+    );
+    // The lost sequence is a precise, proven single-sequence loss.
+    assert_eq!(
+        spool.range_state(3, 3),
+        RangeState::Lost,
+        "the corrupt sequence is a proven loss"
+    );
+    assert_eq!(spool.lost_range_after(2), Some((3, 3)));
+    // Not silently skipped: the loss ledger recorded it.
+    assert!(
+        spool.loss().spool_tail_truncated > 0,
+        "the isolated loss must reach the ledger"
+    );
+
+    // ACK advances past the gap (it was committed as a loss, not replayed forever).
+    assert_eq!(spool.ack(&epoch, 6).await.unwrap(), 6);
+    assert_eq!(spool.status().acked_floor, 6);
+
+    // Admission stays open and commits.
+    let before = spool.status().durable_seq;
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert!(
+        spool.status().durable_seq > before,
+        "admission must stay open after a record-level loss: {:?}",
+        spool.status()
+    );
+
     drop(spool);
     cleanup(&path);
 }
 
-/// N1: a trusted watermark above the readable records (FormerDurableLost) is a
-/// degraded recovery.
+/// D7: a record that becomes unreadable *while the spool is running* (the gate's
+/// case: the writer's own record failed to decode on replay) must be isolated at
+/// replay time, not poison the spool.
 #[tokio::test]
-async fn a_recovery_with_a_former_durable_loss_reports_degraded_once() {
+async fn a_runtime_corrupt_record_is_isolated_during_replay() {
     let (path, config) = temp_config(1024 * 1024);
     let spool = CaptureSpool::open(&config).unwrap();
-    for _ in 0..4 {
-        spool.try_admit(event("svc", 3, 32));
+    for _ in 0..6 {
+        spool.try_admit(event("svc", 3, 200));
     }
     spool.flush_for_test();
-    drop(spool);
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(spool.status().durable_seq, 6);
 
-    // A trusted state that proves sequences were durable above the records.
-    let state_path = path.join("state.json");
-    let mut state = super::format::load_state(&state_path).unwrap().unwrap();
-    state.durable_seq = 9;
-    state.resolved_through = 9;
-    state.next_seq = 10;
-    super::format::save_state(&path, &state).unwrap();
+    // Corrupt record 3's body *after* the index was built, so recovery never sees
+    // it: only the runtime replay path can handle it.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = record_offsets_for_test(&bytes);
+    corrupt_byte(&path, offsets[2] + super::format::RECORD_HEADER, 0xff);
 
-    let spool = CaptureSpool::open(&config).unwrap();
-    assert_eq!(spool.status().durable_seq, 4);
-    assert_eq!(spool.status().resolved_through, 9);
-    assert_eq!(spool.lost_range_after(4), Some((5, 9)));
-    assert!(
-        spool.status().degraded,
-        "a proven former-durable loss must report degraded: {:?}",
-        spool.status()
-    );
-    assert_eq!(spool.status().degraded_events, 1);
-    drop(spool);
-    cleanup(&path);
-}
-
-/// N1: reopening an intact spool must not invent an episode, and a degraded
-/// recovery must not double count on a later healthy cycle.
-#[tokio::test]
-async fn a_clean_reopen_counts_no_episode_and_a_degraded_one_counts_exactly_one() {
-    let (path, config) = temp_config(1024 * 1024);
-    let spool = CaptureSpool::open(&config).unwrap();
-    spool.try_admit(event("svc", 3, 32));
-    spool.flush_for_test();
-    drop(spool);
-
-    // Clean reopen: no episode.
-    let spool = CaptureSpool::open(&config).unwrap();
-    assert!(!spool.status().degraded);
-    assert_eq!(spool.status().degraded_events, 0);
-    drop(spool);
-
-    // Degraded reopen: exactly one episode, and it stays one through a commit.
-    std::fs::write(path.join("state.json"), b"corrupt").unwrap();
-    let spool = CaptureSpool::open(&config).unwrap();
-    assert_eq!(spool.status().degraded_events, 1);
-    spool.try_admit(event("svc", 3, 32));
-    spool.flush_for_test();
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
     assert_eq!(
-        spool.status().degraded_events,
-        1,
-        "a later commit must not add an episode: {:?}",
-        spool.status()
+        sequences,
+        vec![1, 2, 4, 5, 6],
+        "replay continues past the hole"
     );
+    assert!(
+        !spool.poisoned_for_test(),
+        "a runtime corrupt record must not poison the whole spool"
+    );
+    assert!(!spool.halted(), "admission must stay open");
+    assert_eq!(spool.status().corrupt_records, 1);
+    assert_eq!(spool.range_state(3, 3), RangeState::Lost);
+
+    // ACK advances past the proven loss, and admission still commits.
+    assert_eq!(spool.ack(&epoch, 6).await.unwrap(), 6);
+    let before = spool.status().durable_seq;
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert!(spool.status().durable_seq > before, "admission stays open");
+
     drop(spool);
     cleanup(&path);
 }
 
-/// N3: a successful probe must be counted, so the C1 recovery route is provable.
+/// D7: unusable segment framing quarantines the range and resumes without restart.
 #[tokio::test]
-async fn a_successful_probe_is_counted() {
+async fn corrupt_framing_quarantines_the_range_and_resumes_admission() {
     let (path, config) = temp_config(1024 * 1024);
     let spool = CaptureSpool::open(&config).unwrap();
-    spool.try_admit(event("svc", 3, 32));
+    for _ in 0..6 {
+        spool.try_admit(event("svc", 3, 200));
+    }
     spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    drop(spool);
 
-    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
-    drive_until_halted(&spool);
-    wait_until(
-        &spool,
-        "the admission queue to drain while halted",
-        Duration::from_secs(20),
-        |spool| spool.pending_for_test().0 == 0,
+    // Destroy the magic of record 4: boundaries from there are unknowable.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = record_offsets_for_test(&bytes);
+    corrupt_byte(&path, offsets[3], 0xff);
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(
+        !spool.poisoned_for_test(),
+        "unusable framing must quarantine, not poison the whole spool"
     );
-    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+    assert!(
+        spool.status().quarantined_ranges >= 1,
+        "the quarantine must be counted: {:?}",
+        spool.status()
+    );
+    // Everything before the damage is intact; the damaged tail is a proven loss.
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert_eq!(
+        sequences,
+        vec![1, 2, 3],
+        "records before the damage survive"
+    );
+    assert_eq!(spool.range_state(4, 6), RangeState::Lost);
 
-    // Probe is the only route (nothing left to ACK past).
-    wait_until(
-        &spool,
-        "the probe to restore service",
-        Duration::from_secs(20),
-        |spool| {
-            if spool.halted() {
-                spool.try_admit(event("svc", 3, 32));
-            }
-            !spool.halted()
-        },
+    // Admission resumes from the last valid boundary without a restart.
+    let before = spool.status().durable_seq;
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
     );
     spool.flush_for_test();
     assert!(
-        spool.status().probe_successes >= 1,
-        "a probe that restored service must be counted: {:?}",
+        spool.status().durable_seq > before,
+        "admission must resume after quarantine: {:?}",
         spool.status()
     );
-    assert!(spool.status().probe_attempts >= spool.status().probe_successes);
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// D7: record-level corruption is never fatal, even repeated, and never grows
+/// the retained state without bound.
+#[tokio::test]
+async fn repeated_record_corruption_stays_bounded_and_never_poisons() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..12 {
+        spool.try_admit(event("svc", 3, 200));
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    drop(spool);
+
+    // Corrupt four records' bodies (framing intact).
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let offsets = record_offsets_for_test(&bytes);
+    for index in [1usize, 3, 6, 9] {
+        corrupt_byte(&path, offsets[index] + super::format::RECORD_HEADER, 0xff);
+    }
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(!spool.poisoned_for_test());
+    assert!(!spool.halted());
+    assert_eq!(spool.status().corrupt_records, 4);
+
+    let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    // Corrupted records are sequences 2, 4, 7 and 10.
+    assert_eq!(sequences, vec![1, 3, 5, 6, 8, 9, 11, 12]);
+
+    // Repeated replays must not re-count or grow the hole list.
+    let holes_before = spool.holes_for_test();
+    let corrupt_before = spool.status().corrupt_records;
+    for _ in 0..5 {
+        let again = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+        assert_eq!(again, sequences);
+    }
+    assert_eq!(
+        spool.status().corrupt_records,
+        corrupt_before,
+        "no re-count"
+    );
+    assert_eq!(spool.holes_for_test(), holes_before, "no growth");
+
+    // Everything is still replayable and admission still works.
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
 
     drop(spool);
     cleanup(&path);

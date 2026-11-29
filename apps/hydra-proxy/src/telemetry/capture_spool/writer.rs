@@ -95,7 +95,9 @@ pub struct Disk {
     head: usize,
     segments: Vec<SegmentMeta>,
     services: ServiceTable,
-    holes: Holes,
+    /// Shared with `CaptureSpool`: runtime quarantine must be visible to
+    /// `range_state`/`lost_range_after` immediately.
+    holes: Arc<std::sync::Mutex<Holes>>,
     pub poisoned: bool,
     pub degraded: bool,
     /// Consecutive failed batches; drives the §9.11 admission halt.
@@ -103,7 +105,11 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn from_recovered(dir: PathBuf, recovered: super::recovery::Recovered) -> io::Result<Self> {
+    pub fn from_recovered(
+        dir: PathBuf,
+        recovered: super::recovery::Recovered,
+        holes: Arc<std::sync::Mutex<Holes>>,
+    ) -> io::Result<Self> {
         let current = segments::open_segment_append(&dir, recovered.segment_index)?;
         let metadata_len = current.metadata()?.len();
         let mut current_len = recovered.current_len;
@@ -129,7 +135,7 @@ impl Disk {
             head: 0,
             segments: recovered.segments,
             services: recovered.services,
-            holes: recovered.holes,
+            holes,
             poisoned: recovered.poisoned,
             degraded: recovered.degraded,
             failures: 0,
@@ -154,8 +160,15 @@ impl Disk {
                 next_seq: self.next_seq,
                 acked_floor: self.acked_floor,
                 segment_index: self.current_index,
-                holes: self.holes.ranges.clone(),
-                holes_complete: self.holes.complete,
+                holes: {
+                    let holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+                    holes.ranges.clone()
+                },
+                holes_complete: self
+                    .holes
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .complete,
                 updated_ms: format::now_ms(),
             },
         )
@@ -473,6 +486,11 @@ impl Disk {
     fn note_progress(&mut self, metrics: &Metrics) {
         self.failures = 0;
         self.degraded = false;
+        // A quarantine that stopped admission is re-opened by the next commit,
+        // which is the observable "resumed without a restart" signal.
+        if metrics.quarantined_ranges() > metrics.resumes_after_quarantine() {
+            metrics.record_resume_after_quarantine();
+        }
         metrics.resume();
         // A successful commit also proves health: this is a real degraded ->
         // healthy transition, so clear the flag here (not inside `resume`, which
@@ -511,6 +529,7 @@ impl Disk {
         after: u64,
         max: usize,
         loss: &LossLedger,
+        metrics: &Metrics,
         late: bool,
     ) -> io::Result<Vec<v1::EventBatch>> {
         if self.poisoned {
@@ -538,17 +557,113 @@ impl Disk {
         let max = max.clamp(1, MAX_REPLAY_EVENTS);
         let start =
             self.head + self.refs[self.head..].partition_point(|record| record.seq <= after);
+        // Snapshot the candidate refs so quarantine can mutate the index while we
+        // walk it. Bounded: at most one batch of events plus the hole cap of
+        // skippable records, so a corrupt-heavy spool cannot make one call
+        // unbounded.
+        let candidates: Vec<RecordRef> = self.refs[start..]
+            .iter()
+            .copied()
+            .take(max.saturating_add(super::state::MAX_HOLES))
+            .collect();
         let mut cache: Option<(u32, File)> = None;
         let mut events = Vec::new();
-        for index in start..self.refs.len() {
+        for record in candidates {
             if events.len() >= max {
                 break;
             }
-            let record = self.refs[index];
-            let event = self.read_record(&record, &mut cache)?;
-            events.push(event);
+            match self.read_record(&record, &mut cache) {
+                Ok(event) => events.push(event),
+                Err(error) if is_isolatable(&error) => {
+                    // One unreadable record must never kill the whole spool: mark
+                    // exactly that sequence as a proven loss, count it, and keep
+                    // serving. The consumer turns the hole into one gap marker and
+                    // may ACK past it; the bytes were fsynced, so this is a
+                    // reported loss, not a durability violation.
+                    self.quarantine_record(record.seq, loss, metrics);
+                }
+                Err(error) => {
+                    // The segment itself cannot be read: quarantine its whole
+                    // range rather than poisoning the spool.
+                    let segment = u64::from(record.segment);
+                    let last = self.last_seq_in_segment(segment).max(record.seq);
+                    if !self.quarantine_segment(segment, record.seq, last, loss, metrics) {
+                        // Even the loss record could not be established: this is
+                        // the only remaining last resort.
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(batch_events(&self.epoch, events))
+    }
+
+    /// Mark exactly one sequence as a proven loss (corrupt record) and persist it,
+    /// so it is reported once and never replayed forever.
+    fn quarantine_record(&mut self, seq: u64, loss: &LossLedger, metrics: &Metrics) {
+        {
+            let mut holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+            if holes.contains(seq) {
+                return;
+            }
+            holes.add(seq, seq);
+        }
+        loss.record(LossReason::SpoolTailTruncated, 1);
+        metrics.record_corrupt_record();
+        tracing::warn!(
+            seq,
+            "capture spool isolated a corrupt record; the range is reported as loss"
+        );
+        // Persist the hole so a restart does not replay the corrupt record.
+        if let Err(error) = self.save_state() {
+            tracing::warn!(kind = ?error.kind(), "capture spool could not persist a hole");
+        }
+    }
+
+    /// Quarantine a whole unreadable segment range `[first, last]`.
+    ///
+    /// Returns false when even the loss record could not be established, in which
+    /// case the caller surfaces the error (the only remaining last resort).
+    fn quarantine_segment(
+        &mut self,
+        segment: u64,
+        first: u64,
+        last: u64,
+        loss: &LossLedger,
+        metrics: &Metrics,
+    ) -> bool {
+        if last < first {
+            return false;
+        }
+        {
+            let mut holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+            holes.add(first, last);
+        }
+        loss.record(LossReason::SpoolTailTruncated, last - first + 1);
+        metrics.record_quarantine();
+        tracing::warn!(
+            segment,
+            first,
+            last,
+            "capture spool quarantined an unreadable segment range; admission continues"
+        );
+        if self.save_state().is_err() {
+            return false;
+        }
+        // Drop the unreadable records from the index so replay never re-reads them.
+        self.refs
+            .retain(|record| u64::from(record.segment) != segment);
+        self.segments.retain(|meta| meta.index != segment);
+        true
+    }
+
+    /// Last sequence the index attributes to `segment`.
+    fn last_seq_in_segment(&self, segment: u64) -> u64 {
+        self.refs
+            .iter()
+            .rev()
+            .find(|record| u64::from(record.segment) == segment)
+            .map_or(0, |record| record.seq)
     }
 
     fn read_record(
@@ -568,7 +683,11 @@ impl Disk {
         };
         let mut buf = vec![0u8; record.len as usize];
         file.read_exact_at(&mut buf, u64::from(record.offset))?;
-        let (decoded, _) = format::decode_record(&buf)?;
+        // Every decode failure here is attributable to this one record: the buffer
+        // is exactly `record.len` bytes taken from the record's own offset, so the
+        // spool always knows where the next record starts.
+        let (decoded, _) = format::decode_record(&buf)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.reason()))?;
         if decoded.seq != record.seq {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -746,6 +865,12 @@ struct Touched {
     services: HashMap<u32, u64>,
 }
 
+/// True when a replay error is attributable to one record, so the spool can skip
+/// exactly that sequence and keep serving. Segment open/read failures are not.
+fn is_isolatable(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData
+}
+
 /// Durable bytes currently accounted (used to prove a trim freed space).
 fn account_bytes(account: &Arc<Mutex<Account>>) -> u64 {
     let account = account.lock().unwrap_or_else(|error| error.into_inner());
@@ -825,7 +950,7 @@ pub fn run(
                             "capture spool durability uncertain; restart required",
                         ))
                     } else {
-                        disk.replay(&epoch, after, max, &loss, late)
+                        disk.replay(&epoch, after, max, &loss, &metrics, late)
                     };
                     if let Err(error) = &result
                         && !metrics.poisoned.load(Ordering::Acquire)
@@ -927,7 +1052,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hydra-spool-n2-{}", uuid::Uuid::new_v4()));
         let loss = LossLedger::new();
         let recovered = recovery::recover(&dir, &loss).unwrap();
-        let mut disk = Disk::from_recovered(dir.clone(), recovered).unwrap();
+        let holes = Arc::new(Mutex::new(recovered.holes.clone()));
+        let mut disk = Disk::from_recovered(dir.clone(), recovered, holes).unwrap();
         let account = Arc::new(Mutex::new(ByteAccount::new(8 * 1024 * 1024)));
         let metrics = Metrics::default();
 

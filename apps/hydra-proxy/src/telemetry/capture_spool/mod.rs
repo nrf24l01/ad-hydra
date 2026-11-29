@@ -149,6 +149,12 @@ pub struct SpoolStatus {
     /// Recovery probe attempts / successes (lifetime).
     pub probe_attempts: u64,
     pub probe_successes: u64,
+    /// Isolated corrupt records (one lost sequence each).
+    pub corrupt_records: u64,
+    /// Ranges quarantined because their framing was unusable.
+    pub quarantined_ranges: u64,
+    /// Admission resumed after a quarantine without a restart.
+    pub resumes_after_quarantine: u64,
     /// SHA-256 hex of the canonical spool path (never the path itself).
     pub path_hash: String,
 }
@@ -164,7 +170,9 @@ pub struct CaptureSpool {
     metrics: Arc<Metrics>,
     account: Arc<Mutex<Account>>,
     loss: Arc<LossLedger>,
-    holes: Holes,
+    /// Shared with the writer: it quarantines a corrupt record at runtime, and
+    /// `range_state`/`lost_range_after` must see that immediately.
+    holes: Arc<std::sync::Mutex<Holes>>,
     /// Mirrors `holes.complete == false` for `range_state`; the writer owns the
     /// real value, tests may force it.
     holes_incomplete: std::sync::atomic::AtomicBool,
@@ -233,8 +241,19 @@ impl CaptureSpool {
         if recovered.poisoned {
             metrics.poisoned.store(true, Ordering::Release);
         }
-        let holes = recovered.holes.clone();
-        let disk = Disk::from_recovered(dir, recovered).context("capture spool writer")?;
+        // Recovery-level corruption is visible from the first status read, and
+        // the loss ledger carries it too (never a silent skip).
+        for _ in 0..recovered.corrupt_records {
+            metrics.record_corrupt_record();
+            loss.record(loss::LossReason::SpoolTailTruncated, 1);
+        }
+        for _ in 0..recovered.quarantined_ranges {
+            metrics.record_quarantine();
+        }
+        let holes = Arc::new(std::sync::Mutex::new(recovered.holes.clone()));
+        let holes_complete = recovered.holes.complete;
+        let disk =
+            Disk::from_recovered(dir, recovered, holes.clone()).context("capture spool writer")?;
         let epoch = disk.epoch.clone();
 
         let (admit_tx, admit_rx) = mpsc::sync_channel(admission::QUEUE_COUNT);
@@ -272,7 +291,7 @@ impl CaptureSpool {
             metrics,
             account,
             loss,
-            holes_incomplete: std::sync::atomic::AtomicBool::new(!holes.complete),
+            holes_incomplete: std::sync::atomic::AtomicBool::new(!holes_complete),
             holes,
             notify,
             gate,
@@ -531,6 +550,9 @@ impl CaptureSpool {
             unlink_failures: self.metrics.unlink_failures(),
             probe_attempts: self.metrics.probe_attempts(),
             probe_successes: self.metrics.probe_successes(),
+            corrupt_records: self.metrics.corrupt_records(),
+            quarantined_ranges: self.metrics.quarantined_ranges(),
+            resumes_after_quarantine: self.metrics.resumes_after_quarantine(),
             path_hash: self.path_hash.clone(),
         }
     }
@@ -575,7 +597,8 @@ impl CaptureSpool {
             return None;
         }
         let first_after = after.saturating_add(1);
-        self.holes
+        let holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+        holes
             .ranges
             .iter()
             .find(|(_, last)| *last >= first_after)
@@ -601,7 +624,8 @@ impl CaptureSpool {
         if self.metrics.poisoned.load(Ordering::Acquire) {
             return RangeState::Unknown;
         }
-        if self.holes_incomplete.load(Ordering::Acquire) || !self.holes.complete {
+        let holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+        if self.holes_incomplete.load(Ordering::Acquire) || !holes.complete {
             // A genuinely dropped hole could hide inside any range: no proof.
             return RangeState::Unknown;
         }
@@ -613,7 +637,7 @@ impl CaptureSpool {
             // A recovered hole outranks everything: the sequence was assigned and
             // will never be reused, even when it sits below `earliest` or above
             // the valid-record watermark.
-            if self.holes.contains(seq) {
+            if holes.contains(seq) {
                 return Some(RangeState::Lost);
             }
             if seq <= acked {
@@ -645,7 +669,7 @@ impl CaptureSpool {
                 points.push(boundary);
             }
         }
-        for (hole_first, hole_last) in &self.holes.ranges {
+        for (hole_first, hole_last) in &holes.ranges {
             if *hole_first > first && *hole_first <= last {
                 points.push(*hole_first);
             }
@@ -673,7 +697,17 @@ impl CaptureSpool {
 
     #[cfg(test)]
     pub fn holes_for_test(&self) -> Vec<(u64, u64)> {
-        self.holes.ranges.clone()
+        self.holes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ranges
+            .clone()
+    }
+
+    /// Test-only: the poisoned flag, without going through `status()`.
+    #[cfg(test)]
+    pub fn poisoned_for_test(&self) -> bool {
+        self.metrics.poisoned.load(Ordering::Acquire)
     }
 
     /// Test-only: make every ambiguous range answer `Unknown`, as a full hole

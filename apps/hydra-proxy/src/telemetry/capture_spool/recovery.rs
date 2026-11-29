@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::Read,
     path::Path,
 };
 
@@ -48,6 +48,10 @@ pub struct Recovered {
     pub per_service: Vec<(String, u64)>,
     pub degraded: bool,
     pub poisoned: bool,
+    /// Isolated corrupt records (framing intact, body unreadable).
+    pub corrupt_records: u64,
+    /// Ranges quarantined because their framing was unusable.
+    pub quarantined_ranges: u64,
 }
 
 pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
@@ -338,6 +342,10 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         per_service,
         degraded,
         poisoned: scan.poisoned,
+        corrupt_records: scan.lost_records,
+        // One quarantine per recovery whose framing was unusable (the tail from
+        // the first unreadable boundary).
+        quarantined_ranges: u64::from(scan.framing_lost),
     })
 }
 
@@ -360,6 +368,11 @@ struct Scan {
     per_service: HashMap<String, u64>,
     truncated: bool,
     poisoned: bool,
+    /// Records whose framing was intact but whose body was unreadable, so the
+    /// scan skipped exactly one record and continued.
+    lost_records: u64,
+    /// Framing was unusable inside a segment, so the tail was quarantined.
+    framing_lost: bool,
     stop_index: Option<u64>,
     stop_len: u64,
 }
@@ -377,6 +390,8 @@ impl Scan {
             per_service: HashMap::new(),
             truncated: false,
             poisoned: false,
+            lost_records: 0,
+            framing_lost: false,
             stop_index: None,
             stop_len: 0,
         }
@@ -413,14 +428,30 @@ impl Scan {
         while offset < data.len() {
             let (record, used) = match format::decode_record(&data[offset..]) {
                 Ok(decoded) => decoded,
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::InvalidData {
-                        self.truncate(index, offset);
-                    } else {
-                        self.poisoned = true;
-                        self.stop_index = Some(index);
-                        self.stop_len = offset as u64;
-                    }
+                Err(format::RecordError::Body { total, .. }) => {
+                    // Boundaries are still known: this one record is lost and the
+                    // scan continues past it. The lost sequence is the next one the
+                    // writer would have assigned (`prev_seq + 1`), which is
+                    // authoritative because the writer assigns contiguously; the
+                    // corrupt header's own seq is untrusted after a CRC failure.
+                    let lost = self.prev_seq.saturating_add(1);
+                    self.holes.add(lost, lost);
+                    self.prev_seq = lost;
+                    self.lost_records = self.lost_records.saturating_add(1);
+                    offset += total;
+                    continue;
+                }
+                Err(format::RecordError::Tail { .. }) => {
+                    // The file ends mid-record: truncate here and keep appending.
+                    self.truncate(index, offset);
+                    break;
+                }
+                Err(format::RecordError::Framing { .. }) => {
+                    // Unusable framing inside the file: the tail from here cannot
+                    // be walked. Truncate at the last valid boundary and record the
+                    // quarantine; the spool keeps running (no process restart).
+                    self.truncate(index, offset);
+                    self.framing_lost = true;
                     break;
                 }
             };
