@@ -48,61 +48,81 @@ The fixes preceding that run were a TLS fixture using the shared configuration r
 
 No new feature priority is inferred here. Continue the user's requested work; use unresolved limits above as constraints and investigate a concrete regression before changing behavior.
 
-## Capture rework — IN PROGRESS (2026-11-29)
+## Capture rework — current state (2026-11-29)
 
-This section is a working-state note, not a completion claim. It records what exists, what is
-default-off, and which gates still block "an operator enables capture and sees traffic".
+Code baseline: `3d834ce` when this was written; other agents were still committing to the same
+checkout, so re-check `git log` before relying on a line. Written by reading the source below and
+running the gates, not from the previous plan. Accepted decisions:
+[`docs/adr/ADR-C-capture-rework.md`](adr/ADR-C-capture-rework.md) and
+[`DECISIONS.md` 039](../DECISIONS.md). Operator guide: [`docs/visible-traffic.md`](visible-traffic.md).
 
-**Baseline.** Working tree after `1269d4c` plus uncommitted capture work owned by other agents
-(Core ingest/body route, Proxy relay/spool, proto, `config/proxy.example.json`, migration
-`0028_capture_spool_state.sql`). Re-inspect `git status` and `git log` before relying on any line
-below. Approved scope: capture is **opt-in** — the compiled `capture.enabled` default stays `false`
-for legacy and unprivileged development configs, and only the installer's explicit block turns it on
-for a new install. Task 7 owns that source line; confirm the shipped default before release.
-Accepted decisions: [`docs/adr/ADR-C-capture-rework.md`](adr/ADR-C-capture-rework.md) and
-[`DECISIONS.md` 039](../DECISIONS.md). Operator guide:
-[`docs/visible-traffic.md`](visible-traffic.md).
+**What works now.** The earlier "not wired end to end" state is gone; these are all live paths.
 
-**Present in the tree (read, not deployed).** Bounded capture store (RAM threshold, disk backing,
-quota, TTL, recovery); reparse workers with geometric milestones plus a mandatory final pass that
-re-reads the prefix from byte 0; relay capture hooks for TCP and UDP; additive
-`CaptureMessage`/`GetCaptureBody`/`AckCapture` contracts; Core projection, reorder window and body
-route; raw-first UI components with an allowlisted state/reason/availability label set; durable
-spool and Core consumer as modules with unit tests.
+- **Capability negotiation.** The legacy lifecycle stream stays on protocol version 0 *on purpose*
+  (`apps/hydra-core/src/infrastructure/proxy_client/mod.rs`), because a capture-capable subscriber
+  gets the durable spool stream instead of the live broadcast. A separate
+  `proxy_client::capture::CaptureConsumer` requests `capture_protocol_version = 1`, resumes from
+  Core's committed cursor, and is spawned at startup by `spawn_capture_consumer`
+  (`apps/hydra-core/src/app.rs`). It is its own task and stream so it can never block, or be blocked
+  by, control-plane reconciliation.
+- **Status is real, end to end.** `ProxyStatus` capture fields are read from the live store, reparse
+  workers and spool (`apps/hydra-proxy/src/grpc/control.rs`, `capture_status`), including the halt
+  signals `capture_spool_halted`, `capture_halt_rejections`, `capture_spool_resumes`,
+  `capture_degraded_events`, `capture_halted_ms`. Core maps every one of them into a nested
+  `capture` block on `GET /api/v1/system/proxy` (`apps/hydra-core/src/api/mod.rs`), present only when
+  `capture_protocol_version >= 1` so "not measured" never reads as a measured zero. The `hydra-core
+  status` command prints the same `ProxyView`.
+- **Durable spool and ACK.** `CaptureSpool::open` runs at process start in `open_capture`
+  (`apps/hydra-proxy/src/app.rs`), beside the store and the reparse workers; a failure marks capture
+  unavailable and the relay continues. `AckCapture` is implemented for real
+  (`control.rs::ack_capture`): epoch-checked, 5 s bounded, `failed_precondition` on a foreign epoch,
+  and the floor is applied on the spool writer thread after fsync. Core ACKs only after the batch's
+  SQLite transaction committed.
+- **Operator UI.** `frontend/src/features/traffic/CaptureStatusBanner.vue` (with
+  `captureStatus.ts`, commit `f5992b3`) polls `/system/proxy` every 5 s, skips hidden tabs, and
+  renders only when `spool_halted === true`, showing lifetime rejections and total halted time. A
+  null/missing `capture` block, an old Proxy, or a failed poll renders nothing. The type is the
+  generated `CaptureStatus` re-exported by `captureStatus.ts` (`3d834ce`), not a local copy.
+- **Harnesses.** `tests/e2e/visible_traffic_release.py`, `tests/performance/visible_traffic.py`,
+  `tests/e2e/capture_relay.py`, `tests/e2e/udp_accounting.py`, `tests/fixtures/visible_traffic_harness.py`.
+  CI's `verify` job runs `capture_relay.py` and `udp_accounting.py`; the release and load harnesses
+  are **not** in CI and are run by hand.
 
-**Open release gates — capture is opt-in, and the pipeline is not yet wired end to end.**
+**Opt-in.** `capture.enabled` compiles to `false` (`apps/hydra-proxy/src/config/mod.rs`), with the
+default root `/var/lib/hydra-proxy/capture-store` inside the unit's `ReadWritePaths`. A fresh install
+enables it by writing an explicit `capture` block (`enabled: true`, that path) in
+`scripts/install-hydra.sh`; an upgrade preserves `proxy.json` verbatim and therefore stays off until
+an operator adds the block. Upgrade Core before Proxy for capture (ADR-C6).
 
-1. Capture is **opt-in**: the compiled default stays `false` for legacy and unprivileged development
-   configs, and a **new** install activates it by writing an explicit `capture` block with
-   `enabled: true` and `path: /var/lib/hydra-proxy/capture-store`
-   (`scripts/install-hydra.sh`, `proxy_config`). The installer still never rewrites an existing
-   `proxy.json`, so an upgraded host keeps its settings and stays off until an operator adds the
-   block — documented in [`docs/visible-traffic.md`](visible-traffic.md#enable-capture). Upgrade must
-   not be described as auto-enabling capture.
-2. The store path must be under `/var/lib/hydra-proxy`, which the shipped unit keeps writable
-   (`ProtectSystem=strict`, `ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy`). The installer's
-   fresh config satisfies this; a legacy `/var/lib/hydra/proxy/capture-store` value does not.
-3. At this snapshot the live telemetry subscriber still requests protocol version 0
-   (`apps/hydra-core/src/infrastructure/proxy_client/mod.rs:59`), so Proxy counts capture events as
-   unsupported and drops them, and `CaptureConsumer::new` appears only in tests. Unless that wiring
-   lands, enabling capture yields no Core rows. Re-verify before release.
-4. `ProxyStatus` capture fields are declared in the proto but not populated
-   (`apps/hydra-proxy/src/grpc/control.rs:37` uses `..Default::default()`), and Core's
-   `ProxyView`/`hydra-core status` expose no capture counters. Until wired, verify enablement from
-   the Proxy journal (`capture store opened` / `capture disabled by config`), not from status.
-5. The durable spool is not opened at process start (`CaptureSpool::open` appears only in tests and
-   the ack test), so the ACK/replay path is not live even though the code and `synchronous=FULL`
-   check exist.
-6. Task 14 harnesses (`tests/e2e/visible_traffic.py`, `tests/performance/capture.py`,
-   `tests/resilience/capture_restart.py`, `scripts/check-visible-traffic.sh`) do not exist yet, and
-   CI has no capture end-to-end job. Do not add a capture E2E hook until that harness passes. The
-   installer-configuration test (`tests/compatibility/installer_config.py`) **is** wired into the
-   `verify` job, but it only checks generated config and units, not capture behaviour.
+**Known limitations.**
 
-**Checks that do exist.** `cargo test -p hydra-proxy config::`, `cargo test -p hydra-proxy` capture
-modules, `cargo test -p hydra-core` ingest/body modules, `scripts/check-contracts.sh`, and
-`tests/compatibility/installer_config.py` (rendered config/unit bounds and preservation, in CI). Run
-the full sequence from [`VERIFICATION.md`](VERIFICATION.md) before any release claim.
+- The console is published on `127.0.0.1` only. `--core-port` changes the port, never the address,
+  so remote access still needs a tunnel or reverse proxy.
+- IPv6 capture is **undemonstrated**: every harness binds `127.0.0.1`, and no IPv6 fixture exists.
+- 8 MiB per message (`MAX_MESSAGE_BYTES`) is a capture cap, not large-body prevention (PD-1 stays
+  open). Above it capture stops with reason `message_cap` and the message is reported `incomplete`.
+- 512 simultaneously active messages is a hard admission cap (store `active_cap`, clamped 16..=512;
+  the retained index caps at 8192). Past it admission is refused with an explicit reason, never
+  silently dropped.
+- Plain release builds are byte-reproducible; `--features docs-ui` is not (the `utoipa-swagger-ui`
+  build script embeds its own `OUT_DIR` path). The feature is default-off and never enabled for
+  release artifacts. Details in [`VERIFICATION.md`](VERIFICATION.md).
 
-**Not claimed.** No measured RSS/CPU/load result, no fresh-VM install, no deployment, and no
-enforcement change. The 8 MiB cap is a capture limit, not large-body prevention (PD-1 stays open).
+**Remaining non-blocking gaps.**
+
+- Degraded transitions and resumes are typed in `captureStatus.ts` but not displayed: there is no
+  diagnostics area yet.
+- `docs/visible-traffic.md` still says the pipeline is unwired and links to the old section anchor;
+  it needs the same correction. (`frontend/src/generated/contracts.d.ts` had the same lag and was
+  regenerated in `3d834ce`.)
+- The load matrix and the 1 h soak have not been run; no RSS/CPU/load result is claimed. No
+  fresh-VM install and no deployment were performed for this note.
+- `tests/e2e/capture_relay.py` failed intermittently here (2 of 21 runs, at the Core-ingest wait)
+  while other agents were rebuilding the shared binaries in this checkout; the other 19 runs were
+  clean. Not diagnosed, and not claimed as a product defect.
+
+**Evidence from this pass.** `capture_relay.py` passed (relay bytes exact, capture store prefixes
+exact, durable sequence present, Core capture row with `body_ref`); `udp_accounting.py` passed (128
+clients / 2560 datagrams, 0 lost, 0 mismatched); `visible_traffic_release.py` passed 22/22 cases on
+the release binaries but reported `release_evidence: false` because the tree moved after those
+binaries were built — a functional pass, not a release-provenance pass.

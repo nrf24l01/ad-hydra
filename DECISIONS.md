@@ -596,3 +596,42 @@ directory, and reports the truth through `ProxyStatus` rather than pretending to
 
 No RSS/CPU/load guarantee is claimed before measurement. Implementation status and open release
 gates are tracked in `docs/HANDOFF.md`; nothing here asserts that the rework is deployed.
+
+## 040 — Build reproducibility, opt-in API docs, installer port and sandbox layout
+
+Index entries only, added after 039. Each item is an accepted decision already implemented at the
+referenced commit; the detail lives in [`docs/VERIFICATION.md`](docs/VERIFICATION.md),
+[`docs/visible-traffic.md`](docs/visible-traffic.md) and
+[`docs/sandbox-integration.md`](docs/sandbox-integration.md).
+
+- **Installer `--core-port`** (`301c11e`). The Core console port was hardcoded to `8080` in the unit
+  `ExecStart`, the health probe and the printed console URL, so a host where another process
+  publishes `8080` failed with `EADDRINUSE` and rolled back. `--core-port PORT` (default `8080`,
+  validated `1..65535`, loopback only) now feeds the unit `--listen`/`--origin`, the probe and the
+  console URL. The address never changes, so this is not a remote-exposure switch. A privileged port
+  requires root, and the preflight refuses a port held by a process that is not the running
+  `hydra-core`. Units are create-only, so re-running the installer with a different port warns and
+  prints the exact manual edit instead of silently ignoring the flag.
+- **Sandbox `/lib` and `/lib64` layout** (`29bdc0b`). Hardcoding `/lib64 -> usr/lib` broke hosts
+  whose loader lives in `/usr/lib64` (merged-`/usr` Debian/Ubuntu): `/lib64/ld-linux-x86-64.so.2`
+  was absent inside the namespace and every dynamically linked payload died with `execvp ENOENT`.
+  The layout is resolved once at sandbox construction — host symlinks mirrored into `/usr` on
+  merged-`/usr`, real directories bound read-only on split-`/usr` — reused by the outer/inner
+  bubblewrap arguments, and revalidated by the bridge inside the outer namespace. An unresolvable
+  loader fails closed with a clear error instead of starting a worker that cannot exec.
+- **Generated protobuf location** (`bd51b13`). The canonical module is generated into
+  `<repository>/target/generated/hydra-wire` and exported as `OUT_DIR` through `cargo:rustc-env`, so
+  the only path string it contributes to `.rodata` is a relative one and no checkout or
+  `CARGO_TARGET_DIR` path reaches the binary. Release builds are byte-reproducible with no build
+  flags, which removes the earlier `--remap-path-prefix` requirement. The path is shared by every
+  build of one checkout, so concurrent builds of *different revisions* of the same checkout must not
+  run; `cargo:rerun-if-changed` on the published module keeps a deleted `target/generated` from
+  leaving a fresh fingerprint pointing at a missing include.
+- **`docs-ui` is an opt-in feature, not a release artifact** (`81f3b93`, `4ae7b62`, `c35b688`).
+  Swagger UI at `/docs` is behind a default-off `docs-ui` feature; `/openapi.yaml` and
+  `/api-docs/openapi.json` are always served. Plain release builds are byte-reproducible, but a
+  `docs-ui` build still embeds `<target>/release/build/utoipa-swagger-ui-<hash>/out/embed.rs` from
+  that dependency's own build script, so it differs by one string (a `--remap-path-prefix` restores
+  equality). `rust-embed`'s `deterministic-timestamps` feature pins the embedded asset timestamps.
+  The feature is never enabled for shipped binaries, so it does not affect the reproducibility
+  claim for releases.
