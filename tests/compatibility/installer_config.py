@@ -147,6 +147,60 @@ class InstallerConfig(unittest.TestCase):
         self.assertIn('Created:', result.stdout)
         self.assertNotIn('Preserved', result.stdout)
 
+    def test_existing_directory_mode_is_never_changed(self):
+        # A pre-existing directory keeps its mode: review mode must not re-mode
+        # a live host directory such as /etc/hydra.
+        self.out.mkdir()
+        os.chmod(self.out, 0o755)
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o755)
+        self.assertEqual({entry.name for entry in self.out.iterdir()}, EXPECTED_FILES)
+
+    def test_existing_directory_and_config_are_byte_identical_after_render(self):
+        self.out.mkdir()
+        os.chmod(self.out, 0o750)
+        before = self.out.stat()
+        existing = '{"capture": {"enabled": false}}\n'
+        (self.out / 'proxy.json').write_text(existing)
+        os.chmod(self.out / 'proxy.json', 0o640)
+        config_before = (self.out / 'proxy.json').stat()
+
+        result = self.render()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = self.out.stat()
+        self.assertEqual(after.st_mode, before.st_mode)
+        self.assertEqual((self.out / 'proxy.json').read_text(), existing)
+        self.assertEqual((self.out / 'proxy.json').stat().st_mode, config_before.st_mode)
+
+    def test_empty_or_whitespace_directory_is_rejected_without_writing(self):
+        cwd = self.directory / 'cwd'
+        cwd.mkdir()
+        os.chmod(cwd, 0o755)
+        before = sorted(entry.name for entry in cwd.iterdir())
+        env = {key: value for key, value in os.environ.items() if not key.startswith('HYDRA_')}
+        for argument in ['', '   ', '\t', '\n']:
+            with self.subTest(argument=repr(argument)):
+                result = subprocess.run(
+                    ['bash', str(SCRIPT), '--config-only', argument],
+                    cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('--config-only needs a directory', result.stderr)
+                self.assertEqual(sorted(entry.name for entry in cwd.iterdir()), before)
+                self.assertEqual(cwd.stat().st_mode & 0o777, 0o755)
+
+    def test_core_uid_above_u32_is_rejected(self):
+        for value in ['4294967296', '9999999999']:
+            with self.subTest(uid=value):
+                result = self.render(environment={'HYDRA_CONFIG_CORE_UID': value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('HYDRA_CONFIG_CORE_UID', result.stderr)
+        accepted = self.render(environment={'HYDRA_CONFIG_CORE_UID': '4294967295'})
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(self.proxy_config()['allowed_core_uid'], 4294967295)
+
     def test_second_render_is_idempotent(self):
         first = self.render()
         self.assertEqual(first.returncode, 0, first.stderr)

@@ -21,7 +21,10 @@ while (($#)); do
     --archive) [[ $# -ge 2 ]] || { echo '--archive needs a path' >&2; exit 2; }; archive=$2; shift 2 ;;
     --source) [[ $# -ge 2 ]] || { echo '--source needs s3, github, or github-auth' >&2; exit 2; }; source_kind=$2; shift 2 ;;
     --download-only) [[ $# -ge 2 ]] || { echo '--download-only needs a new directory' >&2; exit 2; }; mode=download; output=$2; shift 2 ;;
-    --config-only) [[ $# -ge 2 ]] || { echo '--config-only needs a directory' >&2; exit 2; }; mode=config; output=$2; shift 2 ;;
+    --config-only)
+      [[ $# -ge 2 ]] || { echo '--config-only needs a directory' >&2; exit 2; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo '--config-only needs a directory' >&2; exit 2; }
+      mode=config; output=$2; shift 2 ;;
     -h|--help)
       cat <<'HELP'
 Usage: sudo bash install-hydra.sh [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip]
@@ -409,17 +412,24 @@ def operations_config(uv_path):
 
 def render_config(directory):
     """Render the generated files for review; never mutate host state."""
+    require(str(directory).strip() != '','--config-only needs a directory')
     override=os.environ.get('HYDRA_CONFIG_CORE_UID','').strip()
     if override:
         require(re.fullmatch(r'[0-9]{1,10}',override),'HYDRA_CONFIG_CORE_UID must be a numeric uid')
         core_uid=int(override)
+        require(core_uid<=0xFFFFFFFF,'HYDRA_CONFIG_CORE_UID must fit an unsigned 32-bit uid')
     else:
         try: core_uid=pwd.getpwnam('hydra-core').pw_uid
         except KeyError: core_uid=os.getuid()
     directory=pathlib.Path(directory)
     require(not directory.is_symlink(),'Refusing symlink config directory: '+str(directory))
     require(not directory.exists() or directory.is_dir(),'Config output must be a directory: '+str(directory))
-    directory.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(directory,0o700)
+    # Set 0700 only on a directory this call creates. An existing directory is
+    # the operator's: keep its mode untouched so a review run cannot re-mode a
+    # live host directory such as /etc/hydra.
+    existed=directory.exists()
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if not existed: os.chmod(directory,0o700)
     files=[('proxy.json',proxy_config(core_uid),0o600),
            ('operations.json',operations_config('/usr/local/bin/uv'),0o600),
            ('hydra-core.service',CORE_UNIT,0o644),

@@ -128,8 +128,12 @@ These are the accepted values; they are not performance promises.
 ## Consequences and limits
 
 - Enforcement is unchanged; PD-1 (large/streamed body prevention) remains open.
-- Capture is off by default (`capture.enabled=false`). A default install does **not** show captured
-  traffic until an operator enables it and completes the gates in `docs/visible-traffic.md`.
+- Capture is **opt-in**. The compiled default is `capture.enabled=false`, so a legacy config, an
+  unprivileged development run, or any config without a `capture` block does not capture. A **new**
+  install turns capture on only through the installer's explicit `capture` block
+  (`enabled: true`, `path: /var/lib/hydra-proxy/capture-store`); an upgrade preserves the existing
+  `proxy.json` and therefore stays off until an operator adds that block. Neither path enables
+  capture implicitly, and no default install shows captured traffic without that block.
 - No RSS, CPU or load guarantee is claimed. Measurements belong in `docs/PERFORMANCE.md` only after
   they are actually run.
 - The 8 MiB cap, the 256 MiB store quota and the 1 h TTL are hard limits: beyond them data is gone
