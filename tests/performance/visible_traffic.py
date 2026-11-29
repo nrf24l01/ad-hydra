@@ -40,11 +40,13 @@ from __future__ import annotations
 
 import argparse
 import errno
+import http.client
 import itertools
 import json
 import os
 import pathlib
 import socket
+import statistics
 import sys
 import threading
 import time
@@ -83,6 +85,31 @@ SIZES = [
 ]
 CHUNKS = [("1KiB", 1024), ("16KiB", 16_384), ("64KiB", 65_536)]
 CONCURRENCY = [1, 16, 64, 128]
+
+# Capture publish-latency bounds for the post-segment integrity probe.
+#
+# Measured with the corrected clock (flow indexing excluded, so this is capture
+# *publish* latency only). Two independent workloads on 5f77b71:
+#
+#   fresh fixture, 15 s per level   0.00 / 1.16 / 5.62 / 5.74 s   median 3.39
+#   full gate, 60 s mixed sweep     5.66 / 4.63 / 0.11 / 28.19 s  median 5.15
+#
+# The distribution is heavy-tailed and non-monotonic: the same level ranged
+# 0.1-28.2 s across runs because a probe row competes with a saturated store.
+# A single per-level bound would therefore be either flaky (tight) or toothless
+# (loose), so latency is asserted on two statistics instead of one point:
+#
+#   median bound  15 s  = 2.9x the observed median (5.15 s). Catches a
+#                        systematic regression, and is robust to one outlier.
+#   per-level     60 s  = 2.1x the observed p100 (28.19 s). Catches a
+#   ceiling              catastrophic single-level stall that a median hides.
+#   wait budget   90 s  = 1.5x the ceiling. Deliberately above the ceiling so a
+#                        slow row is *measured and reported* and only a genuine
+#                        stall becomes "missing".
+PROBE_WAIT_BUDGET_SECONDS = 90.0
+PROBE_LATENCY_LIMIT_SECONDS = 15.0
+PROBE_LATENCY_CEILING_SECONDS = 60.0
+
 NOT_MEASURED = {
     "store_full": "not measured: the store quota minimum is 32 MiB and filling it "
     "would evict the cells under test; Task 12/13 own quota disposition",
@@ -518,14 +545,27 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
     if direct:
         # No Hydra: there is no capture row or body route to assert.
         result["integrity_verified"] = 1 if counters["errors"] == 0 else 0
+        # No capture path exists to measure, so there is no latency to bound.
+        result["probe_latency_ok"] = 1
         result["direct"] = True
         return result
 
-    # Path integrity is checked on explicit HTTP exchanges after the segment, so
-    # the assertion does not depend on which worker finished last.  A fresh flow
-    # is retried a few times: the store may still be draining this segment, and a
-    # persistent failure is the real result.
-    integrity = {"verified": 0, "probe_attempts": 0, "probe_errors": []}
+    # Two separate concerns, deliberately not conflated:
+    #
+    # INTEGRITY (strict, unchanged): when the row arrives it must be terminal,
+    # byte-exact, and carry the exact prefix length of what was relayed.
+    # LATENCY (measured and bounded): how long the row took to appear, against
+    # a documented multiple of the observed p100, so a real regression fails.
+    integrity = {
+        "verified": 0,
+        "probe_attempts": 0,
+        "probe_errors": [],
+        "arrival_seconds": None,
+        "reparse_lag": None,
+        "latency_ok": 0,
+        "latency_limit_seconds": PROBE_LATENCY_LIMIT_SECONDS,
+        "wait_budget_seconds": PROBE_WAIT_BUDGET_SECONDS,
+    }
     last_error = None
     for attempt in range(1, 3):
         integrity["probe_attempts"] = attempt
@@ -538,29 +578,89 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
         if probe_received != probe_sent:
             raise CaptureMismatch("mixed segment probe relay mismatch")
         try:
-            row = target.wait_message(
-                target.flow(target.http_service, probe_port, timeout=8)["flow_id"],
-                2,
-                timeout=5,
-            )
-            body, _ = target.read_body(row, timeout=10)
+            flow_id = target.flow(target.http_service, probe_port, timeout=8)["flow_id"]
         except CaptureMismatch as error:
             last_error = str(error)
             integrity["probe_errors"].append(last_error[:200])
             time.sleep(0.5)
             continue
-        if body != probe_sent[: int(row["prefix_len"])]:
+        # The clock starts once the flow is indexed, so this measures capture
+        # *publish* latency only and not Core's flow-indexing latency, which is
+        # a different metric. The reparse lag is sampled at that same instant,
+        # so the two numbers describe the same backlog run over run.
+        started = time.monotonic()
+        integrity["reparse_lag"] = (target.status().get("capture") or {}).get(
+            "reparse_lag"
+        )
+        row = None
+        while time.monotonic() - started < PROBE_WAIT_BUDGET_SECONDS:
+            # A transient listing error is a "not yet", never a verdict: the
+            # harness's own wait policy catches exactly this tuple.
+            try:
+                rows = target.capture_rows(flow_id, wait=0.0)
+            except (OSError, http.client.HTTPException, CaptureMismatch):
+                rows = []
+            candidates = [
+                candidate
+                for candidate in rows
+                if candidate.get("direction") == 2
+                and (candidate.get("parse_state") or candidate.get("producer_state"))
+                in ("final", "opaque", "incomplete", "aborted")
+            ]
+            if candidates:
+                row = max(candidates, key=lambda item: item.get("ordinal", 0))
+                break
+            time.sleep(0.05)
+        integrity["arrival_seconds"] = round(time.monotonic() - started, 3)
+        if row is None:
+            last_error = (
+                f"no terminal capture row for flow {flow_id} direction 2 "
+                f"within {PROBE_WAIT_BUDGET_SECONDS:.0f}s"
+            )
+            integrity["probe_errors"].append(last_error[:200])
+            time.sleep(0.5)
+            continue
+        # Recorded even when it exceeds the ceiling: the number is the evidence.
+        integrity["latency_ok"] = (
+            1 if integrity["arrival_seconds"] <= PROBE_LATENCY_CEILING_SECONDS else 0
+        )
+        try:
+            body, _ = target.read_body(row, timeout=PROBE_WAIT_BUDGET_SECONDS)
+        except CaptureMismatch as error:
+            last_error = str(error)
+            integrity["probe_errors"].append(last_error[:200])
+            time.sleep(0.5)
+            continue
+        prefix_len = int(row["prefix_len"])
+        # Exact prefix length, not merely a matching slice: a truncated
+        # prefix_len would otherwise satisfy the body comparison below.
+        if prefix_len != len(probe_sent):
+            last_error = (
+                f"mixed segment prefix_len {prefix_len} != relayed {len(probe_sent)}"
+            )
+            integrity["probe_errors"].append(last_error)
+            time.sleep(0.5)
+            continue
+        if body != probe_sent[:prefix_len]:
             last_error = "mixed segment body is not the exact raw prefix"
             integrity["probe_errors"].append(last_error)
             time.sleep(0.5)
             continue
         integrity["verified"] = 1
-        integrity["probe_prefix_len"] = int(row["prefix_len"])
+        integrity["probe_prefix_len"] = prefix_len
+        # Do not retry on a latency overrun: a second flow would measure the
+        # same backlog and would hide the number we are trying to report.
         break
     if not integrity["verified"]:
         integrity["probe_error"] = (
             "no fresh message was fully captured after the mixed segment in "
             f"{integrity['probe_attempts']} attempts: {last_error}"
+        )
+    elif not integrity["latency_ok"]:
+        integrity["probe_error"] = (
+            f"capture publish latency {integrity['arrival_seconds']}s exceeds the "
+            f"{PROBE_LATENCY_CEILING_SECONDS}s per-level ceiling (reparse_lag "
+            f"{integrity['reparse_lag']})"
         )
     integrity["coverage"] = capture_coverage(target, sample=40)
     result.update(
@@ -570,6 +670,11 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
             "probe_errors": integrity["probe_errors"],
             "probe_error": integrity.get("probe_error"),
             "capture_coverage": integrity.get("coverage"),
+            "probe_arrival_seconds": integrity["arrival_seconds"],
+            "probe_reparse_lag": integrity["reparse_lag"],
+            "probe_latency_ok": integrity["latency_ok"],
+            "probe_latency_limit_seconds": PROBE_LATENCY_LIMIT_SECONDS,
+            "probe_latency_ceiling_seconds": PROBE_LATENCY_CEILING_SECONDS,
         }
     )
     return result
@@ -671,53 +776,82 @@ def _capture_status(status: dict) -> dict:
     }
 
 
-# Reasons a published capture message may carry when its raw bytes are not
-# fully visible. A bounded store cannot keep every message forever, so eviction
-# before publish is correct behaviour — but it must always be *labelled*.
+# Every reason string the Proxy can attach to a capture row, with the exact
+# file:line that emits it. Enumerated from source, not from what the gate has
+# happened to observe, so the set is auditable and a *new* reason shows up as a
+# deliberate gate update instead of a silent pass.
 #
-# This set is enumerated from the Proxy capture subsystem, not guessed. Each
-# entry is a `&'static str` reason that can reach `CaptureMessage.reason`:
-#
-#   store_evicted          workers/publish.rs:233,240 (store no longer holds it)
-#   store_quota            store/mod.rs:863 (mark_broken, byte quota)
-#   message_cap            store/mod.rs:779,811 (mark_broken, MAX_MESSAGE_BYTES)
-#   append_queue_full      store/mod.rs:801 (mark_broken, admission backpressure)
-#   ram_budget             store/mod.rs (mark_broken, RAM tier exhausted)
-#   store_length_mismatch  store/mod.rs (mark_broken, sealed length disagrees)
-#   store_unavailable      workers/mod.rs:1359 (transient store failure)
-#   store_tail_lost        store/recovery.rs (durable tail could not be read)
-#   store_recovered_partial store/recovery.rs (recovered a shorter prefix)
-#   store_duplicate_id     store/recovery.rs (duplicate message id on disk)
-#   store_index_trimmed    store/recovery.rs (index entry dropped)
-#   store_metadata_corrupt store/recovery.rs (unreadable metadata)
-#   store_orphan_removed   store/recovery.rs (orphaned file cleaned up)
-#   bad_chunk              workers/publish.rs (framing unparseable -> opaque)
-#   relay_reset            append.rs:1815 (client/upstream reset mid-message)
-#   worker_index_full      workers/mod.rs:737 (rejection lane, publish_rejected)
-#   worker_queue_full      workers/mod.rs:737 (reparse queue saturated)
-#   worker_unavailable     workers/mod.rs:737 (no worker accepted the job)
-UNAVAILABLE_REASONS = frozenset(
-    {
-        "store_evicted",
-        "store_quota",
-        "message_cap",
-        "append_queue_full",
-        "ram_budget",
-        "store_length_mismatch",
-        "store_unavailable",
-        "store_tail_lost",
-        "store_recovered_partial",
-        "store_duplicate_id",
-        "store_index_trimmed",
-        "store_metadata_corrupt",
-        "store_orphan_removed",
-        "bad_chunk",
-        "relay_reset",
-        "worker_index_full",
-        "worker_queue_full",
-        "worker_unavailable",
-    }
-)
+# A reason only has to appear here when it explains missing bytes. On a row
+# that has its bytes, `reason` is protocol information (an Opaque response, for
+# example) and is not an availability claim.
+REASON_PROVENANCE = {
+    # -- L1/L2 framing, emitted by the protocol runtime and carried through
+    #    `TerminalOutcome` / `ParseFailure::reason()` into the capture row.
+    "bare_lf": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:406",
+    "chunk_size": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:603",
+    "chunk_terminator": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:649",
+    "trailer_limit": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:674",
+    "trailer_syntax": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:687",
+    "header_limit": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:397",
+    "header_syntax": "crates/hydra-protocol-runtime/src/http_stream/headers.rs:51",
+    "header_encoding": "crates/hydra-protocol-runtime/src/http_stream/headers.rs:338",
+    "conflicting_framing": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:1127",
+    "conflicting_content_length": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:1131",
+    "invalid_content_length": "crates/hydra-protocol-runtime/src/http_stream/headers.rs:88",
+    "obs_fold": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:1139",
+    "unsupported_transfer_encoding": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:1135",
+    "unsupported_version": "crates/hydra-protocol-runtime/src/http_stream/headers.rs:353",
+    "whitespace_before_colon": "crates/hydra-protocol-runtime/src/http_stream/boundary.rs:1143",
+    "start_mismatch": "crates/hydra-protocol-runtime/src/http_stream/full.rs:245",
+    "framing_mismatch": "crates/hydra-protocol-runtime/src/http_stream/full.rs:281",
+    "body_overrun": "crates/hydra-protocol-runtime/src/http_stream/full.rs:392",
+    # -- `ParseFailure::reason()` labels (full.rs:59-67).
+    "window_limit": "crates/hydra-protocol-runtime/src/http_stream/full.rs:62",
+    "incomplete": "crates/hydra-protocol-runtime/src/http_stream/full.rs:63",
+    "message_cap": "crates/hydra-protocol-runtime/src/http_stream/full.rs:64",
+    # -- Relay terminal plumbing.
+    "unsupported_protocol": "apps/hydra-proxy/src/inspection/capture/relay.rs:521",
+    "aborted": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:1235",
+    "invalid_terminal_state": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:594",
+    "reset": "apps/hydra-proxy/src/inspection/capture/relay.rs:1003",
+    "relay_reset": "apps/hydra-proxy/src/inspection/capture/append.rs:1831",
+    # Documented bounded reason code (workers/mod.rs:148); constructed by the
+    # worker tests today, kept here because it is a declared terminal label.
+    "body_level_failure": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:148",
+    # -- Store admission, write and durability reasons.
+    "store_evicted": "apps/hydra-proxy/src/inspection/capture/workers/publish.rs:233",
+    "store_quota": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:769",
+    "append_queue_full": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:893",
+    "ram_budget": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:1109",
+    "store_length_mismatch": "apps/hydra-proxy/src/inspection/capture/append.rs:974",
+    "store_short_chunks": "apps/hydra-proxy/src/inspection/capture/store/read.rs:86",
+    "store_unavailable": "apps/hydra-proxy/src/inspection/capture/relay.rs:780",
+    "store_io": "apps/hydra-proxy/src/inspection/capture/append.rs:612",
+    "store_fsync_failed": "apps/hydra-proxy/src/inspection/capture/append.rs:890",
+    "store_meta_failed": "apps/hydra-proxy/src/inspection/capture/append.rs:553",
+    "chunk_limit": "apps/hydra-proxy/src/inspection/capture/append.rs:692",
+    "store_aborted": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:1235",
+    "store_closed": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:753",
+    "store_read": "apps/hydra-proxy/src/inspection/capture/store/read.rs:127",
+    "store_directory": "apps/hydra-proxy/src/inspection/capture/append.rs:1078",
+    "store_id_mismatch": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:644",
+    "store_stale_generation": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:1201",
+    "empty_event_id": "apps/hydra-proxy/src/inspection/capture/store/mod.rs:1411",
+    # -- Worker rejection reasons (enqueue_rejection / publish_rejected).
+    "worker_index_full": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:555",
+    "worker_queue_full": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:724",
+    "worker_unavailable": "apps/hydra-proxy/src/inspection/capture/workers/mod.rs:698",
+    "bad_chunk": "apps/hydra-proxy/src/inspection/capture/workers/publish.rs:195",
+    # -- Store recovery reasons.
+    "store_tail_lost": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:100",
+    "store_recovered_partial": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:363",
+    "store_duplicate_id": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:296",
+    "store_index_trimmed": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:226",
+    "store_metadata_corrupt": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:199",
+    "store_orphan_removed": "apps/hydra-proxy/src/inspection/capture/store/recovery.rs:184",
+}
+
+UNAVAILABLE_REASONS = frozenset(REASON_PROVENANCE)
 
 # A terminal state that legitimately carries zero bytes with no reason.
 _EMPTY_OK_STATES = frozenset({"final", "opaque"})
@@ -791,7 +925,11 @@ def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
             outcome = classify_capture_message(message)
             outcomes[outcome] += 1
             reason = (message.get("reason") or "").strip()
-            if reason:
+            # A reason only has to be in the closed set when it is the
+            # *explanation for missing bytes*. On a visible row it is protocol
+            # information (e.g. an Opaque response from a malformed chunk size),
+            # not an availability claim, so it is not constrained here.
+            if outcome in ("explicitly_unavailable", "silently_empty") and reason:
                 reasons[reason] = reasons.get(reason, 0) + 1
                 if reason not in UNAVAILABLE_REASONS:
                     unknown_reasons.add(reason)
@@ -814,6 +952,10 @@ def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
         **outcomes,
         "unavailable_reasons": dict(sorted(reasons.items())),
         "unknown_reasons": sorted(unknown_reasons),
+        # The closed set itself travels with the report so a future reason is
+        # obviously a gate update: bump the table and the provenance with it.
+        "reason_set_size": len(UNAVAILABLE_REASONS),
+        "reason_provenance": dict(REASON_PROVENANCE),
         "silently_empty_samples": silent_samples,
         "flows_without_rows": missing,
         "list_failures": failures,
@@ -823,8 +965,26 @@ def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
     }
 
 
+def capture_quota_bytes(fixture: Fixture) -> int | None:
+    """The quota the running Proxy was actually started with.
+
+    Read from the generated `proxy.json` rather than assumed, so the report
+    reflects the real configuration even if a caller overrides it.
+    """
+    try:
+        config = json.loads((fixture.workdir / "proxy.json").read_text())
+    except (OSError, ValueError):
+        return None
+    quota = (config.get("capture") or {}).get("quota_bytes")
+    return int(quota) if quota else None
+
+
 def retention_depth(
-    coverage: dict, after_capture: dict, durable_delta: int | None, seconds: float
+    coverage: dict,
+    after_capture: dict,
+    durable_delta: int | None,
+    seconds: float,
+    quota_bytes: int | None,
 ) -> dict:
     """How much traffic the store currently holds, expressed in seconds.
 
@@ -834,15 +994,21 @@ def retention_depth(
     the ratio is real seconds of load the store can still serve.
     """
     retained = after_capture.get("store_messages")
+    store_bytes = after_capture.get("store_bytes")
     rate = None
     if durable_delta is not None and seconds > 0:
         rate = durable_delta / seconds
     seconds_covered = None
     if retained is not None and rate:
         seconds_covered = round(retained / rate, 3)
+    percent_of_quota = None
+    if store_bytes is not None and quota_bytes:
+        percent_of_quota = round(100.0 * store_bytes / quota_bytes, 2)
     return {
         "messages_retained": retained,
-        "store_bytes": after_capture.get("store_bytes"),
+        "store_bytes": store_bytes,
+        "quota_bytes": quota_bytes,
+        "store_percent_of_quota": percent_of_quota,
         "messages_per_second": round(rate, 2) if rate else None,
         "seconds_of_load_covered": seconds_covered,
         "messages_sampled": coverage.get("messages"),
@@ -894,6 +1060,34 @@ def run_mixed(fixture: Fixture, args) -> dict:
     errors = sum(segment["errors"] for segment in segments)
     bytes_received = sum(segment["bytes"] for segment in segments)
     total_seconds = sum(segment["seconds"] for segment in segments)
+    # Latency is reported per concurrency level so growth is visible run over
+    # run, and asserted at every level that ran a capture probe.
+    latency_levels = [
+        {
+            "workers": segment.get("workers"),
+            "arrival_seconds": segment.get("probe_arrival_seconds"),
+            "reparse_lag": segment.get("probe_reparse_lag"),
+            "limit_seconds": segment.get("probe_latency_limit_seconds"),
+            "ok": segment.get("probe_latency_ok"),
+        }
+        for segment in segments
+        if "probe_arrival_seconds" in segment
+    ]
+    arrivals = [
+        level["arrival_seconds"]
+        for level in latency_levels
+        if level["arrival_seconds"] is not None
+    ]
+    median_arrival = statistics.median(arrivals) if arrivals else None
+    median_ok = (
+        1 if median_arrival is not None and median_arrival <= PROBE_LATENCY_LIMIT_SECONDS else 0
+    )
+    latency_error = None
+    if median_arrival is not None and median_ok == 0:
+        latency_error = (
+            f"median capture publish latency {median_arrival}s exceeds the "
+            f"{PROBE_LATENCY_LIMIT_SECONDS}s bound across {len(arrivals)} levels"
+        )
     # Aggregate the classified failures across concurrency levels.
     error_classes: dict[str, int] = {}
     error_stages: dict[str, int] = {}
@@ -933,8 +1127,22 @@ def run_mixed(fixture: Fixture, args) -> dict:
         },
         "capture_coverage": coverage,
         "retention": retention_depth(
-            coverage, after_capture["present"], delta("spool_durable_sequence"), total_seconds
+            coverage,
+            after_capture["present"],
+            delta("spool_durable_sequence"),
+            total_seconds,
+            capture_quota_bytes(fixture),
         ),
+        "latency": {
+            "levels": latency_levels,
+            "median_arrival_seconds": median_arrival,
+            "median_ok": median_ok,
+            "worst_arrival_seconds": max(arrivals) if arrivals else None,
+            "limit_seconds": PROBE_LATENCY_LIMIT_SECONDS,
+            "ceiling_seconds": PROBE_LATENCY_CEILING_SECONDS,
+            "wait_budget_seconds": PROBE_WAIT_BUDGET_SECONDS,
+            "error": latency_error,
+        },
         "status_before": before_capture,
         "status_after": after_capture,
         "ok": (
@@ -947,6 +1155,10 @@ def run_mixed(fixture: Fixture, args) -> dict:
             and coverage["flows_without_rows"] == 0
             and after_capture["present"].get("spool_degraded") is False
             and all(segment.get("integrity_verified") for segment in segments)
+            # Latency stays asserted: a systematic regression fails the median
+            # bound, a catastrophic single-level stall fails the ceiling.
+            and median_ok == 1
+            and all(segment.get("probe_latency_ok", 1) for segment in segments)
         ),
     }
 
@@ -1156,6 +1368,8 @@ def _summary(report: dict, started: float) -> dict:
         "mixed_bytes_per_second": mixed.get("bytes_per_second"),
         "mixed_integrity_verified": mixed.get("integrity_verified"),
         "capture_coverage": mixed.get("capture_coverage"),
+        "mixed_latency": mixed.get("latency"),
+        "mixed_retention": mixed.get("retention"),
         "combined_rss_peak_bytes": resources.get("combined_rss_peak_bytes"),
         "source_changed_mid_run": provenance.get("source_changed_mid_run"),
         "release_evidence": provenance.get("release_evidence"),
