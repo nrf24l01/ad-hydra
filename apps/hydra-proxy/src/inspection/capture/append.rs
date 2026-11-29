@@ -943,11 +943,11 @@ fn process_seal(
         let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         if core.state == CaptureState::Aborted {
             drop(core);
+            finish_pending(inner, message);
             waiter.complete(Err(StoreError::new(
                 StoreErrorKind::Incomplete,
                 "store_aborted",
             )));
-            finish_pending(inner, message);
             return;
         }
         (
@@ -992,11 +992,11 @@ fn process_seal(
                     core.updated_ms = now_ms();
                 }
                 let _ = persist_meta(inner, message);
+                finish_pending(inner, message);
                 waiter.complete(Err(StoreError::new(
                     StoreErrorKind::FsyncFailed,
                     "store_fsync_failed",
                 )));
-                finish_pending(inner, message);
                 return;
             }
             message.durable_prefix.store(committed, Ordering::Release);
@@ -1023,11 +1023,11 @@ fn process_seal(
         core.state = CaptureState::Incomplete;
         core.reason = "store_meta_failed";
         drop(core);
+        finish_pending(inner, message);
         waiter.complete(Err(StoreError::new(
             StoreErrorKind::Io,
             "store_meta_failed",
         )));
-        finish_pending(inner, message);
         return;
     }
     let placement = message
@@ -1035,11 +1035,11 @@ fn process_seal(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .placement;
+    finish_pending(inner, message);
     waiter.complete(Ok(SealedMessage {
         durable_prefix: message.durable_prefix.load(Ordering::Acquire),
         placement,
     }));
-    finish_pending(inner, message);
 }
 
 fn process_abort(inner: &Arc<StoreInner>, message: &MessageState, reason: &'static str) {
