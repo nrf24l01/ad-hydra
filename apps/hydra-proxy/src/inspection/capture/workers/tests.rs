@@ -1447,6 +1447,7 @@ fn publishing_a_rejection_holds_neither_lane_nor_index() {
         &workers.shared,
         &final_job(&handle, 27, ParseCompletion::CleanEof),
         "worker_queue_full",
+        true,
     );
     assert!(
         publisher.wait_entered(Duration::from_secs(2)),
@@ -1696,5 +1697,126 @@ fn final_is_emitted_after_the_partial_it_supersedes() {
         events[0].message.revision
     );
     drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Round 3: each rejected final is counted exactly once. A queue-full refusal is
+/// counted by `JobQueue::submit`, so the rejection lane must not add a second
+/// count; index-full and no-worker rejections are counted by the lane.
+#[test]
+fn each_rejected_final_is_counted_exactly_once() {
+    let directory = temp_dir("reject-count");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "reject-count",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+
+    // Queue full: one non-final job fills the only slot, so the final is refused.
+    let shared = Arc::new(Shared {
+        store: store.clone(),
+        publisher: publisher.clone(),
+        queue: Mutex::new(JobQueue::new(1, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        index: Mutex::new(ActiveIndex::new(256)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
+        alive: AtomicUsize::new(1),
+    });
+    let filler = ReparseJob::milestone(
+        id("filler", CaptureDirection::ClientToServer, 2),
+        "svc",
+        27,
+        request_start(),
+        BodyFraming::None,
+        CapturePlacement::Ram,
+    );
+    assert_eq!(submit_shared(&shared, filler), SubmitOutcome::Queued);
+    assert_eq!(
+        submit_shared(&shared, final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::FinalRejected
+    );
+    let counters = facade(shared.clone()).counters();
+    assert_eq!(
+        counters.final_rejected, 1,
+        "a queue-full final must be counted once, not by both the queue and the lane"
+    );
+    assert!(counters.lag);
+
+    // Index full (no eviction candidate): counted once by the lane.
+    let index_full = Arc::new(Shared {
+        store: store.clone(),
+        publisher: publisher.clone(),
+        queue: Mutex::new(JobQueue::new(64, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        index: Mutex::new(ActiveIndex::new(1)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
+        alive: AtomicUsize::new(1),
+    });
+    {
+        let mut index = index_full.index.lock().unwrap_or_else(|e| e.into_inner());
+        index
+            .ensure(
+                &id("resident", CaptureDirection::ClientToServer, 1).as_string(),
+                1,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        facade(index_full.clone()).observe_final(
+            id("overflow", CaptureDirection::ClientToServer, 1),
+            "svc",
+            27,
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+            ParseCompletion::CleanEof,
+        ),
+        SubmitOutcome::FinalRejected
+    );
+    assert_eq!(facade(index_full.clone()).counters().final_rejected, 1);
+    assert!(facade(index_full.clone()).counters().lag);
+
+    // No workers: counted once by the lane.
+    let unavailable = Arc::new(Shared {
+        store: store.clone(),
+        publisher,
+        queue: Mutex::new(JobQueue::new(64, 8 * 1024 * 1024, 250)),
+        recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        index: Mutex::new(ActiveIndex::new(256)),
+        stop: AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
+        stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
+        final_rejected: AtomicU64::new(0),
+        alive: AtomicUsize::new(0),
+    });
+    assert_eq!(
+        submit_shared(
+            &unavailable,
+            final_job(&handle, 27, ParseCompletion::CleanEof)
+        ),
+        SubmitOutcome::FinalRejected
+    );
+    assert_eq!(facade(unavailable.clone()).counters().final_rejected, 1);
+
     let _ = std::fs::remove_dir_all(&directory);
 }

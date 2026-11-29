@@ -415,7 +415,7 @@ impl CaptureWorkers {
         )
         .with_observed_len(observed_len);
         if ensured.is_err() {
-            enqueue_rejection(&self.shared, &job, "worker_index_full");
+            enqueue_rejection(&self.shared, &job, "worker_index_full", true);
             return SubmitOutcome::FinalRejected;
         }
         submit_shared(&self.shared, job)
@@ -480,7 +480,7 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         // Every worker thread failed to spawn. Never accept a job that no one
         // can run: a final becomes an explicit incomplete event.
         if job.is_final() {
-            enqueue_rejection(shared, &job, "worker_unavailable");
+            enqueue_rejection(shared, &job, "worker_unavailable", true);
             return SubmitOutcome::FinalRejected;
         }
         return SubmitOutcome::Dropped;
@@ -493,7 +493,7 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         .ensure(&key, job.generation);
     if ensured.is_err() {
         if job.is_final() {
-            enqueue_rejection(shared, &job, "worker_index_full");
+            enqueue_rejection(shared, &job, "worker_index_full", true);
             return SubmitOutcome::FinalRejected;
         }
         return SubmitOutcome::Dropped;
@@ -505,7 +505,8 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         .submit(job.clone());
     shared.wake.notify_all();
     if outcome == SubmitOutcome::FinalRejected {
-        enqueue_rejection(shared, &job, "worker_queue_full");
+        // `JobQueue::submit` already counted this refusal.
+        enqueue_rejection(shared, &job, "worker_queue_full", false);
     }
     outcome
 }
@@ -514,8 +515,14 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
 ///
 /// Never blocks on the publisher and never takes a store lock: `submit` must be
 /// safe on the relay task (design §5.5.4 "The relay is never blocked").
-fn enqueue_rejection(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str) {
-    shared.final_rejected.fetch_add(1, Ordering::Relaxed);
+///
+/// `counted` is false when the rejection was already counted by
+/// `JobQueue::submit` (a queue-full refusal), so `final_rejected` counts each
+/// lost final exactly once.
+fn enqueue_rejection(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str, counted: bool) {
+    if counted {
+        shared.final_rejected.fetch_add(1, Ordering::Relaxed);
+    }
     let mut lane = shared.rejections.lock().unwrap_or_else(|e| e.into_inner());
     if lane.len() >= REJECTION_LANE_MAX {
         shared.rejection_dropped.fetch_add(1, Ordering::Relaxed);
