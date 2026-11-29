@@ -591,11 +591,18 @@ message GetCaptureBodyRequest {
 }
 message GetCaptureBodyReply {
   bytes data = 1;
-  uint64 total_len = 2;          // currently committed prefix length
-  uint64 generation = 3;         // current published generation
+  // Both lengths describe the *served snapshot*, not the live prefix. With a
+  // requested generation that is the immutable prefix of that generation
+  // (normally older than the current committed prefix); without one it is the
+  // current committed prefix. `eof` is scoped to the same snapshot.
+  uint64 total_len = 2;          // length of the served generation snapshot
+  uint64 generation = 3;         // generation of the served snapshot
   bool eof = 4;
   string placement = 5;          // "ram" | "disk"
-  string state = 6;              // producer parse state
+  // Producer state and reason always describe the message *now*, not the
+  // snapshot, so a live message can serve an older generation while reporting
+  // its current parse state.
+  string state = 6;              // current producer parse state
   string reason = 7;             // bounded reason, empty when healthy
 }
 message GetSampleRequest { string sample_id = 1; }

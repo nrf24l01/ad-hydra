@@ -412,6 +412,71 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A terminal message whose admitted prefix never became readable must be
+    /// reported as a lost tail, never as "still pending".
+    ///
+    /// Deterministic path: a 64-byte RAM prefix spills, the spill's fsync fails,
+    /// so the store keeps the frozen 64 bytes readable and stops the message as
+    /// `Incomplete` with `admitted = 192` but `committed = 64`. Core maps
+    /// `store_tail_lost` to 410 and the UI allowlists it.
+    #[test]
+    fn terminal_uncommitted_tail_is_store_tail_lost_not_pending() {
+        let directory =
+            std::env::temp_dir().join(format!("hydra-capture-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = CaptureStoreConfig::new(&directory);
+        // A tiny arena and threshold force the 128-byte append to spill.
+        config.ram_bytes = 64;
+        config.ram_threshold = 64;
+        let store = CaptureStore::open(&config).unwrap();
+
+        let handle = store
+            .begin(
+                CaptureMessageId::new("flow", CaptureDirection::ClientToServer, 0),
+                "svc",
+                &[b'a'; 64],
+            )
+            .unwrap();
+        wait_committed_store(&store, &handle, 64);
+        store.fail_next_fsync(true);
+        assert!(store.append(&handle, &[b'b'; 128]).is_ok());
+        // The worker owns the failure; wait for it to publish the terminal state.
+        for _ in 0..2_000 {
+            if store.status(&handle).unwrap().state == CaptureState::Incomplete {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.prefix_len, 192, "admitted prefix");
+        assert_eq!(handle.len(), 64, "committed prefix");
+
+        // Anything above the committed prefix is a lost tail, not pending.
+        for generation in [128u64, 192] {
+            let error = read_body(&store, &request(0, 64, Some(generation))).unwrap_err();
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{generation}"
+            );
+            assert_eq!(error.message(), "store_tail_lost", "{generation}");
+        }
+
+        // The prefix that did become durable stays readable and honest.
+        let readable = read_body(&store, &request(0, 64, Some(64))).unwrap();
+        assert_eq!(readable.data, vec![b'a'; 64]);
+        assert_eq!(readable.generation, 64);
+        assert_eq!(readable.total_len, 64);
+        assert!(readable.eof);
+        assert_eq!(readable.state, "incomplete");
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn no_generation_serves_the_current_committed_snapshot() {
         let fixture = fixture(b"0123456789", true);

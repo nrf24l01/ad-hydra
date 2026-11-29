@@ -2179,20 +2179,20 @@ paths:
           minimum: 0
       responses:
         '200':
-          description: Bounded raw capture prefix; total/generation/eof are headers
+          description: Bounded raw capture prefix; total/generation/eof describe the served snapshot
           headers:
             X-Hydra-Eof:
               schema:
                 type: string
-              description: true when this chunk reaches the committed end
+              description: true when this chunk reaches the end of the served snapshot
             X-Hydra-Generation:
               schema:
                 type: string
-              description: Current published generation
+              description: Generation of the served snapshot (echoes the requested generation when given)
             X-Hydra-Total-Len:
               schema:
                 type: string
-              description: Currently committed prefix length in bytes
+              description: 'Length of the served snapshot: the requested generation when given (an immutable prefix, normally older than the current committed prefix), else the current committed prefix'
             x-request-id:
               schema:
                 type: string
