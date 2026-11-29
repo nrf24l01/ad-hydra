@@ -86,15 +86,15 @@ pub async fn run(mut config: Config) -> anyhow::Result<()> {
     );
     let manager = Manager::new(config.limits.clone(), telemetry.clone(), shutdown.clone());
 
-    // Capture is on by default (raw visibility is the product behaviour) and
-    // bounded by the validated config. When it is disabled nothing is opened and
-    // the relay behaves exactly as before.
+    // Capture is off by the compiled default; a fresh install enables it
+    // explicitly. When it is disabled nothing is opened and the relay behaves
+    // exactly as before.
     let state_directory = config
         .state_file
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
-    let capture = if config.capture.enabled {
+    let mut capture = if config.capture.enabled {
         match open_capture(&config, &state_directory, &telemetry, &shutdown) {
             Ok(runtime) => Some(runtime),
             Err(error) => {
@@ -183,14 +183,22 @@ pub async fn run(mut config: Config) -> anyhow::Result<()> {
     shutdown.cancel();
     state.stop().await;
     if capture.is_some() {
-        // Relay traffic has stopped; join the capture workers, store worker and
-        // spool writer on a blocking thread so shutdown can never deadlock a
-        // runtime worker.
+        // Relay traffic has stopped. Every owning handle is moved out here — the
+        // local runtime clone, the telemetry-owned runtime and the durable spool
+        // — and dropped on a blocking thread, because each `Drop` joins a
+        // thread (workers, store worker, spool writer). Joining any of them on a
+        // Tokio worker could stall shutdown past the unit's stop timeout.
         let telemetry = telemetry.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let local = capture.take();
+        let joined = tokio::task::spawn_blocking(move || {
             drop(telemetry.take_capture());
+            drop(telemetry.take_capture_spool());
+            drop(local);
         })
         .await;
+        if joined.is_err() {
+            tracing::warn!("capture shutdown task failed; threads join on process exit");
+        }
     }
     let _ = tokio::fs::remove_file(&config.socket).await;
     result?;

@@ -2,6 +2,7 @@ use super::*;
 use hydra_domain::{
     Action, Comparison, Expression, FieldValue, Mode, Rule, RuleSnapshot, Transport,
 };
+use std::time::Duration;
 
 #[tokio::test]
 async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
@@ -335,4 +336,108 @@ fn datagram_stream_text_keeps_invalid_utf8_readable() {
         FieldValue::String(text) => assert!(text.contains("/../"), "{text}"),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 7: UDP capture records the observed datagram, not a rewritten payload.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capture_records_the_upstream_datagram_before_any_rewrite() {
+    use crate::inspection::capture::relay::FlowCapture;
+    use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig};
+    use crate::inspection::capture::workers::{CaptureWorkers, WorkersConfig};
+    use hydra_domain::capture::CaptureDirection;
+
+    let directory =
+        std::env::temp_dir().join(format!("hydra-udp-capture-{}", uuid::Uuid::new_v4()));
+    let store = CaptureStore::open(&CaptureStoreConfig::new(&directory)).unwrap();
+    let telemetry = Telemetry::new(2);
+    let shutdown = CancellationToken::new();
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        telemetry.capture_sink(),
+        WorkersConfig {
+            workers: 1,
+            jobs: 16,
+            metadata_bytes: 1024 * 1024,
+            gate_ms: 0,
+        },
+        shutdown.clone(),
+    );
+    telemetry.install_capture(std::sync::Arc::new(crate::telemetry::CaptureRuntime {
+        store: store.clone(),
+        workers,
+    }));
+
+    let service = Service {
+        forwarding: None,
+        id: "udp-capture".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: "127.0.0.1:9002".parse().unwrap(),
+        upstream_address: "127.0.0.1:9003".parse().unwrap(),
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: false,
+        protection: None,
+        tls: None,
+    };
+    let client = "127.0.0.1:40000".parse().unwrap();
+    let flow = telemetry.open(
+        &service,
+        client,
+        telemetry.permits.clone().acquire_owned().await.unwrap(),
+    );
+    let context = Context {
+        base: RelayBase::new(
+            service.clone(),
+            client,
+            telemetry.clone(),
+            Mutex::new(None).into(),
+        ),
+        capture: FlowCapture::new(&telemetry, &service, &flow.id),
+        flow,
+        last: AtomicU64::new(0),
+        start: Instant::now(),
+    };
+
+    // The bytes as they arrive on the upstream socket; a flag substitution
+    // rewrite would replace the flag in the forwarded payload.
+    let upstream: &[u8] = b"reply with FLAG{TEAM1} inside";
+    context.capture_datagram(Direction::ServerToClient, upstream);
+    if let Some(capture) = &context.capture {
+        capture.finish_all("eof");
+    }
+
+    let id = hydra_domain::capture::CaptureMessageId::new(
+        &context.flow.id,
+        CaptureDirection::ServerToClient,
+        0,
+    );
+    let handle = store.handle(&id).unwrap();
+    let mut stored = Vec::new();
+    for _ in 0..400 {
+        stored.clear();
+        while (stored.len() as u64) < upstream.len() as u64 {
+            let mut window = vec![0u8; 4096];
+            let read = store
+                .read_at(&handle, stored.len() as u64, &mut window)
+                .unwrap();
+            if read == 0 {
+                break;
+            }
+            stored.extend_from_slice(&window[..read]);
+        }
+        if stored.len() == upstream.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        stored, upstream,
+        "the captured datagram is the observed upstream bytes"
+    );
+    shutdown.cancel();
+    drop(telemetry.take_capture());
+    let _ = std::fs::remove_dir_all(directory);
 }

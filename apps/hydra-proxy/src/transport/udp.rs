@@ -86,24 +86,32 @@ impl Context {
         );
         fields
     }
+    /// Capture one observed datagram as one message.
+    ///
+    /// Called with the bytes **as they arrived on the socket**, before any
+    /// forwarding/flag-substitution rewrite, so the stored artifact is what
+    /// actually crossed the wire — the same contract TCP capture follows.
+    /// One datagram is one message in its direction; datagrams are never
+    /// concatenated.
+    fn capture_datagram(&self, direction: Direction, bytes: &[u8]) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        capture.on_datagram(
+            match direction {
+                Direction::ClientToServer => {
+                    hydra_domain::capture::CaptureDirection::ClientToServer
+                }
+                Direction::ServerToClient => {
+                    hydra_domain::capture::CaptureDirection::ServerToClient
+                }
+            },
+            bytes,
+        );
+    }
     fn inspect(&self, direction: Direction, bytes: &[u8]) -> bool {
         // Retain observed bytes before enforcement, matching TCP history.
         self.flow.record_history(direction, bytes);
-        // Capture is observational: one datagram is one message in its
-        // direction, never concatenated with the next datagram.
-        if let Some(capture) = &self.capture {
-            capture.on_datagram(
-                match direction {
-                    Direction::ClientToServer => {
-                        hydra_domain::capture::CaptureDirection::ClientToServer
-                    }
-                    Direction::ServerToClient => {
-                        hydra_domain::capture::CaptureDirection::ServerToClient
-                    }
-                },
-                bytes,
-            );
-        }
         let size_fields = self
             .flow
             .body_sizes
@@ -258,7 +266,7 @@ pub async fn listen(
            entry.insert(Session{socket,context,task});
           }
           if let Some(s)=sessions.get(&client){
-           s.context.activity();if s.context.inspect(Direction::ClientToServer,&buf[..n]){continue}
+           s.context.activity();s.context.capture_datagram(Direction::ClientToServer,&buf[..n]);if s.context.inspect(Direction::ClientToServer,&buf[..n]){continue}
            if !telemetry.request_checks.allow(&config,&buf[..n]).await {telemetry.drop_udp(&budget);continue}
            let payload=match rewrite(&s.context,&buf[..n],false).await {Ok(v)=>v,Err(_)=>{telemetry.drop_udp(&budget);continue}};
            match s.socket.try_send(&payload){Ok(sent)if sent==n=>{s.context.flow.forwarded(n,true);},_=>{telemetry.drop_udp(&budget);}}
@@ -295,6 +303,10 @@ async fn reply(socket: Arc<UdpSocket>, listener: Arc<UdpSocket>, context: Arc<Co
                 .drop_udp(&context.telemetry.budget(&context.config));
             continue;
         }
+        // Capture the upstream datagram before any rewrite: with flag
+        // substitution enabled the rewritten payload is not what the upstream
+        // sent, and the capture artifact must be the observed bytes.
+        context.capture_datagram(Direction::ServerToClient, &buf[..n]);
         let payload = match rewrite(&context, &buf[..n], true).await {
             Ok(v) => v,
             Err(_) => {

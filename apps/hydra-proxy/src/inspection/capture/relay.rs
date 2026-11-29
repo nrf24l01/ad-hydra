@@ -11,22 +11,29 @@
 //!   through an unframed accumulator, so an `opaque` message shows the whole
 //!   observed prefix, not just the bytes that failed the header block.
 //! - Directions are independent: each pipeline owns its framer, accumulator,
-//!   counters and opaque flag. One direction's failure never touches the other.
+//!   counters and terminal state. One direction's failure never touches the
+//!   other.
 //! - Request methods are delivered to the response direction at request header
 //!   completion (before the request is forwarded), through a bounded relay
 //!   link. A missing method makes the response `opaque` (`method_unknown`);
 //!   HEAD is never guessed.
-//! - Exactly one writer publishes a message's capture events: L2 workers when a
-//!   start line was framed (milestones and finals), otherwise this pipeline
-//!   publishes the terminal `opaque`/`incomplete` event itself.
+//! - Tunnel signals are directional. The **request** direction learns the
+//!   response's final status (`established` for CONNECT 2xx / 101, `failed` for
+//!   a non-2xx CONNECT). The **response** direction is never told "pending": it
+//!   must keep framing HTTP until it has seen that final status itself.
+//! - Exactly one writer publishes a message's capture events: the bounded
+//!   worker facade. Milestones and finals use `observe`/`observe_final`; a
+//!   message L1 cannot reparse (`opaque`/`incomplete`/raw) uses
+//!   `observe_terminal`, so the producer revision, the per-message serial and
+//!   the terminal barrier stay intact and a queued milestone can never
+//!   overwrite a terminal with a lower revision.
 //! - Capture is observational: it never changes relay bytes and never touches
 //!   the enforcement decoder, its buffers or its framing policy.
 
 use super::store::{AppendOutcome, CaptureStore, MessageHandle};
-use super::workers::{CaptureEvent, CapturePublisher, CaptureWorkers};
+use super::workers::{CaptureWorkers, TerminalOutcome};
 use hydra_domain::capture::{
-    CAPTURE_PIPELINE_OPEN_MAX, CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage,
-    CaptureMessageId, CapturePlacement, CaptureState, PreviewMode,
+    CAPTURE_PIPELINE_OPEN_MAX, CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState,
 };
 use hydra_protocol_runtime::http_stream::{
     BodyFraming, BoundaryFramer, BoundarySink, FramingState, MessageEnd, ParseCompletion, StartLine,
@@ -56,58 +63,68 @@ pub struct DecodeOutcome {
     pub reason: Option<&'static str>,
 }
 
-/// Cross-direction relay link: bounded request methods plus tunnel signals.
+/// Directional tunnel signals carried from the response to the request side.
+const TUNNEL_NONE: u8 = 0;
+const TUNNEL_ESTABLISHED: u8 = 1;
+const TUNNEL_FAILED: u8 = 2;
+
+/// Cross-direction relay link: bounded request methods plus the request-side
+/// tunnel signal.
 ///
 /// The request pipeline records a method at header completion (inside
 /// [`BoundarySink::message_started`], before the header block is forwarded) and
 /// the response pipeline drains it before its next feed. The queue is bounded
 /// by L1's `METHOD_QUEUE_MAX`; overflow makes the response `opaque` with
 /// `method_queue_limit` instead of guessing HEAD.
+///
+/// The tunnel signal is **one-way and one-directional**: only the response
+/// pipeline sets it (after it has seen a final status), and only the request
+/// pipeline consumes it. The response direction must never be moved into a
+/// tunnel before it has framed its own response message, which is exactly what
+/// a shared "pending" flag used to do to a CONNECT.
 #[derive(Debug, Default)]
 pub struct CaptureLink {
-    methods: Mutex<VecDeque<(String, bool)>>,
-    tunnel: AtomicU8,
+    methods: Mutex<VecDeque<String>>,
+    request_tunnel: AtomicU8,
 }
 
 const LINK_METHOD_MAX: usize = 128;
-const TUNNEL_NONE: u8 = 0;
-const TUNNEL_PENDING: u8 = 1;
-const TUNNEL_ESTABLISHED: u8 = 2;
-const TUNNEL_FAILED: u8 = 3;
 
 impl CaptureLink {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    fn note_method(&self, method: &str, connect: bool) {
+    fn note_method(&self, method: &str) -> bool {
         let mut methods = self.methods.lock().unwrap_or_else(|e| e.into_inner());
-        if methods.len() < LINK_METHOD_MAX {
-            methods.push_back((method.to_owned(), connect));
+        if methods.len() >= LINK_METHOD_MAX {
+            return false;
         }
+        methods.push_back(method.to_owned());
+        true
     }
 
-    fn take_methods(&self) -> Vec<(String, bool)> {
+    fn take_methods(&self) -> Vec<String> {
         let mut methods = self.methods.lock().unwrap_or_else(|e| e.into_inner());
         methods.drain(..).collect()
     }
 
-    fn note_tunnel(&self, signal: u8) {
-        self.tunnel.store(signal, Ordering::Release);
+    fn note_request_tunnel(&self, signal: u8) {
+        self.request_tunnel.store(signal, Ordering::Release);
     }
 
-    fn take_tunnel(&self) -> u8 {
-        self.tunnel.swap(TUNNEL_NONE, Ordering::AcqRel)
+    fn take_request_tunnel(&self) -> u8 {
+        self.request_tunnel.swap(TUNNEL_NONE, Ordering::AcqRel)
     }
 }
 
 /// Both direction pipelines for one flow, plus the cross-direction link.
 ///
 /// Each direction has its own framer, accumulator and counters; the shared
-/// bounded link only carries request methods and tunnel signals. The two relay
-/// direction tasks (TCP) or the receive/reply tasks (UDP) take one mutex each,
-/// so capture work never serializes the two directions against each other for
-/// longer than one `on_bytes` call.
+/// bounded link only carries request methods and the request-side tunnel
+/// signal. The two relay direction tasks (TCP) or the receive/reply tasks (UDP)
+/// take one mutex each, so capture work never serializes the two directions
+/// against each other for longer than one `on_bytes` call.
 pub struct FlowCapture {
     up: Mutex<CapturePipeline>,
     down: Mutex<CapturePipeline>,
@@ -122,7 +139,6 @@ impl FlowCapture {
         flow_id: &str,
     ) -> Option<Arc<Self>> {
         let (store, workers) = telemetry.capture_runtime()?;
-        let sink = crate::telemetry::CaptureSink::new(telemetry);
         let link = CaptureLink::new();
         let up = CapturePipeline::new(
             store.clone(),
@@ -132,7 +148,6 @@ impl FlowCapture {
             CaptureDirection::ClientToServer,
             true,
         )
-        .with_sink(sink.clone())
         .with_link(link.clone());
         let down = CapturePipeline::new(
             store,
@@ -142,7 +157,6 @@ impl FlowCapture {
             CaptureDirection::ServerToClient,
             true,
         )
-        .with_sink(sink)
         .with_link(link);
         Some(Arc::new(Self {
             up: Mutex::new(up),
@@ -209,8 +223,8 @@ pub struct PipelineCounters {
     pub unstored_bytes: u64,
     /// Messages that could not be admitted to the store at all.
     pub store_failures: u64,
-    /// Terminal events published directly because no L2 job was scheduled.
-    pub direct_publications: u64,
+    /// Terminal events routed through the worker facade (ordered, revision-tracked).
+    pub terminal_publications: u64,
     /// Tunnel payload bytes counted but not stored as HTTP.
     pub tunnel_bytes: u64,
 }
@@ -220,7 +234,9 @@ struct OpenMessage {
     handle: Option<MessageHandle>,
     start: Option<StartLine>,
     framing: BodyFraming,
+    /// Raw bytes attributed to this message so far.
     wire: u64,
+    /// Admitted (stored) prefix for this message.
     admitted: u64,
     body_seen: u64,
     /// The store refused further bytes (cap, backpressure, unavailable).
@@ -229,13 +245,24 @@ struct OpenMessage {
     submitted: bool,
     /// L1 terminal reason and whether it was an abort (reset/EOF-incomplete).
     terminal: Option<(&'static str, bool)>,
+    /// Byte offset where L1 stopped framing this message (`opaque` only).
+    opaque_offset: Option<u64>,
+    /// Offset inside the current relay read at which this message's bytes start.
+    ///
+    /// An unframed opaque tail must be sliced from *this* message's own bytes.
+    /// Using a per-read "bytes before" figure breaks as soon as the previous
+    /// message completes inside the same read and the next one fails: the
+    /// figure then belongs to the old message and the tail would duplicate its
+    /// bytes into the new message's stored prefix.
+    read_base: usize,
+    /// This message's `wire` at the start of the current read.
+    wire_at_read_start: u64,
 }
 
 /// One capture pipeline per flow direction.
 pub struct CapturePipeline {
     store: Arc<CaptureStore>,
     workers: Arc<CaptureWorkers>,
-    sink: Option<Arc<dyn CapturePublisher>>,
     service_id: String,
     flow_id: String,
     direction: CaptureDirection,
@@ -253,8 +280,12 @@ pub struct CapturePipeline {
     /// Ordinals consumed in the current framer generation (datagram mode).
     framer_ordinals: u32,
     /// Mirror of the methods handed to the response framer, so the pipeline can
-    /// tell a CONNECT/upgrade response without reading framer internals.
+    /// tell a CONNECT response without reading framer internals.
     response_methods: VecDeque<String>,
+    /// Bytes of the current relay read already delivered to a message. This is
+    /// the offset at which the next message's bytes start, which is what an
+    /// unframed opaque tail must be sliced from.
+    read_delivered: usize,
     open_messages: usize,
     finished: bool,
     counters: PipelineCounters,
@@ -277,30 +308,25 @@ impl CapturePipeline {
         Self {
             store,
             workers,
-            sink: None,
             service_id: service.id.clone(),
             flow_id: flow_id.to_owned(),
             direction,
             enabled,
-            framing_supported: service.protocol_id == "http",
+            // Match the enforcement decoder's native HTTP set, so a service
+            // configured as `http1` is framed as HTTP here too.
+            framing_supported: matches!(service.protocol_id.as_str(), "http" | "http1" | "http1.1"),
             framer: Some(BoundaryFramer::new(direction)),
             link: None,
             open: None,
             ordinal_offset: 0,
             framer_ordinals: 0,
             response_methods: VecDeque::new(),
+            read_delivered: 0,
             open_messages: 0,
             finished: false,
             counters: PipelineCounters::default(),
             last_reason: None,
         }
-    }
-
-    /// Attach the bounded publication sink used for messages that have no L2
-    /// job (unframed protocols and header-level failures).
-    pub fn with_sink(mut self, sink: Arc<dyn CapturePublisher>) -> Self {
-        self.sink = Some(sink);
-        self
     }
 
     /// Attach the cross-direction method/tunnel link.
@@ -315,11 +341,13 @@ impl CapturePipeline {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Part of the pipeline's inspection surface; tests read it selectively.
     pub fn direction(&self) -> CaptureDirection {
         self.direction
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -334,15 +362,20 @@ impl CapturePipeline {
             .observed_bytes
             .saturating_add(bytes.len() as u64);
         self.drain_link();
+        self.read_delivered = 0;
         if !self.framing_supported {
             // Raw/WASM/UTF-8/framing profiles: one opaque accumulator per
             // direction. No message boundary is invented.
             self.accumulate(bytes);
             return;
         }
-        // Bytes this message had already received before this read, so the
-        // undelivered opaque tail can be measured below.
-        let wire_before = self.open.as_ref().map(|open| open.wire).unwrap_or(0);
+        // A message that was already open starts its part of this read at 0; a
+        // message created inside this read records its own start offset.
+        if let Some(open) = self.open.as_mut() {
+            open.read_base = 0;
+            open.wire_at_read_start = open.wire;
+        }
+        let pending_before = self.framer_pending_bytes();
         // Feed in bounded steps: L1 caps one `feed` at 64 messages / 256 KiB
         // and returns the consumed count, so the rest is fed again rather than
         // dropped or mistaken for an opaque tail.
@@ -352,24 +385,14 @@ impl CapturePipeline {
             if matches!(state, FramingState::TunnelPending | FramingState::Tunnel) {
                 // Post-upgrade payload: observed and counted, never reparsed as
                 // HTTP and never queued for the store as a message.
-                self.counters.tunnel_bytes = self
-                    .counters
-                    .tunnel_bytes
-                    .saturating_add((bytes.len() - offset) as u64);
+                self.count_tunnel((bytes.len() - offset) as u64);
                 break;
             }
             if matches!(state, FramingState::Opaque | FramingState::Done) {
                 // Framing ended for this direction. Post-terminal bytes are
-                // still observed: tunnel payload is counted, an opaque tail is
-                // accumulated so the raw prefix stays complete.
-                if state == FramingState::Tunnel {
-                    self.counters.tunnel_bytes = self
-                        .counters
-                        .tunnel_bytes
-                        .saturating_add((bytes.len() - offset) as u64);
-                } else {
-                    self.accumulate(&bytes[offset..]);
-                }
+                // still observed: an opaque tail is accumulated so the raw
+                // prefix stays complete.
+                self.accumulate(&bytes[offset..]);
                 break;
             }
             let mut framer = self
@@ -386,15 +409,23 @@ impl CapturePipeline {
             }
             offset = offset.saturating_add(outcome.consumed);
         }
+        // L1 consumes bytes it will not attribute to any message when it enters
+        // `TunnelPending`/`Tunnel` inside a feed. Count them from its pending
+        // counter so a same-read upgrade is not undercounted.
+        let pending_after = self.framer_pending_bytes();
+        self.count_tunnel(pending_after.saturating_sub(pending_before));
         // L1 reports the bytes it consumed but stops attributing them to the
-        // message at the failure point. Every remaining observed byte still
-        // belongs to the raw prefix, so an unframed accumulator takes them.
+        // message at the failure point. Every remaining observed byte of *this*
+        // message still belongs to its raw prefix, so an unframed accumulator
+        // takes them. The slice is relative to this message's own start, never
+        // to the previous message in the same read.
         if self.framer_state() == FramingState::Opaque
-            && let Some(open) = self.open.as_mut()
+            && let Some(open) = self.open.as_ref()
         {
-            let delivered = open.wire.saturating_sub(wire_before);
-            if delivered < bytes.len() as u64 {
-                let tail = bytes[delivered as usize..].to_vec();
+            let delivered = open.wire.saturating_sub(open.wire_at_read_start) as usize;
+            let tail_start = open.read_base.saturating_add(delivered);
+            if tail_start < bytes.len() {
+                let tail = bytes[tail_start..].to_vec();
                 self.accumulate(&tail);
             }
         }
@@ -436,16 +467,20 @@ impl CapturePipeline {
             }
             self.framer = Some(framer);
         }
-        // An unframed accumulator (opaque tail or non-HTTP protocol) is
-        // published here: it has no L2 job, so this pipeline is its only writer.
+        // An open message at close time is published here: it has no L2 job
+        // (unframed protocol, opaque tail, store refusal) or it is a framed
+        // message whose final pass reports the EOF class.
         if let Some(open) = self.open.take() {
             self.open_messages = self.open_messages.saturating_sub(1);
             match open.terminal {
                 // L1 could not frame the message at all: there is no trustworthy
-                // framing to reparse with, so this pipeline publishes the honest
-                // `opaque` terminal itself (raw bytes stay in the store).
+                // framing to reparse with, so the honest terminal is `opaque`.
                 Some((terminal, false)) => {
-                    self.publish_direct(&open, CaptureState::Opaque, terminal);
+                    self.publish_terminal(
+                        &open,
+                        TerminalOutcome::new(CaptureState::Opaque, terminal)
+                            .with_opaque_offset(open.opaque_offset),
+                    );
                     self.last_reason = Some(terminal);
                 }
                 // A framed message that was cut short: the final job reports it
@@ -455,7 +490,10 @@ impl CapturePipeline {
                     self.last_reason = Some(terminal);
                 }
                 Some((terminal, true)) => {
-                    self.publish_direct(&open, CaptureState::Aborted, terminal);
+                    self.publish_terminal(
+                        &open,
+                        TerminalOutcome::new(CaptureState::Aborted, terminal),
+                    );
                     self.last_reason = Some(terminal);
                 }
                 None if open.submitted => {
@@ -471,25 +509,21 @@ impl CapturePipeline {
                 }
                 None => {
                     // A store refusal is the reason, not a generic label.
-                    if let Some(reason) = open.store_broken {
-                        self.publish_direct(&open, CaptureState::Incomplete, reason);
+                    let (state, reason) = if let Some(reason) = open.store_broken {
+                        (CaptureState::Incomplete, reason)
+                    } else if self.framing_supported {
+                        (CaptureState::Incomplete, "incomplete")
                     } else {
-                        let reason = if self.framing_supported {
-                            "incomplete"
-                        } else {
-                            "unsupported_protocol"
-                        };
-                        let state = if self.framing_supported {
-                            CaptureState::Incomplete
-                        } else {
-                            CaptureState::Opaque
-                        };
-                        self.publish_direct(&open, state, reason);
-                    }
+                        (CaptureState::Opaque, "unsupported_protocol")
+                    };
+                    self.publish_terminal(&open, TerminalOutcome::new(state, reason));
                 }
             }
         }
-        self.last_reason = if clean { None } else { Some(reason) };
+        // A clean EOF must not erase a reason this direction already recorded.
+        if !clean && self.last_reason.is_none() {
+            self.last_reason = Some(reason);
+        }
     }
 
     /// Terminal framing reason observed for this direction, if any.
@@ -497,6 +531,7 @@ impl CapturePipeline {
     /// Part of the per-direction `DecodeOutcome` contract; the relay surfaces it
     /// through diagnostics once the status fields exist (Task 13).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn outcome(&self) -> DecodeOutcome {
         DecodeOutcome {
             messages: Vec::new(),
@@ -514,11 +549,14 @@ impl CapturePipeline {
                 .framer
                 .take()
                 .unwrap_or_else(|| BoundaryFramer::new(self.direction));
-            for (method, connect) in link.take_methods() {
+            for method in link.take_methods() {
                 if self.response_methods.len() < LINK_METHOD_MAX {
                     self.response_methods.push_back(method.clone());
                 }
-                let note = framer.note_request_method(&method, connect);
+                // L1 owns the upgrade decision for the request it framed; this
+                // link only carries the method name for HEAD/CONNECT
+                // correlation, so it never claims an upgrade flag of its own.
+                let note = framer.note_request_method(&method, false);
                 if note == hydra_protocol_runtime::http_stream::MethodNote::Full {
                     // The framer records the overflow itself and makes the next
                     // response `opaque` with `method_queue_limit`.
@@ -527,23 +565,22 @@ impl CapturePipeline {
             }
             self.framer = Some(framer);
         }
-        match link.take_tunnel() {
-            TUNNEL_PENDING => {
-                if let Some(framer) = self.framer.as_mut() {
-                    framer.tunnel_pending();
+        if self.direction == CaptureDirection::ClientToServer {
+            // Only the request direction consumes the tunnel decision, and only
+            // after the response has seen its final status.
+            match link.take_request_tunnel() {
+                TUNNEL_ESTABLISHED => {
+                    if let Some(framer) = self.framer.as_mut() {
+                        framer.tunnel_established();
+                    }
                 }
-            }
-            TUNNEL_ESTABLISHED => {
-                if let Some(framer) = self.framer.as_mut() {
-                    framer.tunnel_established();
+                TUNNEL_FAILED => {
+                    if let Some(framer) = self.framer.as_mut() {
+                        framer.tunnel_failed();
+                    }
                 }
+                _ => {}
             }
-            TUNNEL_FAILED => {
-                if let Some(framer) = self.framer.as_mut() {
-                    framer.tunnel_failed();
-                }
-            }
-            _ => {}
         }
     }
 
@@ -552,6 +589,21 @@ impl CapturePipeline {
             .as_ref()
             .map(BoundaryFramer::state)
             .unwrap_or(FramingState::Idle)
+    }
+
+    fn framer_pending_bytes(&self) -> u64 {
+        self.framer
+            .as_ref()
+            .map(BoundaryFramer::pending_bytes)
+            .unwrap_or(0)
+    }
+
+    fn count_tunnel(&mut self, bytes: impl Into<u64>) {
+        let bytes = bytes.into();
+        if bytes == 0 {
+            return;
+        }
+        self.counters.tunnel_bytes = self.counters.tunnel_bytes.saturating_add(bytes);
     }
 
     fn mapped_ordinal(&self, ordinal: u32) -> u32 {
@@ -591,7 +643,11 @@ impl CapturePipeline {
             store_broken,
             submitted: false,
             terminal: None,
+            opaque_offset: None,
+            read_base: self.read_delivered,
+            wire_at_read_start: 0,
         });
+        self.read_delivered = self.read_delivered.saturating_add(first.len());
         if !first.is_empty() {
             self.observe_milestone();
         }
@@ -618,6 +674,7 @@ impl CapturePipeline {
             return;
         };
         message.wire = message.wire.saturating_add(bytes.len() as u64);
+        self.read_delivered = self.read_delivered.saturating_add(bytes.len());
         if message.store_broken.is_some() {
             counters.unstored_bytes = counters.unstored_bytes.saturating_add(bytes.len() as u64);
             return;
@@ -627,30 +684,36 @@ impl CapturePipeline {
             counters.unstored_bytes = counters.unstored_bytes.saturating_add(bytes.len() as u64);
             return;
         };
+        let mut grow = |prefix_len: u64, counters: &mut PipelineCounters| {
+            counters.stored_bytes = counters
+                .stored_bytes
+                .saturating_add(prefix_len.saturating_sub(message.admitted));
+            message.admitted = prefix_len;
+        };
         match store.append(handle, bytes) {
-            Ok(AppendOutcome::Appended { prefix_len }) => {
-                counters.stored_bytes = counters
-                    .stored_bytes
-                    .saturating_add(prefix_len.saturating_sub(message.admitted));
-                message.admitted = prefix_len;
-            }
+            Ok(AppendOutcome::Appended { prefix_len }) => grow(prefix_len, counters),
             Ok(AppendOutcome::OverCap { prefix_len }) => {
-                counters.stored_bytes = counters
-                    .stored_bytes
-                    .saturating_add(prefix_len.saturating_sub(message.admitted));
+                grow(prefix_len, counters);
                 counters.unstored_bytes =
                     counters.unstored_bytes.saturating_add(bytes.len() as u64);
-                message.admitted = prefix_len;
                 message.store_broken = Some("message_cap");
             }
             Ok(AppendOutcome::Backpressured) => {
-                // Never retry a partially admitted chunk: the stored prefix is
-                // exactly what the store accepted.
+                // The store may have admitted several pieces before the queue
+                // filled, and `Backpressured` carries no length. Never retry the
+                // chunk; read the factual admitted prefix so the published
+                // `prefix_len`/`body_ref` cannot understate it.
+                if let Ok(admitted) = store.admitted_prefix(handle) {
+                    grow(admitted, counters);
+                }
                 counters.unstored_bytes =
                     counters.unstored_bytes.saturating_add(bytes.len() as u64);
                 message.store_broken = Some("append_queue_full");
             }
             Err(error) => {
+                if let Ok(admitted) = store.admitted_prefix(handle) {
+                    grow(admitted, counters);
+                }
                 counters.unstored_bytes =
                     counters.unstored_bytes.saturating_add(bytes.len() as u64);
                 message.store_broken = Some(error.reason);
@@ -666,6 +729,11 @@ impl CapturePipeline {
         let Some(message) = self.open.as_mut() else {
             return;
         };
+        // A message whose terminal state is already known must not create new
+        // milestone work: the terminal job owns the last word.
+        if message.terminal.is_some() {
+            return;
+        }
         let Some(start) = message.start.clone() else {
             return;
         };
@@ -703,22 +771,26 @@ impl CapturePipeline {
         completion: ParseCompletion,
     ) {
         let Some(start) = message.start.clone() else {
-            self.publish_direct(message, CaptureState::Incomplete, "store_unavailable");
+            self.publish_terminal(
+                message,
+                TerminalOutcome::new(CaptureState::Incomplete, "store_unavailable"),
+            );
             return;
         };
-        let final_len = message.admitted;
-        if final_len == 0 {
-            self.publish_direct(message, CaptureState::Incomplete, "store_unavailable");
+        if message.admitted == 0 {
+            self.publish_terminal(
+                message,
+                TerminalOutcome::new(CaptureState::Incomplete, "store_unavailable"),
+            );
             return;
         }
-        let framing = framing.unwrap_or(message.framing);
         self.workers.observe_final(
             message.id.clone(),
             self.service_id.clone(),
-            final_len,
+            message.admitted,
             message.wire,
             start,
-            framing,
+            framing.unwrap_or(message.framing),
             message
                 .handle
                 .as_ref()
@@ -728,90 +800,36 @@ impl CapturePipeline {
         );
     }
 
-    /// Publish a terminal event for a message no L2 job owns.
-    fn publish_direct(&mut self, message: &OpenMessage, state: CaptureState, reason: &'static str) {
-        let Some(sink) = self.sink.clone() else {
-            return;
-        };
-        // The admitted length is the generation this pipeline handed to the
-        // store; the store's own counters only add placement and durability.
-        let prefix_len = message.admitted;
-        let (durable, placement) = match message.handle.as_ref() {
-            Some(handle) => {
-                // Make the store record terminal without claiming durability, so
-                // retention and eviction treat the message as finished while its
-                // bytes stay readable.
-                self.store.abort(handle, reason);
-                match self.store.status(handle) {
-                    Ok(status) => (status.durable_prefix, status.placement),
-                    Err(_) => (0, handle.placement),
-                }
-            }
-            None => (0, CapturePlacement::Ram),
-        };
-        let message_type = message
-            .start
-            .as_ref()
-            .map(|start| start.message_type.to_owned())
-            .unwrap_or_else(|| {
-                if self.framing_supported {
-                    "message".to_owned()
-                } else {
-                    "raw".to_owned()
-                }
-            });
-        let body_ref = message.handle.as_ref().map(|handle| CaptureBodyRef {
-            store_id: handle.store_id.clone(),
-            message_id: message.id.as_string(),
-            generation: prefix_len,
-            prefix_len,
-            placement,
-        });
-        let event = CaptureEvent {
-            event_id: uuid::Uuid::new_v4().to_string(),
-            message: CaptureMessage {
-                message_id: message.id.as_string(),
-                flow_id: self.flow_id.clone(),
-                service_id: self.service_id.clone(),
-                direction: self.direction,
-                protocol_id: if self.framing_supported {
-                    "http".to_owned()
-                } else {
-                    "raw".to_owned()
-                },
-                message_type,
-                state,
-                revision: 1,
-                generation: prefix_len,
-                prefix_len,
-                ordinal: message.id.ordinal,
-                entire_parse: false,
-                entire_parse_supported: self.framing_supported,
-                headers: Vec::new(),
-                trailers: Vec::new(),
-                headers_truncated: false,
-                trailers_truncated: false,
-                preview_mode: PreviewMode::None,
-                preview: Vec::new(),
-                preview_offset: 0,
-                preview_truncated: false,
-                fields: Default::default(),
-                fields_truncated: false,
-                reason: reason.to_owned(),
-                opaque_offset: (state == CaptureState::Opaque).then_some(0),
-                counters: CaptureCounters {
-                    wire_bytes: message.wire,
-                    durable_prefix: durable,
-                    body_bytes_seen: message.body_seen,
-                    ..CaptureCounters::default()
-                },
-                placement,
-                body_ref,
+    /// Route an L1-decided terminal state through the worker facade.
+    ///
+    /// Never publishes inline: the worker owns the per-message serial, the
+    /// producer revision and the terminal barrier, so a queued milestone can
+    /// neither overwrite this event nor publish after it with a higher
+    /// revision.
+    fn publish_terminal(&mut self, message: &OpenMessage, outcome: TerminalOutcome) {
+        let start = message.start.clone().unwrap_or_else(|| StartLine {
+            message_type: if self.framing_supported {
+                "message"
+            } else {
+                "raw"
             },
-            terminal: true,
-        };
-        sink.publish(event);
-        self.counters.direct_publications = self.counters.direct_publications.saturating_add(1);
+            ..StartLine::default()
+        });
+        self.workers.observe_terminal(
+            message.id.clone(),
+            self.service_id.clone(),
+            message.admitted,
+            message.wire,
+            start,
+            message.framing,
+            message
+                .handle
+                .as_ref()
+                .map(|handle| handle.placement)
+                .unwrap_or(CapturePlacement::Ram),
+            outcome,
+        );
+        self.counters.terminal_publications = self.counters.terminal_publications.saturating_add(1);
     }
 
     fn complete_message(&mut self, end: &MessageEnd) {
@@ -833,7 +851,10 @@ impl CapturePipeline {
             } else {
                 "unsupported_protocol"
             };
-            self.publish_direct(&message, CaptureState::Incomplete, reason);
+            self.publish_terminal(
+                &message,
+                TerminalOutcome::new(CaptureState::Incomplete, reason),
+            );
         }
         self.apply_tunnel_transition(start.as_ref());
     }
@@ -841,41 +862,48 @@ impl CapturePipeline {
     /// Tunnels end HTTP framing for a direction; payload bytes stay counted and
     /// visible but are never reparsed as a new message.
     ///
-    /// - A CONNECT/upgrade request completes: its own direction stops framing
-    ///   (post-request bytes are tunnel payload).
-    /// - A 101 response, or a 2xx answer to CONNECT, completes: both directions
-    ///   become `tunnel`.
+    /// L1 owns every local transition: a completed CONNECT or `Upgrade` request
+    /// already leaves the request framer in `TunnelPending`, a CONNECT 2xx
+    /// leaves the response framer in `Tunnel`, and a 101 leaves it in
+    /// `TunnelPending`. This function only (a) promotes the response framer on a
+    /// 101 and (b) tells the **request** direction what the final status decided.
     fn apply_tunnel_transition(&mut self, start: Option<&StartLine>) {
         let Some(start) = start else {
             return;
         };
         if self.direction == CaptureDirection::ClientToServer {
-            let connect = start
-                .method
-                .as_deref()
-                .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"));
-            if connect {
-                if let Some(framer) = self.framer.as_mut() {
-                    framer.tunnel_pending();
-                }
-            }
+            // The request direction waits for the response's decision.
             return;
         }
         let status = start.status.unwrap_or(0);
-        if status >= 200 {
-            let method = self.response_methods.pop_front();
-            let connect = method
-                .as_deref()
-                .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"));
-            if status == 101 || (connect && (200..300).contains(&status)) {
-                if let Some(framer) = self.framer.as_mut() {
-                    framer.tunnel_pending();
-                    framer.tunnel_established();
-                }
-                if let Some(link) = &self.link {
-                    link.note_tunnel(TUNNEL_ESTABLISHED);
-                }
+        if status < 200 {
+            // A 1xx informational response never consumes the request method.
+            return;
+        }
+        let method = self.response_methods.pop_front();
+        let connect = method
+            .as_deref()
+            .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"));
+        if status == 101 {
+            if let Some(framer) = self.framer.as_mut() {
+                framer.tunnel_established();
             }
+            self.note_request_tunnel(TUNNEL_ESTABLISHED);
+        } else if connect {
+            if (200..300).contains(&status) {
+                // L1 already moved this framer to `Tunnel`.
+                self.note_request_tunnel(TUNNEL_ESTABLISHED);
+            } else {
+                // A rejected CONNECT returns the request direction to normal
+                // HTTP parsing: the next request must frame, not be swallowed.
+                self.note_request_tunnel(TUNNEL_FAILED);
+            }
+        }
+    }
+
+    fn note_request_tunnel(&self, signal: u8) {
+        if let Some(link) = &self.link {
+            link.note_request_tunnel(signal);
         }
     }
 }
@@ -894,21 +922,16 @@ fn milestone_framing(start: Option<&StartLine>) -> BodyFraming {
 impl BoundarySink for CapturePipeline {
     fn message_started(&mut self, ordinal: u32, start: &StartLine, header_block: &[u8]) {
         self.begin_message(ordinal, Some(start.clone()), header_block);
-        if self.direction == CaptureDirection::ClientToServer {
-            let method = start.method.clone().unwrap_or_default();
-            let connect = method.eq_ignore_ascii_case("CONNECT");
-            if let Some(link) = &self.link {
-                // Delivered at header completion, before the request is
-                // forwarded: the response can never be framed without it.
-                link.note_method(&method, connect);
-                if connect {
-                    link.note_tunnel(TUNNEL_PENDING);
-                }
-            }
-        } else if start.status == Some(101)
+        if self.direction == CaptureDirection::ClientToServer
             && let Some(link) = &self.link
         {
-            link.note_tunnel(TUNNEL_PENDING);
+            // Delivered at header completion, before the request is forwarded:
+            // the response can never be framed without it. No tunnel signal is
+            // sent here — the request framer already knows it sent a CONNECT or
+            // an upgrade, and the response must stay HTTP until its own final
+            // status.
+            let method = start.method.clone().unwrap_or_default();
+            link.note_method(&method);
         }
     }
 
@@ -935,6 +958,14 @@ impl BoundarySink for CapturePipeline {
         if let Some(message) = self.open.as_mut() {
             message.terminal = Some((reason, false));
             message.wire = message.wire.max(offset);
+            // `opaque_offset` is where opaque framing starts.
+            //
+            // - A header-level failure never framed a start line, so the whole
+            //   message is opaque from byte 0.
+            // - A body-level failure had a valid start line; L1's terminal
+            //   offset is the point where framing stopped, so that is the real
+            //   start of the untrusted region (never a fabricated 0).
+            message.opaque_offset = Some(if message.start.is_some() { offset } else { 0 });
         }
     }
 }

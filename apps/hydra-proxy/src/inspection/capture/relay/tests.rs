@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::inspection::capture::store::CaptureStoreConfig;
-use crate::inspection::capture::workers::WorkersConfig;
+use crate::inspection::capture::workers::{CaptureEvent, CapturePublisher, WorkersConfig};
 use hydra_domain::Transport;
 use hydra_protocol_runtime::http_stream::FramingState;
 use std::{
@@ -165,13 +165,11 @@ impl Harness {
             direction,
             enabled,
         )
-        .with_sink(self.publisher.clone())
     }
 
     /// Both directions with the shared bounded method/tunnel link.
     fn flow(&self, service: &hydra_domain::Service) -> FlowCapture {
         let link = CaptureLink::new();
-        let sink = self.publisher.clone();
         let up = CapturePipeline::new(
             self.store.clone(),
             self.workers.clone(),
@@ -180,7 +178,6 @@ impl Harness {
             CaptureDirection::ClientToServer,
             true,
         )
-        .with_sink(sink.clone())
         .with_link(link.clone());
         let down = CapturePipeline::new(
             self.store.clone(),
@@ -190,7 +187,6 @@ impl Harness {
             CaptureDirection::ServerToClient,
             true,
         )
-        .with_sink(sink)
         .with_link(link);
         FlowCapture {
             up: Mutex::new(up),
@@ -324,7 +320,9 @@ fn an_unframed_protocol_captures_the_whole_observed_prefix() {
     let opaque = terminal_in(&events, CaptureDirection::ClientToServer, 0).expect("raw terminal");
     assert_eq!(opaque.message.state, CaptureState::Opaque);
     assert_eq!(opaque.message.reason, "unsupported_protocol");
-    assert!(!opaque.message.entire_parse_supported);
+    // The relay never claims an entire parse for a raw profile: no start line
+    // was framed, so there is nothing to reparse.
+    assert!(!opaque.message.entire_parse);
     assert_eq!(opaque.message.prefix_len, bytes.len() as u64);
     let body = opaque.message.body_ref.clone().expect("body ref");
     assert_eq!(
@@ -591,4 +589,253 @@ fn the_tunnel_marker_stops_http_framing_without_dropping_bytes() {
         (head.len() + payload.len()) as u64
     );
     let _ = FramingState::Tunnel;
+}
+
+/// C1 regression: a CONNECT response written *before* any client tunnel byte
+/// must still be captured as an HTTP message. The old shared "pending" signal
+/// let the response framer swallow the response as tunnel payload, so this
+/// asserts the response message exists, is `final`, and its bytes are stored.
+#[test]
+fn connect_response_is_captured_before_any_client_tunnel_bytes() {
+    let harness = Harness::new("connect-early-response");
+    let service = service("http");
+    let flow = harness.flow(&service);
+    let connect: &[u8] = b"CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n";
+    flow.on_bytes(CaptureDirection::ClientToServer, connect);
+    // The client waits for the proxy's answer, so the response arrives first.
+    let response: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+    flow.on_bytes(CaptureDirection::ServerToClient, response);
+
+    let events = harness.publisher.wait_for(2, Duration::from_secs(5));
+    let down = terminal_in(&events, CaptureDirection::ServerToClient, 0)
+        .expect("the CONNECT response must be captured, not swallowed as tunnel payload");
+    assert_eq!(down.message.state, CaptureState::Final);
+    assert_eq!(down.message.prefix_len, response.len() as u64);
+    assert_eq!(
+        read_all(
+            &harness.store,
+            CaptureMessageId::new("flow-1", CaptureDirection::ServerToClient, 0),
+            response.len() as u64
+        ),
+        response
+    );
+    // No response bytes were mistaken for tunnel payload.
+    assert_eq!(
+        flow.counters(CaptureDirection::ServerToClient).tunnel_bytes,
+        0
+    );
+
+    // Only now does the tunnel open: client payload is counted, never framed.
+    let payload: &[u8] = b"\x16\x03\x01binary";
+    flow.on_bytes(CaptureDirection::ClientToServer, payload);
+    assert_eq!(
+        flow.counters(CaptureDirection::ClientToServer).tunnel_bytes,
+        payload.len() as u64
+    );
+}
+
+/// C1 regression: a rejected CONNECT must return the request direction to
+/// normal HTTP parsing, so the next request is framed and captured instead of
+/// being counted as tunnel payload forever.
+#[test]
+fn a_rejected_connect_lets_the_next_request_frame_normally() {
+    let harness = Harness::new("connect-rejected");
+    let service = service("http");
+    let flow = harness.flow(&service);
+    flow.on_bytes(
+        CaptureDirection::ClientToServer,
+        b"CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n",
+    );
+    let denied: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
+    flow.on_bytes(CaptureDirection::ServerToClient, denied);
+    let next: &[u8] = b"GET /after HTTP/1.1\r\nHost: x\r\n\r\n";
+    flow.on_bytes(CaptureDirection::ClientToServer, next);
+
+    let events = harness.publisher.wait_for(3, Duration::from_secs(5));
+    let request = terminal_in(&events, CaptureDirection::ClientToServer, 1)
+        .expect("the request after a rejected CONNECT must be framed as a message");
+    assert_eq!(request.message.state, CaptureState::Final);
+    assert_eq!(request.message.prefix_len, next.len() as u64);
+    assert_eq!(
+        read_all(
+            &harness.store,
+            CaptureMessageId::new("flow-1", CaptureDirection::ClientToServer, 1),
+            next.len() as u64
+        ),
+        next
+    );
+    // The rejected CONNECT response is captured too, not turned into tunnel.
+    let denied_capture = terminal_in(&events, CaptureDirection::ServerToClient, 0)
+        .expect("the 407 response is captured");
+    assert_eq!(denied_capture.message.state, CaptureState::Final);
+    assert_eq!(
+        flow.counters(CaptureDirection::ClientToServer).tunnel_bytes,
+        0,
+        "a rejected CONNECT must not swallow the following request"
+    );
+}
+
+/// C2 regression: when a valid message completes inside one read and the next
+/// message's header block is malformed in the same read, the opaque message's
+/// stored prefix must be exactly its own bytes — never a duplicate of the
+/// previous message's tail.
+#[test]
+fn an_opaque_message_after_a_completed_one_stores_only_its_own_bytes() {
+    let harness = Harness::new("opaque-after-complete");
+    let service = service("http");
+    let mut up = harness.pipeline(&service, CaptureDirection::ClientToServer, true);
+    // First request is complete and valid; the second header block is
+    // malformed (obs-fold), so it cannot be framed at all.
+    let first: &[u8] = b"GET /one HTTP/1.1\r\nHost: x\r\n\r\n";
+    let second: &[u8] = b"GET /two HTTP/1.1\r\nHost: x\r\n bad-fold\r\n\r\n";
+    let mut read = Vec::new();
+    read.extend_from_slice(first);
+    read.extend_from_slice(second);
+    up.on_bytes(&read);
+    up.finish("eof");
+
+    let events = harness.publisher.wait_for(2, Duration::from_secs(5));
+    let first_event = terminal_in(&events, CaptureDirection::ClientToServer, 0)
+        .expect("the valid request is captured");
+    assert_eq!(first_event.message.state, CaptureState::Final);
+    assert_eq!(first_event.message.prefix_len, first.len() as u64);
+
+    let second_event = terminal_in(&events, CaptureDirection::ClientToServer, 1)
+        .expect("the malformed message is captured as opaque");
+    assert_eq!(second_event.message.state, CaptureState::Opaque);
+    assert_eq!(
+        second_event.message.prefix_len,
+        second.len() as u64,
+        "the opaque prefix is its own bytes, not the previous message's tail"
+    );
+    let stored = read_all(
+        &harness.store,
+        CaptureMessageId::new("flow-1", CaptureDirection::ClientToServer, 1),
+        second.len() as u64,
+    );
+    assert_eq!(stored, second, "no bytes from the previous message leak in");
+    // The reason and offset are the real L1 observation, not a fabricated zero.
+    assert_eq!(second_event.message.reason, "obs_fold");
+    assert_eq!(second_event.message.opaque_offset, Some(0));
+}
+
+/// C2 regression: a message that was already open across reads must still slice
+/// its opaque tail relative to its own bytes.
+#[test]
+fn an_opaque_tail_after_a_split_read_is_relative_to_its_own_message() {
+    let harness = Harness::new("opaque-split-read");
+    let service = service("http");
+    let mut up = harness.pipeline(&service, CaptureDirection::ClientToServer, true);
+    // First request body split across two reads.
+    up.on_bytes(b"POST /split HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\nabcd");
+    up.on_bytes(b"efgh");
+    // A second, malformed message arrives in the next read on its own.
+    let second: &[u8] = b"GET /bad HTTP/1.1\r\nHost: x\r\n bad-fold\r\n\r\n";
+    up.on_bytes(second);
+    up.finish("eof");
+
+    let events = harness.publisher.wait_for(2, Duration::from_secs(5));
+    let second_event = terminal_in(&events, CaptureDirection::ClientToServer, 1)
+        .expect("the malformed message is captured as opaque");
+    assert_eq!(second_event.message.state, CaptureState::Opaque);
+    assert_eq!(second_event.message.prefix_len, second.len() as u64);
+    assert_eq!(
+        read_all(
+            &harness.store,
+            CaptureMessageId::new("flow-1", CaptureDirection::ClientToServer, 1),
+            second.len() as u64
+        ),
+        second
+    );
+}
+
+/// I8 regression: a body-level opaque message reports the real L1 offset where
+/// framing stopped, never a hardcoded zero.
+#[test]
+fn a_body_level_opaque_message_reports_its_real_offset() {
+    let harness = Harness::new("opaque-offset");
+    let service = service("http");
+    let mut up = harness.pipeline(&service, CaptureDirection::ClientToServer, true);
+    let request: &[u8] =
+        b"POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\ntail\r\n";
+    up.on_bytes(request);
+    up.finish("eof");
+
+    let events = harness.publisher.wait_for(1, Duration::from_secs(5));
+    let opaque = terminal_in(&events, CaptureDirection::ClientToServer, 0).expect("opaque");
+    assert_eq!(opaque.message.reason, "chunk_size");
+    let offset = opaque
+        .message
+        .opaque_offset
+        .expect("a real offset is present");
+    assert!(offset > 0, "the header block was framed before the failure");
+    assert!(
+        offset < opaque.message.prefix_len,
+        "the offset is inside the observed prefix, not past it"
+    );
+}
+
+/// The brief's both-direction close-time summary: one direction opaque, the
+/// other final, published independently.
+#[test]
+fn one_direction_opaque_keeps_the_other_final() {
+    let harness = Harness::new("one-opaque");
+    let service = service("http");
+    let flow = harness.flow(&service);
+    let request: &[u8] =
+        b"POST /u HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\ntail\r\n";
+    flow.on_bytes(CaptureDirection::ClientToServer, request);
+    let response: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    flow.on_bytes(CaptureDirection::ServerToClient, response);
+    flow.finish(CaptureDirection::ClientToServer, "eof");
+    flow.finish(CaptureDirection::ServerToClient, "eof");
+
+    let events = harness.publisher.wait_terminal(Duration::from_secs(5));
+    let up = terminal_in(&events, CaptureDirection::ClientToServer, 0).expect("request terminal");
+    let down =
+        terminal_in(&events, CaptureDirection::ServerToClient, 0).expect("response terminal");
+    assert_eq!(up.message.state, CaptureState::Opaque);
+    assert_eq!(up.message.reason, "chunk_size");
+    assert_eq!(down.message.state, CaptureState::Final);
+    assert_eq!(down.message.prefix_len, response.len() as u64);
+}
+
+/// I3 regression: a chunk larger than the remaining queue budget can be
+/// partially admitted; the published prefix must be the store's admitted
+/// prefix, never the pre-chunk value.
+#[test]
+fn a_backpressured_append_reports_the_admitted_prefix() {
+    let harness = Harness::new("backpressure");
+    let service = service("http");
+    let mut up = harness.pipeline(&service, CaptureDirection::ClientToServer, true);
+    // Pause the store worker so the bounded queue fills while the relay keeps
+    // feeding one large message.
+    harness.store.pause_worker(true);
+    let head: &[u8] = b"POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 4194304\r\n\r\n";
+    up.on_bytes(head);
+    let chunk = vec![b'b'; 256 * 1024];
+    for _ in 0..24 {
+        up.on_bytes(&chunk);
+    }
+    harness.store.pause_worker(false);
+    up.finish("eof");
+
+    let events = harness.publisher.wait_for(1, Duration::from_secs(20));
+    let terminal = terminal_in(&events, CaptureDirection::ClientToServer, 0)
+        .expect("a terminal event for a backpressured message");
+    assert_ne!(terminal.message.state, CaptureState::Final);
+    let handle = harness
+        .store
+        .handle(&CaptureMessageId::new(
+            "flow-1",
+            CaptureDirection::ClientToServer,
+            0,
+        ))
+        .unwrap();
+    let admitted = harness.store.admitted_prefix(&handle).unwrap();
+    assert_eq!(
+        terminal.message.prefix_len, admitted,
+        "the event reports the admitted prefix, not the pre-chunk value"
+    );
+    assert!(terminal.message.body_ref.is_some());
 }

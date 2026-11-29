@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "capture_shutdown_tests.rs"]
+mod capture_shutdown_tests;
 pub mod capture_spool;
 pub mod critical;
 use crate::inspection::capture::store::CaptureStore;
@@ -178,6 +181,17 @@ impl Telemetry {
             .map(|runtime| (runtime.store.clone(), runtime.workers.clone()))
     }
 
+    /// Take the durable spool out for an off-runtime shutdown.
+    ///
+    /// Its writer thread joins on `Drop`, so it must be removed from the shared
+    /// telemetry and dropped on a blocking thread together with the runtime.
+    pub fn take_capture_spool(&self) -> Option<Arc<crate::telemetry::capture_spool::CaptureSpool>> {
+        self.capture_spool
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// Take the capture runtime out for an off-runtime shutdown.
     ///
     /// Dropping the store/worker graph joins threads, so it must never run on a
@@ -234,13 +248,16 @@ impl Telemetry {
             history.apply_services(services);
         }
     }
-    /// Record that Core can consume capture events.    ///
-    /// Set from `StreamTelemetryRequest.capture_protocol_version`: an older Core
-    /// never receives capture events, so the Proxy counts them as unsupported
-    /// instead of dropping them silently on the wire.
-    // Consumed by the Task 10/11 spool wiring and the status counters; kept as
-    // the brief's interface rather than deleted and re-added.
-    #[allow(dead_code)]
+    /// Record a single capture-capable subscriber (the brief's
+    /// `set_capture_capable`).
+    ///
+    /// The capability is set from `StreamTelemetryRequest.capture_protocol_version`
+    /// by the telemetry stream: an older Core never receives capture events, so
+    /// the Proxy counts them as unsupported instead of dropping them silently.
+    /// Because several subscribers can coexist, the stream uses the counted
+    /// [`Telemetry::capture_stream_opened`]/[`Telemetry::capture_stream_closed`]
+    /// pair; this setter is the single-subscriber form.
+    #[allow(dead_code)] // Single-subscriber form; the stream uses the counted pair.
     pub fn set_capture_capable(&self, capable: bool) {
         self.capture_capable
             .store(u64::from(capable), Ordering::Release);

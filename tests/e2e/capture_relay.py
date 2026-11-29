@@ -9,18 +9,17 @@ Task 7 contract:
   * real capture: the Proxy's capture store holds byte-exact raw prefixes for
     both directions, including a 100 KiB response body and an opaque
     (malformed chunked) request whose raw bytes must stay visible;
-  * Core ingest: when the Proxy advertises capture support, the captured message
-    appears in Core's traffic API with `final`/`opaque` and the exact prefix
-    length.
+  * durable spool: the captured events carry real durable sequences;
+  * Core ingest: the captured response appears in Core's traffic API as a
+    capture row (`body_ref` present, `capture_sequence >= 1`) with `final` and
+    the exact prefix length.
+
+Nothing here may skip: every assertion is mandatory, and both capture roots are
+pinned inside the fixture so the test never reads or creates a host path such as
+`/var/lib/hydra-proxy`.
 
 Run after `cargo build --workspace`:
     python3 tests/e2e/capture_relay.py
-
-Core-side capture ingest note: the Proxy publishes capture events only to a
-telemetry subscriber that declares `capture_protocol_version >= 1`. Until Core
-declares it on its live stream (and the Proxy advertises it in `ProxyStatus`),
-this test asserts the relay + store half and reports the ingest half as skipped
-with the reason, never as a pass.
 """
 import http.client
 import json
@@ -84,12 +83,15 @@ class CaptureRelay(unittest.TestCase):
             tmp = pathlib.Path(directory)
             proxy_port, http_port = port(), port()
             store = tmp / 'capture-store'
+            spool = tmp / 'capture-spool'
             sock = str(tmp / 'proxy.sock')
             origin = 'https://hydra.test'
             config = {
                 'socket': sock,
                 'state_file': str(tmp / 'saved.json'),
-                'capture': {'enabled': True, 'path': str(store)},
+                # Both roots are pinned inside the fixture: this test must never
+                # create or read a host path such as /var/lib/hydra-proxy.
+                'capture': {'enabled': True, 'path': str(store), 'spool_path': str(spool)},
                 'snapshot': {'revision': 0, 'services': []},
             }
             (tmp / 'proxy.json').write_text(json.dumps(config))
@@ -258,23 +260,33 @@ class CaptureRelay(unittest.TestCase):
 
                 # 4. The durable spool received the same events with real sequences,
                 #    so Core can replay them after a restart instead of losing them.
-                spool = tmp / 'capture-spool'
                 self.assertTrue(spool.is_dir(), 'the durable capture spool was not opened')
+                self.assertTrue(store.is_dir(), 'the capture store was not opened')
+                # The configured roots must be the ones used (no fallback, no
+                # host write): a fallback would put them under the state dir.
+                self.assertTrue((spool / 'state.json').is_file(),
+                                'the spool did not use the pinned fixture path')
 
                 def spool_state():
                     # `durable_seq` is the writer's cumulative watermark: it never
                     # decreases, and it survives the ACK trim that legitimately
                     # empties a fully-consumed segment. Segment bytes therefore are
-                    # not a durability signal.
+                    # not a durability signal. The file may be wrapped
+                    # (`{"version","checksum","state":{...}}`) or flat.
                     try:
-                        return json.loads((spool / 'state.json').read_text())
+                        payload = json.loads((spool / 'state.json').read_text())
                     except (OSError, ValueError):
                         return None
+                    if not isinstance(payload, dict):
+                        return None
+                    inner = payload.get('state')
+                    return inner if isinstance(inner, dict) else payload
 
                 state = wait_for(
                     lambda: (lambda value: value if value and value.get('durable_seq') else None)(
                         spool_state()),
                     15)
+
                 self.assertIsNotNone(state, 'the capture spool assigned no durable sequence')
 
                 # 5. Core ingest: the durable consumer (Core Task 11) starts as soon
@@ -294,23 +306,30 @@ class CaptureRelay(unittest.TestCase):
                     # Core reports the direction numerically (2) for capture rows.
                     return row.get('direction') in (2, 'server_to_client')
 
-                def response_capture_row():
+                def capture_rows():
                     items = good('GET', f"/traffic/flows/{flow['flow_id']}/messages?limit=100",
                                  token=alice)['items']
-                    # Capture rows are the `http` protocol rows; the legacy decoder
-                    # may emit its own row too, so require the capture shape.
-                    return next((i for i in items
-                                 if is_response(i) and i.get('protocol_id') == 'http'
-                                 and i.get('parse_state')), None)
+                    # A capture row is the only row shape that carries a
+                    # `body_ref`; the legacy decoder's rows do not, so matching
+                    # on protocol alone would accept a row this task did not
+                    # produce. `capture_sequence` proves the durable spool path.
+                    return [i for i in items
+                            if is_response(i) and isinstance(i.get('body_ref'), dict)]
 
-                response_row = wait_for(response_capture_row, 30)
-                if response_row is None:
-                    self.skipTest(
-                        'Core capture ingest not asserted: no capture response row reached '
-                        'Core within 30 s. Proxy relay + capture store + durable spool were '
-                        'verified above; the remaining hop is Core durable ingest.')
+                rows = wait_for(capture_rows, 30)
+                self.assertTrue(
+                    rows,
+                    'no capture response row reached Core within 30 s: the durable consumer '
+                    'did not ingest the captured message')
+                response_row = rows[0]
                 self.assertEqual(response_row['parse_state'], 'final')
                 self.assertEqual(response_row['prefix_len'], len(RESPONSE))
+                body_ref = response_row['body_ref']
+                self.assertEqual(body_ref['prefix_len'], len(RESPONSE))
+                self.assertTrue(body_ref.get('store_id'), 'the row keeps a store reference')
+                self.assertGreaterEqual(
+                    int(response_row.get('capture_sequence') or 0), 1,
+                    'the row came through the durable spool, not a live-only event')
             finally:
                 for process in reversed(processes):
                     process.terminate()

@@ -573,8 +573,9 @@ additive RPCs.
 
 Capture is **off by the compiled default** (`capture.enabled=false`) so an existing config and an
 unprivileged instance keep their behaviour. A **fresh install enables it explicitly** through the
-installer's `capture` block (`enabled=true`, `path=/var/lib/hydra-proxy/capture-store`,
-`spool_path=/var/lib/hydra-proxy/capture-spool`, both inside the unit's `ReadWritePaths`), so the
+installer's `capture` block (`enabled=true`, `path=/var/lib/hydra-proxy/capture-store`, inside the
+unit's `ReadWritePaths`); the spool root is not written by the installer and falls back to the
+compiled default `/var/lib/hydra-proxy/capture-spool`, which is inside the same writable path. The
 feature is usable on deployment without a manual edit. An **upgrade preserves the operator's config**
 and enabling capture there is one documented edit; nothing is silently activated on a host. When
 capture is enabled but its root is unusable, the Proxy logs a warning, falls back to the state
