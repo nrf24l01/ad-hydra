@@ -36,15 +36,14 @@ const MAX_ENTRIES_PER_DIRECTORY: usize = 8192;
 
 /// One metadata record selected for indexing.
 struct Candidate {
+    /// Persisted creation time: the age key for retention and drop order.
+    created_ms: i64,
+    /// Deterministic tiebreaker for equal `created_ms` (the hashed stem), so a
+    /// trim never depends on `read_dir` order.
+    stem: String,
     meta_path: PathBuf,
     directory: PathBuf,
-    stem: String,
 }
-
-/// Newest-first selection key: `(created_ms, discovery ordinal, meta path,
-/// flow directory, stem)`. The ordinal keeps the heap total order deterministic
-/// when two records share a creation time.
-type CandidateKey = (i64, u64, PathBuf, PathBuf, String);
 
 pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
@@ -59,22 +58,24 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
     // metadata candidates. Memory is bounded by `index_bound` small records.
     let candidates = collect_candidates(inner, index_bound, entry_budget, &mut report);
 
-    // Phase B: index oldest -> newest, so the retained set is deterministic.
+    // Phase B: index newest -> oldest (ordered by the persisted `created_ms`
+    // with the hashed stem as a deterministic tiebreaker), so the retained set
+    // is deterministic and a byte-quota stop drops the *oldest* first.
     let mut disk_bytes = 0u64;
     let mut active = 0u64;
-    let mut remaining = candidates.into_iter().peekable();
+    let mut remaining = candidates.into_iter();
     while let Some(candidate) = remaining.next() {
-        if !index_candidate(inner, &candidate, &mut report, &mut disk_bytes, &mut active) {
-            // The quota stopped the pass: unlink what is left so nothing stays on
-            // disk without being accounted for.
-            for dropped in remaining {
-                let _ = remove_message_file(&dropped.directory, &dropped.stem);
-                let _ = remove_meta(&dropped.directory, &dropped.stem);
-                report.unavailable += 1;
-                report.reason.get_or_insert("store_quota");
-            }
-            break;
+        if index_candidate(inner, &candidate, &mut report, &mut disk_bytes, &mut active) {
+            continue;
         }
+        // The quota stopped the pass. Unlink this candidate too: it was never
+        // inserted, so its bytes are not in `disk_bytes` and no eviction could
+        // ever reach it. Then unlink the rest so nothing stays unaccounted.
+        unlink_unindexed(&candidate, &mut report);
+        for dropped in remaining {
+            unlink_unindexed(&dropped, &mut report);
+        }
+        break;
     }
     finish(inner, report, disk_bytes, active)
 }
@@ -101,12 +102,13 @@ fn collect_candidates(
         }
     };
 
-    // Bounded newest-first selection: a min-heap of the newest keys seen so far.
-    let mut selected: BinaryHeap<Reverse<CandidateKey>> =
+    // Bounded newest-first selection: a min-heap keyed by age. Ties on
+    // `created_ms` break on the hashed stem, so the trimmed set is deterministic
+    // and independent of `read_dir` order.
+    let mut selected: BinaryHeap<Reverse<(i64, String, PathBuf, PathBuf)>> =
         BinaryHeap::with_capacity(index_bound.min(1024));
     let mut entries_seen = 0u64;
     let mut directories = 0usize;
-    let mut counter = 0u64;
 
     'flows: for entry in root {
         let entry = match entry {
@@ -205,19 +207,17 @@ fn collect_candidates(
                 report.reason.get_or_insert("store_metadata_corrupt");
                 continue;
             }
-            counter += 1;
             selected.push(Reverse((
                 meta.created_ms,
-                counter,
+                stem.to_owned(),
                 meta_path,
                 directory.clone(),
-                stem.to_owned(),
             )));
             if selected.len() > index_bound {
-                // Over the legal index bound: drop the oldest record, and unlink
-                // it so it cannot linger unaccounted.
-                if let Some(Reverse((_, _, dropped_meta, dropped_dir, dropped_stem))) =
-                    selected.pop()
+                // Over the legal index bound: drop the oldest record (lowest
+                // `created_ms`, then lowest stem), and unlink it so it cannot
+                // linger unaccounted.
+                if let Some(Reverse((_, dropped_stem, dropped_meta, dropped_dir))) = selected.pop()
                 {
                     let _ = dropped_meta;
                     let _ = remove_message_file(&dropped_dir, &dropped_stem);
@@ -231,16 +231,27 @@ fn collect_candidates(
 
     let mut candidates: Vec<Candidate> = selected
         .into_iter()
-        .map(|Reverse((_, _, meta_path, directory, stem))| Candidate {
-            meta_path,
-            directory,
-            stem,
-        })
+        .map(
+            |Reverse((created_ms, stem, meta_path, directory))| Candidate {
+                created_ms,
+                stem,
+                meta_path,
+                directory,
+            },
+        )
         .collect();
-    candidates.sort_by(|a, b| {
-        (a.meta_path.as_os_str(), &a.stem).cmp(&(b.meta_path.as_os_str(), &b.stem))
-    });
+    // Newest first, deterministically; the quota stop then drops oldest-first.
+    candidates.sort_by(|a, b| (b.created_ms, &b.stem).cmp(&(a.created_ms, &a.stem)));
     candidates
+}
+
+/// Unlink a candidate that could not be indexed, counting the loss. Used for the
+/// quota-stop candidate itself and for everything after it.
+fn unlink_unindexed(candidate: &Candidate, report: &mut RecoveryReport) {
+    let _ = remove_message_file(&candidate.directory, &candidate.stem);
+    let _ = remove_meta(&candidate.directory, &candidate.stem);
+    report.unavailable += 1;
+    report.reason.get_or_insert("store_quota");
 }
 
 /// Index one recovered message. Returns `false` when the byte quota stopped the
@@ -847,10 +858,195 @@ mod tests {
             u64::from(extra),
             "dropped files must be counted, not silently left behind: {report:?}"
         );
-        // The retained set is the newest `index_bound` ordinals.
-        let retained: Vec<u32> = report.messages.iter().map(|m| m.id.ordinal).collect();
+        // The retained set is the newest `index_bound` ordinals. Phase B indexes
+        // newest-first, so compare as a set rather than by report order.
+        let mut retained: Vec<u32> = report.messages.iter().map(|m| m.id.ordinal).collect();
+        retained.sort_unstable();
         let expected: Vec<u32> = (extra..total).collect();
         assert_eq!(retained, expected, "recovery did not keep the newest");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Every `.msg`/`.meta` still on disk under the epoch directory.
+    fn files_on_disk(directory: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![directory.to_owned()];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && (name.ends_with(".msg") || name.ends_with(".meta"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Real bytes of every message file on disk (`.msg` + `.meta`).
+    fn bytes_on_disk(directory: &Path) -> u64 {
+        files_on_disk(directory)
+            .iter()
+            .map(|path| fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
+    #[test]
+    fn a_quota_stop_leaves_no_unindexed_files_on_disk() {
+        // I-2a: the candidate that *triggers* the byte-quota stop was never
+        // inserted, so nothing counted its bytes and no eviction could reach it.
+        // It must be unlinked and counted like the rest of the drop set.
+        let directory = temp_dir("quota-stop");
+        let mut config = config(&directory);
+        config.quota_bytes = 1024 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        write_many(&root, 40);
+
+        // Reopen with a quota smaller than one message: the very first indexed
+        // candidate trips the stop.
+        config.quota_bytes = 1;
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert!(report.truncated, "{report:?}");
+        assert_eq!(report.recovered, 0, "{report:?}");
+
+        // Nothing may remain on disk unindexed, and accounting must match the
+        // real files (here: none).
+        let leftover = files_on_disk(&root);
+        assert!(
+            leftover.is_empty(),
+            "a quota stop left {} unindexed file(s) on disk: {leftover:?}",
+            leftover.len()
+        );
+        assert_eq!(store.counters().bytes, bytes_on_disk(&root));
+        assert_eq!(store.counters().bytes, 0);
+        assert_eq!(store.counters().messages, 0);
+        // Every dropped message is counted, including the triggering one.
+        assert_eq!(report.unavailable, 40, "{report:?}");
+
+        // Now a quota that admits only part of the set: the *oldest* are the
+        // ones dropped (phase B indexes newest-first), and nothing is left
+        // unindexed on disk.
+        let flow = root.join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        for ordinal in 0..40u32 {
+            let stem = format!("q{ordinal:05}");
+            let mut encoded = Vec::new();
+            encode_chunk(b"abcd", &mut encoded);
+            let message_path = flow.join(format!("{stem}.msg"));
+            fs::write(&message_path, &encoded).unwrap();
+            fs::set_permissions(&message_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut message_meta = meta("partial", 4);
+            message_meta.message_id = format!("flow:1:{ordinal}");
+            message_meta.ordinal = ordinal;
+            message_meta.created_ms = 1_000 + i64::from(ordinal);
+            message_meta.updated_ms = message_meta.created_ms;
+            write_meta_atomic(&flow, &stem, &message_meta).unwrap();
+        }
+        // Each message is ~4 bytes of data + a ~330-byte sidecar; a quota that
+        // fits roughly half the set.
+        let per_message = bytes_on_disk(&root) / 40;
+        config.quota_bytes = per_message * 20;
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert!(report.truncated, "{report:?}");
+        let mut retained: Vec<u32> = report.messages.iter().map(|m| m.id.ordinal).collect();
+        retained.sort_unstable();
+        assert!(
+            !retained.is_empty() && retained.len() < 40,
+            "expected a partial recovery, got {} of 40",
+            retained.len()
+        );
+        // Newest-first indexing means the retained set is the high ordinals.
+        let expected: Vec<u32> = (40 - retained.len() as u32..40).collect();
+        assert_eq!(
+            retained, expected,
+            "the quota stop did not drop oldest-first"
+        );
+        // Every file still on disk belongs to an indexed message: one `.msg` and
+        // one `.meta` per retained entry, nothing orphaned.
+        let files = files_on_disk(&root);
+        assert_eq!(
+            files.len(),
+            retained.len() * 2,
+            "quota stop left unindexed files: {} files for {} indexed messages",
+            files.len(),
+            retained.len()
+        );
+        // And accounting equals exactly those files' real sizes.
+        assert_eq!(store.counters().bytes, bytes_on_disk(&root));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tied_created_ms_trim_is_deterministic() {
+        // Equal `created_ms` must trim by a stable key, not by `read_dir`/
+        // creation order. The same set of messages written in two different
+        // orders must retain the same subset.
+        let directory = temp_dir("tied-trim");
+        let mut config = config(&directory);
+        config.quota_bytes = 1024 * 1024; // hard ceiling 768
+        let store = CaptureStore::open(&config).unwrap();
+        let index_bound = store.retained_hard_ceiling_for_test() as u32;
+        drop(store);
+        let root = epoch_dir(&directory);
+
+        let extra = 8u32;
+        let total = index_bound + extra;
+        // `ascending = true` writes m00000.. in order; `false` writes them in
+        // reverse, so `read_dir`/inode order differs between the two runs.
+        let write_all = |ascending: bool| {
+            let flow = root.join("flow");
+            let _ = fs::remove_dir_all(&flow);
+            fs::create_dir_all(&flow).unwrap();
+            let order: Vec<u32> = if ascending {
+                (0..total).collect()
+            } else {
+                (0..total).rev().collect()
+            };
+            for ordinal in order {
+                let stem = format!("m{ordinal:05}");
+                let mut encoded = Vec::new();
+                encode_chunk(b"abcd", &mut encoded);
+                let message_path = flow.join(format!("{stem}.msg"));
+                fs::write(&message_path, &encoded).unwrap();
+                fs::set_permissions(&message_path, fs::Permissions::from_mode(0o600)).unwrap();
+                let mut message_meta = meta("partial", 4);
+                message_meta.message_id = format!("flow:1:{ordinal}");
+                message_meta.ordinal = ordinal;
+                message_meta.created_ms = 5_000; // identical for every message
+                message_meta.updated_ms = 5_000;
+                write_meta_atomic(&flow, &stem, &message_meta).unwrap();
+            }
+        };
+
+        let mut retained_sets = Vec::new();
+        for ascending in [true, false] {
+            write_all(ascending);
+            let store = CaptureStore::open(&config).unwrap();
+            let report = store.recovery();
+            assert_eq!(report.recovered, u64::from(index_bound), "{report:?}");
+            assert_eq!(report.unavailable, u64::from(extra), "{report:?}");
+            let mut retained: Vec<u32> = report.messages.iter().map(|m| m.id.ordinal).collect();
+            retained.sort_unstable();
+            // The lowest stems are the deterministic drop side.
+            assert_eq!(
+                retained,
+                (extra..total).collect::<Vec<_>>(),
+                "the tied trim did not use a stable key"
+            );
+            retained_sets.push(retained);
+        }
+        assert_eq!(
+            retained_sets[0], retained_sets[1],
+            "the trim set depended on write/read order"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
