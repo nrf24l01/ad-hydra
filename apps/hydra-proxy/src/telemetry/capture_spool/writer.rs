@@ -1,0 +1,708 @@
+//! The single disk writer: append batches, fsync, commit the watermark, replay,
+//! ACK and trim.
+//!
+//! Exactly one thread owns the directory. The relay only calls `try_admit`
+//! (bounded `try_send`); it never awaits this thread, a socket, fsync or storage.
+//! `durable_seq` advances only after the segment bytes and `state.json` are
+//! fsynced (design §9.5/§9.6).
+//!
+//! Batches are capped at 256 KiB / 1024 records, so the in-memory batch is a
+//! bounded reservation and the active segment can never grow without bound. A
+//! batch is written into one segment: rotation happens *before* the batch when
+//! it would not fit, so a failure truncates a single file and restores
+//! `next_seq`; a sequence is never assigned to a record that did not become
+//! durable.
+
+use super::{
+    admission::{Account, BATCH_BYTES, BATCH_RECORDS},
+    format::{self, SEGMENT_MAX, State},
+    loss::{LossLedger, LossReason},
+    segments,
+    state::{Gate, Holes, Metrics, RecordRef, SegmentMeta, ServiceTable},
+};
+use hydra_wire::v1;
+use prost::Message;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Write},
+    os::unix::fs::FileExt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::Ordering,
+        mpsc::{Receiver, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+const BATCH_WINDOW: Duration = Duration::from_millis(100);
+const IDLE_PARK: Duration = Duration::from_millis(20);
+const BATCH_PARK: Duration = Duration::from_millis(5);
+const MAX_REPLAY_EVENTS: usize = 256;
+const MAX_BATCH_EVENTS: usize = 128;
+const MAX_BATCH_REPLAY_BYTES: usize = 256 * 1024;
+
+/// One admitted event waiting for the writer. `size` is the exact encoded
+/// record length, reserved against the quota at admission.
+#[derive(Debug)]
+pub struct Admission {
+    pub event: v1::Event,
+    pub service: String,
+    pub size: u64,
+}
+
+/// Management commands. They share one bounded lane and never bypass the writer.
+pub enum Control {
+    Replay {
+        epoch: String,
+        after: u64,
+        max: usize,
+        reply: oneshot::Sender<io::Result<Vec<v1::EventBatch>>>,
+    },
+    Ack {
+        epoch: String,
+        through: u64,
+        reply: oneshot::Sender<io::Result<u64>>,
+    },
+}
+
+/// The writer-owned directory state.
+pub struct Disk {
+    pub dir: PathBuf,
+    pub epoch: String,
+    pub spool_path: String,
+    pub current_index: u64,
+    current: File,
+    pub current_len: u64,
+    pub next_seq: u64,
+    pub durable_seq: u64,
+    pub acked_floor: u64,
+    refs: Vec<RecordRef>,
+    head: usize,
+    segments: Vec<SegmentMeta>,
+    services: ServiceTable,
+    holes: Holes,
+    pub poisoned: bool,
+    pub degraded: bool,
+}
+
+impl Disk {
+    pub fn from_recovered(dir: PathBuf, recovered: super::recovery::Recovered) -> io::Result<Self> {
+        let current = segments::open_segment_append(&dir, recovered.segment_index)?;
+        let metadata_len = current.metadata()?.len();
+        let mut current_len = recovered.current_len;
+        if metadata_len > current_len {
+            // Recovery may have truncated an invalid tail; never append after it.
+            current.set_len(current_len)?;
+            current.sync_all()?;
+        } else if metadata_len < current_len {
+            current_len = metadata_len;
+        }
+        Ok(Self {
+            dir,
+            epoch: recovered.epoch,
+            spool_path: recovered.spool_path,
+            current_index: recovered.segment_index,
+            current,
+            current_len,
+            next_seq: recovered.next_seq,
+            durable_seq: recovered.durable_seq,
+            acked_floor: recovered.acked_floor,
+            refs: recovered.refs,
+            head: 0,
+            segments: recovered.segments,
+            services: recovered.services,
+            holes: recovered.holes,
+            poisoned: recovered.poisoned,
+            degraded: recovered.degraded,
+        })
+    }
+
+    pub fn earliest(&self) -> u64 {
+        self.refs
+            .get(self.head)
+            .map_or(self.durable_seq.saturating_add(1), |record| record.seq)
+    }
+
+    pub fn holes(&self) -> &Holes {
+        &self.holes
+    }
+
+    fn save_state(&self) -> io::Result<()> {
+        format::save_state(
+            &self.dir,
+            &State {
+                version: format::STATE_VERSION,
+                epoch: self.epoch.clone(),
+                spool_path: self.spool_path.clone(),
+                durable_seq: self.durable_seq,
+                next_seq: self.next_seq,
+                acked_floor: self.acked_floor,
+                segment_index: self.current_index,
+                holes: self.holes.ranges.clone(),
+                holes_complete: self.holes.complete,
+                updated_ms: format::now_ms(),
+            },
+        )
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.current.sync_all()?;
+        let next = self.current_index.saturating_add(1);
+        if next > u32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "capture spool segment index exhausted",
+            ));
+        }
+        let file = segments::create_segment(&self.dir, next)?;
+        // The new directory entry must be durable before any record is exposed.
+        format::sync_dir(&self.dir.join("segments"))?;
+        self.current = file;
+        self.current_index = next;
+        self.current_len = 0;
+        self.segments.push(SegmentMeta {
+            index: next,
+            first_seq: 0,
+            last_seq: 0,
+            bytes: 0,
+        });
+        Ok(())
+    }
+
+    /// Append and fsync one batch, then commit the watermark.
+    ///
+    /// On failure the batch is rolled back to the pre-batch segment offset and
+    /// `next_seq`; the accepted events are lost and counted by phase. A failure
+    /// to truncate/fsync the rollback poisons the spool (durability uncertain).
+    pub fn commit(
+        &mut self,
+        batch: &[Admission],
+        account: &Arc<Mutex<Account>>,
+        metrics: &Metrics,
+        loss: &LossLedger,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        if self.poisoned {
+            self.fail_batch(batch, account, metrics, loss, LossReason::SpoolWriteError);
+            return;
+        }
+        if batch.len() as u64 > u64::MAX - self.next_seq {
+            self.fail_batch(batch, account, metrics, loss, LossReason::SpoolFull);
+            return;
+        }
+        let pre = (
+            self.current_index,
+            self.current_len,
+            self.next_seq,
+            self.durable_seq,
+        );
+        let mut created: Vec<u64> = Vec::new();
+
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut new_refs = Vec::with_capacity(batch.len());
+        let mut new_records = Vec::with_capacity(batch.len());
+        // Per-segment first/last sequence and byte totals for this batch.
+        let mut segments_touched: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+        let mut last_seq = 0u64;
+        let mut failure: Option<io::Error> = None;
+        for admission in batch {
+            let seq = self.next_seq;
+            if seq == 0 {
+                failure = Some(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "capture spool sequence exhausted",
+                ));
+                break;
+            }
+            let encoded = match format::encode_record(seq, &admission.event, &mut buf) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            // Rotate before the record when it would not fit. A single record
+            // larger than a segment still gets its own segment, so the physical
+            // bound is "one segment plus one record", never a growing file.
+            if self.current_len > 0 && self.current_len.saturating_add(encoded as u64) > SEGMENT_MAX
+            {
+                match self.rotate() {
+                    Ok(()) => created.push(self.current_index),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Err(error) = self.current.write_all(&buf) {
+                failure = Some(error);
+                break;
+            }
+            let service = self.services.id(&admission.service);
+            new_refs.push(RecordRef {
+                seq,
+                segment: self.current_index as u32,
+                offset: self.current_len as u32,
+                len: encoded as u32,
+                service,
+            });
+            new_records.push((admission.service.clone(), admission.size));
+            let segment = segments_touched
+                .entry(self.current_index as u32)
+                .or_insert((seq, seq, 0));
+            segment.1 = seq;
+            segment.2 = segment.2.saturating_add(encoded as u64);
+            last_seq = seq;
+            self.current_len = self.current_len.saturating_add(encoded as u64);
+            self.next_seq = self.next_seq.saturating_add(1);
+        }
+
+        if failure.is_none()
+            && let Err(error) = self.current.sync_data()
+        {
+            failure = Some(error);
+        }
+        if failure.is_none() {
+            self.durable_seq = last_seq;
+            if let Err(error) = self.save_state() {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            if !self.rollback(pre, &created) {
+                self.mark_poisoned(metrics, loss);
+            }
+            let reason = if error.kind() == io::ErrorKind::StorageFull {
+                LossReason::SpoolFull
+            } else {
+                LossReason::SpoolWriteError
+            };
+            self.fail_batch(batch, account, metrics, loss, reason);
+            return;
+        }
+
+        self.refs.extend(new_refs);
+        for (segment, (segment_first, segment_last, bytes)) in segments_touched {
+            if let Some(meta) = self
+                .segments
+                .iter_mut()
+                .find(|meta| meta.index == u64::from(segment))
+            {
+                if meta.first_seq == 0 {
+                    meta.first_seq = segment_first;
+                }
+                meta.last_seq = segment_last;
+                meta.bytes = meta.bytes.saturating_add(bytes);
+            }
+        }
+        {
+            let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
+            account.commit(&new_records);
+            metrics
+                .bytes
+                .store(account.durable_bytes(), Ordering::Release);
+        }
+        metrics
+            .durable_seq
+            .store(self.durable_seq, Ordering::Release);
+        metrics.earliest.store(self.earliest(), Ordering::Release);
+    }
+
+    /// Roll a failed batch back to the pre-batch offset and sequence.
+    ///
+    /// Every segment created for the batch is removed; the previous segment is
+    /// truncated to its pre-batch length and fsynced. Returns `false` when the
+    /// rollback itself cannot be proven durable.
+    fn rollback(&mut self, pre: (u64, u64, u64, u64), created: &[u64]) -> bool {
+        let (pre_index, pre_len, pre_next, pre_durable) = pre;
+        let result = (|| -> io::Result<()> {
+            if self.current_index != pre_index {
+                self.current = segments::open_segment_append(&self.dir, pre_index)?;
+                self.current.set_len(pre_len)?;
+                self.current.sync_all()?;
+            } else {
+                self.current.set_len(pre_len)?;
+                self.current.sync_all()?;
+            }
+            for index in created.iter().filter(|index| **index != pre_index) {
+                let _ = segments::remove_segment(&self.dir, *index);
+            }
+            Ok(())
+        })();
+        self.segments.retain(|meta| meta.index <= pre_index);
+        self.current_len = pre_len;
+        self.current_index = pre_index;
+        self.next_seq = pre_next;
+        self.durable_seq = pre_durable;
+        result.is_ok()
+    }
+
+    fn fail_batch(
+        &mut self,
+        batch: &[Admission],
+        account: &Arc<Mutex<Account>>,
+        metrics: &Metrics,
+        loss: &LossLedger,
+        reason: LossReason,
+    ) {
+        let records: Vec<(String, u64)> = batch
+            .iter()
+            .map(|admission| (admission.service.clone(), admission.size))
+            .collect();
+        {
+            let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
+            account.fail(&records);
+            metrics
+                .bytes
+                .store(account.durable_bytes(), Ordering::Release);
+        }
+        loss.record(reason, batch.len() as u64);
+        self.degraded = true;
+        metrics.mark_degraded();
+    }
+
+    fn mark_poisoned(&mut self, metrics: &Metrics, loss: &LossLedger) {
+        self.poisoned = true;
+        self.degraded = true;
+        metrics.poisoned.store(true, Ordering::Release);
+        metrics.mark_degraded();
+        loss.record(LossReason::SpoolWriteError, 1);
+    }
+
+    /// Return durable records after `after`, in sequence order.
+    pub fn replay(
+        &mut self,
+        epoch: &str,
+        after: u64,
+        max: usize,
+        loss: &LossLedger,
+    ) -> io::Result<Vec<v1::EventBatch>> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "capture spool durability uncertain; restart required",
+            ));
+        }
+        let mut after = after;
+        let same_epoch = epoch == self.epoch;
+        if !same_epoch {
+            after = 0;
+        }
+        if after < self.acked_floor {
+            if same_epoch {
+                // The consumer asked for records this spool already trimmed.
+                loss.record(LossReason::LateAfterFloor, 1);
+            }
+            after = self.acked_floor;
+        }
+        if after > self.durable_seq {
+            after = self.durable_seq;
+        }
+        let max = max.clamp(1, MAX_REPLAY_EVENTS);
+        let start =
+            self.head + self.refs[self.head..].partition_point(|record| record.seq <= after);
+        let mut cache: Option<(u32, File)> = None;
+        let mut events = Vec::new();
+        for index in start..self.refs.len() {
+            if events.len() >= max {
+                break;
+            }
+            let record = self.refs[index];
+            let event = self.read_record(&record, &mut cache)?;
+            events.push(event);
+        }
+        Ok(batch_events(&self.epoch, events))
+    }
+
+    fn read_record(
+        &mut self,
+        record: &RecordRef,
+        cache: &mut Option<(u32, File)>,
+    ) -> io::Result<v1::Event> {
+        let needs_open = cache
+            .as_ref()
+            .is_none_or(|(segment, _)| *segment != record.segment);
+        if needs_open {
+            let file = segments::open_segment_read(&self.dir, u64::from(record.segment))?;
+            *cache = Some((record.segment, file));
+        }
+        let Some((_, file)) = cache.as_mut() else {
+            return Err(io::Error::other("capture spool replay cache"));
+        };
+        let mut buf = vec![0u8; record.len as usize];
+        file.read_exact_at(&mut buf, u64::from(record.offset))?;
+        let (decoded, _) = format::decode_record(&buf)?;
+        if decoded.seq != record.seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capture spool record sequence mismatch",
+            ));
+        }
+        let mut event = decoded.event;
+        event.capture_sequence = record.seq;
+        event.spool_epoch_id = self.epoch.clone();
+        Ok(event)
+    }
+
+    /// Advance the ACK watermark, persist it, then delete fully acked segments.
+    pub fn ack(
+        &mut self,
+        epoch: &str,
+        through: u64,
+        account: &Arc<Mutex<Account>>,
+        metrics: &Metrics,
+    ) -> io::Result<u64> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "capture spool durability uncertain; restart required",
+            ));
+        }
+        if epoch != self.epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capture spool ACK epoch mismatch",
+            ));
+        }
+        if through > self.durable_seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capture spool ACK beyond durable sequence",
+            ));
+        }
+        if through <= self.acked_floor {
+            return Ok(self.acked_floor);
+        }
+
+        let mut end = self.head;
+        let mut per_service: HashMap<u32, u64> = HashMap::new();
+        while end < self.refs.len() && self.refs[end].seq <= through {
+            *per_service.entry(self.refs[end].service).or_default() +=
+                u64::from(self.refs[end].len);
+            end += 1;
+        }
+
+        let old_floor = self.acked_floor;
+        self.acked_floor = through;
+        if let Err(error) = self.save_state() {
+            self.acked_floor = old_floor;
+            return Err(error);
+        }
+        self.head = end;
+        if self.head > 4096 && self.head * 2 > self.refs.len() {
+            self.refs.drain(..self.head);
+            self.head = 0;
+        }
+        let per_service: Vec<(String, u64)> = per_service
+            .into_iter()
+            .map(|(id, bytes)| (self.services.name(id).to_owned(), bytes))
+            .collect();
+        {
+            let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
+            account.ack(&per_service);
+            metrics
+                .bytes
+                .store(account.durable_bytes(), Ordering::Release);
+        }
+        metrics.acked_floor.store(through, Ordering::Release);
+        metrics.earliest.store(self.earliest(), Ordering::Release);
+
+        // Trim after the state is durable: state → unlink → directory fsync.
+        let mut removed = Vec::new();
+        for meta in &self.segments {
+            if meta.index == self.current_index {
+                continue;
+            }
+            if meta.last_seq > 0 && meta.last_seq <= through {
+                removed.push(meta.index);
+            }
+        }
+        for index in removed {
+            let _ = segments::remove_segment(&self.dir, index);
+        }
+        self.segments
+            .retain(|meta| format::segment_path(&self.dir, meta.index).exists());
+        // A fully acked current segment is truncated, not unlinked, so the next
+        // append reuses its index without a new directory entry.
+        if let Some(meta) = self
+            .segments
+            .iter_mut()
+            .find(|meta| meta.index == self.current_index)
+            && meta.last_seq > 0
+            && meta.last_seq <= through
+            && self
+                .current
+                .set_len(0)
+                .and_then(|_| self.current.sync_all())
+                .is_ok()
+        {
+            self.current_len = 0;
+            meta.first_seq = 0;
+            meta.last_seq = 0;
+            meta.bytes = 0;
+        }
+        Ok(through)
+    }
+}
+
+fn batch_events(epoch: &str, events: Vec<v1::Event>) -> Vec<v1::EventBatch> {
+    let mut batches = Vec::new();
+    let mut chunk = Vec::new();
+    let mut bytes = 0usize;
+    let mut first = 0u64;
+    for event in events {
+        let size = event.encoded_len();
+        if !chunk.is_empty()
+            && (chunk.len() >= MAX_BATCH_EVENTS || bytes + size > MAX_BATCH_REPLAY_BYTES)
+        {
+            batches.push(v1::EventBatch {
+                proxy_epoch_id: epoch.to_owned(),
+                first_sequence: first,
+                critical: false,
+                events: std::mem::take(&mut chunk),
+            });
+            bytes = 0;
+        }
+        if chunk.is_empty() {
+            first = event.capture_sequence;
+        }
+        bytes += size;
+        chunk.push(event);
+    }
+    if !chunk.is_empty() {
+        batches.push(v1::EventBatch {
+            proxy_epoch_id: epoch.to_owned(),
+            first_sequence: first,
+            critical: false,
+            events: chunk,
+        });
+    }
+    batches
+}
+
+/// The dedicated writer loop. One thread; bounded parks; joins on `Drop`.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    mut disk: Disk,
+    admit_rx: Receiver<Admission>,
+    mut control_rx: mpsc::Receiver<Control>,
+    account: Arc<Mutex<Account>>,
+    metrics: Arc<Metrics>,
+    loss: Arc<LossLedger>,
+    notify: Arc<Notify>,
+    gate: Option<Arc<Gate>>,
+) {
+    if let Some(gate) = gate {
+        gate.wait();
+    }
+    let mut batch: Vec<Admission> = Vec::new();
+    let mut batch_bytes = 0u64;
+    let mut last_flush = Instant::now();
+    let mut admit_closed = false;
+    let mut control_closed = false;
+    loop {
+        let mut did_work = false;
+        loop {
+            match control_rx.try_recv() {
+                Ok(Control::Replay {
+                    epoch,
+                    after,
+                    max,
+                    reply,
+                }) => {
+                    let result = disk.replay(&epoch, after, max, &loss);
+                    if result.is_err() {
+                        disk.mark_poisoned(&metrics, &loss);
+                    }
+                    let _ = reply.send(result);
+                    did_work = true;
+                }
+                Ok(Control::Ack {
+                    epoch,
+                    through,
+                    reply,
+                }) => {
+                    let result = disk.ack(&epoch, through, &account, &metrics);
+                    let _ = reply.send(result);
+                    did_work = true;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    control_closed = true;
+                    break;
+                }
+            }
+        }
+        while batch.len() < BATCH_RECORDS && batch_bytes < BATCH_BYTES {
+            match admit_rx.try_recv() {
+                Ok(admission) => {
+                    batch_bytes = batch_bytes.saturating_add(admission.size);
+                    batch.push(admission);
+                    did_work = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    admit_closed = true;
+                    break;
+                }
+            }
+        }
+        let window_elapsed = last_flush.elapsed() >= BATCH_WINDOW;
+        let full = batch.len() >= BATCH_RECORDS || batch_bytes >= BATCH_BYTES;
+        if !batch.is_empty() && (full || window_elapsed || admit_closed || control_closed) {
+            disk.commit(&batch, &account, &metrics, &loss);
+            batch.clear();
+            batch_bytes = 0;
+            last_flush = Instant::now();
+            notify.notify_waiters();
+        }
+        if admit_closed && control_closed && batch.is_empty() {
+            break;
+        }
+        if !did_work {
+            if batch.is_empty() {
+                thread::park_timeout(IDLE_PARK);
+            } else {
+                thread::park_timeout(BATCH_PARK);
+            }
+        }
+    }
+    // Drop flushes whatever was accepted before shutdown.
+    if !batch.is_empty() {
+        disk.commit(&batch, &account, &metrics, &loss);
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = self.current.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batch_events;
+    use hydra_wire::v1;
+
+    fn event(seq: u64) -> v1::Event {
+        v1::Event {
+            capture_sequence: seq,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replay_batches_are_bounded_and_keep_sequence_order() {
+        let events: Vec<v1::Event> = (1..=200).map(event).collect();
+        let batches = batch_events("epoch", events);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].first_sequence, 1);
+        assert_eq!(batches[0].events.len(), 128);
+        assert_eq!(batches[1].first_sequence, 129);
+        assert_eq!(batches[1].events.len(), 72);
+    }
+}
