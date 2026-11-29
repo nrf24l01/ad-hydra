@@ -70,7 +70,6 @@ impl BodyError {
             Self::Evicted(reason) => match reason {
                 "expired" => "expired",
                 "store_tail_lost" => "store_tail_lost",
-                "unavailable" => "unavailable",
                 _ => "evicted",
             },
             // Never echo an internal reason string to the client.
@@ -92,13 +91,15 @@ fn proxy_error(status: tonic::Status) -> BodyError {
             _ => BodyError::Unavailable("proxy_precondition"),
         },
         tonic::Code::Unavailable => {
-            if status.message() == "store_unavailable" {
-                // Bytes are no longer readable for this message: a typed 410,
-                // not a transient 503.
-                BodyError::Evicted("unavailable")
+            // `store_unavailable` is a transient store condition (I/O error,
+            // shutdown, short read), not eviction: the message can still be
+            // present and a retry can succeed. Reporting 410 here would tell
+            // the operator the bytes are permanently gone.
+            BodyError::Unavailable(if status.message() == "store_unavailable" {
+                "store_unavailable"
             } else {
-                BodyError::Unavailable("proxy_unavailable")
-            }
+                "proxy_unavailable"
+            })
         }
         tonic::Code::DeadlineExceeded => BodyError::Unavailable("proxy_timeout"),
         tonic::Code::ResourceExhausted => BodyError::Unavailable("busy"),
@@ -600,6 +601,41 @@ mod tests {
 
     fn actor() -> audit::Actor {
         audit::Actor::user("user-1".into())
+    }
+
+    /// A transient store condition must never be reported as permanent loss.
+    ///
+    /// The Proxy's `store_status` maps `Io`/`FsyncFailed`/`Unavailable`/`Closed`
+    /// to `unavailable("store_unavailable")`. Those are retryable: the message
+    /// can still be present. Mapping them to `410 Gone` would tell the operator
+    /// the bytes are permanently gone, and the UI would print its "only the last
+    /// known byte count remains" text. Real eviction arrives separately as
+    /// `failed_precondition("store_evicted")` and must stay `410`.
+    #[test]
+    fn transient_store_failure_is_503_while_real_eviction_stays_410() {
+        let transient = proxy_error(tonic::Status::unavailable("store_unavailable"));
+        assert_eq!(transient, BodyError::Unavailable("store_unavailable"));
+        assert_eq!(transient.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(transient.code(), "unavailable");
+
+        // A proxy that is simply unreachable is also retryable.
+        assert_eq!(
+            proxy_error(tonic::Status::unavailable("proxy down")).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Actual eviction/expiry keep their permanent meaning.
+        for (message, code) in [
+            ("store_evicted", "evicted"),
+            ("capture_store_evicted", "evicted"),
+            ("stale", "evicted"),
+            ("expired", "expired"),
+            ("store_tail_lost", "store_tail_lost"),
+        ] {
+            let error = proxy_error(tonic::Status::failed_precondition(message));
+            assert_eq!(error.status(), StatusCode::GONE, "{message}");
+            assert_eq!(error.code(), code, "{message}");
+        }
     }
 
     #[test]
