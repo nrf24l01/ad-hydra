@@ -1136,3 +1136,121 @@ async fn capture_e2e_store_failure_never_claims_final_and_keeps_relay_bytes() {
     echo.await.unwrap();
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[tokio::test]
+async fn capture_e2e_truncated_response_is_not_a_false_final() {
+    // The upstream promises 100 KiB, sends 1 KiB and closes. Relay must deliver
+    // exactly those 1 KiB; capture must never call that a `final` message, and
+    // the observed prefix must stay referenceable.
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = backend.local_addr().unwrap();
+    let partial = vec![b'p'; 1024];
+    let server_head = b"HTTP/1.1 200 OK\r\nContent-Length: 102400\r\n\r\n".to_vec();
+    let expected = [server_head.clone(), partial.clone()].concat();
+    let server_partial = partial.clone();
+    let server_head_for_echo = server_head.clone();
+    let echo = tokio::spawn(async move {
+        let (mut socket, _) = backend.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        socket.write_all(&server_head_for_echo).await.unwrap();
+        socket.write_all(&server_partial).await.unwrap();
+        // Close mid-body: the declared body never completes.
+        socket.shutdown().await.unwrap();
+    });
+
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let service = http_service(listener.local_addr().unwrap(), upstream);
+    let telemetry = Telemetry::new(4);
+    let stop = CancellationToken::new();
+    let tracker = TaskTracker::new();
+    let (directory, store, mut events) = install_capture(&telemetry, &stop, "truncated");
+    let (_sender, receiver) = watch::channel(Some(service.clone()));
+    let task = tokio::spawn(listen(
+        listener.clone(),
+        receiver,
+        Limits::default(),
+        telemetry.clone(),
+        stop.clone(),
+        tracker.clone(),
+    ));
+
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    client
+        .write_all(b"GET /truncated HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut received))
+        .await
+        .expect("the connection ends")
+        .expect("read to EOF");
+    assert_eq!(received, expected,
+               "relay delivers exactly the bytes the upstream sent");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut terminals: Vec<hydra_wire::v1::CaptureMessage> = Vec::new();
+    while tokio::time::Instant::now() < deadline && terminals.len() < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(event)) => {
+                if let Some(Payload::Capture(capture)) = event.payload
+                    && capture.state != hydra_wire::v1::CaptureState::Partial as i32
+                    && capture.state != hydra_wire::v1::CaptureState::Pending as i32
+                {
+                    terminals.push(capture);
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    let response = terminals
+        .iter()
+        .find(|capture| capture.direction == 2)
+        .expect("a terminal response capture");
+    assert_ne!(
+        response.state,
+        hydra_wire::v1::CaptureState::Final as i32,
+        "a body cut off before its declared length is never final"
+    );
+    assert!(!response.entire_parse, "a truncated message is not entirely parsed");
+    assert_eq!(
+        response.prefix_len,
+        expected.len() as u64,
+        "every observed byte is captured"
+    );
+    assert!(response.body_ref.is_some(), "the raw prefix stays referenceable");
+    // The store holds exactly those bytes.
+    let id = hydra_domain::capture::CaptureMessageId::new(
+        &response.flow_id,
+        hydra_domain::capture::CaptureDirection::ServerToClient,
+        0,
+    );
+    let handle = store.handle(&id).unwrap();
+    let mut all = Vec::new();
+    while (all.len() as u64) < response.prefix_len {
+        let mut window = vec![0u8; 64 * 1024];
+        let read = store.read_at(&handle, all.len() as u64, &mut window).unwrap();
+        if read == 0 {
+            break;
+        }
+        all.extend_from_slice(&window[..read]);
+    }
+    assert_eq!(all, expected);
+
+    stop.cancel();
+    let _ = task.await;
+    drop(telemetry.take_capture());
+    echo.await.unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+}
