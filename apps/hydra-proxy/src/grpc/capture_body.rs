@@ -731,4 +731,146 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
+    /// The transport bound must fit a full 256 KiB page, not just the raw bytes.
+    ///
+    /// A `GetCaptureBodyReply` carrying 262,144 raw bytes is larger than 262,144
+    /// on the wire once the protobuf tag, the length prefix and the small
+    /// metadata fields are added. With a 256 KiB encoding cap the server refuses
+    /// to encode the exact page size the client is told to request, so a real
+    /// maximum page fails for a reason that has nothing to do with the data.
+    ///
+    /// This is a real tonic round trip over a TCP socket (the encode/decode path
+    /// is identical to the Unix socket; only the transport differs), so it would
+    /// catch the failure that a direct `read_body` unit test cannot.
+    #[tokio::test]
+    #[allow(clippy::result_large_err)] // mirrors the tonic boundary signature
+    async fn wire_round_trip_serves_a_full_256kib_page_byte_exact() {
+        use hydra_wire::v1::proxy_diagnostics_client::ProxyDiagnosticsClient;
+        use hydra_wire::v1::proxy_diagnostics_server::{ProxyDiagnostics, ProxyDiagnosticsServer};
+        use prost::Message as _;
+        use std::sync::Arc;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        #[derive(Clone)]
+        struct BodyOnly {
+            store: Arc<CaptureStore>,
+        }
+
+        #[tonic::async_trait]
+        impl ProxyDiagnostics for BodyOnly {
+            async fn test_protocol(
+                &self,
+                _: Request<v1::TestProtocolRequest>,
+            ) -> Result<Response<v1::TestProtocolReply>, Status> {
+                unimplemented!()
+            }
+            async fn capture_sample(
+                &self,
+                _: Request<v1::CaptureSampleRequest>,
+            ) -> Result<Response<v1::CaptureSampleReply>, Status> {
+                unimplemented!()
+            }
+            async fn get_sample(
+                &self,
+                _: Request<v1::GetSampleRequest>,
+            ) -> Result<Response<v1::GetSampleReply>, Status> {
+                unimplemented!()
+            }
+            async fn get_flow_history(
+                &self,
+                _: Request<v1::GetFlowHistoryRequest>,
+            ) -> Result<Response<v1::GetFlowHistoryReply>, Status> {
+                unimplemented!()
+            }
+            async fn get_active_flow_history(
+                &self,
+                _: Request<v1::GetActiveFlowHistoryRequest>,
+            ) -> Result<Response<v1::GetActiveFlowHistoryReply>, Status> {
+                unimplemented!()
+            }
+            async fn set_flow_favorite(
+                &self,
+                _: Request<v1::SetFlowFavoriteRequest>,
+            ) -> Result<Response<v1::SetFlowFavoriteReply>, Status> {
+                unimplemented!()
+            }
+            async fn preview_filter(
+                &self,
+                _: Request<v1::PreviewFilterRequest>,
+            ) -> Result<Response<v1::PreviewFilterReply>, Status> {
+                unimplemented!()
+            }
+            async fn probe_service(
+                &self,
+                _: Request<v1::ProbeServiceRequest>,
+            ) -> Result<Response<v1::ProbeServiceReply>, Status> {
+                unimplemented!()
+            }
+            async fn get_capture_body(
+                &self,
+                request: Request<v1::GetCaptureBodyRequest>,
+            ) -> Result<Response<v1::GetCaptureBodyReply>, Status> {
+                let input = request.into_inner();
+                let store = self.store.clone();
+                let reply = tokio::task::spawn_blocking(move || read_body(&store, &input))
+                    .await
+                    .map_err(|_| Status::internal("capture body task failed"))??;
+                Ok(Response::new(reply))
+            }
+        }
+
+        let bytes: Vec<u8> = (0..300_000).map(|index| (index % 251) as u8).collect();
+        let fixture = fixture(&bytes, true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = TcpListenerStream::new(listener);
+        let served = fixture.store.clone();
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    // Exactly the production limits.
+                    ProxyDiagnosticsServer::new(BodyOnly { store: served })
+                        .max_decoding_message_size(16384)
+                        .max_encoding_message_size(crate::grpc::DIAGNOSTICS_ENCODING_LIMIT),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = tonic::transport::Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = ProxyDiagnosticsClient::new(channel).max_decoding_message_size(320 * 1024);
+
+        // The exact maximum page must succeed and be byte-exact.
+        let full = client
+            .get_capture_body(request(0, MAX_BODY_CHUNK, None))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(full.data.len(), MAX_BODY_CHUNK as usize);
+        assert_eq!(full.data, bytes[..MAX_BODY_CHUNK as usize]);
+        assert_eq!(full.total_len, 300_000);
+        assert!(!full.eof);
+
+        // The envelope really is larger than a 256 KiB transport cap: that is
+        // the bug this bound exists to prevent, proven rather than assumed.
+        assert!(
+            full.encoded_len() > 256 * 1024,
+            "a full page encoded to {} bytes, which a 256 KiB cap would reject",
+            full.encoded_len()
+        );
+        assert!(full.encoded_len() <= crate::grpc::DIAGNOSTICS_ENCODING_LIMIT);
+
+        // One byte over the documented page limit is still rejected up front.
+        let over = client
+            .get_capture_body(request(0, MAX_BODY_CHUNK + 1, None))
+            .await
+            .unwrap_err();
+        assert_eq!(over.code(), tonic::Code::InvalidArgument);
+
+        server.abort();
+    }
 }

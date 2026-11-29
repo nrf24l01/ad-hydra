@@ -176,7 +176,9 @@ pub async fn run(mut config: Config) -> anyhow::Result<()> {
         .add_service(
             ProxyDiagnosticsServer::new(rpc)
                 .max_decoding_message_size(16384)
-                .max_encoding_message_size(256 * 1024),
+                // Covers one full 256 KiB raw body page plus its bounded
+                // protobuf metadata. A 256 KiB cap could not encode that page.
+                .max_encoding_message_size(crate::grpc::DIAGNOSTICS_ENCODING_LIMIT),
         )
         .serve_with_incoming_shutdown(security::incoming(listener, uid), shutdown.cancelled())
         .await;
