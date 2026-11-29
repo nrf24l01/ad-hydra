@@ -1,5 +1,5 @@
-use super::{Result, Runtime, SandboxError};
-use std::{net::SocketAddr, time::Duration};
+use super::{Result, Runtime, RuntimeLayout, SandboxError};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
@@ -19,12 +19,23 @@ pub struct BridgeConfig {
     pub endpoints: Vec<Endpoint>,
     pub entrypoint: String,
     pub runtime: Runtime,
+    /// `/lib` and `/lib64` mapping resolved by Core from the host layout.
+    pub layout: RuntimeLayout,
 }
 /// Trusted helper, dispatched before Core loads secrets. Only fixed broker paths are exposed.
 pub async fn bridge(config: BridgeConfig) -> Result<i32> {
     if config.endpoints.is_empty() || config.endpoints.len() > 256 {
         return Err(SandboxError::Invalid(
             "invalid bridge endpoint count".into(),
+        ));
+    }
+    config.layout.validate()?;
+    // The outer namespace must already expose the loader; otherwise the inner namespace
+    // would start and fail with ENOENT instead of reporting the real host problem.
+    if !Path::new("/lib64/ld-linux-x86-64.so.2").is_file() {
+        return Err(SandboxError::Unavailable(
+            "sandbox ELF loader /lib64/ld-linux-x86-64.so.2 is missing inside the outer namespace; refusing to start the worker"
+                .into(),
         ));
     }
     let status = tokio::process::Command::new("/hydra-ip")

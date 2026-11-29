@@ -1,5 +1,5 @@
 //! Trusted, bounded wheel provisioning. Uploads are never mounted in this phase.
-use super::{Config, Job, Result, RuntimeDirectory, SandboxError, cgroup};
+use super::{Config, Job, Result, RuntimeDirectory, RuntimeLayout, SandboxError, cgroup};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -56,6 +56,7 @@ pub(super) async fn prepare(
     cancel: &CancellationToken,
     group: &cgroup::Group,
     directory: &Path,
+    layout: &RuntimeLayout,
 ) -> Result<PathBuf> {
     validate_python_packages(&job.python_packages)?;
     if !config.uv.is_absolute() || !config.uv.is_file() {
@@ -104,6 +105,7 @@ pub(super) async fn prepare(
         cancel,
         deadline,
         false,
+        layout,
     )
     .await?;
     if !job.python_packages.is_empty() {
@@ -121,7 +123,10 @@ pub(super) async fn prepare(
         .map(str::to_owned)
         .to_vec();
         args.extend(job.python_packages.clone());
-        provision(config, group, &staging, &args, cancel, deadline, true).await?;
+        provision(
+            config, group, &staging, &args, cancel, deadline, true, layout,
+        )
+        .await?;
     }
     // Inspect distribution metadata without starting a Python that could load .pth files.
     std::fs::write(
@@ -219,6 +224,7 @@ fn tree_size(path: &Path) -> Result<u64> {
     Ok(size)
 }
 
+#[allow(clippy::too_many_arguments)] // Explicit provisioning inputs; a builder would hide the sandbox setup.
 async fn provision(
     config: &Config,
     group: &cgroup::Group,
@@ -227,6 +233,7 @@ async fn provision(
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
     network: bool,
+    layout: &RuntimeLayout,
 ) -> Result<Vec<u8>> {
     let mut args: Vec<OsString> = [
         "--unshare-all",
@@ -240,35 +247,35 @@ async fn provision(
         "--symlink",
         "usr/bin",
         "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/bin",
-        "--setenv",
-        "HOME",
-        "/tmp",
-        "--setenv",
-        "UV_CONCURRENT_DOWNLOADS",
-        "1",
-        "--setenv",
-        "UV_CONCURRENT_INSTALLS",
-        "1",
-        "--ro-bind",
     ]
     .map(OsString::from)
     .to_vec();
+    layout.append_args(&mut args);
+    args.extend(
+        [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "UV_CONCURRENT_DOWNLOADS",
+            "1",
+            "--setenv",
+            "UV_CONCURRENT_INSTALLS",
+            "1",
+            "--ro-bind",
+        ]
+        .map(OsString::from),
+    );
     args.extend([
         config.uv.as_os_str().to_owned(),
         "/uv".into(),

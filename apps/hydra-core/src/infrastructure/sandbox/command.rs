@@ -1,4 +1,4 @@
-use super::{Config, Job, Result, Runtime, SandboxError};
+use super::{Config, Job, Result, Runtime, RuntimeLayout, SandboxError};
 use std::{
     ffi::{OsStr, OsString},
     os::unix::process::CommandExt,
@@ -109,6 +109,7 @@ pub(super) fn outer_args(
     directory: &Path,
     python: Option<&Path>,
     json: &str,
+    layout: &RuntimeLayout,
 ) -> Vec<OsString> {
     let mut output = args(&[
         "--unshare-all",
@@ -130,12 +131,10 @@ pub(super) fn outer_args(
         "--symlink",
         "usr/bin",
         "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
+    ]);
+    // /lib and /lib64 mirror the host: symlinks on merged-/usr, read-only binds on split.
+    layout.append_args(&mut output);
+    output.extend(args(&[
         "--proc",
         "/proc",
         "--dev",
@@ -150,7 +149,7 @@ pub(super) fn outer_args(
         "LANG",
         "C.UTF-8",
         "--ro-bind",
-    ]);
+    ]));
     if let Some(python) = python {
         output.extend([
             python.as_os_str().to_owned(),
@@ -209,12 +208,11 @@ pub(super) fn inner_command(config: &super::BridgeConfig) -> std::process::Comma
         "--symlink",
         "usr/bin",
         "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
+    ]);
+    let mut mounts = Vec::new();
+    config.layout.append_args(&mut mounts);
+    command.args(mounts);
+    command.args([
         "--proc",
         "/proc",
         "--dev",
@@ -301,6 +299,20 @@ pub fn worker_child(cgroup: &Path, bwrap: &Path, arguments: &[OsString]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn merged_layout() -> RuntimeLayout {
+        RuntimeLayout {
+            mounts: vec![
+                super::super::RuntimeMount::Symlink {
+                    link: "/lib".into(),
+                    target: "/usr/lib".into(),
+                },
+                super::super::RuntimeMount::Symlink {
+                    link: "/lib64".into(),
+                    target: "/usr/lib64".into(),
+                },
+            ],
+        }
+    }
     #[test]
     fn command_never_shares_host_network_or_mounts_core_data() {
         let config = Config {
@@ -325,7 +337,14 @@ mod tests {
             cpu_millis_per_second: 100,
             pids: 16,
         };
-        let values = outer_args(&config, &job, Path::new("/runtime/job"), None, "{}");
+        let values = outer_args(
+            &config,
+            &job,
+            Path::new("/runtime/job"),
+            None,
+            "{}",
+            &merged_layout(),
+        );
         assert!(values.contains(&OsString::from("--unshare-all")));
         assert!(values.contains(&OsString::from("--clearenv")));
         assert!(!values.contains(&OsString::from("--share-net")));
@@ -339,6 +358,7 @@ mod tests {
             endpoints: vec![],
             entrypoint: "exploit".into(),
             runtime: Runtime::Python,
+            layout: merged_layout(),
         };
         let command = inner_command(&config);
         let arguments = command
@@ -362,6 +382,95 @@ mod tests {
             );
         }
         assert!(!arguments.iter().any(|value| value == "--share-net"));
+    }
+    fn split_layout() -> RuntimeLayout {
+        RuntimeLayout {
+            mounts: vec![
+                super::super::RuntimeMount::ReadOnlyBind {
+                    host: "/lib".into(),
+                    guest: "/lib".into(),
+                },
+                super::super::RuntimeMount::ReadOnlyBind {
+                    host: "/lib64".into(),
+                    guest: "/lib64".into(),
+                },
+            ],
+        }
+    }
+    fn strings(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+    #[test]
+    fn outer_namespace_uses_the_resolved_merged_usr_symlink_targets() {
+        let config = Config {
+            delegated_cgroup: "/delegation".into(),
+            runtime_dir: "/runtime".into(),
+            bwrap: "/usr/bin/bwrap".into(),
+            ip: "/usr/bin/ip".into(),
+            uv: "/usr/bin/uv".into(),
+            helper: "/core".into(),
+            allowlist: vec![],
+        };
+        let job = Job {
+            source_dir: "/upload".into(),
+            entrypoint: "run".into(),
+            runtime: Runtime::Elf,
+            python_packages: vec![],
+            python_environment_key: "test".into(),
+            target: "192.0.2.1:80".parse().unwrap(),
+            endpoints: vec![],
+            timeout: std::time::Duration::from_secs(1),
+            memory_bytes: 32 * 1024 * 1024,
+            cpu_millis_per_second: 100,
+            pids: 16,
+        };
+        let values: Vec<String> = outer_args(
+            &config,
+            &job,
+            Path::new("/runtime/job"),
+            None,
+            "{}",
+            &merged_layout(),
+        )
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            values
+                .windows(3)
+                .any(|window| window == ["--symlink", "/usr/lib64", "/lib64"])
+        );
+        assert!(
+            values
+                .windows(3)
+                .any(|window| window == ["--symlink", "/usr/lib", "/lib"])
+        );
+        assert!(!values.iter().any(|value| value == "usr/lib"));
+    }
+    #[test]
+    fn inner_namespace_binds_split_usr_directories_instead_of_symlinks() {
+        let config = super::super::BridgeConfig {
+            target: "192.0.2.1:80".parse().unwrap(),
+            endpoints: vec![],
+            entrypoint: "exploit".into(),
+            runtime: Runtime::Shell,
+            layout: split_layout(),
+        };
+        let arguments = strings(&inner_command(&config));
+        assert!(
+            arguments
+                .windows(3)
+                .any(|window| window == ["--ro-bind", "/lib64", "/lib64"])
+        );
+        assert!(
+            arguments
+                .windows(3)
+                .any(|window| window == ["--ro-bind", "/lib", "/lib"])
+        );
+        assert!(!arguments.iter().any(|value| value == "usr/lib"));
     }
     #[test]
     fn duplicate_batch_endpoints_rejected_before_filesystem_or_launch() {

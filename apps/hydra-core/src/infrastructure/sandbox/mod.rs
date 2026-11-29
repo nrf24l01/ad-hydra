@@ -2,6 +2,7 @@
 mod bridge;
 mod cgroup;
 mod command;
+mod layout;
 mod python;
 #[cfg(test)]
 mod runtime_path_tests;
@@ -9,6 +10,7 @@ pub use python::validate_python_packages;
 
 pub use bridge::{BridgeConfig, Endpoint, bridge};
 pub use command::worker_child;
+pub use layout::{RuntimeLayout, RuntimeMount};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -84,6 +86,8 @@ pub struct RunOutcome {
 pub struct Sandbox {
     config: Arc<Config>,
     slots: Arc<Semaphore>,
+    /// `/lib` and `/lib64` mapping resolved from this host when the sandbox is built.
+    layout: RuntimeLayout,
 }
 struct RuntimeDirectory(PathBuf);
 impl Drop for RuntimeDirectory {
@@ -131,9 +135,14 @@ impl Sandbox {
                 "sandbox runtime path is too long for Unix sockets (maximum 62 bytes)".into(),
             ));
         }
+        // Resolve the dynamic loader mapping once, before any job can run. A host whose
+        // /lib64 does not resolve the loader is a configuration error, never a reason to
+        // fall back to host execution.
+        let layout = layout::resolve(&layout::HostProbe)?;
         Ok(Self {
             config: Arc::new(config),
             slots: Arc::new(Semaphore::new(1)),
+            layout,
         })
     }
     pub async fn run(&self, job: Job, cancel: CancellationToken) -> Result<RunOutcome> {
@@ -153,7 +162,17 @@ impl Sandbox {
         let group = cgroup::Group::create(&self.config.delegated_cgroup, &job)?;
         let result = async {
             let python = if matches!(job.runtime, Runtime::Python) {
-                Some(python::prepare(&self.config, &job, &cancel, &group, &directory).await?)
+                Some(
+                    python::prepare(
+                        &self.config,
+                        &job,
+                        &cancel,
+                        &group,
+                        &directory,
+                        &self.layout,
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -193,6 +212,7 @@ impl Sandbox {
             endpoints: job.endpoints.clone(),
             entrypoint: job.entrypoint.clone(),
             runtime: job.runtime.clone(),
+            layout: self.layout.clone(),
         };
         let args = command::outer_args(
             &self.config,
@@ -201,6 +221,7 @@ impl Sandbox {
             python,
             &serde_json::to_string(&bridge_config)
                 .map_err(|e| SandboxError::Invalid(e.to_string()))?,
+            &self.layout,
         );
         let mut child = tokio::process::Command::new(&self.config.helper)
             .arg("sandbox-child")
