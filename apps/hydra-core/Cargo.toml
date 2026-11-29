@@ -3,6 +3,14 @@ name = "hydra-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[features]
+default = []
+# Human-facing Swagger UI at /docs. Off by default so release binaries do not
+# embed ~11 MB of swagger assets; the machine-readable schema endpoints
+# (/openapi.yaml, /api-docs/openapi.json) are always available.
+docs-ui = ["dep:utoipa-swagger-ui"]
+
 [dependencies]
 hydra-rewrite.workspace = true
 anyhow.workspace = true
@@ -27,10 +35,22 @@ tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 utoipa.workspace = true
-utoipa-swagger-ui.workspace = true
+utoipa-swagger-ui = { workspace = true, optional = true }
+# Direct dependency (unused in code) that activates deterministic-timestamps on
+# the single rust-embed 8.13.0 node, so swagger assets embedded by the optional
+# `docs-ui` feature carry fixed timestamps instead of file mtimes.
+rust-embed = { version = "8", features = ["deterministic-timestamps"] }
 uuid.workspace = true
-[lints]
-workspace = true
+[lints.rust]
+# Mirrors `[workspace.lints.rust]`: cargo rejects mixing `workspace = true`
+# with a `[lints.cargo]` override in one manifest. Keep it in sync.
+unsafe_code = "forbid"
+
+[lints.cargo]
+# `rust-embed` is a deliberate feature-unification-only dependency (see the
+# comment above it) and is never referenced from code, so the default `warn`
+# level would advise deleting the feature-unification fix.
+unused_dependencies = "allow"
 
 [dependencies.rusqlite]
 version = "0.38"

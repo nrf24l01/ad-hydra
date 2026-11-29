@@ -2,6 +2,12 @@
 
 Use the versions in `rust-toolchain.toml` and `.github/workflows/ci.yml`. Install prerequisites from the [developer guide](DEVELOPMENT.md). The workflow file is the exact CI command reference; the commands below are its application checks, run from repository root.
 
+Release binaries are reproducible on one toolchain once the build path is normalized. Two fresh `CARGO_TARGET_DIR` builds of the same commit with an unchanged `frontend/dist` differ in exactly one embedded string: the absolute `OUT_DIR` path of `hydra-wire`'s generated `hydra.proxy.v1.rs`, which reaches `.rodata` as a panic location (`<target>/release/build/hydra-wire/<hash>/out/hydra.proxy.v1.rs`); linker string merging then shifts ~56 KB of adjacent `.rodata` and the `.rela.dyn`/`.text` words that point into it. With `RUSTFLAGS="--remap-path-prefix=<target dir>=/build"` applied identically to both builds the two binaries are byte-identical (verified 2026-11-29, with and without `--features docs-ui`). Both builds must use the same toolchain: the repository pins 1.99.0 in `rust-toolchain.toml`. Cross-toolchain and cross-host byte equality are not claimed.
+
+`rust-embed`'s `deterministic-timestamps` feature is enabled through Core's direct `rust-embed` dependency, so assets embedded by the optional `docs-ui` feature carry a fixed timestamp (`Some(0)`) instead of the modification times of the extracted crate sources.
+
+The Swagger UI at `/docs` is a default-off `docs-ui` feature (`cargo build -p hydra-core --features docs-ui`), so release binaries do not embed the swagger assets. `/openapi.yaml` and `/api-docs/openapi.json` are always served with or without the feature.
+
 Build the frontend before Cargo checks so Core can embed it:
 
 ```bash

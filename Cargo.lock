@@ -943,6 +943,7 @@ dependencies = [
  "regex",
  "rpassword",
  "rusqlite",
+ "rust-embed",
  "rustls",
  "rustls-pemfile",
  "serde",

@@ -257,7 +257,7 @@ pub fn router(view: SharedView, modules: Modules) -> Router {
     let preview_control = control.clone();
     let preview_socket = protocols.socket_path().to_path_buf();
     let audit_auth = auth.clone();
-    Router::new()
+    let router = Router::new()
         .route("/api/v1/system/proxy", get(proxy))
         .with_state(ApiState {
             view,
@@ -284,11 +284,22 @@ pub fn router(view: SharedView, modules: Modules) -> Router {
                     openapi_yaml().expect("static schema"),
                 )
             }),
-        )
-        .merge(
-            utoipa_swagger_ui::SwaggerUi::new("/docs")
-                .url("/api-docs/openapi.json", openapi_document()),
-        )
+        );
+    // The human-facing Swagger UI (and its ~11 MB of embedded assets) is an
+    // opt-in build feature. The machine-readable schema endpoints above and
+    // below are always served; when the UI is enabled it also registers the
+    // JSON schema route, so it must not be registered twice.
+    #[cfg(feature = "docs-ui")]
+    let router = router.merge(
+        utoipa_swagger_ui::SwaggerUi::new("/docs")
+            .url("/api-docs/openapi.json", openapi_document()),
+    );
+    #[cfg(not(feature = "docs-ui"))]
+    let router = router.route(
+        "/api-docs/openapi.json",
+        get(|| async { Json(openapi_document()) }),
+    );
+    router
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             audit_auth,
