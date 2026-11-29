@@ -587,28 +587,9 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
 
 fn finish_pending(inner: &StoreInner, message: &MessageState) {
     let _ = message.pending.fetch_sub(1, Ordering::AcqRel);
-    {
-        // A terminal message releases its file handle: the store's FD bound
-        // follows *active* messages, not the (much larger) retained index.
-        // `read_message` reopens on demand, so retained bytes stay readable.
-        // Close only when the message is terminal *and* no job is still queued:
-        // a broken-but-still-draining message must keep writing its admitted
-        // chunks before the handle is released.
-        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-        if message.pending.load(Ordering::Acquire) == 0
-            && matches!(
-                core.state,
-                CaptureState::Final
-                    | CaptureState::Aborted
-                    | CaptureState::Incomplete
-                    | CaptureState::Opaque
-            )
-        {
-            core.file = None;
-        }
-    }
-    // A terminal message stops consuming an active admission slot immediately,
-    // so the active budget is released without waiting for retention cleanup.
+    // One place releases both the active admission slot and (once terminal with
+    // nothing queued) the file handle, so every terminal path closes exactly
+    // once. `read_message` reopens on demand, so retained bytes stay readable.
     super::store::release_active_slot(inner, message);
 }
 
@@ -1173,10 +1154,13 @@ fn cleanup(inner: &StoreInner, now_ms: i64, pressure: bool) -> EvictionReport {
     // Under index pressure, free up to one bounded batch of slots so the next
     // batch of admissions succeeds without another pass.
     let index_target = if pressure {
+        // Free one bounded batch of slots, but never target zero: a small cap
+        // must keep a retention window rather than evicting everything.
+        let cap = inner.retained_cap();
         Some(
-            inner
-                .retained_cap()
-                .saturating_sub(super::store::MAX_EVICTIONS_PER_PASS),
+            cap.saturating_sub(super::store::MAX_EVICTIONS_PER_PASS)
+                .max(cap * 3 / 4)
+                .max(1),
         )
     } else {
         None
@@ -2441,6 +2425,190 @@ mod tests {
             .expect("admission must recover after the active slots are released");
         store.seal(&recovered, 7).unwrap();
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    // ---- load-fix review I-1/I-2/I-3 regressions ----
+
+    /// Open file descriptors that point into `directory` (this test's own store),
+    /// so concurrent tests in the same process cannot perturb the count.
+    fn open_fds_in(directory: &Path) -> usize {
+        let mut count = 0;
+        for entry in fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(target) = fs::read_link(entry.path())
+                && target.starts_with(directory)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn a_failed_pressure_enqueue_does_not_strand_the_latch() {
+        // I-1: if the pressure job cannot be handed to the worker, the latch must
+        // be cleared so the next admission retries. Otherwise no pressure pass
+        // ever runs again, the index climbs to the hard ceiling and every later
+        // `begin` fails `retained_index_full` forever (D4 again).
+        let directory = temp_dir("pressure-latch");
+        let mut config = config(&directory, 4096);
+        config.quota_bytes = 128 * 1024; // active cap 32
+        let store = CaptureStore::open(&config).unwrap();
+        store.set_retained_cap_for_test(40);
+
+        for ordinal in 0..40u32 {
+            let payload = format!("l-{ordinal:04}");
+            let handle = store
+                .begin(id("latch", ordinal), "svc", payload.as_bytes())
+                .unwrap();
+            store.seal(&handle, payload.len() as u64).unwrap();
+        }
+        assert!(store.active_messages() >= 40);
+
+        // The index is at the soft bound; make the pressure enqueue fail.
+        store.fail_pressure_enqueue_for_test(true);
+        let _ = store.begin(id("latch", 900), "svc", b"payload");
+        assert!(
+            !store.pressure_pending_for_test(),
+            "a failed pressure enqueue stranded the latch"
+        );
+
+        // With capacity back, a later admission must enqueue a pressure pass and
+        // the index must come back under the bound.
+        store.fail_pressure_enqueue_for_test(false);
+        for ordinal in 901..940u32 {
+            let payload = format!("m-{ordinal:04}");
+            let handle = store
+                .begin(id("latch", ordinal), "svc", payload.as_bytes())
+                .expect("admission must still succeed while pressure reclaims");
+            store.seal(&handle, payload.len() as u64).unwrap();
+        }
+        // Pressure ran: the index is back under the soft bound, never rejected
+        // permanently at the hard ceiling.
+        assert!(
+            store.active_messages() < store.retained_hard_ceiling_for_test(),
+            "index reached the hard ceiling: {}",
+            store.active_messages()
+        );
+        assert!(store.pressure_passes() > 0, "no pressure pass ran");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn breaking_a_disk_message_closes_its_file_descriptor() {
+        // I-3: a disk-placed message broken on the relay path is terminal with no
+        // queued job, so `finish_pending` never runs. Its admission handle must
+        // still be closed, or every retained entry holds an FD.
+        for reason in ["message_cap", "append_queue_full", "store_quota"] {
+            let directory = temp_dir(&format!("fd-{reason}"));
+            let mut config = config(&directory, 4096);
+            config.ram_threshold = 1024; // force the disk tier
+            config.append_chunks = 4096;
+            // A small per-flow byte share for the queue-full case; a large one
+            // for the cap case so the cap is reached before the share.
+            config.append_bytes = if reason == "append_queue_full" {
+                1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            let store = CaptureStore::open(&config).unwrap();
+            let baseline = open_fds_in(&directory);
+
+            // Every branch breaks the message with the worker paused, so the
+            // terminal state and the FD close are deterministic (no eviction can
+            // race the assertion).
+            let handle = store.begin(id(reason, 1), "svc", &[b'a'; 4096]).unwrap();
+            wait_committed(&handle, 4096);
+            if reason == "message_cap" {
+                // Grow exactly to the cap with the worker running, so the bytes
+                // really commit; then one byte more is over-cap.
+                store.set_quota(64 * 1024 * 1024);
+                let filler = vec![b'c'; MAX_MESSAGE_BYTES as usize - 4096];
+                assert_eq!(
+                    store.append(&handle, &filler).unwrap(),
+                    AppendOutcome::Appended {
+                        prefix_len: MAX_MESSAGE_BYTES
+                    }
+                );
+                wait_committed(&handle, MAX_MESSAGE_BYTES);
+            }
+            store.pause_worker(true);
+            match reason {
+                "message_cap" => {
+                    assert_eq!(
+                        store.append(&handle, b"x").unwrap(),
+                        AppendOutcome::OverCap {
+                            prefix_len: MAX_MESSAGE_BYTES
+                        }
+                    );
+                }
+                "append_queue_full" => {
+                    let mut rejected = false;
+                    for _ in 0..400 {
+                        if matches!(
+                            store.append(&handle, &[b'b'; 64 * 1024]).unwrap(),
+                            AppendOutcome::Backpressured
+                        ) {
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    assert!(rejected, "the queue never rejected a chunk");
+                }
+                _ => {
+                    // The written bytes exceed the (tiny) quota with nothing
+                    // evictable, so the next admission is `store_quota`.
+                    store.set_quota(1);
+                    assert_eq!(
+                        store.append(&handle, &[b'b'; 64]).unwrap(),
+                        AppendOutcome::Backpressured
+                    );
+                }
+            }
+
+            let status = store.status(&handle).unwrap();
+            assert_eq!(status.state, CaptureState::Incomplete, "{reason}");
+            assert_eq!(status.reason, reason, "{reason}");
+            if reason == "message_cap" {
+                // No job is queued for this break, so the relay path itself must
+                // have closed the handle.
+                assert_eq!(
+                    open_fds_in(&directory),
+                    baseline,
+                    "{reason}: a terminal disk message kept its file descriptor open"
+                );
+            }
+            // Drain: a broken-but-still-draining message keeps its handle until
+            // its queued chunks are written, then releases it.
+            store.pause_worker(false);
+            for _ in 0..600 {
+                if open_fds_in(&directory) <= baseline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                open_fds_in(&directory),
+                baseline,
+                "{reason}: a terminal disk message kept its file descriptor open"
+            );
+            // Lazy reopen still serves the retained bytes. A quota-pressure
+            // break may be evicted by the resumed worker, which is also correct.
+            match store.read_at(&handle, 0, &mut [0u8; 1]) {
+                Ok(_) => {
+                    assert_eq!(
+                        read_all(&store, &handle).len() as u64,
+                        status.prefix_len,
+                        "{reason}"
+                    );
+                }
+                Err(error) => assert_eq!(error.kind, StoreErrorKind::Evicted, "{reason}"),
+            }
+            let _ = fs::remove_dir_all(&directory);
+        }
     }
 
     #[test]

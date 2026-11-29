@@ -4,10 +4,13 @@
 //! the loss, rebuilds the bounded index and reports durable-but-unparsed
 //! messages plus persisted final checkpoints for Task 5.
 //!
-//! The scan is streaming and bounded: it never collects a directory into a
-//! `Vec`, it stops at the same entry/active/quota bounds that cap the index,
+//! The scan is streaming and bounded: it never collects a directory into an
+//! unbounded `Vec`, it stops at the same entry/quota bounds that cap the index,
 //! and an unreadable directory or entry degrades to `store_unavailable`
-//! instead of aborting startup.
+//! instead of aborting startup. The only collection is a bounded
+//! newest-first selection of at most the legal index bound, so a store that
+//! shut down at its maximum index is fully rebuilt and, if it ever exceeds that
+//! bound, the **newest** messages are the ones retained.
 
 use super::disk::DiskFile;
 use super::format::{
@@ -19,7 +22,10 @@ use super::{
 };
 use hydra_domain::capture::{CaptureDirection, MAX_MESSAGE_BYTES};
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     fs,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -28,24 +34,59 @@ const MAX_FLOW_DIRECTORIES: usize = 4096;
 /// Upper bound on directory entries examined per flow directory.
 const MAX_ENTRIES_PER_DIRECTORY: usize = 8192;
 
+/// One metadata record selected for indexing.
+struct Candidate {
+    meta_path: PathBuf,
+    directory: PathBuf,
+    stem: String,
+}
+
 pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
-    let mut disk_bytes = 0u64;
-    let mut active = 0u64;
-    // The index bound is the retained cache cap (active + retained terminal),
-    // not the active-slot cap: recovery rebuilds the whole retained index.
-    let retained_cap = inner.retained_cap();
-    // Index entries (one `.meta` per message) the scan will index.
-    let meta_bound = retained_cap as u64;
-    // Hard work budget over *all* directory entries. A message legitimately has
-    // one `.msg` and one `.meta`, and a live store may hold a stray temp file,
-    // so this must accept a full store (2 entries per message) while still
-    // bounding the scan. It never collects a directory into a `Vec`.
-    let entry_budget = (retained_cap as u64)
+    // Admission may legally reach the hard ceiling, so recovery must index up to
+    // the same bound. Indexing less would leave files that `disk_bytes` never
+    // counts and eviction never reaches: permanent unaccounted disk use.
+    let index_bound = inner.retained_hard_ceiling();
+    // Hard work budget over *all* directory entries (`.msg` + `.meta` + temps).
+    let entry_budget = (index_bound as u64)
         .saturating_mul(3)
         .max(64)
         .min(1_000_000);
 
+    // Phase A: stream the tree, remove junk, and keep the newest `index_bound`
+    // metadata candidates. Memory is bounded by `index_bound` small records.
+    let candidates = collect_candidates(inner, index_bound, entry_budget, &mut report);
+
+    // Phase B: index oldest -> newest, so the retained set is deterministic.
+    let mut disk_bytes = 0u64;
+    let mut active = 0u64;
+    let mut remaining = candidates.into_iter().peekable();
+    while let Some(candidate) = remaining.next() {
+        if !index_candidate(inner, &candidate, &mut report, &mut disk_bytes, &mut active) {
+            // The quota stopped the pass: unlink what is left so nothing stays on
+            // disk without being accounted for.
+            for dropped in remaining {
+                let _ = remove_message_file(&dropped.directory, &dropped.stem);
+                let _ = remove_meta(&dropped.directory, &dropped.stem);
+                report.unavailable += 1;
+                report.reason.get_or_insert("store_quota");
+            }
+            break;
+        }
+    }
+    finish(inner, report, disk_bytes, active)
+}
+
+/// Stream the store tree and return at most `index_bound` metadata candidates,
+/// oldest first. Junk (temps, orphan `.msg`, corrupt or invalid metadata) is
+/// removed and counted. When more than `index_bound` valid records exist, the
+/// **oldest** are dropped (and unlinked) so the newest are retained.
+fn collect_candidates(
+    inner: &Arc<StoreInner>,
+    index_bound: usize,
+    entry_budget: u64,
+    report: &mut RecoveryReport,
+) -> Vec<Candidate> {
     let root = match fs::read_dir(&inner.epoch_dir) {
         Ok(root) => root,
         Err(error) => {
@@ -54,13 +95,18 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             tracing::warn!(%error, "capture store epoch directory unreadable");
             report.unavailable += 1;
             report.reason = Some("store_unavailable");
-            return Ok(report);
+            return Vec::new();
         }
     };
 
+    // Bounded newest-first selection: a min-heap of the newest keys seen so far.
+    let mut selected: BinaryHeap<Reverse<(i64, u64, PathBuf, PathBuf, String)>> =
+        BinaryHeap::with_capacity(index_bound.min(1024));
     let mut entries_seen = 0u64;
     let mut directories = 0usize;
-    for entry in root {
+    let mut counter = 0u64;
+
+    'flows: for entry in root {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -101,7 +147,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             // Bound the total work (`.msg` + `.meta` + temps), not the index.
             if entries_seen >= entry_budget {
                 report.truncated = true;
-                return finish(inner, report, disk_bytes, active);
+                break 'flows;
             }
             if entries >= MAX_ENTRIES_PER_DIRECTORY {
                 report.truncated = true;
@@ -138,17 +184,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             let Some(stem) = name.strip_suffix(".meta") else {
                 continue;
             };
-            // Only real index entries consume the message bound, so a full store
-            // (one `.msg` per `.meta`) is never reported truncated.
-            if report.scanned >= meta_bound {
-                report.truncated = true;
-                return finish(inner, report, disk_bytes, active);
-            }
             report.scanned += 1;
-            if active as usize >= retained_cap {
-                report.truncated = true;
-                return finish(inner, report, disk_bytes, active);
-            }
             let meta_path = directory.join(format!("{stem}.meta"));
             let meta = match read_meta(&meta_path) {
                 Ok(meta) => meta,
@@ -160,182 +196,243 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                     continue;
                 }
             };
-            let Some(id) = capture_id(&meta) else {
+            if capture_id(&meta).is_none() {
                 let _ = remove_meta(&directory, stem);
                 let _ = remove_message_file(&directory, stem);
                 report.unavailable += 1;
                 report.reason.get_or_insert("store_metadata_corrupt");
                 continue;
-            };
-            if inner
-                .messages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&id.as_string())
-            {
-                // A duplicate id would silently replace the first record and
-                // leak its file. Keep the first and count the duplicate.
-                let _ = remove_meta(&directory, stem);
-                let _ = remove_message_file(&directory, stem);
-                report.unavailable += 1;
-                report.reason.get_or_insert("store_duplicate_id");
-                continue;
             }
-            let placement =
-                CapturePlacement::parse(&meta.placement).unwrap_or(CapturePlacement::Disk);
-            let message_path = directory.join(format!("{stem}.msg"));
-            let meta_bytes = fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
-            let mut message = MessageState::new(
-                id.clone(),
-                meta.service_id.clone(),
-                stem.to_owned(),
-                directory.clone(),
+            counter += 1;
+            selected.push(Reverse((
                 meta.created_ms,
-                inner.next_seq.fetch_add(1, Ordering::AcqRel),
-                placement,
-                CaptureState::Incomplete,
-                "store_unavailable",
-            );
-            // A recovered message is terminal on arrival, so it must not hold an
-            // active admission slot (recovery rebuilds the retained index only).
-            message.active_slot.store(false, Ordering::Release);
-            {
-                let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.meta_bytes = meta_bytes;
-                core.updated_ms = meta.updated_ms;
-                core.final_event_id = meta.final_event_id.clone();
-                core.final_revision = meta.final_revision;
-                core.final_context = meta.final_context.clone();
-            }
-
-            let mut data_len = 0u64;
-            let mut reason: Option<&'static str> = None;
-            let mut final_state = false;
-            if placement == CapturePlacement::Ram {
-                // RAM bytes are not durable across a process restart.
-                reason = Some("store_unavailable");
-                report.unavailable += 1;
-            } else if !message_path.exists() {
-                reason = Some("store_unavailable");
-                report.unavailable += 1;
-            } else if let Err(error) = safe_file(&message_path) {
-                // Never truncate or read through a symlink or a foreign file.
-                tracing::warn!(%error, "capture store message file rejected");
-                reason = Some("store_unavailable");
-                report.unavailable += 1;
-            } else {
-                match scan_file(&message_path, MAX_MESSAGE_BYTES) {
-                    Ok(scanned) => {
-                        if scanned.tail_lost {
-                            let _ = truncate_file(&message_path, scanned.file_len);
-                            reason = Some("store_tail_lost");
-                            report.tail_lost += 1;
-                        }
-                        data_len = scanned.data_len;
-                        if data_len == 0 {
-                            reason = Some("store_unavailable");
-                            report.unavailable += 1;
-                        } else {
-                            let expected_final = meta.state == "final"
-                                && meta.prefix_len == data_len
-                                && reason.is_none();
-                            if expected_final {
-                                final_state = true;
-                            } else if reason.is_some() {
-                                message = with_state(
-                                    message,
-                                    CaptureState::Incomplete,
-                                    reason.unwrap_or("store_recovered_partial"),
-                                );
-                            } else if meta.state == "aborted" {
-                                message = with_state(message, CaptureState::Aborted, "aborted");
-                            } else {
-                                message = with_state(
-                                    message,
-                                    CaptureState::Incomplete,
-                                    "store_recovered_partial",
-                                );
-                            }
-                            // Verify the bytes are readable, then drop the handle:
-                            // a recovered message is terminal, and keeping one
-                            // open file per retained entry would blow the FD
-                            // bound. `read_message` reopens on demand.
-                            if DiskFile::open(&message_path).is_ok() {
-                                let mut core =
-                                    message.core.lock().unwrap_or_else(|e| e.into_inner());
-                                core.file = None;
-                                core.file_len = scanned.file_len;
-                                core.chunk_ends = scanned.chunk_ends;
-                                core.last_sync_len = data_len;
-                                core.placement = CapturePlacement::Disk;
-                            } else {
-                                reason = Some("store_unavailable");
-                                report.unavailable += 1;
-                                data_len = 0;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        reason = Some("store_unavailable");
-                        report.unavailable += 1;
-                    }
+                counter,
+                meta_path,
+                directory.clone(),
+                stem.to_owned(),
+            )));
+            if selected.len() > index_bound {
+                // Over the legal index bound: drop the oldest record, and unlink
+                // it so it cannot linger unaccounted.
+                if let Some(Reverse((_, _, dropped_meta, dropped_dir, dropped_stem))) =
+                    selected.pop()
+                {
+                    let _ = dropped_meta;
+                    let _ = remove_message_file(&dropped_dir, &dropped_stem);
+                    let _ = remove_meta(&dropped_dir, &dropped_stem);
+                    report.unavailable += 1;
+                    report.reason.get_or_insert("store_index_trimmed");
                 }
             }
-
-            if final_state {
-                message = with_state(message, CaptureState::Final, "");
-            }
-            message.admitted_len.store(data_len, Ordering::Release);
-            message.committed_len.store(data_len, Ordering::Release);
-            message.durable_prefix.store(data_len, Ordering::Release);
-            if let Some(reason) = reason {
-                report.reason.get_or_insert(reason);
-            }
-            report.prefix_len = report.prefix_len.max(data_len);
-
-            let message_bytes = message.disk_accounted();
-            if disk_bytes.saturating_add(message_bytes) > inner.quota_bytes() {
-                report.truncated = true;
-                return finish(inner, report, disk_bytes, active);
-            }
-            disk_bytes = disk_bytes.saturating_add(message_bytes);
-            active += 1;
-
-            report.recovered += 1;
-            report.messages.push(RecoveredMessage {
-                id: id.clone(),
-                service_id: meta.service_id.clone(),
-                placement,
-                durable_prefix: data_len,
-                reason,
-            });
-            if final_state
-                && let (Some(event_id), Some(revision)) =
-                    (meta.final_event_id.clone(), meta.final_revision)
-            {
-                report.finals.push(RecoveredFinal {
-                    id,
-                    event_id,
-                    revision,
-                    durable_prefix: data_len,
-                    // An older sidecar has no context. The caller must not
-                    // reuse the persisted identity for a state it cannot
-                    // reproduce; it falls back to a fresh event id.
-                    context: meta
-                        .final_context
-                        .as_ref()
-                        .and_then(FinalParseContext::from_persisted),
-                });
-            }
-            inner
-                .messages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(message.key.clone(), Arc::new(message));
         }
     }
 
-    finish(inner, report, disk_bytes, active)
+    let mut candidates: Vec<Candidate> = selected
+        .into_iter()
+        .map(|Reverse((_, _, meta_path, directory, stem))| Candidate {
+            meta_path,
+            directory,
+            stem,
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        (a.meta_path.as_os_str(), &a.stem).cmp(&(b.meta_path.as_os_str(), &b.stem))
+    });
+    candidates
+}
+
+/// Index one recovered message. Returns `false` when the byte quota stopped the
+/// pass (the caller then unlinks the rest).
+fn index_candidate(
+    inner: &Arc<StoreInner>,
+    candidate: &Candidate,
+    report: &mut RecoveryReport,
+    disk_bytes: &mut u64,
+    active: &mut u64,
+) -> bool {
+    let directory = &candidate.directory;
+    let stem = candidate.stem.as_str();
+    let meta = match read_meta(&candidate.meta_path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            let _ = remove_meta(directory, stem);
+            let _ = remove_message_file(directory, stem);
+            report.unavailable += 1;
+            report.reason.get_or_insert("store_metadata_corrupt");
+            return true;
+        }
+    };
+    let Some(id) = capture_id(&meta) else {
+        let _ = remove_meta(directory, stem);
+        let _ = remove_message_file(directory, stem);
+        report.unavailable += 1;
+        report.reason.get_or_insert("store_metadata_corrupt");
+        return true;
+    };
+    if inner
+        .messages
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&id.as_string())
+    {
+        // A duplicate id would silently replace the first record and leak its
+        // file. Keep the first and count the duplicate.
+        let _ = remove_meta(directory, stem);
+        let _ = remove_message_file(directory, stem);
+        report.unavailable += 1;
+        report.reason.get_or_insert("store_duplicate_id");
+        return true;
+    }
+    let placement = CapturePlacement::parse(&meta.placement).unwrap_or(CapturePlacement::Disk);
+    let message_path = directory.join(format!("{stem}.msg"));
+    let meta_bytes = fs::metadata(&candidate.meta_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut message = MessageState::new(
+        id.clone(),
+        meta.service_id.clone(),
+        stem.to_owned(),
+        directory.clone(),
+        meta.created_ms,
+        inner.next_seq.fetch_add(1, Ordering::AcqRel),
+        placement,
+        CaptureState::Incomplete,
+        "store_unavailable",
+    );
+    // A recovered message is terminal on arrival, so it must not hold an active
+    // admission slot (recovery rebuilds the retained index only).
+    message.active_slot.store(false, Ordering::Release);
+    {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.meta_bytes = meta_bytes;
+        core.updated_ms = meta.updated_ms;
+        core.final_event_id = meta.final_event_id.clone();
+        core.final_revision = meta.final_revision;
+        core.final_context = meta.final_context.clone();
+    }
+
+    let mut data_len = 0u64;
+    let mut reason: Option<&'static str> = None;
+    let mut final_state = false;
+    if placement == CapturePlacement::Ram {
+        // RAM bytes are not durable across a process restart.
+        reason = Some("store_unavailable");
+        report.unavailable += 1;
+    } else if !message_path.exists() {
+        reason = Some("store_unavailable");
+        report.unavailable += 1;
+    } else if let Err(error) = safe_file(&message_path) {
+        // Never truncate or read through a symlink or a foreign file.
+        tracing::warn!(%error, "capture store message file rejected");
+        reason = Some("store_unavailable");
+        report.unavailable += 1;
+    } else {
+        match scan_file(&message_path, MAX_MESSAGE_BYTES) {
+            Ok(scanned) => {
+                if scanned.tail_lost {
+                    let _ = truncate_file(&message_path, scanned.file_len);
+                    reason = Some("store_tail_lost");
+                    report.tail_lost += 1;
+                }
+                data_len = scanned.data_len;
+                if data_len == 0 {
+                    reason = Some("store_unavailable");
+                    report.unavailable += 1;
+                } else {
+                    let expected_final =
+                        meta.state == "final" && meta.prefix_len == data_len && reason.is_none();
+                    if expected_final {
+                        final_state = true;
+                    } else if reason.is_some() {
+                        message = with_state(
+                            message,
+                            CaptureState::Incomplete,
+                            reason.unwrap_or("store_recovered_partial"),
+                        );
+                    } else if meta.state == "aborted" {
+                        message = with_state(message, CaptureState::Aborted, "aborted");
+                    } else {
+                        message = with_state(
+                            message,
+                            CaptureState::Incomplete,
+                            "store_recovered_partial",
+                        );
+                    }
+                    // Verify the bytes are readable, then drop the handle: a
+                    // recovered message is terminal, and keeping one open file
+                    // per retained entry would blow the FD bound. `read_message`
+                    // reopens on demand.
+                    if DiskFile::open(&message_path).is_ok() {
+                        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                        core.file = None;
+                        core.file_len = scanned.file_len;
+                        core.chunk_ends = scanned.chunk_ends;
+                        core.last_sync_len = data_len;
+                        core.placement = CapturePlacement::Disk;
+                    } else {
+                        reason = Some("store_unavailable");
+                        report.unavailable += 1;
+                        data_len = 0;
+                    }
+                }
+            }
+            Err(_) => {
+                reason = Some("store_unavailable");
+                report.unavailable += 1;
+            }
+        }
+    }
+
+    if final_state {
+        message = with_state(message, CaptureState::Final, "");
+    }
+    message.admitted_len.store(data_len, Ordering::Release);
+    message.committed_len.store(data_len, Ordering::Release);
+    message.durable_prefix.store(data_len, Ordering::Release);
+    if let Some(reason) = reason {
+        report.reason.get_or_insert(reason);
+    }
+    report.prefix_len = report.prefix_len.max(data_len);
+
+    let message_bytes = message.disk_accounted();
+    if disk_bytes.saturating_add(message_bytes) > inner.quota_bytes() {
+        report.truncated = true;
+        return false;
+    }
+    *disk_bytes = disk_bytes.saturating_add(message_bytes);
+    *active += 1;
+
+    report.recovered += 1;
+    report.messages.push(RecoveredMessage {
+        id: id.clone(),
+        service_id: meta.service_id.clone(),
+        placement,
+        durable_prefix: data_len,
+        reason,
+    });
+    if final_state
+        && let (Some(event_id), Some(revision)) = (meta.final_event_id.clone(), meta.final_revision)
+    {
+        report.finals.push(RecoveredFinal {
+            id,
+            event_id,
+            revision,
+            durable_prefix: data_len,
+            // An older sidecar has no context. The caller must not reuse the
+            // persisted identity for a state it cannot reproduce; it falls back
+            // to a fresh event id.
+            context: meta
+                .final_context
+                .as_ref()
+                .and_then(FinalParseContext::from_persisted),
+        });
+    }
+    inner
+        .messages
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(message.key.clone(), Arc::new(message));
+    true
 }
 
 fn finish(
@@ -591,24 +688,31 @@ mod tests {
 
     #[test]
     fn recovery_scan_is_bounded_by_entries_not_by_collection() {
+        // The scan is a streaming iterator with a hard work budget over all
+        // entries; it never collects a directory and it stops at the budget.
         let directory = temp_dir("bounded");
         let mut config = config(&directory);
-        // 64 KiB quota => 16 active slots => a 32-entry scan bound.
+        config.quota_bytes = 64 * 1024; // index bound 528 => entry budget 1584
         let store = CaptureStore::open(&config).unwrap();
+        let budget = (store.retained_hard_ceiling_for_test() as u64) * 3;
         drop(store);
         let root = epoch_dir(&directory);
-        for flow in 0..40 {
+        // Comfortably more entries than the budget, spread over many flows.
+        let per_flow = 60u32;
+        for flow in 0..((budget / u64::from(per_flow)) + 20) {
             let flow = root.join(format!("flow-{flow}"));
             fs::create_dir_all(&flow).unwrap();
-            for entry in 0..20 {
+            for entry in 0..per_flow {
                 fs::write(flow.join(format!("junk-{entry}")), b"").unwrap();
             }
         }
-        config.quota_bytes = 64 * 1024;
         let store = CaptureStore::open(&config).unwrap();
         let report = store.recovery();
-        assert!(report.scanned <= 32, "{report:?}");
-        assert!(report.truncated, "{report:?}");
+        assert!(
+            report.truncated,
+            "the scan did not stop at the work budget: {report:?}"
+        );
+        assert_eq!(report.recovered, 0, "{report:?}");
         assert_eq!(store.counters().messages, 0);
         let _ = fs::remove_dir_all(&directory);
     }
@@ -653,6 +757,98 @@ mod tests {
             "a store at its configured maximum was reported truncated: {report:?}"
         );
         assert_eq!(store.counters().messages, 16);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Write `count` independent messages into one flow directory, oldest first.
+    fn write_many(directory: &Path, count: u32) -> u64 {
+        let flow = directory.join("flow");
+        fs::create_dir_all(&flow).unwrap();
+        let mut total_bytes = 0u64;
+        for ordinal in 0..count {
+            let stem = format!("m{ordinal:05}");
+            let mut encoded = Vec::new();
+            encode_chunk(b"abcd", &mut encoded);
+            let message_path = flow.join(format!("{stem}.msg"));
+            fs::write(&message_path, &encoded).unwrap();
+            fs::set_permissions(&message_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut message_meta = meta("partial", 4);
+            message_meta.flow_id = "flow".into();
+            message_meta.message_id = format!("flow:1:{ordinal}");
+            message_meta.ordinal = ordinal;
+            // Oldest first, distinct so "newest" is well defined.
+            message_meta.created_ms = 1_000 + i64::from(ordinal);
+            message_meta.updated_ms = message_meta.created_ms;
+            write_meta_atomic(&flow, &stem, &message_meta).unwrap();
+            total_bytes += fs::metadata(&message_path).unwrap().len();
+            total_bytes += fs::metadata(flow.join(format!("{stem}.meta")))
+                .unwrap()
+                .len();
+        }
+        total_bytes
+    }
+
+    #[test]
+    fn recovery_indexes_the_whole_legal_index_bound() {
+        // I-2: admission legally reaches `retained_hard_ceiling()`, but recovery
+        // used to index only `retained_cap`. The surplus files were never
+        // indexed, never counted in `disk_bytes` and never evicted: permanent
+        // unaccounted disk use.
+        let directory = temp_dir("index-bound");
+        let mut config = config(&directory);
+        config.quota_bytes = 1024 * 1024; // retained cap 256, hard ceiling 768
+        let store = CaptureStore::open(&config).unwrap();
+        let index_bound = store.retained_hard_ceiling_for_test() as u32;
+        assert_eq!(index_bound, 768);
+        drop(store);
+
+        let written = write_many(&epoch_dir(&directory), index_bound);
+
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert_eq!(
+            report.recovered, index_bound as u64,
+            "a store at the legal index bound was only partially indexed: {report:?}"
+        );
+        assert!(!report.truncated, "{report:?}");
+        assert_eq!(store.counters().messages, u64::from(index_bound));
+        // Accounting equals the real files, so eviction can reclaim them.
+        assert_eq!(
+            store.counters().bytes,
+            written,
+            "disk accounting does not match the files on disk"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn recovery_keeps_the_newest_when_over_the_bound() {
+        // Beyond the bound, the newest messages must survive deterministically
+        // (not whichever `read_dir` happened to yield last), and the dropped
+        // files must be removed rather than left unaccounted.
+        let directory = temp_dir("newest-kept");
+        let mut config = config(&directory);
+        config.quota_bytes = 1024 * 1024; // hard ceiling 768
+        let store = CaptureStore::open(&config).unwrap();
+        let index_bound = store.retained_hard_ceiling_for_test() as u32;
+        drop(store);
+
+        let extra = 12u32;
+        let total = index_bound + extra;
+        write_many(&epoch_dir(&directory), total);
+
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.recovered, u64::from(index_bound), "{report:?}");
+        assert_eq!(
+            report.unavailable,
+            u64::from(extra),
+            "dropped files must be counted, not silently left behind: {report:?}"
+        );
+        // The retained set is the newest `index_bound` ordinals.
+        let retained: Vec<u32> = report.messages.iter().map(|m| m.id.ordinal).collect();
+        let expected: Vec<u32> = (extra..total).collect();
+        assert_eq!(retained, expected, "recovery did not keep the newest");
         let _ = fs::remove_dir_all(&directory);
     }
 

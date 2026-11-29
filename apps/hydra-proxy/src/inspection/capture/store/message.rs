@@ -231,10 +231,29 @@ impl MessageState {
 /// Idempotent: the `active_slot` flag is cleared with a single atomic swap, so
 /// concurrent worker/relay paths cannot double-decrement the budget.
 pub(crate) fn release_active_slot(inner: &StoreInner, message: &MessageState) {
+    // Every terminal transition funnels through here, including the relay-path
+    // `mark_broken` calls that never queue a job. Close the admission handle as
+    // soon as the message is terminal with nothing still queued, so the store's
+    // FD bound follows *active* messages and not the retained index. Idempotent:
+    // assigning `None` to an already-closed handle is a no-op.
+    let terminal = {
+        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+        let terminal = matches!(
+            core.state,
+            CaptureState::Final
+                | CaptureState::Aborted
+                | CaptureState::Incomplete
+                | CaptureState::Opaque
+        );
+        if terminal && message.pending.load(Ordering::Acquire) == 0 {
+            core.file = None;
+        }
+        terminal
+    };
     if !message.active_slot.load(Ordering::Acquire) {
         return;
     }
-    if !message.is_terminal() && !message.evicted.load(Ordering::Acquire) {
+    if !terminal && !message.evicted.load(Ordering::Acquire) {
         return;
     }
     if message.active_slot.swap(false, Ordering::AcqRel) {

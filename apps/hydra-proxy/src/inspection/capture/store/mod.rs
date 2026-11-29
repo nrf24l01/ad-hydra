@@ -387,6 +387,10 @@ pub(crate) struct StoreInner {
     /// Test-only retained-index bound override; `0` means "use the derived cap".
     #[cfg(test)]
     pub(crate) retained_cap_override: AtomicU64,
+    /// Test-only: make the next pressure-cleanup enqueue fail, modelling a full
+    /// control lane.
+    #[cfg(test)]
+    pub(crate) fail_pressure_enqueue: AtomicBool,
 }
 
 impl StoreInner {
@@ -562,6 +566,8 @@ impl CaptureStore {
             fail_rollback: AtomicBool::new(false),
             #[cfg(test)]
             retained_cap_override: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_pressure_enqueue: AtomicBool::new(false),
         });
         let report = recovery::recover(&inner)?;
         *inner.recovery.lock().unwrap_or_else(|e| e.into_inner()) = report;
@@ -668,12 +674,20 @@ impl CaptureStore {
         }
         // Enqueue the pressure pass before any early return, so a coalesced
         // request is never stranded with its pending marker set.
-        if request_pressure {
-            let _ = self.enqueue(Job::Cleanup {
-                now_ms: now_ms(),
-                waiter: None,
-                pressure: true,
-            });
+        if request_pressure
+            && self
+                .enqueue(Job::Cleanup {
+                    now_ms: now_ms(),
+                    waiter: None,
+                    pressure: true,
+                })
+                .is_err()
+        {
+            // The pass never reached the worker (e.g. a full control lane while
+            // the worker is stalled). Clear the latch so the next admission can
+            // retry; otherwise no pressure pass ever runs again and the index
+            // climbs to the hard ceiling, which is the permanent-stop class.
+            self.inner.pressure_pending.store(false, Ordering::Release);
         }
         if hard_full {
             // Every retained entry is still pinned/active and the worker cannot
@@ -1213,6 +1227,18 @@ impl CaptureStore {
     }
 
     fn enqueue(&self, job: Job) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if matches!(&job, Job::Cleanup { pressure: true, .. })
+            && self
+                .inner
+                .fail_pressure_enqueue
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(StoreError::new(
+                StoreErrorKind::Incomplete,
+                "append_queue_full",
+            ));
+        }
         if self.inner.shutdown.load(Ordering::Acquire) {
             return Err(StoreError::new(StoreErrorKind::Closed, "store_closed"));
         }
@@ -1312,6 +1338,26 @@ impl CaptureStore {
     /// The number of messages currently holding an active admission slot.
     pub fn active_slots(&self) -> u64 {
         self.inner.active_slots.load(Ordering::Acquire)
+    }
+
+    /// Test hook: make the next pressure-cleanup enqueue fail once.
+    #[cfg(test)]
+    pub(crate) fn fail_pressure_enqueue_for_test(&self, fail: bool) {
+        self.inner
+            .fail_pressure_enqueue
+            .store(fail, Ordering::Release);
+    }
+
+    /// Test hook: is a pressure pass currently latched?
+    #[cfg(test)]
+    pub(crate) fn pressure_pending_for_test(&self) -> bool {
+        self.inner.pressure_pending.load(Ordering::Acquire)
+    }
+
+    /// Test hook: the absolute retained-index ceiling.
+    #[cfg(test)]
+    pub(crate) fn retained_hard_ceiling_for_test(&self) -> usize {
+        self.inner.retained_hard_ceiling()
     }
 
     /// Test hook: bound the retained cache index without changing the quota.
