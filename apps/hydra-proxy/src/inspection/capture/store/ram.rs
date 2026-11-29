@@ -24,10 +24,6 @@ impl RamArena {
         })
     }
 
-    pub(crate) fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
     pub(crate) fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -72,6 +68,7 @@ pub(crate) struct RamPermit {
 }
 
 impl RamPermit {
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }

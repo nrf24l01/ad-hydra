@@ -18,6 +18,10 @@ pub struct CaptureEvent {
     pub event_id: String,
     pub message: CaptureMessage,
     /// True for `final`/`opaque`/`incomplete`/`aborted`.
+    ///
+    /// Kept on the publication boundary as an explicit marker even though the
+    /// live telemetry path derives terminality from `message.state`.
+    #[allow(dead_code)] // No live reader yet: consumers read `message.state`.
     pub terminal: bool,
 }
 

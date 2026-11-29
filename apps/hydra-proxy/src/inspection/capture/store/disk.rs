@@ -63,8 +63,4 @@ impl DiskFile {
     pub(crate) fn len(&self) -> io::Result<u64> {
         self.file.metadata().map(|metadata| metadata.len())
     }
-
-    pub(crate) fn handle(&self) -> Arc<File> {
-        self.file.clone()
-    }
 }

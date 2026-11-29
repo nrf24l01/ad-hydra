@@ -257,11 +257,23 @@ pub(crate) fn release_active_slot(inner: &StoreInner, message: &MessageState) {
         return;
     }
     if message.active_slot.swap(false, Ordering::AcqRel) {
-        let _ = inner
-            .active_slots
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |slots| {
-                Some(slots.saturating_sub(1))
-            });
+        // Saturating decrement without the deprecated `fetch_update`: the same
+        // compare-exchange loop it runs internally, with the same orderings
+        // (AcqRel on success, Relaxed load/failure). This form is stable on
+        // every toolchain the crate may be pinned to.
+        let mut slots = inner.active_slots.load(Ordering::Relaxed);
+        loop {
+            let next = slots.saturating_sub(1);
+            match inner.active_slots.compare_exchange_weak(
+                slots,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => slots = observed,
+            }
+        }
     }
 }
 

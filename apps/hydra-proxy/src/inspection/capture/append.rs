@@ -74,26 +74,6 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    #[cfg(test)]
-    fn debug_name(&self) -> &'static str {
-        match self {
-            Self::Chunk { to_ram, .. } => {
-                if *to_ram {
-                    "chunk-ram"
-                } else {
-                    "chunk-disk"
-                }
-            }
-            Self::Spill { .. } => "spill",
-            Self::Seal { .. } => "seal",
-            Self::SealDurable { .. } => "seal-durable",
-            Self::Abort { .. } => "abort",
-            Self::Meta { .. } => "meta",
-            Self::Checkpoint { .. } => "checkpoint",
-            Self::Cleanup { .. } => "cleanup",
-        }
-    }
-
     fn flow_key(&self) -> String {
         match self {
             Self::Chunk { message, .. }
@@ -340,6 +320,10 @@ impl Queue {
         self.wake.notify_all();
     }
 
+    /// Test hook: resume workers parked in [`Queue::wait_timeout`] after the
+    /// store's `pause_worker` hook. Production wakeups happen on enqueue and
+    /// on `close`.
+    #[cfg(test)]
     pub(crate) fn wake(&self) {
         self.wake.notify_all();
     }
@@ -352,6 +336,9 @@ impl Queue {
             .unwrap_or_else(|e| e.into_inner());
     }
 
+    /// Test hook: live queue depth and counted bytes, read by the store's
+    /// `queue_stats` hook.
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.chunks, state.bytes)

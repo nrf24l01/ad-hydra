@@ -325,6 +325,7 @@ impl ReparseJob {
     /// It is a *final* job (`final_len = Some(prefix)`) so it uses the reserved
     /// final share, supersedes a queued milestone and gets worker priority. It
     /// never parses and never claims `final`.
+    #[allow(clippy::too_many_arguments)] // Mirrors ReparseJob's explicit context fields; one constructor call site.
     pub fn terminal_pass(
         message_id: CaptureMessageId,
         service_id: impl Into<String>,
@@ -623,9 +624,10 @@ impl CaptureWorkers {
         submit_shared(&self.shared, job)
     }
 
-    /// Admit an already-scheduled job. Used by recovery and tests; production
+    /// Admit an already-scheduled job. The worker tests use this; production
     /// milestones go through [`CaptureWorkers::observe`] so the geometric bound
     /// has a single owner.
+    #[allow(dead_code)] // Only caller today is `workers/tests.rs`; production enters through `observe*`.
     pub(crate) fn submit(&self, job: ReparseJob) -> SubmitOutcome {
         submit_shared(&self.shared, job)
     }
@@ -660,8 +662,9 @@ impl CaptureWorkers {
     /// Re-enqueue durable-but-unparsed messages and republish persisted finals.
     ///
     /// `start` already performs this for the store's recovery report; this is
-    /// exposed for tests and for a later explicit restart hook. Repeated calls
-    /// are coalesced by message id.
+    /// the public restart entry point for later wiring. Repeated calls are
+    /// coalesced by message id.
+    #[allow(dead_code)] // Public restart wrapper; `start` calls `resume_shared` directly, no external caller yet.
     pub fn resume(&self, report: &RecoveryReport) -> usize {
         resume_shared(&self.shared, report)
     }

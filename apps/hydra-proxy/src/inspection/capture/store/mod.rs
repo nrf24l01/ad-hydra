@@ -984,6 +984,7 @@ impl CaptureStore {
     /// Read a specific published generation. A generation the store no longer
     /// has (evicted, truncated by recovery or never durable) is a typed stale
     /// error, never a silent short read.
+    #[allow(dead_code)] // Generation-pinned reads: the store tests in `append.rs` exercise this; the current body-fetch reader uses `read_at`.
     pub fn read_at_generation(
         &self,
         handle: &MessageHandle,
@@ -1012,6 +1013,7 @@ impl CaptureStore {
     /// `seal` holds the message's admission lock while it snapshots the
     /// admitted length, so it is serialized with `append` and can never observe
     /// a stale prefix and report a false `store_tail_lost`.
+    #[allow(dead_code)] // Non-durable seal: the store tests in `append.rs` exercise it; production seals through `seal_durable`.
     pub fn seal(
         &self,
         handle: &MessageHandle,
@@ -1336,6 +1338,7 @@ impl CaptureStore {
     }
 
     /// The number of messages currently holding an active admission slot.
+    #[allow(dead_code)] // Admission-slot gauge: the store tests assert slot release after terminal/eviction.
     pub fn active_slots(&self) -> u64 {
         self.inner.active_slots.load(Ordering::Acquire)
     }

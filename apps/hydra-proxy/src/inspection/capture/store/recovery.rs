@@ -25,7 +25,7 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
 
@@ -41,6 +41,11 @@ struct Candidate {
     stem: String,
 }
 
+/// Newest-first selection key: `(created_ms, discovery ordinal, meta path,
+/// flow directory, stem)`. The ordinal keeps the heap total order deterministic
+/// when two records share a creation time.
+type CandidateKey = (i64, u64, PathBuf, PathBuf, String);
+
 pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
     // Admission may legally reach the hard ceiling, so recovery must index up to
@@ -48,10 +53,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
     // counts and eviction never reaches: permanent unaccounted disk use.
     let index_bound = inner.retained_hard_ceiling();
     // Hard work budget over *all* directory entries (`.msg` + `.meta` + temps).
-    let entry_budget = (index_bound as u64)
-        .saturating_mul(3)
-        .max(64)
-        .min(1_000_000);
+    let entry_budget = (index_bound as u64).saturating_mul(3).clamp(64, 1_000_000);
 
     // Phase A: stream the tree, remove junk, and keep the newest `index_bound`
     // metadata candidates. Memory is bounded by `index_bound` small records.
@@ -100,7 +102,7 @@ fn collect_candidates(
     };
 
     // Bounded newest-first selection: a min-heap of the newest keys seen so far.
-    let mut selected: BinaryHeap<Reverse<(i64, u64, PathBuf, PathBuf, String)>> =
+    let mut selected: BinaryHeap<Reverse<CandidateKey>> =
         BinaryHeap::with_capacity(index_bound.min(1024));
     let mut entries_seen = 0u64;
     let mut directories = 0usize;

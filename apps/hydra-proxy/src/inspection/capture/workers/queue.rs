@@ -254,6 +254,8 @@ impl JobQueue {
         Some(job)
     }
 
+    /// Test hook: drain every currently eligible job.
+    #[cfg(test)]
     pub(crate) fn take_eligible(&mut self) -> Vec<ReparseJob> {
         let mut jobs = Vec::new();
         while let Some(job) = self.pop_eligible() {
@@ -279,6 +281,8 @@ impl JobQueue {
         self.jobs.len()
     }
 
+    /// Test hook: queued metadata bytes.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
