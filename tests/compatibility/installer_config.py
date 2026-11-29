@@ -8,6 +8,8 @@ config is never rewritten, and that the unit covers the configured path.
 import json
 import os
 import pathlib
+import re
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -45,11 +47,13 @@ class InstallerConfig(unittest.TestCase):
         self.directory = pathlib.Path(self.temp.name)
         self.out = self.directory / 'rendered'
 
-    def render(self, target=None, environment=None):
+    def render(self, target=None, environment=None, extra=None):
         env = {key: value for key, value in os.environ.items() if not key.startswith('HYDRA_')}
         env.update(environment or {})
+        arguments = ['bash', str(SCRIPT), '--config-only', str(target or self.out)]
+        arguments += list(extra or [])
         return subprocess.run(
-            ['bash', str(SCRIPT), '--config-only', str(target or self.out)],
+            arguments,
             env=env,
             capture_output=True,
             text=True,
@@ -228,6 +232,81 @@ class InstallerConfig(unittest.TestCase):
     def test_shell_syntax(self):
         result = subprocess.run(['bash', '-n', str(SCRIPT)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_core_port_defaults_to_8080_in_the_unit(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = self.unit('hydra-core.service')
+        self.assertIn('--listen 127.0.0.1:8080', unit)
+        self.assertIn('--origin https://localhost:8080', unit)
+
+    def test_core_port_option_renders_the_chosen_port_everywhere(self):
+        result = self.render(extra=['--core-port', '18080'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = self.unit('hydra-core.service')
+        self.assertIn('--listen 127.0.0.1:18080', unit)
+        self.assertIn('--origin https://localhost:18080', unit)
+        # The address must stay loopback; only the port may change.
+        self.assertNotIn('0.0.0.0', unit)
+        self.assertNotIn(':8080', unit)
+
+    def test_core_port_rejects_invalid_values(self):
+        for value in ['abc', '0', '70000', '1.5', '-1', '']:
+            with self.subTest(value=value):
+                result = self.render(extra=['--core-port', value])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('--core-port', result.stderr)
+
+    def test_privileged_core_port_requires_root(self):
+        result = self.render(extra=['--core-port', '80'])
+        if os.geteuid() == 0:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('--listen 127.0.0.1:80', self.unit('hydra-core.service'))
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('privileged', result.stderr)
+
+    def test_core_port_preflight_fails_when_the_port_is_bound(self):
+        # A real listening socket, so the installer's own probe fails.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        port = str(listener.getsockname()[1])
+        env = {key: value for key, value in os.environ.items() if not key.startswith('HYDRA_')}
+        result = subprocess.run(
+            ['bash', str(SCRIPT), '--core-port', port],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Port %s is already in use' % port, result.stderr)
+        self.assertIn('--core-port 18080', result.stderr)
+
+    def test_config_only_does_not_require_core_port(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({entry.name for entry in self.out.iterdir()}, EXPECTED_FILES)
+
+    def test_no_stray_8080_hardcode_outside_the_default(self):
+        # Standalone 8080 only; 18080 in the examples is a different port.
+        standalone = re.compile(r'(?<![0-9])8080(?![0-9])')
+        offenders = [
+            line for line in SCRIPT.read_text().splitlines()
+            if standalone.search(line) and 'core_port=8080' not in line and 'default 8080' not in line
+        ]
+        self.assertEqual(offenders, [], 'stray 8080 hardcode: %r' % offenders)
+
+    def test_rerun_warning_for_a_preserved_unit_is_actionable(self):
+        script = SCRIPT.read_text()
+        self.assertIn('still uses port', script)
+        self.assertIn('systemctl daemon-reload && sudo systemctl restart hydra-core', script)
+
+    def test_help_documents_core_port(self):
+        result = subprocess.run(['bash', str(SCRIPT), '--help'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--core-port', result.stdout)
+        self.assertIn('127.0.0.1:PORT', result.stdout)
 
     def test_help_documents_config_only(self):
         result = subprocess.run(['bash', str(SCRIPT), '--help'], capture_output=True, text=True, timeout=30)

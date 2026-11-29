@@ -40,6 +40,20 @@ sudo bash install-hydra.sh --source github
 SHA-256 checksums, build commit and static ELF headers. Do **not** omit the flag on a host without
 S3 credentials: the default source is S3 and will prompt for an endpoint, bucket and keys.
 
+The console listens on `127.0.0.1:8080` by default. If that port is already taken — Docker commonly
+publishes it — pass `--core-port` and the installer uses the new port everywhere (unit, health check,
+console URL):
+
+```bash
+sudo bash install-hydra.sh --source github --core-port 18080
+```
+
+`--core-port` changes only the port; the address stays loopback. The installer checks the port
+before downloading anything and fails early, naming the process holding it, rather than rolling back
+after a failed start. Ports below 1024 need root. On an upgrade the unit file is preserved, so a
+changed `--core-port` prints a warning with the exact edit and `systemctl` commands instead of being
+silently ignored.
+
 Other sources, upgrade and rollback behaviour, and the console tunnel are documented in
 [INSTALL.md](INSTALL.md). First credentials are written root-only to
 `/root/hydra-install-credentials.json`.

@@ -16,6 +16,7 @@ mode=install
 archive=""
 output=""
 source_kind=""
+core_port=8080
 while (($#)); do
   case "$1" in
     --archive) [[ $# -ge 2 ]] || { echo '--archive needs a path' >&2; exit 2; }; archive=$2; shift 2 ;;
@@ -25,9 +26,12 @@ while (($#)); do
       [[ $# -ge 2 ]] || { echo '--config-only needs a directory' >&2; exit 2; }
       [[ -n "${2//[[:space:]]/}" ]] || { echo '--config-only needs a directory' >&2; exit 2; }
       mode=config; output=$2; shift 2 ;;
+    --core-port)
+      [[ $# -ge 2 ]] || { echo '--core-port needs a port number' >&2; exit 2; }
+      core_port=$2; shift 2 ;;
     -h|--help)
       cat <<'HELP'
-Usage: sudo bash install-hydra.sh [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip]
+Usage: sudo bash install-hydra.sh [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip] [--core-port PORT]
        bash install-hydra.sh --download-only NEW_DIRECTORY [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip]
        bash install-hydra.sh --config-only DIRECTORY
 Default source is S3: enter endpoint, region, bucket, access key ID, secret key
@@ -36,6 +40,9 @@ main-branch GitHub Release, without credentials. --source github-auth selects
 the latest Actions archive and requires a repository read token. Set
 HYDRA_GITHUB_REPOSITORY to select a fork. --archive installs a downloaded archive without a network
 source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
+--core-port PORT serves the Core HTTPS console on 127.0.0.1:PORT (default 8080).
+Use it when that port is taken, for example by Docker: --core-port 18080.
+The address stays loopback; only the port changes. Ports below 1024 need root.
 --config-only renders proxy.json, operations.json and both systemd units into
 DIRECTORY for review; it needs no root, no network and changes nothing on the
 host. Existing files in DIRECTORY are preserved unchanged. Set
@@ -62,6 +69,42 @@ if [[ -n "$archive" ]]; then source_kind=archive
 elif [[ -z "$source_kind" ]]; then
   if [[ -n "$DOWNLOAD_URL" ]]; then source_kind=https; else source_kind=s3; fi
 fi
+# --core-port validation. Only the port changes; the address stays 127.0.0.1.
+[[ "$core_port" =~ ^[0-9]{1,5}$ ]] || { echo "--core-port must be a number from 1 to 65535 (got '$core_port')" >&2; exit 2; }
+core_port=$((10#$core_port))
+(( core_port >= 1 && core_port <= 65535 )) || { echo "--core-port must be 1..65535 (got $core_port)" >&2; exit 2; }
+if (( core_port < 1024 )) && [[ $EUID != 0 ]]; then
+  echo "--core-port $core_port is privileged (<1024); run as root or choose a port >=1024" >&2; exit 2
+fi
+command -v python3 >/dev/null || { echo 'python3 is required.' >&2; exit 1; }
+# Fail before downloading anything if the console port is taken by another
+# process. A running hydra-core is fine: the install stops and restarts it.
+if [[ "$mode" == install ]]; then
+  if ! python3 - "$core_port" <<'PORTCHECK'
+import socket, sys
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    probe.bind(('127.0.0.1', int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    probe.close()
+PORTCHECK
+  then
+    holder=""
+    if command -v ss >/dev/null 2>&1; then
+      holder=$(ss -ltnp "sport = :$core_port" 2>/dev/null | tail -n +2 | head -n1 || true)
+    fi
+    if [[ "$holder" == *hydra-core* ]]; then
+      echo "Port $core_port is held by the running hydra-core; it will be stopped and restarted." >&2
+    else
+      echo "Port $core_port is already in use${holder:+: $holder}" >&2
+      echo "Choose another port, for example: sudo bash install-hydra.sh --source github --core-port 18080" >&2
+      exit 1
+    fi
+  fi
+fi
 if [[ "$mode" == install ]]; then
   [[ $EUID == 0 ]] || { echo 'Run installation as root (sudo bash install-hydra.sh).' >&2; exit 1; }
   [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo 'This build supports x86_64 Linux.' >&2; exit 1; }
@@ -87,10 +130,11 @@ if [[ "$mode" == install ]]; then
   command -v bwrap >/dev/null || { echo 'bubblewrap (bwrap) is required for checker sandboxes.' >&2; exit 1; }
   python3 -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")' || { echo 'libseccomp.so.2 is required for checker sandboxes.' >&2; exit 1; }
 fi
-python3 - "$mode" "$archive" "$output" "$DOWNLOAD_URL" "$ARCHIVE_SHA256" "$INITIAL_USER" "$INSTALL_UV" "$UV_URL" "$UV_SHA256" "$source_kind" 3<&0 <<'PY'
+python3 - "$mode" "$archive" "$output" "$DOWNLOAD_URL" "$ARCHIVE_SHA256" "$INITIAL_USER" "$INSTALL_UV" "$UV_URL" "$UV_SHA256" "$source_kind" "$core_port" 3<&0 <<'PY'
 import datetime, hashlib, json, os, pathlib, pwd, re, resource, select, shutil, signal, sqlite3, ssl, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-mode, archive, output, source_url, expected_sha, initial_user, install_uv, uv_url, uv_sha, source_kind = sys.argv[1:]
+mode, archive, output, source_url, expected_sha, initial_user, install_uv, uv_url, uv_sha, source_kind, core_port = sys.argv[1:]
+core_port = int(core_port)
 CORE='hydra-core-linux-x86_64-musl'
 PROXY='hydra-proxy-linux-x86_64-musl'
 ALLOWED={CORE,PROXY,'SHA256SUMS','BUILD.txt'}
@@ -432,7 +476,7 @@ def render_config(directory):
     if not existed: os.chmod(directory,0o700)
     files=[('proxy.json',proxy_config(core_uid),0o600),
            ('operations.json',operations_config('/usr/local/bin/uv'),0o600),
-           ('hydra-core.service',CORE_UNIT,0o644),
+           ('hydra-core.service',core_unit(core_port),0o644),
            ('hydra-proxy.service',PROXY_UNIT,0o644)]
     created=[];preserved=[]
     for name,content,mode in files:
@@ -460,7 +504,7 @@ def prepare_uv(directory):
     return '/usr/local/bin/uv',target
 
 
-CORE_UNIT='''[Unit]
+CORE_UNIT_TEMPLATE='''[Unit]
 Description=Hydra operations control plane
 After=network.target hydra-proxy.service
 
@@ -474,7 +518,7 @@ RuntimeDirectory=hydra-core
 RuntimeDirectoryMode=0700
 StateDirectory=hydra-core
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/hydra-core --socket /run/hydra-proxy/proxy.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:8080 --origin https://localhost:8080 --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
+ExecStart=/usr/local/bin/hydra-core --socket /run/hydra-proxy/proxy.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:{port} --origin https://localhost:{port} --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
 Restart=on-failure
 RestartSec=1
 TimeoutStopSec=10
@@ -490,6 +534,8 @@ MemoryMax=1G
 [Install]
 WantedBy=multi-user.target
 '''
+def core_unit(port):
+    return CORE_UNIT_TEMPLATE.format(port=port)
 PROXY_UNIT='''[Unit]
 Description=Hydra TCP/UDP data plane
 After=network.target
@@ -564,6 +610,14 @@ def install(bundle,directory):
     for flag,expected in [('database',str(DATA/'hydra.sqlite3')),('key',str(DATA/'jwt.pem')),('operations',str(ROOT/'core-settings/operations.json'))]:
         match=re.search(r'--'+flag+r'[ =]+([^\s;]+)',existing)
         require(not existing.strip() or (match and match[1]==expected),'Existing custom Core paths require the normal redeploy procedure')
+    # Units are create-only, so a re-run cannot move an existing unit to a new
+    # port. Say so loudly instead of silently ignoring --core-port.
+    unit_path=pathlib.Path('/etc/systemd/system/hydra-core.service')
+    if unit_path.is_file():
+        current=re.search(r'--listen\s+\S*?:([0-9]+)',unit_path.read_text(encoding='utf-8',errors='replace'))
+        if current and int(current.group(1))!=core_port:
+            report('Warning: the existing %s still uses port %s; this run will not overwrite it.'%(unit_path,current.group(1)),'31',sys.stderr)
+            report('To switch it to %d, set --listen 127.0.0.1:%d --origin https://localhost:%d in that file, then run: sudo systemctl daemon-reload && sudo systemctl restart hydra-core'%(core_port,core_port,core_port),'31',sys.stderr)
     uv_path,uv_binary=prepare_uv(directory)
     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
     backup=pathlib.Path('/var/backups/hydra')/stamp;backup.mkdir(parents=True,mode=0o700)
@@ -608,7 +662,7 @@ def install(bundle,directory):
             finally: temporary.unlink(missing_ok=True)
         if uv_binary:
             shutil.copyfile(uv_binary,uv_path);os.chmod(uv_path,0o755)
-        write_new('/etc/systemd/system/hydra-core.service',CORE_UNIT,'root',0o644)
+        write_new('/etc/systemd/system/hydra-core.service',core_unit(core_port),'root',0o644)
         write_new('/etc/systemd/system/hydra-proxy.service',PROXY_UNIT,'root',0o644)
         users=0
         if database.exists():
@@ -623,13 +677,13 @@ def install(bundle,directory):
         for attempt in range(60):
             status=run('runuser','-u','hydra-core','--','/usr/local/bin/hydra-core','--socket',SOCKET,'status',check=False)
             try:
-                with urllib.request.urlopen('https://127.0.0.1:8080/',context=ssl._create_unverified_context(),timeout=2) as response: page_ok=response.status==200
+                with urllib.request.urlopen('https://127.0.0.1:%d/'%core_port,context=ssl._create_unverified_context(),timeout=2) as response: page_ok=response.status==200
                 healthy=page_ok and status.returncode==0 and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names)
             except (OSError,urllib.error.URLError): healthy=False
             if healthy: break
             time.sleep(.5)
         require(healthy,'Hydra health checks failed')
-        report('Hydra installed. Console: https://localhost:8080 (SSH tunnel).', '32')
+        report('Hydra installed. Console: https://localhost:%d (SSH tunnel).'%core_port, '32')
         report('Rollback backup: '+str(backup))
         report('Initial credentials: '+str(CREDENTIALS) if not users else 'Existing users and credentials preserved.')
         report('Add your service listeners and authorized Farm teams in the console. Python host execution can be enabled in Settings.')
