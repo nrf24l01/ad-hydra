@@ -532,6 +532,12 @@ mod tests {
     }
 
     fn capture_event() -> proto::Event {
+        capture_event_at(10)
+    }
+
+    /// One capture row whose `body_ref.generation` is the published milestone
+    /// threshold, which is normally *older* than the store's live prefix.
+    fn capture_event_at(generation: u64) -> proto::Event {
         let message_id = "flow:1:0".to_owned();
         proto::Event {
             event_id: "body-event".into(),
@@ -546,8 +552,8 @@ mod tests {
                 message_type: "request".into(),
                 state: 4,
                 revision: 1,
-                generation: 10,
-                prefix_len: 10,
+                generation,
+                prefix_len: generation,
                 ordinal: 0,
                 entire_parse: true,
                 entire_parse_supported: true,
@@ -557,12 +563,12 @@ mod tests {
                 body_ref: Some(proto::CaptureBodyRef {
                     store_id: "store".into(),
                     message_id,
-                    generation: 10,
-                    prefix_len: 10,
+                    generation,
+                    prefix_len: generation,
                     placement: "ram".into(),
                 }),
-                durable_prefix: Some(10),
-                parsed_through: Some(10),
+                durable_prefix: Some(generation),
+                parsed_through: Some(generation),
                 ..Default::default()
             })),
             ..Default::default()
@@ -922,7 +928,6 @@ mod tests {
     #[derive(Clone)]
     struct FixtureProxy {
         data: Vec<u8>,
-        generation: u64,
     }
 
     #[tonic::async_trait]
@@ -983,19 +988,23 @@ mod tests {
             if request.flow_id != "flow" || request.message_id != "flow:1:0" {
                 return Err(Status::failed_precondition("store_evicted"));
             }
+            // Mirror the real Proxy: a requested generation is an immutable
+            // prefix snapshot. Older is legal, newer-than-admitted is refused.
+            let admitted = self.data.len() as u64;
             if let Some(generation) = request.generation
-                && generation != self.generation
+                && generation > admitted
             {
                 return Err(Status::failed_precondition("generation_mismatch"));
             }
-            let start = (request.offset as usize).min(self.data.len());
-            let end = (start + request.limit as usize).min(self.data.len());
+            let snapshot = request.generation.unwrap_or(admitted);
+            let start = (request.offset as usize).min(snapshot as usize);
+            let end = (start + request.limit as usize).min(snapshot as usize);
             let data = self.data[start..end].to_vec();
-            let eof = start + data.len() >= self.data.len();
+            let eof = start + data.len() >= snapshot as usize;
             Ok(RpcResponse::new(v1::GetCaptureBodyReply {
                 data,
-                total_len: self.data.len() as u64,
-                generation: self.generation,
+                total_len: snapshot,
+                generation: snapshot,
                 eof,
                 placement: "ram".into(),
                 state: "final".into(),
@@ -1004,19 +1013,12 @@ mod tests {
         }
     }
 
-    async fn serve_fixture(
-        socket: &std::path::Path,
-        data: Vec<u8>,
-        generation: u64,
-    ) -> tokio::task::JoinHandle<()> {
+    async fn serve_fixture(socket: &std::path::Path, data: Vec<u8>) -> tokio::task::JoinHandle<()> {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let incoming = UnixListenerStream::new(listener);
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(ProxyDiagnosticsServer::new(FixtureProxy {
-                    data,
-                    generation,
-                }))
+                .add_service(ProxyDiagnosticsServer::new(FixtureProxy { data }))
                 .serve_with_incoming(incoming)
                 .await;
         })
@@ -1045,7 +1047,7 @@ mod tests {
             .response
             .access_token;
         let socket = path.join("proxy.sock");
-        let server = serve_fixture(&socket, b"0123456789".to_vec(), 10).await;
+        let server = serve_fixture(&socket, b"0123456789".to_vec()).await;
         let traffic = traffic.with_runtime(socket, None);
         let app = crate::modules::traffic::http::router(traffic.clone());
 
@@ -1111,6 +1113,71 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// The user-visible case: a message is still being reparsed, its row carries
+    /// a 4 KiB milestone generation, and the store already holds 8 KiB. The body
+    /// must be served for the 4 KiB snapshot instead of 409-ing until the final
+    /// publish.
+    #[tokio::test]
+    async fn milestone_generation_serves_a_stable_prefix_snapshot() {
+        let (traffic, path) = setup().await;
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![capture_event_at(4096)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let socket = path.join("proxy.sock");
+        let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let server = serve_fixture(&socket, data.clone()).await;
+        let traffic = traffic.with_runtime(socket, None);
+        let app = crate::modules::traffic::http::router(traffic.clone());
+
+        let response = app
+            .oneshot(
+                Request::get(
+                    "/api/v1/traffic/messages/flow%3A1%3A0/body?offset=0&limit=65536&generation=4096",
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("x-hydra-generation").unwrap(),
+            "4096"
+        );
+        assert_eq!(response.headers().get("x-hydra-total-len").unwrap(), "4096");
+        assert_eq!(response.headers().get("x-hydra-eof").unwrap(), "true");
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert_eq!(&bytes[..], &data[..4096]);
+
+        server.abort();
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[tokio::test]
     async fn zero_byte_capture_serves_an_empty_200_not_404() {
         let (traffic, path) = setup().await;
@@ -1141,7 +1208,7 @@ mod tests {
             .response
             .access_token;
         let socket = path.join("proxy.sock");
-        let server = serve_fixture(&socket, Vec::new(), 0).await;
+        let server = serve_fixture(&socket, Vec::new()).await;
         let traffic = traffic.with_runtime(socket, None);
         let app = crate::modules::traffic::http::router(traffic.clone());
 

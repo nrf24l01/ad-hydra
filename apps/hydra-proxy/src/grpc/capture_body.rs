@@ -67,24 +67,55 @@ pub(crate) fn read_body(
 
     let handle = store.handle(&id).map_err(store_status)?;
     let status = store.status(&handle).map_err(store_status)?;
+
+    // `admitted` is the highest prefix the store ever accepted. Nothing above it
+    // can exist, so a caller naming a newer generation is refused outright: that
+    // is a real mismatch (or a lost tail), never an older snapshot.
+    let admitted = status.prefix_len;
     if let Some(generation) = request.generation
-        && generation != status.prefix_len
+        && generation > admitted
     {
-        // A row from another generation must be reloaded, never silently
-        // served a different prefix.
         return Err(Status::failed_precondition("generation_mismatch"));
     }
 
-    // The committed prefix is the readable truth. `durable_prefix` is only the
-    // crash fence and stays 0 for RAM-placed partials.
-    let before = handle.len().min(status.prefix_len);
-    if before == 0
+    // `committed` is the readable truth. `durable_prefix` is only the crash
+    // fence and stays 0 for RAM-placed partials, so it must never gate a read.
+    let committed = handle.len().min(admitted);
+    let terminal = matches!(
+        status.state,
+        CaptureState::Final
+            | CaptureState::Aborted
+            | CaptureState::Incomplete
+            | CaptureState::Opaque
+    );
+
+    // An explicit generation names an immutable snapshot of the prefix, not "the
+    // current length". Appends only extend the prefix, so every byte below a
+    // published generation is stable forever. A milestone publishes a geometric
+    // threshold (4 KiB, 8 KiB, …) that is normally *older* than the live admitted
+    // prefix, so requiring exact equality would refuse every in-progress message
+    // until its final publish — exactly the visible-while-parsing case this
+    // endpoint exists for.
+    let snapshot = request.generation.unwrap_or(committed);
+    if snapshot > committed {
+        // The named snapshot is admitted but its bytes are not readable yet. A
+        // live message is still being written (retry); a terminal one lost its
+        // tail and must be reported as such, not as "still pending".
+        return Err(Status::failed_precondition(if terminal {
+            "store_tail_lost"
+        } else {
+            "capture_pending"
+        }));
+    }
+
+    if snapshot == 0
         && request.offset == 0
         && matches!(status.state, CaptureState::Started | CaptureState::Pending)
     {
         return Err(Status::failed_precondition("capture_pending"));
     }
-    let want = before
+    // Never read past the requested snapshot, whatever the offset or limit.
+    let want = snapshot
         .saturating_sub(request.offset)
         .min(request.limit as u64) as usize;
     let mut data = vec![0u8; want];
@@ -96,14 +127,14 @@ pub(crate) fn read_body(
             .map_err(store_status)?
     };
     data.truncate(read);
-    // Appends may have extended the prefix while this read ran; report the
-    // fresher length so the client pages forward instead of believing EOF.
-    let total_len = handle.len().min(status.prefix_len).max(before);
+    // Both lengths describe the same immutable snapshot, so the reply is stable
+    // even if appends land while this read runs.
+    let total_len = snapshot;
     let eof = request.offset.saturating_add(data.len() as u64) >= total_len;
     Ok(v1::GetCaptureBodyReply {
         data,
         total_len,
-        generation: status.prefix_len,
+        generation: snapshot,
         eof,
         placement: status.placement.as_str().into(),
         state: status.state.as_str().into(),
@@ -201,6 +232,20 @@ mod tests {
         }
     }
 
+    fn wait_committed_store(store: &CaptureStore, handle: &MessageHandle, length: u64) {
+        for _ in 0..2_000 {
+            if store
+                .read_at(handle, length.saturating_sub(1), &mut [0u8; 1])
+                .unwrap_or(0)
+                == 1
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("capture store did not commit the test prefix");
+    }
+
     fn wait_committed(fixture: &Fixture, length: u64) {
         for _ in 0..2_000 {
             if fixture.handle.len() >= length {
@@ -233,17 +278,148 @@ mod tests {
     }
 
     #[test]
-    fn generation_mismatch_is_refused_instead_of_serving_another_prefix() {
+    fn older_generation_serves_an_immutable_prefix_snapshot() {
+        // A milestone publishes a geometric threshold (here 4 KiB) while the
+        // store keeps admitting bytes (8 KiB). The published generation is a
+        // *prefix snapshot*, not "the current length": bytes below it are
+        // append-only and never change, so serving it must be legal.
+        let bytes: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let fixture = fixture(&bytes, true);
+
+        let snapshot = read_body(&fixture.store, &request(0, 65_536, Some(4096))).unwrap();
+        assert_eq!(snapshot.data, bytes[..4096]);
+        assert_eq!(snapshot.generation, 4096, "echo the requested snapshot");
+        assert_eq!(snapshot.total_len, 4096, "clamp the total to the snapshot");
+        assert!(snapshot.eof);
+
+        // The next page is empty and still EOF *within the snapshot*, not
+        // silently extended to the newer admitted prefix.
+        let second = read_body(&fixture.store, &request(4096, 65_536, Some(4096))).unwrap();
+        assert!(second.data.is_empty());
+        assert_eq!(second.total_len, 4096);
+        assert!(second.eof);
+
+        // A mid-snapshot page never reads past the snapshot, whatever the limit.
+        let page = read_body(&fixture.store, &request(2048, 1024, Some(4096))).unwrap();
+        assert_eq!(page.data, bytes[2048..3072]);
+        assert!(!page.eof);
+        assert_eq!(page.total_len, 4096);
+
+        // The newer generation is a different, larger snapshot and is valid too.
+        let newer = read_body(&fixture.store, &request(0, 65_536, Some(8192))).unwrap();
+        assert_eq!(newer.data, bytes);
+        assert_eq!(newer.generation, 8192);
+        assert_eq!(newer.total_len, 8192);
+        assert!(newer.eof);
+    }
+
+    #[test]
+    fn generation_beyond_the_admitted_prefix_is_refused() {
+        // A generation the store never admitted can never be served: that is a
+        // real mismatch (or a lost tail), not an older snapshot.
         let fixture = fixture(b"0123456789", true);
         assert_eq!(
-            read_body(&fixture.store, &request(0, 8, Some(9)))
+            read_body(&fixture.store, &request(0, 8, Some(11)))
                 .unwrap_err()
                 .message(),
             "generation_mismatch"
         );
+        // Exactly the admitted length is the current snapshot and is served.
         let reply = read_body(&fixture.store, &request(0, 8, Some(10))).unwrap();
         assert_eq!(reply.generation, 10);
         assert_eq!(reply.data, b"01234567");
+    }
+
+    /// Open a store with no message yet, for tests that admit their own.
+    fn open_store() -> (Arc<CaptureStore>, PathBuf) {
+        let directory =
+            std::env::temp_dir().join(format!("hydra-capture-body-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = CaptureStore::open(&CaptureStoreConfig::new(&directory)).unwrap();
+        (store, directory)
+    }
+
+    #[test]
+    fn admitted_but_uncommitted_snapshot_is_pending_not_truncated() {
+        // A generation may be admitted while its bytes are still queued. Serving
+        // a shorter snapshot would silently contradict `total_len`, so the read
+        // reports pending until those bytes commit.
+        let bytes: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let (store, directory) = open_store();
+        store.pause_worker(true);
+        let handle = store
+            .begin(
+                CaptureMessageId::new("flow", CaptureDirection::ClientToServer, 0),
+                "svc",
+                &bytes,
+            )
+            .unwrap();
+        // Admitted, but the worker is parked so nothing is committed yet.
+        assert_eq!(store.status(&handle).unwrap().prefix_len, 8192);
+        assert_eq!(store.read_at(&handle, 0, &mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(
+            read_body(&store, &request(0, 4096, Some(4096)))
+                .unwrap_err()
+                .message(),
+            "capture_pending"
+        );
+        store.pause_worker(false);
+        wait_committed_store(&store, &handle, 8192);
+        let reply = read_body(&store, &request(0, 4096, Some(4096))).unwrap();
+        assert_eq!(reply.data, bytes[..4096]);
+        assert_eq!(reply.generation, 4096);
+        assert_eq!(reply.total_len, 4096);
+        assert!(reply.eof);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn older_snapshot_bytes_are_immutable_while_appends_continue() {
+        // Bytes below a published generation never change: an append that lands
+        // between two reads must not alter the earlier snapshot.
+        let (store, directory) = open_store();
+        let handle = store
+            .begin(
+                CaptureMessageId::new("flow", CaptureDirection::ClientToServer, 0),
+                "svc",
+                b"0123456789",
+            )
+            .unwrap();
+        wait_committed_store(&store, &handle, 10);
+        let before = read_body(&store, &request(0, 10, Some(10))).unwrap();
+        assert_eq!(before.data, b"0123456789");
+        assert!(before.eof);
+
+        store.append(&handle, b"abcdefghij").unwrap();
+        wait_committed_store(&store, &handle, 20);
+
+        let after = read_body(&store, &request(0, 10, Some(10))).unwrap();
+        assert_eq!(
+            after.data, before.data,
+            "the 10-byte snapshot must not move"
+        );
+        assert_eq!(after.total_len, 10);
+        assert_eq!(after.generation, 10);
+        assert!(after.eof);
+
+        // The newer snapshot sees the appended bytes.
+        let newest = read_body(&store, &request(0, 20, None)).unwrap();
+        assert_eq!(newest.data, b"0123456789abcdefghij");
+        assert_eq!(newest.total_len, 20);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn no_generation_serves_the_current_committed_snapshot() {
+        let fixture = fixture(b"0123456789", true);
+        let reply = read_body(&fixture.store, &request(0, 8, None)).unwrap();
+        assert_eq!(reply.data, b"01234567");
+        assert_eq!(reply.generation, 10);
+        assert_eq!(reply.total_len, 10);
+        assert!(!reply.eof);
     }
 
     #[test]
@@ -465,8 +641,20 @@ mod tests {
         assert!(!first.eof);
         assert_eq!(first.state, "final");
 
-        let status = server
+        // An older generation is a legal immutable snapshot of the same message.
+        let older = server
             .get_capture_body(Request::new(request(0, 65_536, Some(299_999))))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(older.data, bytes[..65_536]);
+        assert_eq!(older.generation, 299_999);
+        assert_eq!(older.total_len, 299_999);
+        assert!(!older.eof);
+
+        // A generation the store never admitted is still refused.
+        let status = server
+            .get_capture_body(Request::new(request(0, 65_536, Some(300_001))))
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);

@@ -269,15 +269,26 @@ async fn real_rpc_handler_serves_exact_bytes_from_the_real_store() {
     assert!(tail.eof);
     assert!(tail.data.len() <= 65_536);
 
-    // Generation guard: a stale row must be told to reload, not served a
-    // different prefix.
-    let stale = fixture
+    // Generation guard: an older generation is a legal immutable snapshot,
+    // while a generation the store never admitted must be refused.
+    let older = fixture
         .rpc
         .get_capture_body(Request::new(request(0, 4096, Some(199_999))))
         .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(older.data, bytes[..4096]);
+    assert_eq!(older.generation, 199_999);
+    assert_eq!(older.total_len, 199_999);
+    assert!(!older.eof);
+
+    let future = fixture
+        .rpc
+        .get_capture_body(Request::new(request(0, 4096, Some(200_001))))
+        .await
         .unwrap_err();
-    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(stale.message(), "generation_mismatch");
+    assert_eq!(future.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(future.message(), "generation_mismatch");
 
     // Bounds and identity are refused before any read.
     assert_eq!(
