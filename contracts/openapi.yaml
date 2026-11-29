@@ -2404,7 +2404,7 @@ components:
     CaptureStatus:
       type: object
       description: |-
-        Capture and spool status, copied verbatim from `ProxyStatus` fields 21–30.
+        Capture and spool status, copied verbatim from `ProxyStatus` fields 21–35.
 
         Every field is a *measurement*, never a derived guess. `capture_protocol_version`
         is the Proxy's implemented protocol capability (`1` for a build that supports
@@ -2421,6 +2421,11 @@ components:
       - spool_durable_sequence
       - spool_acked_floor
       - spool_degraded
+      - spool_halted
+      - spool_halt_rejections
+      - spool_resumes
+      - spool_degraded_events
+      - spool_halted_ms
       - worker_queue_depth
       - reparse_lag
       - protocol_version
@@ -2443,14 +2448,41 @@ components:
         spool_degraded:
           type: boolean
           description: True when the spool is running degraded (write/IO failure, quota).
+        spool_degraded_events:
+          type: integer
+          format: int64
+          description: Healthy -> degraded transitions of the spool (lifetime).
+          minimum: 0
         spool_durable_sequence:
           type: integer
           format: int64
           description: Highest durably written spool sequence.
           minimum: 0
+        spool_halt_rejections:
+          type: integer
+          format: int64
+          description: Admissions the spool refused because it was halted (lifetime).
+          minimum: 0
+        spool_halted:
+          type: boolean
+          description: |-
+            True while spool admission is stopped after a persistent write failure.
+            This is the "capture is halted" signal an operator needs.
+        spool_halted_ms:
+          type: integer
+          format: int64
+          description: |-
+            Total time the spool spent halted in milliseconds, every episode
+            including the current one.
+          minimum: 0
         spool_path_hash:
           type: string
           description: SHA-256 of the spool path. The path itself is never published.
+        spool_resumes:
+          type: integer
+          format: int64
+          description: Times spool admission re-opened after a halt (lifetime).
+          minimum: 0
         store_bytes:
           type: integer
           format: int64

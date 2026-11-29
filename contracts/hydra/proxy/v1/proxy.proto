@@ -273,6 +273,15 @@ message ProxyStatus {
   uint64 capture_worker_queue_depth = 28;
   uint64 capture_reparse_lag = 29;
   uint32 capture_protocol_version = 30;
+  // Additive capture-halt status. `capture_halt_rejections`,
+  // `capture_spool_resumes` and `capture_degraded_events` are lifetime counters;
+  // `capture_spool_halted`/`capture_halted_ms` describe the halted episode
+  // (halted_ms accumulates every episode, the current one included).
+  bool capture_spool_halted = 31;
+  uint64 capture_halt_rejections = 32;
+  uint64 capture_spool_resumes = 33;
+  uint64 capture_degraded_events = 34;
+  uint64 capture_halted_ms = 35;
 }
 message RequestCheckerPolicy {
   string id = 1;

@@ -35,7 +35,7 @@ pub struct ForwardingStats {
     pub restored: u64,
     pub errors: u64,
 }
-/// Capture and spool status, copied verbatim from `ProxyStatus` fields 21–30.
+/// Capture and spool status, copied verbatim from `ProxyStatus` fields 21–35.
 ///
 /// Every field is a *measurement*, never a derived guess. `capture_protocol_version`
 /// is the Proxy's implemented protocol capability (`1` for a build that supports
@@ -60,6 +60,18 @@ pub struct CaptureStatus {
     pub spool_acked_floor: u64,
     /// True when the spool is running degraded (write/IO failure, quota).
     pub spool_degraded: bool,
+    /// True while spool admission is stopped after a persistent write failure.
+    /// This is the "capture is halted" signal an operator needs.
+    pub spool_halted: bool,
+    /// Admissions the spool refused because it was halted (lifetime).
+    pub spool_halt_rejections: u64,
+    /// Times spool admission re-opened after a halt (lifetime).
+    pub spool_resumes: u64,
+    /// Healthy -> degraded transitions of the spool (lifetime).
+    pub spool_degraded_events: u64,
+    /// Total time the spool spent halted in milliseconds, every episode
+    /// including the current one.
+    pub spool_halted_ms: u64,
     /// Reparse jobs waiting in the bounded worker queue.
     pub worker_queue_depth: u64,
     /// Reparse jobs the bounded queue could not keep (honest lag signal).
@@ -150,6 +162,11 @@ impl ProxyView {
                 spool_durable_sequence: s.capture_spool_durable_sequence,
                 spool_acked_floor: s.capture_spool_acked_floor,
                 spool_degraded: s.capture_spool_degraded,
+                spool_halted: s.capture_spool_halted,
+                spool_halt_rejections: s.capture_halt_rejections,
+                spool_resumes: s.capture_spool_resumes,
+                spool_degraded_events: s.capture_degraded_events,
+                spool_halted_ms: s.capture_halted_ms,
                 worker_queue_depth: s.capture_worker_queue_depth,
                 reparse_lag: s.capture_reparse_lag,
                 protocol_version: s.capture_protocol_version,
@@ -358,6 +375,11 @@ mod tests {
             capture_spool_durable_sequence: 90_001,
             capture_spool_acked_floor: 89_500,
             capture_spool_degraded: true,
+            capture_spool_halted: true,
+            capture_halt_rejections: 1_234,
+            capture_spool_resumes: 7,
+            capture_degraded_events: 9,
+            capture_halted_ms: 45_678,
             capture_worker_queue_depth: 3,
             capture_reparse_lag: 11,
             capture_protocol_version: 1,
@@ -375,6 +397,11 @@ mod tests {
         assert_eq!(capture.spool_durable_sequence, 90_001);
         assert_eq!(capture.spool_acked_floor, 89_500);
         assert!(capture.spool_degraded);
+        assert!(capture.spool_halted);
+        assert_eq!(capture.spool_halt_rejections, 1_234);
+        assert_eq!(capture.spool_resumes, 7);
+        assert_eq!(capture.spool_degraded_events, 9);
+        assert_eq!(capture.spool_halted_ms, 45_678);
         assert_eq!(capture.worker_queue_depth, 3);
         assert_eq!(capture.reparse_lag, 11);
         assert_eq!(capture.protocol_version, 1);
@@ -387,6 +414,13 @@ mod tests {
         assert_eq!(json["capture"]["spool_durable_sequence"], 90_001);
         assert_eq!(json["capture"]["spool_acked_floor"], 89_500);
         assert_eq!(json["capture"]["spool_degraded"], true);
+        // "Capture halted" must be visible to an operator, not just inferable
+        // from missing events.
+        assert_eq!(json["capture"]["spool_halted"], true);
+        assert_eq!(json["capture"]["spool_halt_rejections"], 1_234);
+        assert_eq!(json["capture"]["spool_resumes"], 7);
+        assert_eq!(json["capture"]["spool_degraded_events"], 9);
+        assert_eq!(json["capture"]["spool_halted_ms"], 45_678);
         assert_eq!(json["capture"]["worker_queue_depth"], 3);
         assert_eq!(json["capture"]["reparse_lag"], 11);
         assert_eq!(json["capture"]["protocol_version"], 1);
@@ -423,10 +457,18 @@ mod tests {
     }
 
     /// An older Proxy that never sends the block leaves it absent rather than
-    /// reporting every counter as a measured zero.
+    /// reporting every counter as a measured zero. Even non-zero halt counters
+    /// must not leak through when the version says "old wire": proto3 cannot
+    /// distinguish "not sent" from zero, so the version is the presence signal.
     #[test]
     fn an_old_wire_reports_no_capture_block() {
-        let view = ProxyView::from_status(v1::ProxyStatus::default());
+        let view = ProxyView::from_status(v1::ProxyStatus {
+            capture_protocol_version: 0,
+            capture_spool_halted: true,
+            capture_halt_rejections: 99,
+            capture_halted_ms: 5_000,
+            ..Default::default()
+        });
         assert!(view.capture.is_none());
         let json = serde_json::to_value(&view).unwrap();
         assert!(json["capture"].is_null());

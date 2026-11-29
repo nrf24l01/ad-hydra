@@ -614,6 +614,16 @@ fn capture_status(t: &crate::telemetry::Telemetry) -> v1::ProxyStatus {
         capture_spool_durable_sequence: spool.as_ref().map_or(0, |status| status.durable_seq),
         capture_spool_acked_floor: spool.as_ref().map_or(0, |status| status.acked_floor),
         capture_spool_degraded: spool.as_ref().is_some_and(|status| status.degraded),
+        // Halt status, so "capture is halted" is observable instead of only
+        // inferable from silently missing events. `halt_rejections`/`resumes`/
+        // `degraded_events` are lifetime counters; `halted_ms` accumulates every
+        // halted episode and includes the current one. A disabled spool reports
+        // zero/false honestly, like the other spool fields.
+        capture_spool_halted: spool.as_ref().is_some_and(|status| status.halted),
+        capture_halt_rejections: spool.as_ref().map_or(0, |status| status.halt_rejections),
+        capture_spool_resumes: spool.as_ref().map_or(0, |status| status.resumes),
+        capture_degraded_events: spool.as_ref().map_or(0, |status| status.degraded_events),
+        capture_halted_ms: spool.as_ref().map_or(0, |status| status.halted_ms),
         // This Proxy *implements* capture protocol v1 unconditionally, so a
         // consumer can always attempt replay/body reads and receive a typed
         // refusal. Whether capture is actually enabled at runtime is a separate
