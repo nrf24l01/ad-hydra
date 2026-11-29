@@ -2,7 +2,24 @@
 
 Use the versions in `rust-toolchain.toml` and `.github/workflows/ci.yml`. Install prerequisites from the [developer guide](DEVELOPMENT.md). The workflow file is the exact CI command reference; the commands below are its application checks, run from repository root.
 
-Release binaries are reproducible on one toolchain once the build path is normalized. Two fresh `CARGO_TARGET_DIR` builds of the same commit with an unchanged `frontend/dist` differ in exactly one embedded string: the absolute `OUT_DIR` path of `hydra-wire`'s generated `hydra.proxy.v1.rs`, which reaches `.rodata` as a panic location (`<target>/release/build/hydra-wire/<hash>/out/hydra.proxy.v1.rs`); linker string merging then shifts ~56 KB of adjacent `.rodata` and the `.rela.dyn`/`.text` words that point into it. With `RUSTFLAGS="--remap-path-prefix=<target dir>=/build"` applied identically to both builds the two binaries are byte-identical (verified 2026-11-29, with and without `--features docs-ui`). Both builds must use the same toolchain: the repository pins 1.99.0 in `rust-toolchain.toml`. Cross-toolchain and cross-host byte equality are not claimed.
+Release binaries are reproducible with no build flags. `crates/hydra-wire/build.rs` generates the canonical protobuf module into `<repository>/target/generated/hydra-wire` and exports that path as `OUT_DIR` through `cargo:rustc-env`, so the only path string the generated module contributes to `.rodata` is the relative `crates/hydra-wire/src/../../../target/generated/hydra-wire/hydra.proxy.v1.rs`. Nothing under `CARGO_TARGET_DIR` or the checkout directory reaches the binary through that module, which removes the earlier need for `--remap-path-prefix`.
+
+Reproduce it from a clean checkout of one commit with an unchanged `frontend/dist`:
+
+```bash
+python3 -m pip install -r scripts/requirements.txt
+(cd frontend && bun install --frozen-lockfile && bun run build)
+CARGO_TARGET_DIR=/tmp/repro-a cargo build --locked --release -p hydra-core -p hydra-proxy
+CARGO_TARGET_DIR=/tmp/repro-b cargo build --locked --release -p hydra-core -p hydra-proxy
+sha256sum /tmp/repro-a/release/hydra-core /tmp/repro-b/release/hydra-core \
+          /tmp/repro-a/release/hydra-proxy /tmp/repro-b/release/hydra-proxy
+```
+
+Measured 2026-11-29 on Rust 1.99.0, `x86_64-unknown-linux-gnu`, `--release`, default features, one identical `frontend/dist` (sha256 of every asset compared first): two independent clones of this commit building into two fresh target directories produced `hydra-core` `4f41f0dcbf5e30146596c476bfc6c605be96022bbb2ecf2a19d0a58a3d972e94` (21 931 624 bytes) and `hydra-proxy` `64a169cca5f64776f43cdc458fb471bf767713aadc41d78a5d1f943547429a32` (12 616 928 bytes) in both. Earlier, with the target-directory path still embedded, the same pair differed only in that one `.rodata` string plus the ~56 KB of shifted data and the `.rela.dyn`/`.text` words that referenced it. The hashes change with the source and with the frontend bundle, so compare two builds of one commit, not against these literal values.
+
+What is not guaranteed: cross-toolchain or cross-host byte equality, and builds with a different `CARGO_HOME`. Third-party crates still contribute absolute `~/.cargo/registry/src/<registry>-<hash>/<crate>-<version>/...` panic locations, so equality holds for a fixed toolchain and registry path, which is what CI's single pinned toolchain provides. `--features docs-ui` is covered by the same change for the generated module but was not re-measured for this note.
+
+The repository deliberately sets no global `rustflags`: `.cargo/config.toml` only pins `[build] jobs`, so a caller's `RUSTFLAGS` or CI's `RUSTC_WRAPPER` cannot silently drop a remap and the plugin target is unaffected. Verified 2026-11-29 that `cargo build -p hydra-protocol-sdk --target wasm32-unknown-unknown` and the `plugins/examples/length-prefixed` release build still succeed.
 
 `rust-embed`'s `deterministic-timestamps` feature is enabled through Core's direct `rust-embed` dependency, so assets embedded by the optional `docs-ui` feature carry a fixed timestamp (`Some(0)`) instead of the modification times of the extracted crate sources.
 
