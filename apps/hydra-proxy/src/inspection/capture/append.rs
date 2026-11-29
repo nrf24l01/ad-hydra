@@ -2004,6 +2004,54 @@ mod tests {
     }
 
     #[test]
+    fn backpressured_append_reports_the_actually_admitted_prefix() {
+        // Task 7 I5: `AppendOutcome::Backpressured` is returned *after* a
+        // partial admission, so the caller must be able to read the factual
+        // admitted prefix instead of understating `body_ref.prefix_len`.
+        let directory = temp_dir("admitted-prefix");
+        let mut config = config(&directory, 4096);
+        config.append_chunks = 4; // share_chunks = 1
+        config.append_bytes = 64 * 1024; // piece_max = 64 KiB
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+
+        let handle = store.begin(id("admitted", 1), "svc", b"").unwrap();
+        // 128 KiB splits into two 64 KiB pieces: the first is admitted, the
+        // second hits the per-flow share and is rejected.
+        let chunk = vec![b'z'; 128 * 1024];
+        assert_eq!(
+            store.append(&handle, &chunk).unwrap(),
+            AppendOutcome::Backpressured
+        );
+
+        // The getter must report exactly the admitted first piece.
+        let admitted = store.admitted_prefix(&handle).unwrap();
+        assert_eq!(
+            admitted,
+            64 * 1024,
+            "getter understated/overstated the admitted prefix"
+        );
+        assert_eq!(admitted, store.status(&handle).unwrap().prefix_len);
+
+        // A further rejected append must not change the reported prefix.
+        assert_eq!(
+            store.append(&handle, &chunk).unwrap(),
+            AppendOutcome::Backpressured
+        );
+        assert_eq!(store.admitted_prefix(&handle).unwrap(), admitted);
+
+        // Seal at the returned prefix and read those exact bytes back.
+        store.pause_worker(false);
+        let sealed = store.seal(&handle, admitted).unwrap();
+        assert_eq!(sealed.durable_prefix, admitted);
+        assert_eq!(
+            read_all(&store, &handle),
+            chunk[..admitted as usize].to_vec()
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn stale_generation_is_a_typed_error() {
         let directory = temp_dir("stale");
         let store = CaptureStore::open(&config(&directory, 16)).unwrap();

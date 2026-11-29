@@ -935,6 +935,25 @@ impl CaptureStore {
         })
     }
 
+    /// The prefix length actually admitted for this message, as a single atomic
+    /// read.
+    ///
+    /// [`CaptureStore::append`] can return [`AppendOutcome::Backpressured`]
+    /// **after** admitting part of the chunk (it splits a chunk into bounded
+    /// pieces and stops at the first rejected piece). Callers that build a
+    /// `body_ref`/`prefix_len` from this value therefore report what the store
+    /// really accepted instead of understating it with `0` or the raw
+    /// `first.len()`.
+    ///
+    /// This performs no disk I/O and takes no per-message `core` lock: it uses
+    /// the same handle validation as [`CaptureStore::status`] (store identity
+    /// plus eviction) and then loads `admitted_len`. A message that was evicted
+    /// is a typed [`StoreErrorKind::Evicted`], never a silent `0`.
+    pub fn admitted_prefix(&self, handle: &MessageHandle) -> Result<u64, StoreError> {
+        let message = self.inner.message(handle)?;
+        Ok(message.admitted_len.load(Ordering::Acquire))
+    }
+
     /// Flush and fence a message for publication.
     ///
     /// Unlike [`CaptureStore::seal`], a RAM-placed message is first spilled to
