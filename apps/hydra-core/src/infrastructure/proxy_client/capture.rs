@@ -28,6 +28,28 @@ use tokio_util::sync::CancellationToken;
 
 /// Capture protocol version Core requires for the durable path.
 pub const CAPTURE_PROTOCOL_VERSION: u32 = 1;
+
+/// The reorder window overflowed: the stream's own cursor has already passed the
+/// sequences that were dropped, so continuing on the same stream would freeze the
+/// durable cursor. The session must end and resume from the committed cursor,
+/// which re-requests the unacked range.
+#[derive(Debug)]
+pub struct ResyncRequired {
+    pub committed: u64,
+    pub dropped: usize,
+}
+
+impl std::fmt::Display for ResyncRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "capture reorder window overflowed; resyncing from committed sequence {} (dropped {})",
+            self.committed, self.dropped
+        )
+    }
+}
+
+impl std::error::Error for ResyncRequired {}
 /// Pending definitive gap proofs held while the cursor catches up.
 const MAX_PENDING_PROOFS: usize = 32;
 
@@ -174,6 +196,10 @@ impl CaptureConsumer {
             .into_inner();
         let (sender, receiver) = mpsc::channel::<Queued>(self.config.queue_batches.max(1));
         let bytes = Arc::new(Semaphore::new(self.config.queue_bytes.max(1)));
+        // The writer signals this when the stream must be restarted from the
+        // committed cursor; the reader stops consuming the old stream so the
+        // session can end and the supervisor reconnect.
+        let resync = CancellationToken::new();
         let writer = tokio::spawn(
             Writer {
                 traffic: self.traffic.clone(),
@@ -187,10 +213,11 @@ impl CaptureConsumer {
                 epoch: epoch.unwrap_or_default(),
                 proofs: Vec::new(),
                 counters: ConsumerCounters::default(),
+                resync: resync.clone(),
             }
             .run(receiver),
         );
-        let result = self.read(stream, sender, bytes).await;
+        let result = self.read(stream, sender, bytes, resync).await;
         // Dropping the sender closes the writer; wait for its final commit so a
         // shutdown never abandons a batch mid-transaction.
         writer
@@ -205,10 +232,13 @@ impl CaptureConsumer {
         mut stream: tonic::Streaming<v1::EventBatch>,
         sender: mpsc::Sender<Queued>,
         bytes: Arc<Semaphore>,
+        resync: CancellationToken,
     ) -> anyhow::Result<()> {
         loop {
             let batch = tokio::select! {
                 _ = self.shutdown.cancelled() => return Ok(()),
+                // A required resync invalidates this stream's position.
+                _ = resync.cancelled() => return Ok(()),
                 next = stream.message() => match next? {
                     Some(batch) => batch,
                     None => return Ok(()),
@@ -249,6 +279,8 @@ struct Writer {
     /// Definitive gap proofs ahead of the cursor, bounded.
     proofs: Vec<(u64, u64, String)>,
     counters: ConsumerCounters,
+    /// Cancelled when the session must restart from the committed cursor.
+    resync: CancellationToken,
 }
 
 impl Writer {
@@ -258,10 +290,18 @@ impl Writer {
             // The queue permit is released when `queued` drops: the writer holds
             // at most one batch of decoded work at a time.
             if let Err(error) = self.apply(queued.batch).await {
+                if error.downcast_ref::<ResyncRequired>().is_some() {
+                    // The committable prefix is already durable and ACKed; the
+                    // dropped tail can only be re-requested on a new stream.
+                    tracing::info!(%error, "capture stream resync requested");
+                    self.resync.cancel();
+                    return;
+                }
                 // No ACK and no cursor move: the spool keeps the range and replay
                 // retries from the last committed cursor.
                 self.counters.commit_failures += 1;
                 tracing::warn!(%error, "durable capture commit failed; not acknowledging");
+                self.resync.cancel();
                 return;
             }
         }
@@ -305,6 +345,7 @@ impl Writer {
         // commit what is already committable instead of discarding it.
         let mut run: Vec<v1::Event> = Vec::new();
         let mut through = self.next_expected.saturating_sub(1);
+        let mut resync: Option<usize> = None;
         for event in batch.events {
             let sequence = event.capture_sequence;
             if sequence == 0 {
@@ -344,7 +385,15 @@ impl Writer {
                         through = through.max(event.capture_sequence);
                         run.push(event);
                     }
-                    self.window.overflow();
+                    // The incoming event itself was refused, plus whatever the
+                    // window still held.
+                    let dropped = 1 + self.window.overflow().len();
+                    // The stream cursor is already past these sequences, so they
+                    // can only come back on a new stream. Stop consuming this
+                    // batch here: committing a later sequence would skip the
+                    // dropped one and advance the cursor over a hole.
+                    resync = Some(dropped);
+                    break;
                 }
             }
         }
@@ -389,6 +438,13 @@ impl Writer {
         }
 
         if run.is_empty() && losses.is_empty() {
+            if let Some(dropped) = resync {
+                return Err(ResyncRequired {
+                    committed: self.next_expected.saturating_sub(1),
+                    dropped,
+                }
+                .into());
+            }
             return Ok(());
         }
         let outcome = self
@@ -417,6 +473,16 @@ impl Writer {
             return Ok(());
         }
         self.counters.acks += 1;
+        if let Some(dropped) = resync {
+            // Everything committable is durable and ACKed. The dropped tail is
+            // only recoverable from a fresh stream at the committed cursor, so
+            // end this session explicitly instead of stalling silently.
+            return Err(ResyncRequired {
+                committed: self.next_expected.saturating_sub(1),
+                dropped,
+            }
+            .into());
+        }
         Ok(())
     }
 }

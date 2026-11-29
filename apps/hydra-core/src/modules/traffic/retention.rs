@@ -68,7 +68,7 @@ pub(super) fn enforce_bounded(
             // Read the trusted durable extent *before* deleting, so the floor
             // reflects the rows that actually existed. Nothing here uses wall
             // clock time to decide what may be dropped.
-            let (sequence, ordinals) = super::repository::eviction_extent(tx, &id)?;
+            let (sequence, row_epoch, ordinals) = super::repository::eviction_extent(tx, &id)?;
             tx.execute(
                 "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2",
                 params![service, id],
@@ -82,12 +82,23 @@ pub(super) fn enforce_bounded(
                 params![service, id],
             )?;
             // Floors and the tombstone commit in this same transaction as the
-            // delete, so a crash cannot evict rows and forget why.
-            super::repository::raise_floor(tx, &service, epoch, sequence)?;
+            // delete, so a crash cannot evict rows and forget why. The epoch is
+            // the evicted rows' own epoch, so a live ingest batch that evicts a
+            // durable row still leaves a floor the durable replay will honour.
+            let floor_epoch = if row_epoch.is_empty() {
+                epoch.to_owned()
+            } else {
+                row_epoch.clone()
+            };
+            super::repository::raise_floor(tx, &service, &floor_epoch, sequence)?;
             for (direction, ordinal) in ordinals {
                 super::repository::raise_watermark(tx, &id, direction, ordinal)?;
             }
-            super::repository::tombstone_flow(tx, &id, &service, "quota")?;
+            super::repository::tombstone_flow(tx, &id, &service, &floor_epoch, sequence, "quota")?;
+            // The flow is gone, so its ordinal watermarks can never be needed
+            // again: drop them instead of letting the table grow with every flow
+            // that ever had a message trimmed.
+            tx.execute("DELETE FROM flow_message_watermark WHERE flow_id=?1", [&id])?;
             deleted += 1;
         }
         // Then individual messages, still bounded.
@@ -119,6 +130,13 @@ pub(super) fn enforce_bounded(
                 let sequence = stored["capture_sequence"].as_u64().unwrap_or(0);
                 let direction = stored["direction"].as_i64().unwrap_or(0);
                 let ordinal = stored["ordinal"].as_u64().unwrap_or(0);
+                // The row's own epoch, not the caller's: a live batch has none.
+                let stored_epoch = stored["spool_epoch_id"].as_str().unwrap_or_default();
+                let floor_epoch = if stored_epoch.is_empty() {
+                    epoch.to_owned()
+                } else {
+                    stored_epoch.to_owned()
+                };
                 // The marker is keyed by the message, so it is deleted coherently.
                 tx.execute("DELETE FROM traffic_messages_zstd WHERE id=?1", [&id])?;
                 let marker = super::repository::terminal_event_id(&id);
@@ -130,11 +148,18 @@ pub(super) fn enforce_bounded(
                     "DELETE FROM traffic_events_zstd WHERE service_id=?1 AND flow_id=?2 AND kind='capture_terminal'",
                     params![service, flow],
                 )?;
-                super::repository::raise_floor(tx, &service, epoch, sequence)?;
+                super::repository::raise_floor(tx, &service, &floor_epoch, sequence)?;
                 if (1..=2).contains(&direction) {
                     super::repository::raise_watermark(tx, &flow, direction, ordinal)?;
                 }
-                super::repository::tombstone_message(tx, &id, &flow, "quota")?;
+                super::repository::tombstone_message(
+                    tx,
+                    &id,
+                    &flow,
+                    &floor_epoch,
+                    sequence,
+                    "quota",
+                )?;
                 mark_incomplete(tx, &flow)?;
                 deleted += 1;
             }

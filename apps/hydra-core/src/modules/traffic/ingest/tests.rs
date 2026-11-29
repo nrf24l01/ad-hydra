@@ -308,7 +308,9 @@ async fn a_poison_row_is_an_error_and_never_a_duplicate() {
     );
     assert!(!is_constraint_check(&unique));
 
-    // A row the encoder refuses is an error, never `Duplicate`.
+    // An over-cap row reaching the write is truncated by the single final encode
+    // step, never handed to the encoder: supplemental content is dropped, the row
+    // is stored, and it is never misreported as a duplicate.
     let oversized = ProjectedCapture {
         row: json!({
             "event_id": "e",
@@ -338,9 +340,12 @@ async fn a_poison_row_is_an_error_and_never_a_duplicate() {
         .unwrap();
     assert!(
         !matches!(outcome, Ok(UpsertOutcome::Duplicate)),
-        "a rejected row must never be reported as a duplicate"
+        "a refused row must never be reported as a duplicate"
     );
-    assert!(outcome.is_err());
+    assert_eq!(outcome.unwrap(), UpsertOutcome::Inserted);
+    let stored = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    assert_eq!(stored["preview"], "", "the oversized preview was dropped");
+    assert_eq!(stored["preview_truncated"], true, "and reported as dropped");
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
@@ -1143,6 +1148,131 @@ async fn a_protected_service_refuses_new_capture_instead_of_growing() {
         .unwrap();
     assert_eq!(healthy.accepted, 1);
     assert_eq!(healthy.refused, 0);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The insert path adds `terminal_event_id` **after** the projection fit. A
+/// terminal row whose projected size leaves less slack than the marker is the
+/// exact shape that used to exceed the encoder cap and wedge replay, so the
+/// single final encode step must absorb it — on insert, on update, with a healthy
+/// neighbour, and with the cursor still advancing.
+#[tokio::test]
+async fn a_near_cap_terminal_marker_never_wedges_replay() {
+    use crate::modules::traffic::ingest::project_capture;
+    let (traffic, path) = setup().await;
+    let cap = crate::modules::traffic::ingest::projection::MAX_ROW_BYTES;
+
+    // 15 maximal fixed headers plus one tunable header: each unit of `value_len`
+    // moves the projected row by exactly one byte, so the maximal fitting size
+    // leaves < 1 byte of slack — smaller than `terminal_event_id`
+    // (~"capture_terminal:" + message_id + JSON key ≈ 46 B), which is what the
+    // insert path adds after the projection fit.
+    let build = |value_len: usize| {
+        let mut message = capture_message("flow", 4, 1);
+        let mut headers: Vec<proto::HeaderField> = (0..15)
+            .map(|index| proto::HeaderField {
+                name: format!("x-fixed-{index:02}"),
+                value: "y".repeat(4096),
+            })
+            .collect();
+        headers.push(proto::HeaderField {
+            name: "x-tunable".into(),
+            value: "x".repeat(value_len),
+        });
+        message.headers = headers;
+        message
+    };
+    // Measure the row the insert path actually receives: after the projection,
+    // the durable stamp and `prepare`'s refit. That is where the marker is added.
+    let measure = |value_len: usize| -> (usize, bool) {
+        let mut event = capture_event("near-terminal", "flow", "svc", build(value_len));
+        event.capture_sequence = 1;
+        event.spool_epoch_id = "e".repeat(128);
+        let prepared = super::prepare(event, Some((1, "e".repeat(128).as_str())));
+        match prepared {
+            Ok(Prepared::Capture(projected)) => (
+                serde_json::to_vec(&projected.row).unwrap().len(),
+                projected.truncation != TruncationFlags::default(),
+            ),
+            _ => (usize::MAX, true),
+        }
+    };
+    let mut value_len = 0usize;
+    while value_len < 4096 && !measure(value_len + 1).1 {
+        value_len += 1;
+    }
+    let (projected_len, truncated) = measure(value_len);
+    assert!(!truncated, "the maximal fitting row must not be truncated");
+    let _ = project_capture;
+    // Genuinely near the cap: strictly less slack than the marker adds, so the old
+    // "add the marker after the last fit" behaviour cannot pass this test.
+    let marker_len = "terminal_event_id".len()
+        + 4
+        + crate::modules::traffic::repository::terminal_event_id("flow:2:1").len();
+    assert!(
+        cap - projected_len < marker_len,
+        "fixture slack {} must be smaller than the marker ({marker_len}) for the cap {cap}",
+        cap - projected_len
+    );
+
+    // INSERT: terminal state, durable stamp, then the marker is added.
+    let mut terminal = build(value_len);
+    terminal.reason = "final".into();
+    let mut event = capture_event("near-terminal", "flow", "svc", terminal);
+    event.capture_sequence = 1;
+    event.spool_epoch_id = "e".repeat(128);
+    let mut healthy = capture_event("good", "flow2", "svc", capture_message("flow2", 4, 1));
+    healthy.capture_sequence = 2;
+    healthy.spool_epoch_id = "e".repeat(128);
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "e".repeat(128),
+            through_sequence: 2,
+            events: vec![event, healthy],
+            losses: Vec::new(),
+        })
+        .await
+        .expect("a near-cap terminal capture must never fail the commit");
+    assert_eq!(outcome.committed_sequence, 2);
+    assert_eq!(
+        traffic.capture_cursor("e".repeat(128)).await.unwrap(),
+        Some(2),
+        "the cursor must advance past the near-cap terminal"
+    );
+    assert!(
+        traffic.message("flow2:2:1".into()).await.unwrap().is_some(),
+        "the healthy neighbour is stored"
+    );
+    let stored = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
+    assert_eq!(stored["parse_state"], "final");
+    assert_eq!(
+        stored["terminal_event_id"], "capture_terminal:flow:2:1",
+        "the marker id is stored even though it was added after the fit"
+    );
+    assert!(serde_json::to_vec(&stored).unwrap().len() <= cap);
+
+    // UPDATE: a higher-revision terminal on the same near-cap row.
+    let mut update = build(value_len);
+    update.reason = "final-again".into();
+    let mut event = capture_event("near-terminal-2", "flow", "svc", update);
+    event.capture_sequence = 3;
+    event.spool_epoch_id = "e".repeat(128);
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "e".repeat(128),
+            through_sequence: 3,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .expect("a near-cap terminal update must never fail the commit");
+    assert_eq!(outcome.committed_sequence, 3);
+    assert_eq!(
+        traffic.capture_cursor("e".repeat(128)).await.unwrap(),
+        Some(3)
+    );
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();

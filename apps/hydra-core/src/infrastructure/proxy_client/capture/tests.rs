@@ -115,6 +115,7 @@ fn make_writer(traffic: &Traffic, ack: Arc<dyn CaptureAck>, epoch: &str, after: 
         epoch: epoch.into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        resync: CancellationToken::new(),
     }
 }
 
@@ -400,9 +401,11 @@ async fn an_overflowing_window_drops_bounded_and_never_invents_a_gap() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        resync: CancellationToken::new(),
     };
-    // Three out-of-order events cannot all be held.
-    writer
+    // Three out-of-order events cannot all be held. Nothing is committable, so
+    // the writer must request a resync rather than silently continue.
+    let error = writer
         .apply(batch(
             "epoch",
             vec![
@@ -412,7 +415,11 @@ async fn an_overflowing_window_drops_bounded_and_never_invents_a_gap() {
             ],
         ))
         .await
-        .unwrap();
+        .expect_err("an overflow must request a resync");
+    assert!(
+        error.downcast_ref::<ResyncRequired>().is_some(),
+        "the error must be the explicit resync signal"
+    );
     assert_eq!(writer.counters.overflowed, 1);
     assert_eq!(writer.counters.gaps, 0, "overflow is not a gap");
     // Nothing was committed: a cursor of 0 is "no sequence committed yet".
@@ -461,9 +468,10 @@ async fn an_overflow_commits_the_contiguous_prefix_and_keeps_the_cursor_honest()
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        resync: CancellationToken::new(),
     };
     // Sequence 1 is contiguous; 2 fills the window; 3 overflows it.
-    writer
+    let error = writer
         .apply(batch(
             "epoch",
             vec![
@@ -473,7 +481,14 @@ async fn an_overflow_commits_the_contiguous_prefix_and_keeps_the_cursor_honest()
             ],
         ))
         .await
-        .unwrap();
+        .expect_err("an overflow must request a resync");
+    let resync = error
+        .downcast_ref::<ResyncRequired>()
+        .expect("the error must be the explicit resync signal");
+    // The prefix was committed and ACKed before the resync was requested, so the
+    // reconnect resumes *after* real data and re-requests only the dropped tail.
+    assert_eq!(resync.committed, 1);
+    assert!(resync.dropped > 0);
     assert_eq!(writer.counters.overflowed, 1);
     // The contiguous prefix was committed, so the cursor moved over real data.
     assert_eq!(cursor(&traffic, "epoch").await, Some(1));
@@ -823,6 +838,105 @@ async fn a_floor_from_an_older_epoch_does_not_block_the_current_epoch() {
         .unwrap();
     assert_eq!(outcome.accepted, 1);
     assert_eq!(outcome.late_after_floor, 0);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Overflow must not silently freeze the cursor: the committed prefix is
+/// persisted and ACKed, and the writer explicitly requests a stream reset so the
+/// next connection resumes from the cursor and re-requests the dropped tail.
+#[tokio::test]
+async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let resync = CancellationToken::new();
+    let mut writer = Writer {
+        traffic: traffic.clone(),
+        ack: ack.clone(),
+        window: ReorderWindow::new(0, 2, DEFAULT_MAX_BYTES),
+        next_expected: 1,
+        epoch: "epoch".into(),
+        proofs: Vec::new(),
+        counters: ConsumerCounters::default(),
+        resync: resync.clone(),
+    };
+    // 1 and 2 are contiguous, 4/5 jump ahead, 3 is missing so the window fills.
+    let error = writer
+        .apply(batch(
+            "epoch",
+            vec![
+                event(1, "epoch", "flow1", 4, 1),
+                event(2, "epoch", "flow2", 4, 1),
+                event(4, "epoch", "flow4", 4, 1),
+                event(5, "epoch", "flow5", 4, 1),
+            ],
+        ))
+        .await
+        .expect_err("the window must overflow and request a reset");
+    let resync_error = error
+        .downcast_ref::<ResyncRequired>()
+        .expect("the error must be the explicit resync signal");
+    // The committable prefix is durable and acknowledged before the reset.
+    assert_eq!(resync_error.committed, 2);
+    assert_eq!(cursor(&traffic, "epoch").await, Some(2));
+    assert_eq!(ack.sent(), vec![("epoch".to_string(), 2)]);
+    assert!(resync_error.dropped > 0, "the discarded tail is reported");
+    // No false gap and no unbounded window: the tail is simply re-requested.
+    let losses: i64 = traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(losses, 0);
+    assert_eq!(writer.window.held(), 0, "the window is emptied");
+
+    // A reset writes the token so the reader stops this stream, and the session
+    // reconnects from the persisted cursor.
+    writer.resync.cancel();
+    assert!(resync.is_cancelled());
+
+    // The replay after the reset resumes at 3 and reaches 5 with no loss.
+    let mut resumed = Writer {
+        traffic: traffic.clone(),
+        ack: ack.clone(),
+        window: ReorderWindow::new(2, 8, DEFAULT_MAX_BYTES),
+        next_expected: 3,
+        epoch: "epoch".into(),
+        proofs: Vec::new(),
+        counters: ConsumerCounters::default(),
+        resync: CancellationToken::new(),
+    };
+    resumed
+        .apply(batch(
+            "epoch",
+            vec![
+                event(3, "epoch", "flow3", 4, 1),
+                event(4, "epoch", "flow4", 4, 1),
+                event(5, "epoch", "flow5", 4, 1),
+            ],
+        ))
+        .await
+        .expect("the resumed stream commits the whole re-requested range");
+    assert_eq!(cursor(&traffic, "epoch").await, Some(5));
+    for flow in ["flow3", "flow4", "flow5"] {
+        assert!(
+            traffic
+                .message(format!("{flow}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "{flow} is retained after the resync"
+        );
+    }
+    let losses: i64 = traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(losses, 0, "a resync is not a loss");
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();

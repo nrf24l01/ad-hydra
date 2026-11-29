@@ -592,3 +592,274 @@ async fn a_flow_eviction_records_a_bounded_flow_tombstone() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// A durable capture event at `seq` for `flow`.
+fn durable_event(seq: u64, epoch: &str, flow: &str) -> p::Event {
+    let mut message = crate::modules::traffic::ingest::tests::capture_message(flow, 4, 1);
+    message.message_id = format!("{flow}:2:1");
+    message.body_ref.as_mut().unwrap().message_id = message.message_id.clone();
+    let mut event = crate::modules::traffic::ingest::tests::capture_event(
+        &format!("e{seq}"),
+        flow,
+        "svc",
+        message,
+    );
+    event.capture_sequence = seq;
+    event.spool_epoch_id = epoch.into();
+    event
+}
+
+/// A live ingest batch has no spool epoch, but it can still evict a row the
+/// durable consumer wrote. The floor must use the evicted row's own epoch, or a
+/// later durable replay would resurrect it.
+#[tokio::test]
+async fn a_live_eviction_raises_the_floor_under_the_rows_own_epoch() {
+    let (traffic, path) = setup().await;
+    // A durable capture row at sequence 5 under epoch "spool-1".
+    let mut message = crate::modules::traffic::ingest::tests::capture_message("flow", 4, 1);
+    message.message_id = "flow:2:1".into();
+    message.body_ref.as_mut().unwrap().message_id = "flow:2:1".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e1", "flow", "svc", message);
+    event.capture_sequence = 5;
+    event.spool_epoch_id = "spool-1".into();
+    traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "spool-1".into(),
+            through_sequence: 5,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Evict it from a *live* pass, which has no epoch of its own.
+    let (floor_epoch, floor) = traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "")?;
+            tx.commit()?;
+            let row = db.query_row(
+                "SELECT epoch,evicted_through_seq FROM capture_floor WHERE service_id='svc'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            );
+            match row {
+                Ok(found) => Ok(found),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok((String::new(), 0)),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        floor_epoch, "spool-1",
+        "the floor is scoped to the evicted row's epoch, not the live batch"
+    );
+    assert_eq!(floor, 5);
+
+    // A durable replay of that sequence is now dropped instead of resurrected.
+    // Sequence 5 is at the floor, and the same message also sits at the ordinal
+    // watermark raised by the trim; either proof is enough.
+    let mut replay = crate::modules::traffic::ingest::tests::capture_message("flow", 4, 1);
+    replay.message_id = "flow:2:1".into();
+    replay.body_ref.as_mut().unwrap().message_id = "flow:2:1".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e1", "flow", "svc", replay);
+    event.capture_sequence = 5;
+    event.spool_epoch_id = "spool-1".into();
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "spool-1".into(),
+            through_sequence: 5,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 1);
+    assert!(
+        traffic.message("flow:2:1".into()).await.unwrap().is_none(),
+        "a replay below the floor is not resurrected"
+    );
+
+    // A different flow at the same evicted sequence is refused by the floor too,
+    // and never creates a stub.
+    let mut other = crate::modules::traffic::ingest::tests::capture_message("fresh", 4, 1);
+    other.message_id = "fresh:2:1".into();
+    other.body_ref.as_mut().unwrap().message_id = "fresh:2:1".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e9", "fresh", "svc", other);
+    event.capture_sequence = 5;
+    event.spool_epoch_id = "spool-1".into();
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "spool-1".into(),
+            through_sequence: 5,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 1);
+    assert!(
+        traffic
+            .flows(super::Query::default())
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|flow| flow["flow_id"] != "fresh"),
+        "a replay below the floor does not recreate a flow stub"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Flow-eviction metadata is bounded: the flow's own ordinal watermarks are
+/// dropped with it, and the table has a hard cap.
+#[tokio::test]
+async fn flow_eviction_removes_its_watermarks_and_the_table_is_capped() {
+    let (traffic, path) = setup().await;
+    let mut message = crate::modules::traffic::ingest::tests::capture_message("gone", 4, 1);
+    message.message_id = "gone:2:1".into();
+    message.body_ref.as_mut().unwrap().message_id = "gone:2:1".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e1", "gone", "svc", message);
+    event.capture_sequence = 3;
+    event.spool_epoch_id = "epoch".into();
+    traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 3,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "UPDATE traffic_flows SET data=json_set(data,'$.closed',json('{\"reason\":\"eof\"}')) WHERE id='gone'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let watermarks = traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            Ok(db.query_row(
+                "SELECT count(*) FROM flow_message_watermark WHERE flow_id='gone'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        watermarks, 0,
+        "an evicted flow leaves no ordinal watermark behind"
+    );
+    // The tombstone carries the authoritative epoch/sequence proof.
+    let (epoch, through): (String, i64) = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT spool_epoch_id,evicted_through_seq FROM traffic_flow_tombstones WHERE flow_id='gone'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(epoch, "epoch");
+    assert_eq!(through, 3);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A flow tombstone is epoch/sequence proof, so it never drops a new flow whose
+/// sequence is above the evicted watermark.
+#[tokio::test]
+async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO traffic_flow_tombstones(flow_id,service_id,evicted_ms,reason,spool_epoch_id,evicted_through_seq) VALUES('reused','svc',0,'quota','epoch',4)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A genuinely new sequence above the evicted watermark is retained.
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 9,
+            events: vec![durable_event(9, "epoch", "reused")],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 0);
+    assert_eq!(outcome.accepted, 1);
+    assert!(
+        traffic
+            .message("reused:2:1".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A replay at or below the watermark in the same epoch is refused.
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch".into(),
+            through_sequence: 9,
+            events: vec![durable_event(4, "epoch", "reused")],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 1);
+    // A different epoch never applies this tombstone.
+    let outcome = traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            epoch: "epoch-2".into(),
+            through_sequence: 2,
+            events: vec![durable_event(2, "epoch-2", "reused2")],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.late_after_floor, 0);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
