@@ -67,6 +67,7 @@ async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
         flow,
         last: AtomicU64::new(0),
         start: Instant::now(),
+        capture: None,
     };
 
     assert!(context.inspect(Direction::ClientToServer, b"FLAG{TEAM1}"));
@@ -146,6 +147,7 @@ async fn byte_limits_work_before_udp_decoding_and_keep_directions_separate() {
             flow,
             last: AtomicU64::new(0),
             start: Instant::now(),
+            capture: None,
         };
         assert!(!context.inspect(Direction::ClientToServer, &[0xff; 512]));
         assert!(!context.inspect(Direction::ServerToClient, &[0xff; 512]));

@@ -1,14 +1,19 @@
 //! Visible-traffic capture: raw bytes first, parsed fields supplemental.
 //!
-//! Task 4 owns the bounded raw-message store and its append pipeline. Parser
-//! workers, publication and relay integration are later tasks.
+//! Layout:
 //!
-//! Task 4 owns the tested store; Task 5 (workers/publication) and Task 7 (relay
-//! wiring) are the first production consumers. The `dead_code` allow is scoped
-//! to this module tree and must be removed when Task 7 wires the store, so real
-//! dead code cannot hide behind it.
-#![allow(dead_code)]
+//! - [`store`] owns the bounded raw-message store (RAM tier + crash-safe disk
+//!   tier, non-blocking append admission).
+//! - [`workers`] owns the bounded L2 reparse pool and event assembly.
+//! - [`relay`] is the relay-side pipeline: L1 framing, bounded store admission
+//!   and worker scheduling, one per flow direction.
+//!
+//! Task 7 wires the store and workers into the relay, so the temporary
+//! `dead_code` allow from Task 4 is gone: real dead code must not hide here.
+//! Body-fetch readers (Task 8) and spool replay (Task 10) are the remaining
+//! consumers of the store's read API.
 
 pub(crate) mod append;
+pub mod relay;
 pub mod store;
 pub mod workers;

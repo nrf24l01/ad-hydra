@@ -8,6 +8,22 @@
     "tcp_idle_ms": 300000,
     "connect_timeout_ms": 3000
   },
+  "capture": {
+    "enabled": true,
+    "path": "/var/lib/hydra-proxy/capture-store",
+    "spool_path": "/var/lib/hydra-proxy/capture-spool",
+    "spool_quota_bytes": 67108864,
+    "quota_bytes": 268435456,
+    "ttl_ms": 3600000,
+    "ram_bytes": 67108864,
+    "ram_threshold": 262144,
+    "append_chunks": 256,
+    "append_bytes": 8388608,
+    "workers": 2,
+    "jobs": 64,
+    "metadata_bytes": 8388608,
+    "gate_ms": 250
+  },
   "snapshot": {
     "revision": 1,
     "services": [
@@ -25,6 +41,14 @@
         "listen_address": "127.0.0.1:9002",
         "upstream_address": "127.0.0.1:9003",
         "protocol_id": "raw",
+        "enabled": true
+      },
+      {
+        "id": "toy-http",
+        "transport": "tcp",
+        "listen_address": "127.0.0.1:9010",
+        "upstream_address": "127.0.0.1:9011",
+        "protocol_id": "http",
         "enabled": true
       }
     ]

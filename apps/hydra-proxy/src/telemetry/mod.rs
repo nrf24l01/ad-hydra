@@ -1,11 +1,15 @@
+pub mod capture_spool;
 pub mod critical;
+use crate::inspection::capture::store::CaptureStore;
+use crate::inspection::capture::workers::CaptureWorkers;
 use hydra_domain::{Service, Transport};
 use hydra_wire::v1::{self, event::Payload};
+use prost::Message as _;
 use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
@@ -13,6 +17,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 pub fn timestamp() -> prost_types::Timestamp {
     SystemTime::now().into()
+}
+
+/// The process-wide capture store and its reparse worker pool.
+pub struct CaptureRuntime {
+    pub store: Arc<CaptureStore>,
+    pub workers: Arc<CaptureWorkers>,
 }
 
 pub struct Telemetry {
@@ -27,6 +37,14 @@ pub struct Telemetry {
     pub scanner: std::sync::RwLock<Option<Arc<crate::inspection::flags::Scanner>>>,
     pub critical: std::sync::RwLock<Option<Arc<critical::CriticalSpool>>>,
     pub protocols: std::sync::RwLock<Option<Arc<crate::inspection::protocols::Protocols>>>,
+    /// Capture store and reparse workers. `None` unless capture is enabled in
+    /// the validated proxy config; the relay then runs exactly as before.
+    pub capture: std::sync::RwLock<Option<Arc<CaptureRuntime>>>,
+    /// Durable capture-event spool. Installed by the Task 10/11 wiring; when it
+    /// is absent, capture publication is live-only and makes no durability
+    /// claim.
+    pub capture_spool:
+        std::sync::RwLock<Option<Arc<crate::telemetry::capture_spool::CaptureSpool>>>,
     pub hit_counts: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     pub rules: std::sync::RwLock<Arc<hydra_filter_engine::CompiledSnapshot>>,
     pub epoch: String,
@@ -35,6 +53,16 @@ pub struct Telemetry {
     pub dropped: AtomicU64,
     pub rejected: AtomicU64,
     pub udp_dropped: AtomicU64,
+    /// Capture events dropped or refused (capability gate, projection, budget).
+    pub capture_unsupported: AtomicU64,
+    pub capture_dropped: AtomicU64,
+    /// Live capture-capable telemetry subscribers. Capture events are published
+    /// only while this is non-zero; otherwise they are counted and dropped
+    /// locally instead of pretending Core will persist them.
+    capture_capable: AtomicU64,
+    /// Capture was configured on but could not be opened; the relay runs without
+    /// it and the status must say so instead of reporting zeroes as healthy.
+    capture_unavailable: AtomicBool,
     pub events: broadcast::Sender<v1::Event>,
     pub permits: Arc<Semaphore>,
     pub subscribers: Arc<Semaphore>,
@@ -60,6 +88,8 @@ impl Telemetry {
             scanner: std::sync::RwLock::new(None),
             critical: std::sync::RwLock::new(None),
             protocols: std::sync::RwLock::new(None),
+            capture: std::sync::RwLock::new(None),
+            capture_spool: std::sync::RwLock::new(None),
             hit_counts: std::sync::Mutex::new(Default::default()),
             rules: std::sync::RwLock::new(Arc::new(
                 hydra_filter_engine::CompiledSnapshot::compile(
@@ -74,6 +104,10 @@ impl Telemetry {
             dropped: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             udp_dropped: AtomicU64::new(0),
+            capture_unsupported: AtomicU64::new(0),
+            capture_dropped: AtomicU64::new(0),
+            capture_capable: AtomicU64::new(0),
+            capture_unavailable: AtomicBool::new(false),
             events,
             permits: Arc::new(Semaphore::new(max_flows)),
             subscribers: Arc::new(Semaphore::new(4)),
@@ -112,6 +146,84 @@ impl Telemetry {
             })
             .clone()
     }
+    /// Record that capture was configured but is not running.
+    pub fn mark_capture_unavailable(&self) {
+        self.capture_unavailable.store(true, Ordering::Release);
+    }
+
+    /// True when capture is configured but could not be started.
+    ///
+    /// The status owner (Task 8 `control.rs`) must report this instead of
+    /// `capture_protocol_version = 1`; `capture_runtime()` already returns
+    /// `None` in that case, so a status built from it is honest either way.
+    #[allow(dead_code)] // Consumed by the status wiring that reads it explicitly.
+    pub fn capture_unavailable(&self) -> bool {
+        self.capture_unavailable.load(Ordering::Acquire)
+    }
+
+    /// Install the capture runtime (store + reparse workers) once at startup.
+    pub fn install_capture(&self, runtime: Arc<CaptureRuntime>) {
+        *self.capture.write().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
+    }
+
+    /// The running capture store and workers, if capture is enabled.
+    ///
+    /// Task 8 (bounded body fetch) reads raw prefixes through the returned
+    /// store; it is stable for the process lifetime, not per flow.
+    pub fn capture_runtime(&self) -> Option<(Arc<CaptureStore>, Arc<CaptureWorkers>)> {
+        self.capture
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|runtime| (runtime.store.clone(), runtime.workers.clone()))
+    }
+
+    /// Take the capture runtime out for an off-runtime shutdown.
+    ///
+    /// Dropping the store/worker graph joins threads, so it must never run on a
+    /// Tokio worker thread or while relay tasks are still using it.
+    pub fn take_capture(&self) -> Option<Arc<CaptureRuntime>> {
+        self.capture
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Install the durable capture-event spool (Task 10/11 wiring).
+    #[allow(dead_code)]
+    pub fn install_capture_spool(&self, spool: Arc<crate::telemetry::capture_spool::CaptureSpool>) {
+        *self
+            .capture_spool
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(spool);
+    }
+
+    /// The installed durable spool, if any. Task 11 reads it for status/replay.
+    #[allow(dead_code)]
+    pub fn capture_spool(&self) -> Option<Arc<crate::telemetry::capture_spool::CaptureSpool>> {
+        self.capture_spool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stable store handle for the bounded body-fetch RPC (Task 8).
+    pub fn capture_store(&self) -> Option<Arc<CaptureStore>> {
+        self.capture
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|runtime| runtime.store.clone())
+    }
+
+    /// Bounded, synchronous capture sink. Holds a weak telemetry handle so the
+    /// store/worker graph cannot keep the process alive in a cycle.
+    pub fn capture_sink(
+        self: &Arc<Self>,
+    ) -> Arc<dyn crate::inspection::capture::workers::CapturePublisher> {
+        CaptureSink::new(self)
+    }
+
     pub fn apply_history_services(&self, services: &[Service]) {
         if let Some(history) = self
             .history
@@ -122,6 +234,93 @@ impl Telemetry {
             history.apply_services(services);
         }
     }
+    /// Record that Core can consume capture events.    ///
+    /// Set from `StreamTelemetryRequest.capture_protocol_version`: an older Core
+    /// never receives capture events, so the Proxy counts them as unsupported
+    /// instead of dropping them silently on the wire.
+    // Consumed by the Task 10/11 spool wiring and the status counters; kept as
+    // the brief's interface rather than deleted and re-added.
+    #[allow(dead_code)]
+    pub fn set_capture_capable(&self, capable: bool) {
+        self.capture_capable
+            .store(u64::from(capable), Ordering::Release);
+    }
+
+    pub fn capture_capable(&self) -> bool {
+        self.capture_capable.load(Ordering::Acquire) > 0
+    }
+
+    /// A telemetry subscriber that declared capture support connected.
+    pub fn capture_stream_opened(&self) {
+        self.capture_capable.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// That subscriber disconnected; other subscribers keep capture enabled.
+    pub fn capture_stream_closed(&self) {
+        let mut current = self.capture_capable.load(Ordering::Acquire);
+        while current > 0 {
+            match self.capture_capable.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Publish one capture event on the live telemetry path.
+    ///
+    /// Returns `false` when Core is not capture-capable; the event is counted
+    /// as `capture_unsupported` and never buffered here. A projection that
+    /// cannot fit Core's per-event budget is counted as `capture_dropped` rather
+    /// than poisoning a whole batch. Live-only: durable spool replay is a later
+    /// task and is not claimed here.
+    pub fn capture(&self, event: crate::inspection::capture::workers::CaptureEvent) -> bool {
+        let Some(projected) = project_capture(&event.message) else {
+            self.capture_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let wire = v1::Event {
+            event_id: event.event_id,
+            occurred_at: Some(timestamp()),
+            service_id: event.message.service_id.clone(),
+            flow_id: event.message.flow_id.clone(),
+            payload: Some(Payload::Capture(projected)),
+            ..Default::default()
+        };
+        // The durable spool is the single delivery channel for capture events
+        // when it is installed: Core consumes it by sequence, so a second live
+        // copy would be a duplicate row. Without a spool (tests, an instance
+        // started before the spool existed) the live broadcast is used and the
+        // event stays explicitly live-only (`capture_sequence = 0`).
+        if let Some(spool) = self
+            .capture_spool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return match spool.try_admit(wire) {
+                crate::telemetry::capture_spool::AdmissionOutcome::Admitted => true,
+                _ => {
+                    self.capture_dropped.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            };
+        }
+        if !self.capture_capable() {
+            self.capture_unsupported.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.events.send(wire).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     pub fn decoder_error(&self, service: &str, flow: &str, reason: &str) {
         self.emit(
             service,
@@ -519,5 +718,117 @@ impl Drop for Flow {
                 history_truncated,
             }),
         );
+    }
+}
+
+/// Core's per-event field budget (`traffic::repository::field`). An event above
+/// it is rejected as a whole batch by Core, so a capture projection must stay
+/// under it or be dropped here with an explicit counter.
+pub(crate) const CORE_EVENT_BUDGET: usize = 49_152;
+
+/// Largest header block a capture event carries (12 KiB capture-content budget,
+/// distinct from L1's 16 KiB framing cap).
+const CAPTURE_HEADER_BYTES_BUDGET: usize = 12 * 1024;
+/// Largest number of ordered header/trailer fields in one event.
+const CAPTURE_FIELD_COUNT_BUDGET: usize = 64;
+
+/// Project a domain capture message onto the bounded wire shape.
+///
+/// Raw bytes never travel in the event: the projection carries `body_ref` plus
+/// a bounded preview. Headers, trailers, typed fields and the preview are
+/// truncated (with their `*_truncated` flags) until the encoded event fits
+/// Core's budget. Returns `None` only if the fixed part alone cannot fit, which
+/// is a programming error rather than a data condition.
+pub(crate) fn project_capture(
+    message: &hydra_domain::capture::CaptureMessage,
+) -> Option<v1::CaptureMessage> {
+    let mut capture = hydra_wire::capture::to_proto(message);
+    let mut header_bytes = capture
+        .headers
+        .iter()
+        .map(|field| field.name.len() + field.value.len())
+        .sum::<usize>();
+    if capture.headers.len() > CAPTURE_FIELD_COUNT_BUDGET
+        || header_bytes > CAPTURE_HEADER_BYTES_BUDGET
+    {
+        let mut kept = Vec::with_capacity(CAPTURE_FIELD_COUNT_BUDGET);
+        let mut used = 0usize;
+        for field in capture.headers.drain(..) {
+            let len = field.name.len() + field.value.len();
+            if kept.len() >= CAPTURE_FIELD_COUNT_BUDGET
+                || used.saturating_add(len) > CAPTURE_HEADER_BYTES_BUDGET
+            {
+                continue;
+            }
+            used = used.saturating_add(len);
+            kept.push(field);
+        }
+        capture.headers = kept;
+        capture.headers_truncated = true;
+        header_bytes = used;
+    }
+    if capture.trailers.len() > CAPTURE_FIELD_COUNT_BUDGET {
+        capture.trailers.truncate(CAPTURE_FIELD_COUNT_BUDGET);
+        capture.trailers_truncated = true;
+    }
+    let _ = header_bytes;
+    if capture.encoded_len() <= CORE_EVENT_BUDGET {
+        return Some(capture);
+    }
+    // Supplemental data goes first, in reverse priority: typed fields, then
+    // trailers, then headers, then the preview. The raw reference stays.
+    if capture.fields.is_some() {
+        capture.fields = None;
+        capture.fields_truncated = true;
+        if capture.encoded_len() <= CORE_EVENT_BUDGET {
+            return Some(capture);
+        }
+    }
+    if !capture.trailers.is_empty() {
+        capture.trailers.clear();
+        capture.trailers_truncated = true;
+        if capture.encoded_len() <= CORE_EVENT_BUDGET {
+            return Some(capture);
+        }
+    }
+    while !capture.headers.is_empty() {
+        capture.headers.pop();
+        capture.headers_truncated = true;
+        if capture.encoded_len() <= CORE_EVENT_BUDGET {
+            return Some(capture);
+        }
+    }
+    if !capture.preview.is_empty() {
+        capture.preview.clear();
+        capture.preview_truncated = true;
+        if capture.encoded_len() <= CORE_EVENT_BUDGET {
+            return Some(capture);
+        }
+    }
+    None
+}
+
+/// Bounded, synchronous capture sink for the relay and reparse workers.
+///
+/// Publication is an enqueue onto the existing bounded telemetry broadcast; it
+/// never awaits, never touches disk and never blocks on Core. The telemetry
+/// handle is weak so the store/worker graph cannot form a reference cycle.
+pub struct CaptureSink {
+    telemetry: std::sync::Weak<Telemetry>,
+}
+
+impl CaptureSink {
+    pub fn new(telemetry: &Arc<Telemetry>) -> Arc<Self> {
+        Arc::new(Self {
+            telemetry: Arc::downgrade(telemetry),
+        })
+    }
+}
+
+impl crate::inspection::capture::workers::CapturePublisher for CaptureSink {
+    fn publish(&self, event: crate::inspection::capture::workers::CaptureEvent) {
+        if let Some(telemetry) = self.telemetry.upgrade() {
+            telemetry.capture(event);
+        }
     }
 }

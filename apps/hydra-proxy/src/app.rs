@@ -5,7 +5,7 @@ use hydra_wire::v1::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub async fn run(config: Config) -> anyhow::Result<()> {
+pub async fn run(mut config: Config) -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     // Acquire the exclusive management socket before opening shared state stores.
     let listener = security::bind(&config.socket, config.socket_mode).await?;
@@ -15,7 +15,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."));
     let request_checks = crate::request_checks::Checks::open(
         &state_directory.join("request-checkers"),
-        config.request_checkers,
+        std::mem::take(&mut config.request_checkers),
     )?;
     let telemetry = Telemetry::with_request_checks(config.limits.max_flows, request_checks);
     if let Some(pattern) = config.flag_pattern.as_ref() {
@@ -64,7 +64,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let plugin_directory = config
         .state_file
         .parent()
-        .unwrap_or(std::path::Path::new("."))
+        .unwrap_or_else(|| std::path::Path::new("."))
         .join("protocols");
     let protocols = crate::inspection::protocols::Protocols::open(plugin_directory).await?;
     *telemetry
@@ -84,9 +84,64 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         )
         .await?,
     );
-    let manager = Manager::new(config.limits, telemetry.clone(), shutdown.clone());
+    let manager = Manager::new(config.limits.clone(), telemetry.clone(), shutdown.clone());
 
-    let state = State::start(config.state_file, config.snapshot, manager, telemetry).await?;
+    // Capture is on by default (raw visibility is the product behaviour) and
+    // bounded by the validated config. When it is disabled nothing is opened and
+    // the relay behaves exactly as before.
+    let state_directory = config
+        .state_file
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let capture = if config.capture.enabled {
+        match open_capture(&config, &state_directory, &telemetry, &shutdown) {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                // Capture is observational: a store that cannot be opened must not
+                // take the relay down, but it must never look enabled either.
+                telemetry.mark_capture_unavailable();
+                tracing::error!(%error, "capture unavailable; relay continues without capture");
+                None
+            }
+        }
+    } else {
+        tracing::info!("capture disabled by config");
+        None
+    };
+
+    let state = State::start(
+        config.state_file,
+        config.snapshot,
+        manager,
+        telemetry.clone(),
+    )
+    .await?;
+    // Capture retention is a control-path timer, never on the relay path.
+    if let Some(runtime) = capture.as_ref() {
+        let evict_store = runtime.store.clone();
+        let capture_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = capture_shutdown.cancelled() => break,
+                    _ = tick.tick() => {
+                        let store = evict_store.clone();
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .min(i64::MAX as u128) as i64;
+                        // `evict_expired` waits for the store worker: keep it off
+                        // the async runtime's worker threads.
+                        let _ = tokio::task::spawn_blocking(move || store.evict_expired(now)).await;
+                    }
+                }
+            }
+        });
+    }
     let rpc = Rpc {
         diagnostics: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         state: state.clone(),
@@ -127,7 +182,97 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .await;
     shutdown.cancel();
     state.stop().await;
+    if capture.is_some() {
+        // Relay traffic has stopped; join the capture workers, store worker and
+        // spool writer on a blocking thread so shutdown can never deadlock a
+        // runtime worker.
+        let telemetry = telemetry.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(telemetry.take_capture());
+        })
+        .await;
+    }
     let _ = tokio::fs::remove_file(&config.socket).await;
     result?;
     Ok(())
+}
+
+/// Open the capture store, its reparse workers and the durable event spool.
+///
+/// Path resolution: the configured root wins, else the installed default
+/// (`/var/lib/hydra-proxy/...`, inside the unit's `ReadWritePaths`). If that root
+/// cannot be used (an unprivileged or uninstalled instance), the state directory
+/// is used instead with an explicit warning. Capture never silently pretends to
+/// be enabled: a failure here is reported to the caller, which disables capture
+/// and marks the status.
+fn open_capture(
+    config: &Config,
+    state_directory: &std::path::Path,
+    telemetry: &std::sync::Arc<crate::telemetry::Telemetry>,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<std::sync::Arc<crate::telemetry::CaptureRuntime>> {
+    use crate::inspection::capture::store::CaptureStore;
+    use crate::inspection::capture::workers::CaptureWorkers;
+    use crate::telemetry::capture_spool::CaptureSpool;
+
+    // The store creates its own root (0700, owned) so the privacy check is
+    // satisfied; a root it cannot create falls back to the state directory.
+    let store = with_fallback(
+        &config.capture.store_path(),
+        state_directory.join("capture"),
+        "capture",
+        |path| CaptureStore::open(&config.capture.store_config_at(path.to_path_buf())),
+    )?;
+    tracing::info!(path = %store.0.display(), "capture store opened");
+    let store = store.1;
+
+    let spool = with_fallback(
+        &config.capture.spool_path(),
+        state_directory.join("capture-spool"),
+        "capture-spool",
+        |path| CaptureSpool::open(&config.capture.spool_config_at(path.to_path_buf())),
+    )?;
+    tracing::info!(
+        path = %spool.0.display(),
+        epoch = %spool.1.epoch(),
+        "capture spool opened"
+    );
+    telemetry.install_capture_spool(spool.1);
+
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        telemetry.capture_sink(),
+        config.capture.workers_config(),
+        shutdown.clone(),
+    );
+    let runtime = std::sync::Arc::new(crate::telemetry::CaptureRuntime { store, workers });
+    telemetry.install_capture(runtime.clone());
+    Ok(runtime)
+}
+
+/// Open `requested`, or `fallback` when the requested root is unusable.
+///
+/// The downgrade is logged, never silent: an operator must be able to see that
+/// capture landed outside the installed path.
+fn with_fallback<T>(
+    requested: &std::path::Path,
+    fallback: std::path::PathBuf,
+    name: &str,
+    open: impl Fn(&std::path::Path) -> anyhow::Result<T>,
+) -> anyhow::Result<(std::path::PathBuf, T)> {
+    match open(requested) {
+        Ok(value) => Ok((requested.to_path_buf(), value)),
+        Err(primary) => {
+            tracing::warn!(
+                error = %primary,
+                requested = %requested.display(),
+                fallback = %fallback.display(),
+                "capture root is unusable; using the state directory"
+            );
+            let value = open(&fallback).map_err(|error| {
+                anyhow::anyhow!("{name} failed at {} and at the fallback: {error}", requested.display())
+            })?;
+            Ok((fallback, value))
+        }
+    }
 }

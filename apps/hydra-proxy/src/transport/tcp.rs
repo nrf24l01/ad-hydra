@@ -1,9 +1,10 @@
 use crate::{
     config::Limits,
-    inspection::{domain_value, network_fields},
+    inspection::{capture::relay::FlowCapture, domain_value, network_fields},
     telemetry::{Flow, Telemetry},
     transport::{RelayBase, RelayTransport},
 };
+use hydra_domain::capture::CaptureDirection;
 use hydra_domain::{Action, Service};
 use hydra_protocol_sdk::Direction;
 use std::{
@@ -92,7 +93,8 @@ pub async fn listen(
                         let(cr,cw)=tokio::io::split(client);let(ur,uw)=tokio::io::split(upstream);
                         let idle=Duration::from_millis(budget.idle(limits.tcp_idle_ms));
                         let (block_tx,block_rx)=mpsc::channel(1);
-                        let context=Context{base:RelayBase::new(config.clone(),addr,telemetry.clone(),decoder.clone()),flow:&flow,idle,last_activity:Mutex::new(tokio::time::Instant::now())};
+                        let capture=FlowCapture::new(&telemetry,&config,&flow.id);
+                        let context=Context{base:RelayBase::new(config.clone(),addr,telemetry.clone(),decoder.clone()),flow:&flow,idle,last_activity:Mutex::new(tokio::time::Instant::now()),capture};
                         tokio::select! {
                             result=async { tokio::try_join!(client_to_server(cr,uw,&context,block_tx),server_to_client(ur,cw,&context,block_rx)) } => { result?; },
                             _=context.expire_when_idle()=>return Err(std::io::ErrorKind::TimedOut.into()),
@@ -110,7 +112,9 @@ struct Context<'a> {
     flow: &'a Flow,
     idle: Duration,
     last_activity: Mutex<tokio::time::Instant>,
+    capture: Option<Arc<FlowCapture>>,
 }
+
 impl Context<'_> {
     fn activity(&self) {
         *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
@@ -129,7 +133,32 @@ impl Context<'_> {
             tokio::time::sleep(remaining).await;
         }
     }
+
+    /// Feed observed relay bytes to capture before any forwarding decision.
+    /// Never awaits and never changes the bytes that are forwarded.
+    fn capture_bytes(&self, direction: Direction, bytes: &[u8]) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        capture.on_bytes(capture_direction(direction), bytes);
+    }
+
+    /// Close one capture direction: `eof` is a clean half-close.
+    fn capture_finish(&self, direction: Direction, reason: &'static str) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        capture.finish(capture_direction(direction), reason);
+    }
 }
+
+fn capture_direction(direction: Direction) -> CaptureDirection {
+    match direction {
+        Direction::ClientToServer => CaptureDirection::ClientToServer,
+        Direction::ServerToClient => CaptureDirection::ServerToClient,
+    }
+}
+
 impl RelayTransport for Context<'_> {
     fn base(&self) -> &RelayBase {
         &self.base
@@ -198,6 +227,9 @@ async fn client_to_server(
             Err(error) => return Err(error.into()),
         };
         if n == 0 {
+            // Clean half-close: this direction's capture completes; the
+            // opposite direction keeps running.
+            c.capture_finish(Direction::ClientToServer, "eof");
             // A partial HTTP message must remain byte-transparent; no decision is claimed on it.
             let pending = c
                 .decoder
@@ -219,6 +251,9 @@ async fn client_to_server(
             return Ok(());
         }
         c.activity();
+        // Capture sees every observed byte before any forwarding decision. It
+        // is framing + bounded admission only and never awaits.
+        c.capture_bytes(Direction::ClientToServer, &buf[..n]);
         if !c
             .flow
             .protection
@@ -338,6 +373,7 @@ async fn server_to_client(
             result=read.read(&mut buf)=>result?,
         };
         if n == 0 {
+            c.capture_finish(Direction::ServerToClient, "eof");
             let result = c
                 .decoder
                 .lock()
@@ -364,6 +400,7 @@ async fn server_to_client(
             return Ok(());
         }
         c.activity();
+        c.capture_bytes(Direction::ServerToClient, &buf[..n]);
         if !c
             .flow
             .protection

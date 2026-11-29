@@ -571,6 +571,27 @@ so a failure at byte 0 is distinguishable from an absent offset; `durable_prefix
 `UNSPECIFIED = 0` and `opaque = 6` with no renumbering; `AckCapture` and `GetCaptureBody` are
 additive RPCs.
 
-Capture is **off by default** (`capture.enabled=false`) and a default install does not show captured
-traffic. No RSS/CPU/load guarantee is claimed before measurement. Implementation status and open
-release gates are tracked in `docs/HANDOFF.md`; nothing here asserts that the rework is deployed.
+Capture is **off by the compiled default** (`capture.enabled=false`) so an existing config and an
+unprivileged instance keep their behaviour. A **fresh install enables it explicitly** through the
+installer's `capture` block (`enabled=true`, `path=/var/lib/hydra-proxy/capture-store`,
+`spool_path=/var/lib/hydra-proxy/capture-spool`, both inside the unit's `ReadWritePaths`), so the
+feature is usable on deployment without a manual edit. An **upgrade preserves the operator's config**
+and enabling capture there is one documented edit; nothing is silently activated on a host. When
+capture is enabled but its root is unusable, the Proxy logs a warning, falls back to the state
+directory, and reports the truth through `ProxyStatus` rather than pretending to capture.
+
+- **ADR-C10** capture delivery is the durable spool, not the live broadcast, once the spool is open:
+  `Telemetry::capture` admits into `CaptureSpool` (`capture_sequence` assigned by the writer) and the
+  live `events` broadcast carries only legacy, live-only events. Without a spool the live path is
+  used and the event stays explicitly live-only (`capture_sequence = 0`). A capture-capable
+  subscriber is one that declares `capture_protocol_version >= 1`; the capability is counted per
+  subscriber so one non-capturing Core cannot disable capture for another.
+- **ADR-C11** the relay capture pipeline is one `FlowCapture` per flow (one `CapturePipeline` per
+  direction) with a bounded cross-direction `CaptureLink` for request methods and tunnel signals.
+  Request methods are recorded at request header completion, before the header block is forwarded;
+  an unknown method makes the response `opaque` (`method_unknown`) and HEAD is never guessed. Raw
+  bytes are the primary artifact: a framing failure keeps every following byte in an unframed
+  accumulator up to the 8 MiB message cap, so an `opaque` message reports the whole observed prefix.
+
+No RSS/CPU/load guarantee is claimed before measurement. Implementation status and open release
+gates are tracked in `docs/HANDOFF.md`; nothing here asserts that the rework is deployed.

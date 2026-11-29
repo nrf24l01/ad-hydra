@@ -29,11 +29,30 @@ impl Limits {
         Duration::from_millis(self.udp_idle_ms)
     }
 }
+/// Installed capture-store root; matches the systemd unit's writable path.
+pub const DEFAULT_CAPTURE_PATH: &str = "/var/lib/hydra-proxy/capture-store";
+/// Installed durable capture-event spool root.
+pub const DEFAULT_CAPTURE_SPOOL_PATH: &str = "/var/lib/hydra-proxy/capture-spool";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
+    /// Capture switch.
+    ///
+    /// The **compiled default stays `false`** so an existing config that predates
+    /// capture keeps its behaviour and an unprivileged instance never tries to
+    /// create `/var/lib/hydra-proxy`. A fresh install ships an explicit
+    /// `capture.enabled = true` block (installer-owned, validated here), so the
+    /// feature is usable on deployment without a manual edit. An upgrade keeps
+    /// the operator's config: enabling capture is one documented edit.
     pub enabled: bool,
-    pub path: PathBuf,
+    /// Capture store root. `None` uses the installed default
+    /// (`/var/lib/hydra-proxy/capture-store`); a config value overrides it.
+    pub path: Option<PathBuf>,
+    /// Durable capture-event spool root. `None` uses the installed default
+    /// (`/var/lib/hydra-proxy/capture-spool`).
+    pub spool_path: Option<PathBuf>,
+    pub spool_quota_bytes: u64,
     pub quota_bytes: u64,
     pub ttl_ms: u64,
     pub ram_bytes: u64,
@@ -49,10 +68,11 @@ pub struct CaptureConfig {
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            // Task 7 enables the relay pipeline; the store itself is inert
-            // until something opens it.
             enabled: false,
-            path: PathBuf::from("/var/lib/hydra/proxy/capture-store"),
+            // Must match the systemd unit's `ReadWritePaths=/var/lib/hydra-proxy`.
+            path: Some(PathBuf::from(DEFAULT_CAPTURE_PATH)),
+            spool_path: Some(PathBuf::from(DEFAULT_CAPTURE_SPOOL_PATH)),
+            spool_quota_bytes: 64 * 1024 * 1024,
             quota_bytes: 256 * 1024 * 1024,
             ttl_ms: 3_600_000,
             ram_bytes: 64 * 1024 * 1024,
@@ -68,10 +88,36 @@ impl Default for CaptureConfig {
 }
 
 impl CaptureConfig {
+    /// The capture store root: the configured path, else the installed default.
+    pub fn store_path(&self) -> PathBuf {
+        self.path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_PATH))
+    }
+
+    /// The durable spool root: the configured path, else the installed default.
+    pub fn spool_path(&self) -> PathBuf {
+        self.spool_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_SPOOL_PATH))
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(path) = self.path.as_ref() {
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "capture_store.path must not be empty"
+            );
+        }
+        if let Some(path) = self.spool_path.as_ref() {
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "capture_spool.path must not be empty"
+            );
+        }
         ensure!(
-            !self.path.as_os_str().is_empty(),
-            "capture_store.path is required"
+            (8 * 1024 * 1024..=512 * 1024 * 1024).contains(&self.spool_quota_bytes),
+            "capture_spool.quota_bytes must be 8 MiB..512 MiB"
         );
         ensure!(
             (32 * 1024 * 1024..=2 * 1024 * 1024 * 1024).contains(&self.quota_bytes),
@@ -116,6 +162,17 @@ impl CaptureConfig {
         Ok(())
     }
 
+    /// Durable spool config for the given root.
+    pub fn spool_config_at(
+        &self,
+        path: PathBuf,
+    ) -> crate::telemetry::capture_spool::CaptureSpoolConfig {
+        crate::telemetry::capture_spool::CaptureSpoolConfig {
+            path,
+            quota_bytes: self.spool_quota_bytes,
+        }
+    }
+
     pub fn workers_config(&self) -> crate::inspection::capture::workers::WorkersConfig {
         crate::inspection::capture::workers::WorkersConfig {
             workers: self.workers,
@@ -125,9 +182,14 @@ impl CaptureConfig {
         }
     }
 
-    pub fn store_config(&self) -> crate::inspection::capture::store::CaptureStoreConfig {
+    /// Store config for the given root (the caller resolves the default and any
+    /// writability fallback, so the store never guesses a path).
+    pub fn store_config_at(
+        &self,
+        path: PathBuf,
+    ) -> crate::inspection::capture::store::CaptureStoreConfig {
         crate::inspection::capture::store::CaptureStoreConfig {
-            path: self.path.clone(),
+            path,
             quota_bytes: self.quota_bytes,
             ttl_ms: self.ttl_ms,
             ram_bytes: self.ram_bytes,
@@ -203,12 +265,22 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::CaptureConfig;
+    use super::{CaptureConfig, DEFAULT_CAPTURE_PATH, DEFAULT_CAPTURE_SPOOL_PATH};
+    use std::path::PathBuf;
 
     #[test]
     fn capture_defaults_match_the_approved_bounds() {
         let capture = CaptureConfig::default();
-        assert!(!capture.enabled);
+        assert!(
+            !capture.enabled,
+            "the compiled default stays off; a fresh install enables it explicitly"
+        );
+        assert_eq!(capture.store_path().to_string_lossy(), DEFAULT_CAPTURE_PATH);
+        assert_eq!(
+            capture.spool_path().to_string_lossy(),
+            DEFAULT_CAPTURE_SPOOL_PATH
+        );
+        assert_eq!(capture.spool_quota_bytes, 64 * 1024 * 1024);
         assert_eq!(capture.quota_bytes, 256 * 1024 * 1024);
         assert_eq!(capture.ttl_ms, 3_600_000);
         assert_eq!(capture.ram_bytes, 64 * 1024 * 1024);
@@ -228,7 +300,7 @@ mod tests {
     #[test]
     fn capture_rejects_out_of_range_bounds() {
         type Case = (&'static str, fn(&mut CaptureConfig));
-        let cases: [Case; 10] = [
+        let cases: [Case; 14] = [
             ("quota below 32 MiB", |c| c.quota_bytes = 8 * 1024 * 1024),
             ("quota above 2 GiB", |c| {
                 c.quota_bytes = 4 * 1024 * 1024 * 1024
@@ -243,6 +315,12 @@ mod tests {
             ("job count", |c| c.jobs = 0),
             ("metadata byte bound", |c| c.metadata_bytes = 0),
             ("gate bound", |c| c.gate_ms = 5_001),
+            ("spool quota floor", |c| c.spool_quota_bytes = 1024),
+            ("spool quota ceiling", |c| {
+                c.spool_quota_bytes = 1024 * 1024 * 1024;
+            }),
+            ("empty store path", |c| c.path = Some(PathBuf::new())),
+            ("empty spool path", |c| c.spool_path = Some(PathBuf::new())),
         ];
         for (label, mutate) in cases {
             let mut capture = CaptureConfig::default();
@@ -272,7 +350,10 @@ mod tests {
             mutate(&mut capture);
             assert!(capture.validate().is_ok(), "{label}: config rejected");
             assert!(
-                capture.store_config().validate().is_ok(),
+                capture
+                    .store_config_at(capture.store_path())
+                    .validate()
+                    .is_ok(),
                 "{label}: store rejected a valid config"
             );
         }
@@ -281,11 +362,11 @@ mod tests {
     #[test]
     fn capture_maps_to_the_store_config() {
         let capture = CaptureConfig {
-            path: "/tmp/hydra-capture-config".into(),
+            path: Some("/tmp/hydra-capture-config".into()),
             ..CaptureConfig::default()
         };
-        let store = capture.store_config();
-        assert_eq!(store.path, capture.path);
+        let store = capture.store_config_at(capture.store_path());
+        assert_eq!(store.path, capture.store_path());
         assert_eq!(store.quota_bytes, capture.quota_bytes);
         assert_eq!(store.ttl_ms, capture.ttl_ms);
         assert_eq!(store.ram_bytes, capture.ram_bytes);

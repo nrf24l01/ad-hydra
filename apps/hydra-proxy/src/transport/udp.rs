@@ -54,6 +54,8 @@ struct Context {
     flow: Flow,
     last: AtomicU64,
     start: Instant,
+    /// One datagram is one message; the pipeline never concatenates datagrams.
+    capture: Option<Arc<crate::inspection::capture::relay::FlowCapture>>,
 }
 impl RelayTransport for Context {
     fn base(&self) -> &RelayBase {
@@ -87,6 +89,21 @@ impl Context {
     fn inspect(&self, direction: Direction, bytes: &[u8]) -> bool {
         // Retain observed bytes before enforcement, matching TCP history.
         self.flow.record_history(direction, bytes);
+        // Capture is observational: one datagram is one message in its
+        // direction, never concatenated with the next datagram.
+        if let Some(capture) = &self.capture {
+            capture.on_datagram(
+                match direction {
+                    Direction::ClientToServer => {
+                        hydra_domain::capture::CaptureDirection::ClientToServer
+                    }
+                    Direction::ServerToClient => {
+                        hydra_domain::capture::CaptureDirection::ServerToClient
+                    }
+                },
+                bytes,
+            );
+        }
         let size_fields = self
             .flow
             .body_sizes
@@ -235,7 +252,8 @@ pub async fn listen(
            let mut flow=telemetry.open(&config,client,permit);
            flow.protection=Some(lease);
            let decoder=telemetry.protocols.read().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|p|match p.session(&config.id,&config.protocol_id){Ok(s)=>Some(s),Err(_)=>{telemetry.decoder_error(&config.id,&flow.id,"decoder_initialization_failed");None}});
-           let context=Arc::new(Context{base:RelayBase::new(config,client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start});
+           let capture=crate::inspection::capture::relay::FlowCapture::new(&telemetry,&config,&flow.id);
+           let context=Arc::new(Context{base:RelayBase::new(config,client,telemetry.clone(),Arc::new(Mutex::new(decoder))),flow,last:AtomicU64::new(start.elapsed().as_millis() as u64),start,capture});
            let task=replies.spawn(reply(socket.clone(),listener.clone(),context.clone()));
            entry.insert(Session{socket,context,task});
           }
@@ -246,6 +264,11 @@ pub async fn listen(
            match s.socket.try_send(&payload){Ok(sent)if sent==n=>{s.context.flow.forwarded(n,true);},_=>{telemetry.drop_udp(&budget);}}
           }
          }
+        }
+    }
+    for session in sessions.values() {
+        if let Some(capture) = &session.context.capture {
+            capture.finish_all("eof");
         }
     }
     sessions.clear();
