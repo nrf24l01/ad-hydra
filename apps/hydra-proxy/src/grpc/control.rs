@@ -91,7 +91,7 @@ impl ProxyControl for Rpc {
                 .iter()
                 .map(|(id, n)| (id.clone(), *n))
                 .collect(),
-            ..Default::default()
+            ..capture_status(t)
         }))
     }
     async fn get_request_checker_settings(
@@ -543,7 +543,89 @@ impl ProxyControl for Rpc {
         };
         Ok(Response::new(result))
     }
+
+    /// Advance the durable capture ACK watermark after Core's commit.
+    ///
+    /// This is the real spool path, not a stub: the installed `CaptureSpool`
+    /// owns the epoch, persists the floor and trims only below it. `unavailable`
+    /// is reserved for "capture/spool is disabled or stopped"; a foreign epoch
+    /// is `failed_precondition` so Core can never acknowledge a watermark the
+    /// current spool cannot honour.
+    async fn ack_capture(
+        &self,
+        request: Request<v1::AckCaptureRequest>,
+    ) -> Result<Response<v1::AckCaptureReply>, Status> {
+        let r = request.into_inner();
+        check_provenance(r.actor.as_ref(), &r.request_id)?;
+        if r.proxy_epoch_id.is_empty() || r.proxy_epoch_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid capture epoch"));
+        }
+        let spool = self
+            .state
+            .telemetry
+            .capture_spool()
+            .ok_or_else(|| Status::unavailable("capture spool disabled"))?;
+        let epoch = spool.epoch().to_owned();
+        if epoch != r.proxy_epoch_id {
+            return Err(Status::failed_precondition("capture epoch changed"));
+        }
+        // The spool applies the floor on its writer thread (fsync before trim);
+        // bound the wait so a stuck disk cannot pin a control connection.
+        let acknowledged = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            spool.ack(&r.proxy_epoch_id, r.through_sequence),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("capture ack timeout"))?
+        .map_err(|_| Status::unavailable("capture spool unavailable"))?;
+        Ok(Response::new(v1::AckCaptureReply {
+            acknowledged_through: acknowledged,
+            proxy_epoch_id: epoch,
+        }))
+    }
 }
+/// Real capture/spool counters for `GetStatus`.
+///
+/// Every field is read from the live runtime (store, reparse workers, spool).
+/// When capture is disabled the store/spool fields are honestly zero while
+/// `capture_protocol_version` still advertises `1`, because this build
+/// implements the protocol and refuses capture operations with a typed error
+/// rather than looking like an old Proxy.
+fn capture_status(t: &crate::telemetry::Telemetry) -> v1::ProxyStatus {
+    let capture = t.capture_runtime();
+    let store = capture.as_ref().map(|(store, _)| store.counters());
+    let workers = capture.as_ref().map(|(_, workers)| {
+        let counters = workers.counters();
+        // `dropped_non_final` is the honest reparse-lag signal: jobs the bounded
+        // queue could not keep. `stale` is expected coalescing, not lag.
+        (workers.queue_depth(), counters.dropped_non_final)
+    });
+    let spool = t.capture_spool().map(|spool| spool.status());
+    v1::ProxyStatus {
+        capture_store_bytes: store.map_or(0, |counters| counters.bytes),
+        capture_store_messages: store.map_or(0, |counters| counters.messages),
+        capture_store_evicted: store.map_or(0, |counters| counters.evicted),
+        capture_worker_queue_depth: workers.map_or(0, |(depth, _)| depth),
+        capture_reparse_lag: workers.map_or(0, |(_, lag)| lag),
+        capture_spool_path_hash: spool
+            .as_ref()
+            .map(|status| status.path_hash.clone())
+            .unwrap_or_default(),
+        capture_spool_durable_sequence: spool.as_ref().map_or(0, |status| status.durable_seq),
+        capture_spool_acked_floor: spool.as_ref().map_or(0, |status| status.acked_floor),
+        capture_spool_degraded: spool.as_ref().is_some_and(|status| status.degraded),
+        // This Proxy *implements* capture protocol v1 unconditionally, so a
+        // consumer can always attempt replay/body reads and receive a typed
+        // refusal. Whether capture is actually enabled at runtime is a separate
+        // fact carried by the live counters and by the typed
+        // `capture_disabled`/`capture spool disabled` RPC errors: advertising
+        // `0` here would make a disabled-but-capable Proxy look like an old
+        // build and strand the consumer forever.
+        capture_protocol_version: 1,
+        ..Default::default()
+    }
+}
+
 fn checker_settings(settings: crate::request_checks::Settings) -> v1::RequestCheckerSettings {
     v1::RequestCheckerSettings {
         revision: settings.revision,

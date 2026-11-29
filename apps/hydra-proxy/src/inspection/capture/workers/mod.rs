@@ -445,6 +445,16 @@ impl CaptureWorkers {
         }
     }
 
+    /// Jobs currently waiting in the reparse queue.
+    ///
+    /// `counters().queued` is cumulative admissions, so it can never answer
+    /// "how deep is the queue right now". `GetStatus` needs the live depth to
+    /// report real reparse pressure instead of a misleading zero.
+    pub fn queue_depth(&self) -> u64 {
+        let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.len() as u64
+    }
+
     /// Re-enqueue durable-but-unparsed messages and republish persisted finals.
     ///
     /// `start` already performs this for the store's recovery report; this is

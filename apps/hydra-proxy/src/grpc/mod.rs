@@ -1,3 +1,8 @@
+#[cfg(test)]
+mod capture_ack_tests;
+mod capture_body;
+#[cfg(test)]
+mod capture_status_tests;
 mod control;
 mod diagnostics;
 mod telemetry;

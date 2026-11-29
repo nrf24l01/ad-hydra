@@ -1,0 +1,1132 @@
+//! Bounded, authenticated raw capture body fetch.
+//!
+//! Raw bytes stay in the Proxy capture store. Core only resolves the message
+//! row (flow, service and bounded `body_ref`), authenticates the operator,
+//! audits one metadata-only row per read and proxies a single bounded chunk.
+//! There is no path, store id or arbitrary destination in the public route.
+
+use super::Traffic;
+use crate::{infrastructure::proxy_client, modules::audit};
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use hydra_domain::capture::{CaptureMessageId, MAX_MESSAGE_BYTES};
+use hydra_wire::v1;
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::json;
+use utoipa::IntoParams;
+
+/// Default page size for a body read.
+pub const DEFAULT_BODY_LIMIT: u32 = 65_536;
+/// Hard maximum for one body read, independent of `MAX_MESSAGE_BYTES`.
+pub const MAX_BODY_LIMIT: u32 = 262_144;
+
+/// One bounded raw prefix chunk. `total_len` is the currently committed length,
+/// not the declared wire length and not a persisted availability promise.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BodyChunk {
+    pub data: Vec<u8>,
+    pub total_len: u64,
+    pub generation: u64,
+    pub eof: bool,
+    pub placement: String,
+    pub state: String,
+    pub reason: String,
+}
+
+/// Typed body failures. The HTTP route maps these to explicit 404/409/410/503
+/// JSON codes; no server text, filesystem path or secret is exposed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyError {
+    NotFound,
+    Pending,
+    GenerationMismatch,
+    Evicted(&'static str),
+    Unavailable(&'static str),
+}
+
+impl BodyError {
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Pending | Self::GenerationMismatch => StatusCode::CONFLICT,
+            Self::Evicted(_) => StatusCode::GONE,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// Error codes use the repository's existing snake_case vocabulary so the
+    /// client allowlist (`not_found`, `evicted`, `expired`, ...) matches.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Pending => "pending",
+            Self::GenerationMismatch => "generation_mismatch",
+            Self::Evicted(reason) => match reason {
+                "expired" => "expired",
+                "store_tail_lost" => "store_tail_lost",
+                "unavailable" => "unavailable",
+                _ => "evicted",
+            },
+            // Never echo an internal reason string to the client.
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
+fn proxy_error(status: tonic::Status) -> BodyError {
+    match status.code() {
+        tonic::Code::NotFound => BodyError::NotFound,
+        tonic::Code::FailedPrecondition => match status.message() {
+            "capture_pending" => BodyError::Pending,
+            "generation_mismatch" => BodyError::GenerationMismatch,
+            "expired" => BodyError::Evicted("expired"),
+            "store_tail_lost" => BodyError::Evicted("store_tail_lost"),
+            "stale" | "store_evicted" | "capture_store_evicted" => BodyError::Evicted("evicted"),
+            "capture_disabled" => BodyError::Unavailable("capture_disabled"),
+            _ => BodyError::Unavailable("proxy_precondition"),
+        },
+        tonic::Code::Unavailable => {
+            if status.message() == "store_unavailable" {
+                // Bytes are no longer readable for this message: a typed 410,
+                // not a transient 503.
+                BodyError::Evicted("unavailable")
+            } else {
+                BodyError::Unavailable("proxy_unavailable")
+            }
+        }
+        tonic::Code::DeadlineExceeded => BodyError::Unavailable("proxy_timeout"),
+        tonic::Code::ResourceExhausted => BodyError::Unavailable("busy"),
+        _ => BodyError::Unavailable("proxy_unavailable"),
+    }
+}
+
+/// One row's bounded body reference. The row is authoritative for identity,
+/// generation and service ownership; it is never a promise that bytes exist.
+struct BodyTarget {
+    flow_id: String,
+    reference_message_id: String,
+    generation: u64,
+}
+
+fn wire_actor(actor: &audit::Actor) -> v1::Actor {
+    v1::Actor {
+        r#type: match actor.kind.as_str() {
+            "user" => 1,
+            "system" => 2,
+            "local_cli" => 3,
+            "service" => 4,
+            _ => 0,
+        },
+        user_id: actor.id.clone(),
+        username: actor.id.clone(),
+        ..Default::default()
+    }
+}
+
+impl Traffic {
+    /// Read one bounded raw-prefix chunk for an existing capture message.
+    ///
+    /// `actor` must be derived from the authenticated session, never from
+    /// request input. Exactly one metadata-only audit row is written for every
+    /// call, including not-found, pending and evicted outcomes.
+    pub async fn capture_body(
+        &self,
+        id: String,
+        generation: Option<u64>,
+        offset: u64,
+        limit: u32,
+        actor: audit::Actor,
+        request_id: String,
+    ) -> Result<BodyChunk, BodyError> {
+        let outcome = self
+            .fetch_body_chunk(&id, generation, offset, limit, &actor, &request_id)
+            .await;
+        let success = outcome.is_ok();
+        self.audit_body_read(&actor, &id, &request_id, offset, limit, success)
+            .await?;
+        outcome
+    }
+
+    async fn fetch_body_chunk(
+        &self,
+        id: &str,
+        generation: Option<u64>,
+        offset: u64,
+        limit: u32,
+        actor: &audit::Actor,
+        request_id: &str,
+    ) -> Result<BodyChunk, BodyError> {
+        if id.is_empty() || id.len() > 128 {
+            return Err(BodyError::NotFound);
+        }
+        if offset > MAX_MESSAGE_BYTES {
+            return Err(BodyError::Unavailable("invalid_range"));
+        }
+        let limit = limit.clamp(1, MAX_BODY_LIMIT);
+        let target = self.body_target(id).await?;
+        // The row owns the generation. A caller that names another generation
+        // must reload the row rather than receive a different prefix.
+        if let Some(requested) = generation
+            && requested != target.generation
+        {
+            return Err(BodyError::GenerationMismatch);
+        }
+        let socket = self
+            .proxy_socket()
+            .map(std::path::Path::to_path_buf)
+            .ok_or(BodyError::Unavailable("proxy_unavailable"))?;
+        let channel = proxy_client::connect(&socket)
+            .await
+            .map_err(|_| BodyError::Unavailable("proxy_unavailable"))?;
+        let reply = proxy_client::body::capture_body(
+            channel,
+            v1::GetCaptureBodyRequest {
+                flow_id: target.flow_id.clone(),
+                message_id: target.reference_message_id.clone(),
+                generation,
+                offset,
+                limit,
+                actor: Some(wire_actor(actor)),
+                request_id: request_id.to_owned(),
+            },
+        )
+        .await
+        .map_err(proxy_error)?;
+        validate_reply(reply, generation, offset, limit)
+    }
+
+    async fn body_target(&self, id: &str) -> Result<BodyTarget, BodyError> {
+        let target = id.to_owned();
+        let row = self
+            .auth
+            .db
+            .run(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len') FROM traffic_messages WHERE id=?1",
+                        [&target],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<i64>>(3)?,
+                                r.get::<_, Option<i64>>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?)
+            })
+            .await
+            .map_err(|_| BodyError::Unavailable("row_lookup"))?
+            .ok_or(BodyError::NotFound)?;
+        let (flow_id, service_id, reference_message_id, generation, prefix_len) = row;
+        // A row with no raw reference is a *legacy parsed message*: it is real
+        // traffic but no raw bytes were captured for it. That is the client's
+        // "no captured bytes" answer (404), never a transient 503.
+        let Some(reference_message_id) = reference_message_id else {
+            return Err(BodyError::NotFound);
+        };
+        if reference_message_id != id {
+            return Err(BodyError::Unavailable("body_ref_identity"));
+        }
+        // From here the row *claims* a raw reference, so a malformed or
+        // inconsistent reference is a server-side integrity fault, not a
+        // missing message: report it as unavailable with a distinct reason.
+        if flow_id.is_empty()
+            || flow_id.len() > 128
+            || service_id.is_empty()
+            || service_id.len() > 128
+        {
+            return Err(BodyError::Unavailable("body_ref_owner"));
+        }
+        let generation = generation
+            .filter(|value| *value >= 0)
+            .map(|value| value as u64)
+            .ok_or(BodyError::Unavailable("body_ref_generation"))?;
+        let prefix_len = prefix_len
+            .filter(|value| *value >= 0)
+            .map(|value| value as u64)
+            .ok_or(BodyError::Unavailable("body_ref_prefix"))?;
+        if generation != prefix_len || prefix_len > MAX_MESSAGE_BYTES {
+            return Err(BodyError::Unavailable("body_ref_length"));
+        }
+        let parsed =
+            CaptureMessageId::parse(id).ok_or(BodyError::Unavailable("invalid_body_ref"))?;
+        if parsed.flow_id != flow_id {
+            return Err(BodyError::Unavailable("body_ref_flow"));
+        }
+        Ok(BodyTarget {
+            flow_id,
+            reference_message_id,
+            generation,
+        })
+    }
+
+    async fn audit_body_read(
+        &self,
+        actor: &audit::Actor,
+        id: &str,
+        request_id: &str,
+        offset: u64,
+        limit: u32,
+        success: bool,
+    ) -> Result<(), BodyError> {
+        let actor = actor.clone();
+        let target = id.to_owned();
+        let request = request_id.to_owned();
+        self.auth
+            .db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                audit::append_change(
+                    &tx,
+                    &actor,
+                    "traffic.body.read",
+                    &target,
+                    &request,
+                    success,
+                    crate::modules::auth::now(),
+                    &json!({"offset": offset, "limit": limit}),
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| BodyError::Unavailable("audit"))
+    }
+}
+
+/// Validate the Proxy reply against the exact request and the documented
+/// bounds. This is the proof that a single response can never fetch the whole
+/// 8 MiB message or claim bytes outside the requested range.
+fn validate_reply(
+    reply: v1::GetCaptureBodyReply,
+    generation: Option<u64>,
+    offset: u64,
+    limit: u32,
+) -> Result<BodyChunk, BodyError> {
+    if reply.data.len() > limit as usize {
+        return Err(BodyError::Unavailable("invalid_range"));
+    }
+    if reply.total_len > MAX_MESSAGE_BYTES || reply.generation > MAX_MESSAGE_BYTES {
+        return Err(BodyError::Unavailable("invalid_range"));
+    }
+    if let Some(requested) = generation
+        && reply.generation != requested
+    {
+        return Err(BodyError::GenerationMismatch);
+    }
+    let end = offset.saturating_add(reply.data.len() as u64);
+    if !reply.data.is_empty() && end > reply.total_len {
+        return Err(BodyError::Unavailable("invalid_range"));
+    }
+    if reply.eof != (end >= reply.total_len) {
+        return Err(BodyError::Unavailable("invalid_range"));
+    }
+    Ok(BodyChunk {
+        data: reply.data,
+        total_len: reply.total_len,
+        generation: reply.generation,
+        eof: reply.eof,
+        placement: reply.placement,
+        state: reply.state,
+        reason: reply.reason,
+    })
+}
+
+/// Query parameters for the body route. Unknown parameters are rejected so a
+/// typo can never be mistaken for a different read.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in=Query)]
+#[serde(deny_unknown_fields)]
+pub struct BodyQuery {
+    /// Byte offset within the committed prefix; defaults to 0.
+    pub offset: Option<u64>,
+    /// Bytes to read; default 65,536, maximum 262,144.
+    pub limit: Option<u32>,
+    /// Optional generation guard from the message row.
+    pub generation: Option<u64>,
+}
+
+pub(super) struct BodyHttpError {
+    status: StatusCode,
+    code: &'static str,
+    request_id: String,
+}
+
+impl BodyHttpError {
+    fn new(status: StatusCode, code: &'static str, request_id: String) -> Self {
+        Self {
+            status,
+            code,
+            request_id,
+        }
+    }
+
+    fn from_body(error: BodyError, request_id: String) -> Self {
+        // The client sees only the allowlisted code; the specific internal
+        // reason is logged server-side so a 503 is diagnosable without ever
+        // putting a path, store id or secret in the response.
+        if let BodyError::Unavailable(reason) = error {
+            tracing::warn!(
+                request_id = %request_id,
+                reason,
+                "capture body read unavailable"
+            );
+        }
+        Self::new(error.status(), error.code(), request_id)
+    }
+}
+
+impl IntoResponse for BodyHttpError {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(json!({"error": self.code}))).into_response();
+        if let Ok(value) = HeaderValue::from_str(&self.request_id) {
+            response.headers_mut().insert("x-request-id", value);
+        }
+        response
+    }
+}
+
+#[utoipa::path(get,path="/api/v1/traffic/messages/{id}/body",operation_id="traffic_capture_body",params(("id"=String,Path),BodyQuery),responses((status=200,description="Bounded raw capture prefix; total/generation/eof are headers",content_type="application/octet-stream",body=Vec<u8>,headers(("X-Hydra-Total-Len"=String,description="Currently committed prefix length in bytes"),("X-Hydra-Generation"=String,description="Current published generation"),("X-Hydra-Eof"=String,description="true when this chunk reaches the committed end"),("x-request-id"=String,description="Trace identifier for this read"))),(status=400,description="Invalid offset or limit"),(status=401),(status=404,description="Unknown message"),(status=409,description="Pending or generation mismatch"),(status=410,description="Evicted, expired or unavailable"),(status=503,description="Proxy unavailable or busy")),tag="traffic")]
+pub(super) async fn body(
+    State(t): State<Traffic>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<BodyQuery>,
+) -> Result<Response, BodyHttpError> {
+    let request_id = audit::request_id();
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            BodyHttpError::new(StatusCode::UNAUTHORIZED, "unauthorized", request_id.clone())
+        })?;
+    // Identical rights for every authenticated user; the actor is derived
+    // server-side from the access token, never from query/body input.
+    let actor = t.auth.authenticate(token).await.map_err(|_| {
+        BodyHttpError::new(StatusCode::UNAUTHORIZED, "unauthorized", request_id.clone())
+    })?;
+    let offset = query.offset.unwrap_or(0);
+    if offset > MAX_MESSAGE_BYTES {
+        return Err(BodyHttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_offset",
+            request_id,
+        ));
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_BODY_LIMIT);
+    if limit == 0 || limit > MAX_BODY_LIMIT {
+        return Err(BodyHttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_limit",
+            request_id,
+        ));
+    }
+    // Concurrency is bounded by the Proxy's diagnostics permit, which fails
+    // fast instead of queueing; a Core-side permit here would only steal
+    // live-stream capacity from SSE/WS.
+    let chunk = t
+        .capture_body(
+            id,
+            query.generation,
+            offset,
+            limit,
+            actor,
+            request_id.clone(),
+        )
+        .await
+        .map_err(|error| BodyHttpError::from_body(error, request_id.clone()))?;
+    let BodyChunk {
+        data,
+        total_len,
+        generation,
+        eof,
+        ..
+    } = chunk;
+    let mut response = (StatusCode::OK, Body::from(data)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        "x-hydra-total-len",
+        HeaderValue::from_str(&total_len.to_string()).map_err(|_| {
+            BodyHttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                request_id.clone(),
+            )
+        })?,
+    );
+    headers.insert(
+        "x-hydra-generation",
+        HeaderValue::from_str(&generation.to_string()).map_err(|_| {
+            BodyHttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                request_id.clone(),
+            )
+        })?,
+    );
+    headers.insert(
+        "x-hydra-eof",
+        HeaderValue::from_static(if eof { "true" } else { "false" }),
+    );
+    headers.insert(
+        "x-request-id",
+        HeaderValue::from_str(&request_id).map_err(|_| {
+            BodyHttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                request_id.clone(),
+            )
+        })?,
+    );
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        infrastructure::{crypto::Crypto, db::Database},
+        modules::{auth::AuthState, traffic::Traffic},
+    };
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use hydra_wire::v1::{
+        self as proto,
+        event::Payload,
+        proxy_diagnostics_server::{ProxyDiagnostics, ProxyDiagnosticsServer},
+    };
+    use std::{collections::HashMap, os::unix::fs::PermissionsExt, path::PathBuf};
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tonic::{Request as RpcRequest, Response as RpcResponse, Status};
+    use tower::ServiceExt;
+
+    async fn setup() -> (Traffic, PathBuf) {
+        let path = std::env::temp_dir().join(format!("hydra-body-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Database::open(path.join("db")).await.unwrap();
+        let crypto = Crypto::load(&path.join("key")).unwrap();
+        (
+            Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
+                .await
+                .unwrap(),
+            path,
+        )
+    }
+
+    fn capture_event() -> proto::Event {
+        let message_id = "flow:1:0".to_owned();
+        proto::Event {
+            event_id: "body-event".into(),
+            flow_id: "flow".into(),
+            service_id: "svc".into(),
+            occurred_at: Some(proto::Event::default().occurred_at.unwrap_or_default()),
+            payload: Some(Payload::Capture(proto::CaptureMessage {
+                message_id: message_id.clone(),
+                flow_id: "flow".into(),
+                direction: 1,
+                protocol_id: "http".into(),
+                message_type: "request".into(),
+                state: 4,
+                revision: 1,
+                generation: 10,
+                prefix_len: 10,
+                ordinal: 0,
+                entire_parse: true,
+                entire_parse_supported: true,
+                fields: Some(proto::FieldObject {
+                    fields: HashMap::new(),
+                }),
+                body_ref: Some(proto::CaptureBodyRef {
+                    store_id: "store".into(),
+                    message_id,
+                    generation: 10,
+                    prefix_len: 10,
+                    placement: "ram".into(),
+                }),
+                durable_prefix: Some(10),
+                parsed_through: Some(10),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    async fn seeded() -> (Traffic, PathBuf) {
+        let (traffic, path) = setup().await;
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![capture_event()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (traffic, path)
+    }
+
+    /// A genuinely empty capture (zero observed bytes) is a real row, not a
+    /// missing one: the route must serve an empty 200, never 404.
+    fn empty_capture_event() -> proto::Event {
+        let mut event = capture_event();
+        if let Some(Payload::Capture(message)) = event.payload.as_mut() {
+            message.generation = 0;
+            message.prefix_len = 0;
+            message.durable_prefix = Some(0);
+            message.parsed_through = Some(0);
+            message.preview = Vec::new();
+            if let Some(reference) = message.body_ref.as_mut() {
+                reference.generation = 0;
+                reference.prefix_len = 0;
+            }
+        }
+        event
+    }
+
+    fn actor() -> audit::Actor {
+        audit::Actor::user("user-1".into())
+    }
+
+    #[test]
+    fn states_map_to_explicit_http_errors() {
+        assert_eq!(BodyError::Pending.status(), StatusCode::CONFLICT);
+        assert_eq!(BodyError::Evicted("evicted").status(), StatusCode::GONE);
+        assert_eq!(BodyError::Evicted("expired").status(), StatusCode::GONE);
+        assert_eq!(BodyError::NotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(BodyError::GenerationMismatch.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            BodyError::Unavailable("proxy_unavailable").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(BodyError::Evicted("evicted").code(), "evicted");
+        assert_eq!(BodyError::Evicted("expired").code(), "expired");
+        assert_eq!(BodyError::NotFound.code(), "not_found");
+        // Internal reasons never leak into the client-facing code.
+        assert_eq!(
+            BodyError::Unavailable("invalid_body_ref").code(),
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn reply_validation_bounds_the_whole_message_and_generation() {
+        let reply = v1::GetCaptureBodyReply {
+            data: vec![0; 4],
+            total_len: 10,
+            generation: 10,
+            eof: false,
+            placement: "ram".into(),
+            state: "final".into(),
+            reason: String::new(),
+        };
+        let chunk = validate_reply(reply.clone(), Some(10), 0, 4).unwrap();
+        assert_eq!(chunk.data.len(), 4);
+        assert_eq!(chunk.generation, 10);
+        assert!(!chunk.eof);
+        assert_eq!(
+            validate_reply(reply.clone(), Some(9), 0, 4).unwrap_err(),
+            BodyError::GenerationMismatch
+        );
+        let mut too_large = reply.clone();
+        too_large.data = vec![0; 5];
+        assert_eq!(
+            validate_reply(too_large, Some(10), 0, 4).unwrap_err(),
+            BodyError::Unavailable("invalid_range")
+        );
+        let mut beyond_total = reply.clone();
+        beyond_total.data = vec![0; 4];
+        beyond_total.total_len = 2;
+        assert_eq!(
+            validate_reply(beyond_total, Some(10), 0, 4).unwrap_err(),
+            BodyError::Unavailable("invalid_range")
+        );
+        let mut bad_eof = reply;
+        bad_eof.eof = true;
+        assert_eq!(
+            validate_reply(bad_eof, Some(10), 0, 4).unwrap_err(),
+            BodyError::Unavailable("invalid_range")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_body_read_is_audited_without_content() {
+        let (traffic, path) = seeded().await;
+        let request_id = "request-1".to_owned();
+        let result = traffic
+            .capture_body(
+                "flow:1:0".into(),
+                Some(10),
+                0,
+                8,
+                actor(),
+                request_id.clone(),
+            )
+            .await;
+        assert_eq!(result, Err(BodyError::Unavailable("proxy_unavailable")));
+        let rows = traffic
+            .auth
+            .db
+            .run(move |db| {
+                let rows = db
+                    .prepare(
+                        "SELECT actor_kind,actor_id,action,target,request_id,success,metadata FROM audit WHERE action='traffic.body.read'",
+                    )?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, bool>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (kind, id, action, target, request, success, metadata) = &rows[0];
+        assert_eq!(kind, "user");
+        assert_eq!(id, "user-1");
+        assert_eq!(action, "traffic.body.read");
+        assert_eq!(target, "flow:1:0");
+        assert_eq!(request, &request_id);
+        assert!(!success);
+        assert!(metadata.contains("\"offset\":0"));
+        assert!(metadata.contains("\"limit\":8"));
+        assert!(!metadata.contains("data"));
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A legacy parsed-message row is real traffic with no captured raw bytes.
+    /// It must answer 404 (`not_found`), never 503: the operator is told the
+    /// bytes do not exist, not that the server is broken.
+    #[tokio::test]
+    async fn legacy_row_without_body_reference_is_not_found_not_unavailable() {
+        let (traffic, path) = setup().await;
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![proto::Event {
+                    event_id: "legacy-1".into(),
+                    flow_id: "flow".into(),
+                    service_id: "svc".into(),
+                    occurred_at: Some(proto::Event::default().occurred_at.unwrap_or_default()),
+                    payload: Some(Payload::Message(proto::ParsedMessage {
+                        message_id: "legacy-msg".into(),
+                        protocol_id: "http".into(),
+                        message_type: "request".into(),
+                        direction: 1,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            traffic
+                .message("legacy-msg".into())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let error = traffic
+            .capture_body("legacy-msg".into(), None, 0, 64, actor(), "r".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error, BodyError::NotFound);
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        assert_eq!(error.code(), "not_found");
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_is_checked_against_the_row_before_any_rpc() {
+        let (traffic, path) = seeded().await;
+        let result = traffic
+            .capture_body("flow:1:0".into(), Some(9), 0, 8, actor(), "r".into())
+            .await;
+        assert_eq!(result, Err(BodyError::GenerationMismatch));
+        let failed = traffic
+            .auth
+            .db
+            .run(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='traffic.body.read' AND success=0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(failed, 1);
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_requires_auth_and_reports_unknown_messages_as_404() {
+        let (traffic, path) = setup().await;
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let app = crate::modules::traffic::http::router(traffic.clone());
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/traffic/messages/missing/body")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/traffic/messages/missing/body")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "not_found");
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_rejects_invalid_bounds_without_touching_the_proxy() {
+        let (traffic, path) = setup().await;
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let app = crate::modules::traffic::http::router(traffic.clone());
+        for (query, expected) in [
+            ("?limit=0", "invalid_limit"),
+            ("?limit=262145", "invalid_limit"),
+            ("?offset=8388609", "invalid_offset"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/v1/traffic/messages/flow:1:0/body{query}"))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], expected, "{query}");
+        }
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[derive(Clone)]
+    struct FixtureProxy {
+        data: Vec<u8>,
+        generation: u64,
+    }
+
+    #[tonic::async_trait]
+    impl ProxyDiagnostics for FixtureProxy {
+        async fn test_protocol(
+            &self,
+            _: RpcRequest<v1::TestProtocolRequest>,
+        ) -> Result<RpcResponse<v1::TestProtocolReply>, Status> {
+            unimplemented!()
+        }
+        async fn capture_sample(
+            &self,
+            _: RpcRequest<v1::CaptureSampleRequest>,
+        ) -> Result<RpcResponse<v1::CaptureSampleReply>, Status> {
+            unimplemented!()
+        }
+        async fn get_sample(
+            &self,
+            _: RpcRequest<v1::GetSampleRequest>,
+        ) -> Result<RpcResponse<v1::GetSampleReply>, Status> {
+            unimplemented!()
+        }
+        async fn get_flow_history(
+            &self,
+            _: RpcRequest<v1::GetFlowHistoryRequest>,
+        ) -> Result<RpcResponse<v1::GetFlowHistoryReply>, Status> {
+            unimplemented!()
+        }
+        async fn get_active_flow_history(
+            &self,
+            _: RpcRequest<v1::GetActiveFlowHistoryRequest>,
+        ) -> Result<RpcResponse<v1::GetActiveFlowHistoryReply>, Status> {
+            unimplemented!()
+        }
+        async fn set_flow_favorite(
+            &self,
+            _: RpcRequest<v1::SetFlowFavoriteRequest>,
+        ) -> Result<RpcResponse<v1::SetFlowFavoriteReply>, Status> {
+            unimplemented!()
+        }
+        async fn preview_filter(
+            &self,
+            _: RpcRequest<v1::PreviewFilterRequest>,
+        ) -> Result<RpcResponse<v1::PreviewFilterReply>, Status> {
+            unimplemented!()
+        }
+        async fn probe_service(
+            &self,
+            _: RpcRequest<v1::ProbeServiceRequest>,
+        ) -> Result<RpcResponse<v1::ProbeServiceReply>, Status> {
+            unimplemented!()
+        }
+        async fn get_capture_body(
+            &self,
+            request: RpcRequest<v1::GetCaptureBodyRequest>,
+        ) -> Result<RpcResponse<v1::GetCaptureBodyReply>, Status> {
+            let request = request.into_inner();
+            if request.flow_id != "flow" || request.message_id != "flow:1:0" {
+                return Err(Status::failed_precondition("store_evicted"));
+            }
+            if let Some(generation) = request.generation
+                && generation != self.generation
+            {
+                return Err(Status::failed_precondition("generation_mismatch"));
+            }
+            let start = (request.offset as usize).min(self.data.len());
+            let end = (start + request.limit as usize).min(self.data.len());
+            let data = self.data[start..end].to_vec();
+            let eof = start + data.len() >= self.data.len();
+            Ok(RpcResponse::new(v1::GetCaptureBodyReply {
+                data,
+                total_len: self.data.len() as u64,
+                generation: self.generation,
+                eof,
+                placement: "ram".into(),
+                state: "final".into(),
+                reason: String::new(),
+            }))
+        }
+    }
+
+    async fn serve_fixture(
+        socket: &std::path::Path,
+        data: Vec<u8>,
+        generation: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let incoming = UnixListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ProxyDiagnosticsServer::new(FixtureProxy {
+                    data,
+                    generation,
+                }))
+                .serve_with_incoming(incoming)
+                .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn real_route_serves_a_bounded_chunk_with_trace_headers() {
+        let (traffic, path) = seeded().await;
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let socket = path.join("proxy.sock");
+        let server = serve_fixture(&socket, b"0123456789".to_vec(), 10).await;
+        let traffic = traffic.with_runtime(socket, None);
+        let app = crate::modules::traffic::http::router(traffic.clone());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(
+                    "/api/v1/traffic/messages/flow%3A1%3A0/body?offset=0&limit=4&generation=10",
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(response.headers().get("x-hydra-total-len").unwrap(), "10");
+        assert_eq!(response.headers().get("x-hydra-generation").unwrap(), "10");
+        assert_eq!(response.headers().get("x-hydra-eof").unwrap(), "false");
+        assert!(response.headers().get("x-request-id").is_some());
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(&bytes[..], b"0123");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(
+                    "/api/v1/traffic/messages/flow%3A1%3A0/body?offset=8&limit=4&generation=10",
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("x-hydra-eof").unwrap(), "true");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(&bytes[..], b"89");
+
+        let response = app
+            .oneshot(
+                Request::get(
+                    "/api/v1/traffic/messages/flow%3A1%3A0/body?offset=0&limit=4&generation=9",
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "generation_mismatch");
+
+        server.abort();
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_byte_capture_serves_an_empty_200_not_404() {
+        let (traffic, path) = setup().await;
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![empty_capture_event()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        crate::modules::users::create(
+            &traffic.auth.db,
+            &traffic.auth.crypto,
+            "owner".into(),
+            "correct horse battery".into(),
+        )
+        .await
+        .unwrap();
+        let token = traffic
+            .auth
+            .login(
+                "owner".into(),
+                "correct horse battery".into(),
+                "login".into(),
+            )
+            .await
+            .unwrap()
+            .response
+            .access_token;
+        let socket = path.join("proxy.sock");
+        let server = serve_fixture(&socket, Vec::new(), 0).await;
+        let traffic = traffic.with_runtime(socket, None);
+        let app = crate::modules::traffic::http::router(traffic.clone());
+
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/traffic/messages/flow%3A1%3A0/body?generation=0")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("x-hydra-total-len").unwrap(), "0");
+        assert_eq!(response.headers().get("x-hydra-generation").unwrap(), "0");
+        assert_eq!(response.headers().get("x-hydra-eof").unwrap(), "true");
+        let bytes = to_bytes(response.into_body(), 16).await.unwrap();
+        assert!(bytes.is_empty());
+
+        server.abort();
+        drop(traffic);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

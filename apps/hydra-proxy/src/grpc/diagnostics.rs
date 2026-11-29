@@ -761,6 +761,12 @@ impl ProxyDiagnostics for Rpc {
             generated_at_ms: snapshot.generated_at_ms,
         }))
     }
+    async fn get_capture_body(
+        &self,
+        request: Request<v1::GetCaptureBodyRequest>,
+    ) -> Result<Response<v1::GetCaptureBodyReply>, Status> {
+        super::capture_body::handle_get_capture_body(self, request).await
+    }
     async fn probe_service(
         &self,
         request: Request<v1::ProbeServiceRequest>,

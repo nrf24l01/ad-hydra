@@ -21,6 +21,10 @@ service ProxyControl {
   rpc InstallProtocol(InstallProtocolRequest) returns (InstallProtocolResult);
   rpc ActivateProtocol(ActivateProtocolRequest) returns (ApplyResult);
   rpc DeactivateProtocol(DeactivateProtocolRequest) returns (ApplyResult);
+  // Advance the durable capture ACK watermark. Core sends this only after its
+  // SQLite commit for that sequence; the spool persists the floor before it
+  // trims. A foreign or stale epoch is refused, never silently clamped.
+  rpc AckCapture(AckCaptureRequest) returns (AckCaptureReply);
 }
 
 service ProxyTelemetry {
@@ -46,6 +50,10 @@ service ProxyDiagnostics {
   // ONLY to a configured service upstream on the competition allowlist.
   // Does not inject arbitrary packets into pre-existing connections.
   rpc ProbeService(ProbeServiceRequest) returns (ProbeServiceReply);
+  // Bounded read of the committed raw prefix of one captured message. The
+  // request names an existing flow/message pair; there is no path or store id
+  // in the request and no full-body response.
+  rpc GetCaptureBody(GetCaptureBodyRequest) returns (GetCaptureBodyReply);
 }
 
 enum ActorType {
@@ -556,10 +564,40 @@ message AckCriticalRequest {
   uint64 through_sequence = 2; // ack only after Core SQLite commit
 }
 message AckCriticalReply { uint64 acknowledged_through = 1; }
+message AckCaptureRequest {
+  string proxy_epoch_id = 1;   // spool epoch Core committed through
+  uint64 through_sequence = 2; // ack only after Core SQLite commit
+  Actor actor = 3;
+  string request_id = 4;
+}
+message AckCaptureReply {
+  uint64 acknowledged_through = 1; // durable ACK floor after this call
+  string proxy_epoch_id = 2;       // epoch the floor belongs to
+}
 message TestProtocolRequest { string protocol_id = 1; string version = 2; string sample_id = 3; Direction direction = 4; string request_id = 5; Actor actor = 6; }
 message TestProtocolReply { repeated ParsedMessage messages = 1; }
 message CaptureSampleRequest { string flow_id = 1; string request_id = 2; Actor actor = 3; }
 message CaptureSampleReply { string sample_id = 1; }
+message GetCaptureBodyRequest {
+  string flow_id = 1;
+  string message_id = 2;
+  // Absent means "no generation guard"; present must equal the store's current
+  // published generation exactly or the read is refused.
+  optional uint64 generation = 3;
+  uint64 offset = 4;
+  uint32 limit = 5;              // 1..262144 bytes, never a whole 8 MiB body
+  Actor actor = 6;
+  string request_id = 7;
+}
+message GetCaptureBodyReply {
+  bytes data = 1;
+  uint64 total_len = 2;          // currently committed prefix length
+  uint64 generation = 3;         // current published generation
+  bool eof = 4;
+  string placement = 5;          // "ram" | "disk"
+  string state = 6;              // producer parse state
+  string reason = 7;             // bounded reason, empty when healthy
+}
 message GetSampleRequest { string sample_id = 1; }
 message GetSampleReply {
   bytes data = 1;

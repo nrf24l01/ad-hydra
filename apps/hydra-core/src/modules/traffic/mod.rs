@@ -1,3 +1,4 @@
+mod capture_body;
 pub mod diagnostics;
 mod favorites;
 mod http;
@@ -8,6 +9,7 @@ mod search;
 mod text;
 mod visibility;
 mod ws;
+pub use capture_body::{BodyChunk, BodyError};
 pub use http::TrafficApi;
 pub use repository::{
     DurableBatch, DurableOutcome, IngestResult, LiveCounters, LiveSockets, LossRow, Page, Query,

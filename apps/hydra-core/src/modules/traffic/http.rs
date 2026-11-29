@@ -140,7 +140,7 @@ async fn stream(State(t): State<Traffic>, h: HeaderMap) -> Result<Response, Erro
 }
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(flows, flow, messages, message, stream),
+    paths(flows, flow, messages, message, super::capture_body::body, stream),
     components(schemas(Page))
 )]
 pub struct TrafficApi;
@@ -150,6 +150,10 @@ pub fn router(t: Traffic) -> Router {
         .route("/api/v1/traffic/flows/{id}", get(flow))
         .route("/api/v1/traffic/flows/{id}/messages", get(messages))
         .route("/api/v1/traffic/messages/{id}", get(message))
+        .route(
+            "/api/v1/traffic/messages/{id}/body",
+            get(super::capture_body::body),
+        )
         .route("/api/v1/traffic/events/stream", get(stream))
         .with_state(t)
 }

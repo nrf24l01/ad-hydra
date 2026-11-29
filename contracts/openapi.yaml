@@ -2142,6 +2142,81 @@ paths:
                 type: object
         '404':
           description: ''
+  /api/v1/traffic/messages/{id}/body:
+    get:
+      tags:
+      - traffic
+      operationId: traffic_capture_body
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        description: Byte offset within the committed prefix; defaults to 0.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        description: Bytes to read; default 65,536, maximum 262,144.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: generation
+        in: query
+        description: Optional generation guard from the message row.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        '200':
+          description: Bounded raw capture prefix; total/generation/eof are headers
+          headers:
+            X-Hydra-Eof:
+              schema:
+                type: string
+              description: true when this chunk reaches the committed end
+            X-Hydra-Generation:
+              schema:
+                type: string
+              description: Current published generation
+            X-Hydra-Total-Len:
+              schema:
+                type: string
+              description: Currently committed prefix length in bytes
+            x-request-id:
+              schema:
+                type: string
+              description: Trace identifier for this read
+          content:
+            application/octet-stream:
+              schema:
+                type: array
+                items:
+                  type: integer
+                  format: int32
+                  minimum: 0
+        '400':
+          description: Invalid offset or limit
+        '401':
+          description: ''
+        '404':
+          description: Unknown message
+        '409':
+          description: Pending or generation mismatch
+        '410':
+          description: Evicted, expired or unavailable
+        '503':
+          description: Proxy unavailable or busy
   /api/v1/traffic/samples/{id}:
     get:
       tags:
