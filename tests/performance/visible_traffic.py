@@ -671,15 +671,107 @@ def _capture_status(status: dict) -> dict:
     }
 
 
-def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
-    """Count captured vs empty messages over the most recent flows.
+# Reasons a published capture message may carry when its raw bytes are not
+# fully visible. A bounded store cannot keep every message forever, so eviction
+# before publish is correct behaviour — but it must always be *labelled*.
+#
+# This set is enumerated from the Proxy capture subsystem, not guessed. Each
+# entry is a `&'static str` reason that can reach `CaptureMessage.reason`:
+#
+#   store_evicted          workers/publish.rs:233,240 (store no longer holds it)
+#   store_quota            store/mod.rs:863 (mark_broken, byte quota)
+#   message_cap            store/mod.rs:779,811 (mark_broken, MAX_MESSAGE_BYTES)
+#   append_queue_full      store/mod.rs:801 (mark_broken, admission backpressure)
+#   ram_budget             store/mod.rs (mark_broken, RAM tier exhausted)
+#   store_length_mismatch  store/mod.rs (mark_broken, sealed length disagrees)
+#   store_unavailable      workers/mod.rs:1359 (transient store failure)
+#   store_tail_lost        store/recovery.rs (durable tail could not be read)
+#   store_recovered_partial store/recovery.rs (recovered a shorter prefix)
+#   store_duplicate_id     store/recovery.rs (duplicate message id on disk)
+#   store_index_trimmed    store/recovery.rs (index entry dropped)
+#   store_metadata_corrupt store/recovery.rs (unreadable metadata)
+#   store_orphan_removed   store/recovery.rs (orphaned file cleaned up)
+#   bad_chunk              workers/publish.rs (framing unparseable -> opaque)
+#   relay_reset            append.rs:1815 (client/upstream reset mid-message)
+#   worker_index_full      workers/mod.rs:737 (rejection lane, publish_rejected)
+#   worker_queue_full      workers/mod.rs:737 (reparse queue saturated)
+#   worker_unavailable     workers/mod.rs:737 (no worker accepted the job)
+UNAVAILABLE_REASONS = frozenset(
+    {
+        "store_evicted",
+        "store_quota",
+        "message_cap",
+        "append_queue_full",
+        "ram_budget",
+        "store_length_mismatch",
+        "store_unavailable",
+        "store_tail_lost",
+        "store_recovered_partial",
+        "store_duplicate_id",
+        "store_index_trimmed",
+        "store_metadata_corrupt",
+        "store_orphan_removed",
+        "bad_chunk",
+        "relay_reset",
+        "worker_index_full",
+        "worker_queue_full",
+        "worker_unavailable",
+    }
+)
 
-    A message with `prefix_len == 0` is a message whose raw bytes are *not*
-    visible: the store refused every append.  It is reported as a count, never
-    averaged away.
+# A terminal state that legitimately carries zero bytes with no reason.
+_EMPTY_OK_STATES = frozenset({"final", "opaque"})
+
+
+def classify_capture_message(message: dict) -> str:
+    """Classify one capture row into exactly one of four outcomes.
+
+    visible                 raw bytes are present and addressable
+    legitimately_empty      a real zero-byte message (HEAD/204): final or
+                            opaque, no reason, nothing missing
+    explicitly_unavailable  no bytes, but the Proxy labelled *why* with a
+                            reason from the closed set above
+    silently_empty          anything else: an unexplained zero-length capture.
+                            This is the only outcome that is a defect.
     """
-    empty = 0
-    captured = 0
+    prefix = int(message.get("prefix_len") or 0)
+    reason = (message.get("reason") or "").strip()
+    state = (message.get("parse_state") or "").strip()
+    has_body = message.get("body_ref") is not None
+
+    if prefix > 0 and has_body:
+        return "visible"
+    if prefix > 0 and not has_body:
+        # Bytes were admitted but the body reference is gone. The row still
+        # reports real length; it is not silently empty, but it is not fully
+        # visible either, so it must be explained by a reason.
+        return "explicitly_unavailable" if reason in UNAVAILABLE_REASONS else "silently_empty"
+    # prefix == 0 from here on.
+    if not reason and state in _EMPTY_OK_STATES:
+        return "legitimately_empty"
+    if reason in UNAVAILABLE_REASONS:
+        return "explicitly_unavailable"
+    # Empty, unexplained, or explained by a string nobody enumerated.
+    return "silently_empty"
+
+
+def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
+    """Classify every sampled capture message, never averaging a failure away.
+
+    `silently_empty` is the only count asserted to be zero: every message must
+    be either visible, or explicitly unavailable with a reason from the closed
+    set, never silently empty. `visible`, `legitimately_empty` and
+    `explicitly_unavailable` are reported as data.
+    """
+    outcomes = {
+        "visible": 0,
+        "legitimately_empty": 0,
+        "explicitly_unavailable": 0,
+        "silently_empty": 0,
+    }
+    reasons: dict[str, int] = {}
+    unknown_reasons: set[str] = set()
+    silent_samples: list[dict] = []
     flows = 0
     failures = 0
     missing = 0
@@ -696,17 +788,64 @@ def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
             missing += 1
             continue
         for message in rows:
-            if int(message.get("prefix_len") or 0) == 0:
-                empty += 1
-            else:
-                captured += 1
+            outcome = classify_capture_message(message)
+            outcomes[outcome] += 1
+            reason = (message.get("reason") or "").strip()
+            if reason:
+                reasons[reason] = reasons.get(reason, 0) + 1
+                if reason not in UNAVAILABLE_REASONS:
+                    unknown_reasons.add(reason)
+            if outcome == "silently_empty" and len(silent_samples) < 8:
+                silent_samples.append(
+                    {
+                        "message_id": message.get("message_id"),
+                        "direction": message.get("direction"),
+                        "prefix_len": message.get("prefix_len"),
+                        "reason": reason,
+                        "parse_state": message.get("parse_state"),
+                        "capture_incomplete": message.get("capture_incomplete"),
+                        "body_ref": message.get("body_ref") is not None,
+                    }
+                )
+    messages = sum(outcomes.values())
     return {
         "flows_inspected": flows,
-        "messages": captured + empty,
-        "captured_messages": captured,
-        "empty_messages": empty,
+        "messages": messages,
+        **outcomes,
+        "unavailable_reasons": dict(sorted(reasons.items())),
+        "unknown_reasons": sorted(unknown_reasons),
+        "silently_empty_samples": silent_samples,
         "flows_without_rows": missing,
         "list_failures": failures,
+        # Backwards-compatible aliases for report consumers.
+        "captured_messages": outcomes["visible"],
+        "empty_messages": outcomes["legitimately_empty"] + outcomes["explicitly_unavailable"],
+    }
+
+
+def retention_depth(
+    coverage: dict, after_capture: dict, durable_delta: int | None, seconds: float
+) -> dict:
+    """How much traffic the store currently holds, expressed in seconds.
+
+    Reported as data so a retention regression is visible even when the
+    classification invariant holds. `store_messages` is the live retained
+    count; the message rate comes from the durable capture sequence delta, so
+    the ratio is real seconds of load the store can still serve.
+    """
+    retained = after_capture.get("store_messages")
+    rate = None
+    if durable_delta is not None and seconds > 0:
+        rate = durable_delta / seconds
+    seconds_covered = None
+    if retained is not None and rate:
+        seconds_covered = round(retained / rate, 3)
+    return {
+        "messages_retained": retained,
+        "store_bytes": after_capture.get("store_bytes"),
+        "messages_per_second": round(rate, 2) if rate else None,
+        "seconds_of_load_covered": seconds_covered,
+        "messages_sampled": coverage.get("messages"),
     }
 
 
@@ -793,13 +932,20 @@ def run_mixed(fixture: Fixture, args) -> dict:
             "capture_protocol_version": after_capture["present"].get("protocol_version"),
         },
         "capture_coverage": coverage,
+        "retention": retention_depth(
+            coverage, after_capture["present"], delta("spool_durable_sequence"), total_seconds
+        ),
         "status_before": before_capture,
         "status_after": after_capture,
         "ok": (
             errors == 0
             and requests > 0
-            and coverage["empty_messages"] == 0
+            # Every message is visible, or explicitly unavailable with a reason
+            # from the closed set. Never silently empty.
+            and coverage["silently_empty"] == 0
+            and not coverage["unknown_reasons"]
             and coverage["flows_without_rows"] == 0
+            and after_capture["present"].get("spool_degraded") is False
             and all(segment.get("integrity_verified") for segment in segments)
         ),
     }
