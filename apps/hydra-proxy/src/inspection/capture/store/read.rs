@@ -4,7 +4,6 @@
 //! prefix, so bytes below the observed length never change. Disk reads use
 //! positional I/O across chunk records and never seek the writer.
 
-use super::disk::DiskFile;
 use super::format::CHUNK_OVERHEAD;
 use super::message::MessageState;
 use super::{CapturePlacement, MessageHandle, StoreError, StoreErrorKind};
@@ -27,14 +26,9 @@ pub(crate) fn read_message(
     }
     let end = committed.min(offset.saturating_add(buf.len() as u64));
     let _reader = pin(message.clone());
-    enum Source {
-        Ram,
-        Disk {
-            file: DiskFile,
-            segments: Vec<(u64, usize, usize)>,
-        },
-    }
-    let source = {
+    // Only the disk tier falls through; the RAM paths (live buffer or the frozen
+    // spill view) return their bytes directly above.
+    let (file, segments) = {
         let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
         // While a spill owns the RAM prefix it lives in `spill_view`. That
         // allocation is the same one the spill is writing to disk, so the
@@ -101,11 +95,11 @@ pub(crate) fn read_message(
                     ));
                     position = segment_end;
                 }
-                Source::Disk { file, segments }
+                (file, segments)
             }
         }
     };
-    if let Source::Disk { file, segments } = source {
+    {
         for (file_offset, length, destination) in segments {
             let mut read = 0;
             while read < length {

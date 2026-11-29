@@ -353,6 +353,9 @@ pub(crate) struct StoreInner {
     pub(crate) over_quota_passes: AtomicU64,
     #[cfg(test)]
     pub(crate) spill_gate: super::append::SpillGate,
+    /// Test-only: make the next spill rollback unprovable.
+    #[cfg(test)]
+    pub(crate) fail_rollback: AtomicBool,
 }
 
 impl StoreInner {
@@ -445,9 +448,21 @@ impl CaptureStore {
         let epoch_dir = canonical.join(&state.epoch);
         safe_directory(&epoch_dir)?;
         let store_id = format::hash_name(&format!("{}:{}", state.canonical_path, state.epoch), 32);
-        // The per-flow byte share is at least one full chunk record, so a
-        // single 64 KiB piece is never rejected by the share itself.
-        let share_bytes = (config.append_bytes / 4).max(MAX_CHUNK_DATA as u64);
+        // The per-flow byte share is at least one full chunk record, so a single
+        // 64 KiB piece is never rejected by the share itself, and it is capped
+        // at the whole queue budget so it can never exceed the configured bound.
+        //
+        // Known limitation (N7, documented rather than silent): at the minimum
+        // `append_bytes` (64 KiB) the share equals the whole queue, so one flow
+        // may momentarily occupy 100% of the queue byte budget. It stays
+        // bounded because `share_chunks` is at least 1 (one chunk per flow) and
+        // the total queue is still `append_bytes`. Making the share a strict
+        // fraction at that extreme would require splitting a single chunk into
+        // more pieces than `append_chunks` allows, i.e. a queue/limit product
+        // change; deferred with this note.
+        let share_bytes = (config.append_bytes / 4)
+            .max(MAX_CHUNK_DATA as u64)
+            .min(config.append_bytes);
         let queue = Queue::new(
             config.append_chunks,
             config.append_bytes,
@@ -479,6 +494,8 @@ impl CaptureStore {
             over_quota_passes: AtomicU64::new(0),
             #[cfg(test)]
             spill_gate: super::append::SpillGate::new(),
+            #[cfg(test)]
+            fail_rollback: AtomicBool::new(false),
         });
         let report = recovery::recover(&inner)?;
         *inner.recovery.lock().unwrap_or_else(|e| e.into_inner()) = report;
@@ -1084,6 +1101,13 @@ impl CaptureStore {
     #[cfg(test)]
     pub(crate) fn fail_next_fsync(&self, fail: bool) {
         self.inner.fail_fsync.store(fail, Ordering::Release);
+    }
+
+    /// Test hook: make the next spill rollback unprovable, modelling a
+    /// truncate that cannot be verified.
+    #[cfg(test)]
+    pub(crate) fn fail_next_rollback(&self, fail: bool) {
+        self.inner.fail_rollback.store(fail, Ordering::Release);
     }
 
     /// Test hook: hold a reader pin so eviction must treat the message as

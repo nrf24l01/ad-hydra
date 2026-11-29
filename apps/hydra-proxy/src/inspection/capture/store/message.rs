@@ -167,16 +167,6 @@ impl MessageState {
         }
     }
 
-    /// Bytes of the prefix currently held in the RAM tier. While a spill owns
-    /// them they live in `spill_view`; otherwise in `ram`.
-    pub(crate) fn ram_prefix_len(&self) -> usize {
-        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        match core.spill_view.as_ref() {
-            Some(view) => view.len(),
-            None => core.ram.len(),
-        }
-    }
-
     pub(crate) fn disk_accounted(&self) -> u64 {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.file_len.saturating_add(core.meta_bytes)

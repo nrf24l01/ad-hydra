@@ -701,9 +701,10 @@ fn spill_prefix(inner: &Arc<StoreInner>, message: &MessageState) {
         frozen
     };
     // The spill runs after every chunk ahead of it in this message's lane, so
-    // the frozen prefix is exactly the committed prefix.
+    // the frozen prefix is exactly the committed prefix. `fetch_max` keeps this
+    // factual: freezing can never lower the length a reader already observed.
     let committed = data.len() as u64;
-    message.committed_len.store(committed, Ordering::Release);
+    message.committed_len.fetch_max(committed, Ordering::AcqRel);
 
     #[cfg(test)]
     inner.spill_gate.wait_inflight(&inner.shutdown);
@@ -760,7 +761,12 @@ fn spill_prefix(inner: &Arc<StoreInner>, message: &MessageState) {
         core.spilling = false;
         core.spill_view = None;
         core.permits.clear();
-        core.state = CaptureState::Partial;
+        // Never clear an existing `incomplete`/`aborted` state: `partial` is not
+        // terminal, so downgrading a broken message would stop it being
+        // TTL-evicted and pin its active slot. The first failure reason wins.
+        if core.broken.is_none() && core.state == CaptureState::Started {
+            core.state = CaptureState::Partial;
+        }
         core.updated_ms = now_ms();
         message.durable_prefix.store(committed, Ordering::Release);
         inner.disk_bytes.fetch_add(written, Ordering::Relaxed);
@@ -770,26 +776,55 @@ fn spill_prefix(inner: &Arc<StoreInner>, message: &MessageState) {
     })();
     if result.is_err() {
         // Roll the physical file back to its pre-spill length through a
-        // write-capable handle. If that cannot be proven, account the written
-        // bytes so eviction releases them: never unaccounted physical bytes.
-        if let Some(original) = original_file_len
-            && !rollback_file(&message.message_path, original, written)
+        // write-capable handle. Whatever survives must be counted at its exact
+        // physical length, otherwise `disk_accounted()` stays at the pre-spill
+        // length and eviction releases less than the file occupies: permanent
+        // quota drift after a repeated failure.
+        let original = original_file_len.unwrap_or(0);
+        let rolled_back = original_file_len.is_some_and(|original| {
+            #[cfg(test)]
+            if inner
+                .fail_rollback
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return false;
+            }
+            rollback_file(&message.message_path, original, written)
+        });
+        let physical = if rolled_back {
+            original
+        } else {
+            // Prefer the real file length; fall back to what we wrote.
+            super::store::disk::DiskFile::open(&message.message_path)
+                .and_then(|file| file.len())
+                .unwrap_or_else(|_| original.saturating_add(written))
+        };
         {
-            inner.disk_bytes.fetch_add(written, Ordering::Relaxed);
+            let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            // Exact accounting: `disk_accounted()` is `file_len + meta_bytes`, so
+            // `file_len` must equal the bytes actually on disk. The delta against
+            // the pre-spill length is what the global counter has to gain.
+            let before = core.file_len;
+            core.file_len = physical;
+            if physical > before {
+                inner
+                    .disk_bytes
+                    .fetch_add(physical - before, Ordering::Relaxed);
+            } else if before > physical {
+                inner.release_disk(before - physical);
+            }
+            // The frozen prefix is retained (still readable, permits still held)
+            // and the message stops here: the tail is explicitly incomplete.
+            core.spill_view = Some(data);
+            core.spilling = false;
+            core.placement = CapturePlacement::Ram;
+            core.broken = Some("store_fsync_failed");
+            core.stopped = true;
+            core.state = CaptureState::Incomplete;
+            core.reason = "store_fsync_failed";
+            core.updated_ms = now_ms();
         }
-        let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
-        // The frozen prefix is retained (still readable, permits still held)
-        // and the message stops here: the tail is explicitly incomplete.
-        core.spill_view = Some(data);
-        core.spilling = false;
-        core.placement = CapturePlacement::Ram;
-        core.broken = Some("store_fsync_failed");
-        core.stopped = true;
-        core.state = CaptureState::Incomplete;
-        core.reason = "store_fsync_failed";
-        core.updated_ms = now_ms();
         inner.fsync_failures.fetch_add(1, Ordering::Relaxed);
-        drop(core);
         let _ = persist_meta(inner, message);
     } else {
         let _ = persist_meta(inner, message);
@@ -1797,6 +1832,174 @@ mod tests {
             assert_eq!(status.state, CaptureState::Final, "round {round}");
             assert_eq!(status.reason, "", "round {round}");
         }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // ---- store hardening (M-a, M-b, M-c) ----
+
+    #[test]
+    fn unproven_spill_rollback_accounts_the_exact_physical_length() {
+        // M-a: when the rollback truncate cannot be proven, the bytes that did
+        // reach disk must be counted at their exact physical length. Otherwise
+        // `disk_accounted()` stays at the pre-spill length and eviction releases
+        // less than the file occupies, leaving permanent quota drift.
+        let directory = temp_dir("rollback-account");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("rollback-acct", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+
+        // Force the rollback to be unprovable so the written bytes stay on disk.
+        store.fail_next_rollback(true);
+        store.fail_next_fsync(true);
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        for _ in 0..400 {
+            if store.status(&handle).unwrap().reason == "store_fsync_failed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.status(&handle).unwrap().reason, "store_fsync_failed");
+
+        // The physical file survived the failed rollback.
+        let physical = find_message_file_optional(&directory)
+            .map(|path| fs::metadata(path).unwrap().len())
+            .unwrap_or(0);
+        assert!(physical > 0, "expected unrolled-back physical bytes");
+
+        // Accounting must cover the physical file plus its metadata, so eviction
+        // can release all of it.
+        let accounted = store.counters().bytes;
+        assert!(
+            accounted >= physical,
+            "accounted {accounted} < physical {physical}"
+        );
+
+        // Eviction must unlink the file and return accounting to exactly zero.
+        let report = store.evict_expired(current_ms() + 61_000);
+        assert!(report.evicted >= 1, "{report:?}");
+        assert!(
+            find_message_file_optional(&directory).is_none(),
+            "evicted message file was not unlinked"
+        );
+        assert_eq!(
+            store.counters().bytes,
+            0,
+            "permanent quota drift after a failed spill rollback"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn spill_never_regresses_the_committed_length() {
+        // M-b: the freeze must never lower `committed_len`; a reader that saw a
+        // longer prefix must keep seeing at least that many bytes.
+        let directory = temp_dir("len-monotonic");
+        let mut config = config(&directory, 20);
+        config.ram_bytes = 4096;
+        let store = CaptureStore::open(&config).unwrap();
+        let handle = store
+            .begin(id("len", 1), "svc", b"GET / HTTP/1.1\r\n")
+            .unwrap();
+        wait_committed(&handle, 16);
+        let before = handle.len();
+        assert_eq!(before, 16);
+
+        // Crossing the threshold spills the RAM prefix to disk.
+        assert_eq!(
+            store.append(&handle, b"Host: x\r\n\r\n").unwrap(),
+            AppendOutcome::Appended { prefix_len: 27 }
+        );
+        // Observe the length after the spill commits but before sealing, so the
+        // freeze itself is what is under test.
+        for _ in 0..400 {
+            if store.status(&handle).unwrap().placement == CapturePlacement::Disk {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            store.status(&handle).unwrap().placement,
+            CapturePlacement::Disk
+        );
+        assert!(
+            handle.len() >= before,
+            "the spill freeze lowered the committed length: {} < {before}",
+            handle.len()
+        );
+        let sealed = store.seal(&handle, 27).unwrap();
+        assert_eq!(sealed.durable_prefix, 27);
+        assert!(
+            handle.len() >= before,
+            "committed length regressed: {} < {before}",
+            handle.len()
+        );
+        assert_eq!(handle.len(), 27);
+        assert_eq!(
+            read_all(&store, &handle),
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn spill_success_does_not_clear_an_incomplete_state() {
+        // M-c: a committed spill must not overwrite an existing `incomplete`
+        // state with `partial`. `partial` is not terminal, so a broken message
+        // would never be TTL-evicted and would pin an active slot forever.
+        let directory = temp_dir("spill-broken");
+        let mut config = config(&directory, 64);
+        config.ram_bytes = 4096;
+        config.append_chunks = 8; // share_chunks = 2
+        config.append_bytes = 1024 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        store.pause_worker(true);
+        let handle = store
+            .begin(id("spill-broken", 1), "svc", &[b'a'; 64])
+            .unwrap();
+        // Cross the threshold: a spill is queued and `spilling` is set.
+        assert_eq!(
+            store.append(&handle, &[b'b'; 32]).unwrap(),
+            AppendOutcome::Appended { prefix_len: 96 }
+        );
+        // Fill the per-flow share so the next admission is rejected and marks
+        // the message broken with its first reason.
+        assert_eq!(
+            store.append(&handle, &[b'c'; 16]).unwrap(),
+            AppendOutcome::Backpressured
+        );
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.state, CaptureState::Incomplete);
+        assert_eq!(status.reason, "append_queue_full");
+
+        // Let the worker drain. Observe the state as soon as the spill commits,
+        // before any seal can re-derive it, so the spill's own state write is
+        // what is under test.
+        store.pause_worker(false);
+        for _ in 0..400 {
+            if store.status(&handle).unwrap().placement == CapturePlacement::Disk {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = store.status(&handle).unwrap();
+        assert_eq!(status.placement, CapturePlacement::Disk);
+        assert_eq!(
+            status.state,
+            CaptureState::Incomplete,
+            "a committed spill cleared the incomplete state"
+        );
+        assert_eq!(status.reason, "append_queue_full");
+        assert!(
+            store.status(&handle).unwrap().state != CaptureState::Partial,
+            "spill success downgraded an incomplete message to partial"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 

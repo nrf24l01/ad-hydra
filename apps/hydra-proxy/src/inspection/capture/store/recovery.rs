@@ -33,8 +33,13 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
     let mut disk_bytes = 0u64;
     let mut active = 0u64;
     let max_active = inner.max_active();
-    // Entries examined before the scan is declared truncated.
-    let scan_bound = (max_active as u64).saturating_mul(2).max(1);
+    // Index entries (one `.meta` per message) the scan will index.
+    let meta_bound = max_active as u64;
+    // Hard work budget over *all* directory entries. A message legitimately has
+    // one `.msg` and one `.meta`, and a live store may hold a stray temp file,
+    // so this must accept a full store (2 entries per message) while still
+    // bounding the scan. It never collects a directory into a `Vec`.
+    let entry_budget = (max_active as u64).saturating_mul(3).max(64).min(1_000_000);
 
     let root = match fs::read_dir(&inner.epoch_dir) {
         Ok(root) => root,
@@ -48,6 +53,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
         }
     };
 
+    let mut entries_seen = 0u64;
     let mut directories = 0usize;
     for entry in root {
         let entry = match entry {
@@ -87,7 +93,8 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             }
         };
         for (entries, item) in read.enumerate() {
-            if report.scanned >= scan_bound {
+            // Bound the total work (`.msg` + `.meta` + temps), not the index.
+            if entries_seen >= entry_budget {
                 report.truncated = true;
                 return finish(inner, report, disk_bytes, active);
             }
@@ -95,7 +102,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 report.truncated = true;
                 break;
             }
-            report.scanned += 1;
+            entries_seen += 1;
             let item = match item {
                 Ok(item) => item,
                 Err(_) => {
@@ -126,6 +133,13 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
             let Some(stem) = name.strip_suffix(".meta") else {
                 continue;
             };
+            // Only real index entries consume the message bound, so a full store
+            // (one `.msg` per `.meta`) is never reported truncated.
+            if report.scanned >= meta_bound {
+                report.truncated = true;
+                return finish(inner, report, disk_bytes, active);
+            }
+            report.scanned += 1;
             if active as usize >= max_active {
                 report.truncated = true;
                 return finish(inner, report, disk_bytes, active);
@@ -584,6 +598,49 @@ mod tests {
         assert!(report.scanned <= 32, "{report:?}");
         assert!(report.truncated, "{report:?}");
         assert_eq!(store.counters().messages, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_full_store_recovers_every_message_without_truncation() {
+        // N4: the entry bound used to count `.msg` files as well, so a store at
+        // its configured maximum (one `.msg` + one `.meta` per message) tripped
+        // `truncated` and left files unindexed. The index bound must accept a
+        // full store while the hard work budget stays bounded.
+        let directory = temp_dir("full-store");
+        let mut config = config(&directory);
+        // 64 KiB quota => 16 active slots (the minimum).
+        let store = CaptureStore::open(&config).unwrap();
+        drop(store);
+        let root = epoch_dir(&directory);
+        for ordinal in 0..16 {
+            let flow = root.join(format!("flow-{ordinal}"));
+            fs::create_dir_all(&flow).unwrap();
+            let stem = format!("stem-{ordinal}");
+            let mut encoded = Vec::new();
+            encode_chunk(b"abcd", &mut encoded);
+            let message_path = flow.join(format!("{stem}.msg"));
+            fs::write(&message_path, &encoded).unwrap();
+            fs::set_permissions(&message_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut meta = meta("partial", 4);
+            meta.flow_id = format!("flow-{ordinal}");
+            meta.message_id = format!("flow-{ordinal}:1:0");
+            write_meta_atomic(&flow, &stem, &meta).unwrap();
+        }
+        // A full store can legitimately hold a stray temp file from a write in
+        // flight; it must not consume the index bound.
+        let temp = root.join("flow-0").join(".stray.tmp.1");
+        fs::write(&temp, b"").unwrap();
+
+        config.quota_bytes = 64 * 1024;
+        let store = CaptureStore::open(&config).unwrap();
+        let report = store.recovery();
+        assert_eq!(report.recovered, 16, "{report:?}");
+        assert!(
+            !report.truncated,
+            "a store at its configured maximum was reported truncated: {report:?}"
+        );
+        assert_eq!(store.counters().messages, 16);
         let _ = fs::remove_dir_all(&directory);
     }
 
