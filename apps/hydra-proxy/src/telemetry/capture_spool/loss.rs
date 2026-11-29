@@ -20,8 +20,15 @@ pub enum LossReason {
     AdmissionOversize,
     /// Admission queue (count or encoded bytes) was full; no sequence consumed.
     AdmissionQueueFull,
-    /// Per-service admission/quota reserve rejected the event.
+    /// Per-service admission/quota reserve rejected the event (fairness, not a
+    /// spool health problem).
     AdmissionBudget,
+    /// Admission could not take the byte-account lock within its bounded
+    /// `try_lock`; the relay is never allowed to wait for the writer.
+    AdmissionBusy,
+    /// Admission is stopped because a persistent append/fsync/quota failure made
+    /// the device unusable (design §9.11). Cleared only by a successful commit.
+    AdmissionHalted,
     /// Writer append/fsync failed; the accepted events were not made durable.
     SpoolWriteError,
     /// Global spool quota (or sequence space) exhausted.
@@ -43,6 +50,8 @@ impl LossReason {
             Self::AdmissionOversize => "admission_oversize",
             Self::AdmissionQueueFull => "admission_queue_full",
             Self::AdmissionBudget => "admission_budget",
+            Self::AdmissionBusy => "admission_busy",
+            Self::AdmissionHalted => "admission_halted",
             Self::SpoolWriteError => "spool_write_error",
             Self::SpoolFull => "spool_full",
             Self::SpoolTailTruncated => "spool_tail_truncated",
@@ -59,6 +68,8 @@ pub struct LossLedger {
     admission_oversize: AtomicU64,
     admission_queue_full: AtomicU64,
     admission_budget: AtomicU64,
+    admission_busy: AtomicU64,
+    admission_halted: AtomicU64,
     spool_write_error: AtomicU64,
     spool_full: AtomicU64,
     spool_tail_truncated: AtomicU64,
@@ -81,6 +92,8 @@ impl LossLedger {
             LossReason::AdmissionOversize => &self.admission_oversize,
             LossReason::AdmissionQueueFull => &self.admission_queue_full,
             LossReason::AdmissionBudget => &self.admission_budget,
+            LossReason::AdmissionBusy => &self.admission_busy,
+            LossReason::AdmissionHalted => &self.admission_halted,
             LossReason::SpoolWriteError => &self.spool_write_error,
             LossReason::SpoolFull => &self.spool_full,
             LossReason::SpoolTailTruncated => &self.spool_tail_truncated,
@@ -98,6 +111,8 @@ impl LossLedger {
             admission_oversize: self.admission_oversize.load(Ordering::Relaxed),
             admission_queue_full: self.admission_queue_full.load(Ordering::Relaxed),
             admission_budget: self.admission_budget.load(Ordering::Relaxed),
+            admission_busy: self.admission_busy.load(Ordering::Relaxed),
+            admission_halted: self.admission_halted.load(Ordering::Relaxed),
             spool_write_error: self.spool_write_error.load(Ordering::Relaxed),
             spool_full: self.spool_full.load(Ordering::Relaxed),
             spool_tail_truncated: self.spool_tail_truncated.load(Ordering::Relaxed),
@@ -114,6 +129,8 @@ pub struct LossSnapshot {
     pub admission_oversize: u64,
     pub admission_queue_full: u64,
     pub admission_budget: u64,
+    pub admission_busy: u64,
+    pub admission_halted: u64,
     pub spool_write_error: u64,
     pub spool_full: u64,
     pub spool_tail_truncated: u64,
@@ -149,5 +166,6 @@ mod tests {
             "spool_tail_truncated"
         );
         assert_eq!(LossReason::SpoolReset.as_str(), "spool_reset");
+        assert_eq!(LossReason::AdmissionHalted.as_str(), "admission_halted");
     }
 }

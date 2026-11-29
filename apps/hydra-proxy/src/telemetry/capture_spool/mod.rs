@@ -48,7 +48,7 @@ pub mod state;
 pub mod writer;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use self::{
     admission::{Account, Priority},
@@ -86,6 +86,9 @@ const MIN_QUOTA: u64 = 8 * 1024 * 1024;
 #[cfg(test)]
 const MIN_QUOTA: u64 = 8 * 1024;
 const MAX_QUOTA: u64 = 512 * 1024 * 1024;
+/// Bounded `try_lock` attempts when undoing a reservation. The writer's critical
+/// section is a few map updates, so this essentially always succeeds at once.
+const ROLLBACK_SPINS: usize = 256;
 
 /// Configuration owned by the Proxy (Core never configures this path).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,7 +125,11 @@ pub enum AdmissionOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpoolStatus {
     pub epoch: String,
+    /// Highest sequence backed by a valid durable record.
     pub durable_seq: u64,
+    /// Highest sequence that was ever durable (records or trusted state). Above
+    /// this a sequence was never assigned, so it is `NeverDurable`, not lost.
+    pub resolved_through: u64,
     pub acked_floor: u64,
     pub bytes: u64,
     pub degraded: bool,
@@ -142,6 +149,9 @@ pub struct CaptureSpool {
     account: Arc<Mutex<Account>>,
     loss: Arc<LossLedger>,
     holes: Holes,
+    /// Mirrors `holes.complete == false` for `range_state`; the writer owns the
+    /// real value, tests may force it.
+    holes_incomplete: std::sync::atomic::AtomicBool,
     notify: Arc<Notify>,
     /// Test-only writer park; `Drop` opens it before joining.
     gate: Option<Arc<Gate>>,
@@ -187,6 +197,9 @@ impl CaptureSpool {
         metrics
             .acked_floor
             .store(recovered.acked_floor, Ordering::Release);
+        metrics
+            .resolved
+            .store(recovered.resolved_through, Ordering::Release);
         metrics
             .bytes
             .store(account.durable_bytes(), Ordering::Release);
@@ -240,6 +253,7 @@ impl CaptureSpool {
             metrics,
             account,
             loss,
+            holes_incomplete: std::sync::atomic::AtomicBool::new(!holes.complete),
             holes,
             notify,
             gate,
@@ -247,8 +261,15 @@ impl CaptureSpool {
         }))
     }
 
-    /// Enqueue one capture event. Never blocks, never performs I/O, never assigns
-    /// a sequence. A successful call means "accepted into memory", not "durable".
+    /// Enqueue one capture event. Never performs I/O, never assigns a sequence and
+    /// never waits on the writer. A successful call means "accepted into memory",
+    /// not "durable".
+    ///
+    /// The shared byte account is taken with a bounded `try_lock`: if the writer
+    /// happens to hold it for a batch commit, the event is rejected as
+    /// `QueueFull` and counted instead of blocking the relay task. The writer
+    /// never holds that lock across disk I/O, so contention is a few microseconds
+    /// of map updates.
     pub fn try_admit(&self, mut event: v1::Event) -> AdmissionOutcome {
         // The record header is the durable source of the sequence and the epoch
         // is a directory property; never duplicate them inside every event.
@@ -263,14 +284,20 @@ impl CaptureSpool {
             self.loss.record(LossReason::SpoolWriteError, 1);
             return AdmissionOutcome::QuotaFull;
         }
+        if self.metrics.halted() {
+            // A persistent append/fsync/quota failure stopped admission
+            // (design §9.11). Keep the data we have and stop burning the device.
+            self.loss.record(LossReason::AdmissionHalted, 1);
+            return AdmissionOutcome::QuotaFull;
+        }
         let size = (format::RECORD_OVERHEAD + encoded) as u64;
         let service = event.service_id.clone();
         let priority = Priority::of(&event);
         let verdict = {
-            let mut account = self
-                .account
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let Ok(mut account) = self.account.try_lock() else {
+                self.loss.record(LossReason::AdmissionBusy, 1);
+                return AdmissionOutcome::QueueFull;
+            };
             account.admit(&service, size, priority)
         };
         match verdict {
@@ -288,12 +315,15 @@ impl CaptureSpool {
                     self.wake.unpark();
                     AdmissionOutcome::Admitted
                 } else {
-                    let mut account = self
-                        .account
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    account.release(&service, size);
-                    self.loss.record(LossReason::AdmissionQueueFull, 1);
+                    // The channel raced full after the reservation. Undo it with a
+                    // bounded spin, never a blocking lock on the relay thread.
+                    if self.release_reservation(&service, size) {
+                        self.loss.record(LossReason::AdmissionQueueFull, 1);
+                    } else {
+                        // Could not undo in time; the account stays conservative
+                        // (over-counted) and the condition is visible.
+                        self.loss.record(LossReason::AdmissionBusy, 1);
+                    }
                     AdmissionOutcome::QueueFull
                 }
             }
@@ -302,8 +332,9 @@ impl CaptureSpool {
                 AdmissionOutcome::QueueFull
             }
             admission::Verdict::Budget => {
+                // Ordinary per-service fairness pressure. This is not a spool
+                // health problem, so it must not mark the spool degraded.
                 self.loss.record(LossReason::AdmissionBudget, 1);
-                self.metrics.mark_degraded();
                 AdmissionOutcome::QuotaFull
             }
             admission::Verdict::Full => {
@@ -312,6 +343,21 @@ impl CaptureSpool {
                 AdmissionOutcome::QuotaFull
             }
         }
+    }
+
+    /// Undo a reservation whose `try_send` failed. Bounded: the writer's critical
+    /// section is a few map updates, so this succeeds almost immediately.
+    fn release_reservation(&self, service: &str, size: u64) -> bool {
+        for attempt in 0..ROLLBACK_SPINS {
+            if let Ok(mut account) = self.account.try_lock() {
+                account.release(service, size);
+                return true;
+            }
+            if attempt % 8 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        false
     }
 
     /// Replay durable records after `after`. A wrong epoch starts at the earliest
@@ -328,6 +374,7 @@ impl CaptureSpool {
             epoch: epoch.to_owned(),
             after,
             max,
+            late: true,
             reply,
         })
         .await?;
@@ -345,9 +392,35 @@ impl CaptureSpool {
         after: u64,
         max: usize,
     ) -> io::Result<Vec<v1::EventBatch>> {
+        // Clamp once, before any wait. The effective cursor can never be below the
+        // acked floor, so comparing against the raw parameter would spin for the
+        // whole bounded wait (and re-count `late_after_floor` per iteration) when a
+        // consumer resumes at 0 on a spool whose prefix was already trimmed.
+        let acked = self.metrics.acked_floor.load(Ordering::Acquire);
+        let mut cursor = after;
+        if cursor < acked {
+            if epoch == self.epoch {
+                // Exactly one accounting record per call, not per wait iteration.
+                self.loss.record(LossReason::LateAfterFloor, 1);
+            }
+            cursor = acked;
+        }
         let deadline = Instant::now() + TAIL_WAIT;
+        // Bounded re-checks after a lost wakeup; never an unbounded spin.
+        let mut rechecks = 0u8;
         loop {
-            let batches = self.replay(epoch, after, max).await?;
+            let (reply, receiver) = oneshot::channel();
+            self.send(Control::Replay {
+                epoch: epoch.to_owned(),
+                after: cursor,
+                max,
+                late: false,
+                reply,
+            })
+            .await?;
+            let batches = receiver
+                .await
+                .map_err(|_| io::Error::other("capture spool stopped"))??;
             if !batches.is_empty() {
                 return Ok(batches);
             }
@@ -357,7 +430,12 @@ impl CaptureSpool {
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            if self.metrics.durable_seq.load(Ordering::Acquire) > after {
+            // A durable record at or above `cursor` exists only if something is
+            // retained; otherwise the writer must append before there is anything
+            // to deliver, so waiting is the correct action.
+            let durable = self.metrics.durable_seq.load(Ordering::Acquire);
+            if rechecks < 2 && durable > cursor && self.earliest_seq() <= durable {
+                rechecks += 1;
                 continue;
             }
             let _ = tokio::time::timeout(deadline - now, notified).await;
@@ -394,6 +472,7 @@ impl CaptureSpool {
         SpoolStatus {
             epoch: self.epoch.clone(),
             durable_seq: self.metrics.durable_seq.load(Ordering::Acquire),
+            resolved_through: self.resolved_through(),
             acked_floor: self.metrics.acked_floor.load(Ordering::Acquire),
             bytes: self.metrics.bytes.load(Ordering::Acquire),
             degraded: self.metrics.degraded(),
@@ -405,6 +484,12 @@ impl CaptureSpool {
         &self.epoch
     }
 
+    /// True while admission is stopped after a persistent write/quota failure
+    /// (design §9.11). Cleared only by a subsequent successful commit.
+    pub fn halted(&self) -> bool {
+        self.metrics.halted()
+    }
+
     pub fn loss(&self) -> LossSnapshot {
         self.loss.snapshot()
     }
@@ -414,32 +499,139 @@ impl CaptureSpool {
         self.metrics.earliest.load(Ordering::Acquire)
     }
 
+    /// Highest sequence that was ever durable: valid records, or the watermark a
+    /// trusted state file proved. Never invented from an unfsynced tail.
+    pub fn resolved_through(&self) -> u64 {
+        self.metrics
+            .resolved
+            .load(Ordering::Acquire)
+            .max(self.metrics.durable_seq.load(Ordering::Acquire))
+    }
+
+    /// First authoritative hole that ends after `after`, as `(first, last)`.
+    ///
+    /// A hole is a sequence that *was* durable and is now provably gone (torn
+    /// tail, corrupt record, state ahead of records). It may lie **above**
+    /// `durable_seq`, which is why `range_state` alone cannot report it: the
+    /// consumer would wait forever for a record that can never arrive. Bounded:
+    /// the hole list is capped at [`state::MAX_HOLES`] sorted ranges.
+    pub fn lost_range_after(&self, after: u64) -> Option<(u64, u64)> {
+        if self.metrics.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let first_after = after.saturating_add(1);
+        self.holes
+            .ranges
+            .iter()
+            .find(|(_, last)| *last >= first_after)
+            .map(|(first, last)| ((*first).max(first_after), *last))
+    }
+
     /// Authoritative range answer for Core's gap handling. Never infers a gap
     /// from an out-of-order or delayed event.
+    ///
+    /// A category is returned only when the **entire** `first..=last` range has
+    /// it. A range that straddles two categories (say trimmed below the acked
+    /// floor and present above it) answers [`RangeState::Unknown`], and the caller
+    /// must split the range rather than treat the answer as loss.
+    ///
+    /// Precedence for a single sequence: a recovered hole is `Lost` even below
+    /// `earliest`, because the sequence was assigned and will never be reused;
+    /// then `NeverDurable` above the watermark; then `Trimmed` at or below the
+    /// acked floor; then `Present` inside the retained stream.
     pub fn range_state(&self, first: u64, last: u64) -> RangeState {
-        if self.metrics.poisoned.load(Ordering::Acquire) {
-            return RangeState::Unknown;
-        }
         if first > last {
             return RangeState::Present;
         }
-        let earliest = self.earliest_seq();
-        let durable = self.metrics.durable_seq.load(Ordering::Acquire);
-        if last < earliest {
-            return RangeState::Trimmed;
-        }
-        // A recovered hole is permanent (the sequence was assigned and will never
-        // be reused), so it outranks "above the watermark", which is transient.
-        if self.holes.intersects(first, last) {
-            return RangeState::Lost;
-        }
-        if first > durable {
-            return RangeState::NeverDurable;
-        }
-        if !self.holes.complete {
+        if self.metrics.poisoned.load(Ordering::Acquire) {
             return RangeState::Unknown;
         }
-        RangeState::Present
+        if self.holes_incomplete.load(Ordering::Acquire) || !self.holes.complete {
+            // A genuinely dropped hole could hide inside any range: no proof.
+            return RangeState::Unknown;
+        }
+        let acked = self.metrics.acked_floor.load(Ordering::Acquire);
+        let durable = self.metrics.durable_seq.load(Ordering::Acquire);
+        let resolved = self.resolved_through();
+        let earliest = self.earliest_seq();
+        let class = |seq: u64| -> Option<RangeState> {
+            // A recovered hole outranks everything: the sequence was assigned and
+            // will never be reused, even when it sits below `earliest` or above
+            // the valid-record watermark.
+            if self.holes.contains(seq) {
+                return Some(RangeState::Lost);
+            }
+            if seq <= acked {
+                return Some(RangeState::Trimmed);
+            }
+            if seq > resolved {
+                return Some(RangeState::NeverDurable);
+            }
+            if seq >= earliest && seq <= durable {
+                return Some(RangeState::Present);
+            }
+            // Inside the resolved bound, not a recorded hole, but no valid record:
+            // the spool cannot explain it, so it proves nothing.
+            None
+        };
+
+        // The classification is piecewise constant, so evaluating every segment
+        // start is enough. The point set is bounded by the hole cap (64 ranges ->
+        // 128 edges) plus the four watermark boundaries: O(1) with a fixed cap.
+        let mut points: Vec<u64> = Vec::with_capacity(16);
+        points.push(first);
+        for boundary in [
+            acked.saturating_add(1),
+            earliest,
+            durable.saturating_add(1),
+            resolved.saturating_add(1),
+        ] {
+            if boundary > first && boundary <= last {
+                points.push(boundary);
+            }
+        }
+        for (hole_first, hole_last) in &self.holes.ranges {
+            if *hole_first > first && *hole_first <= last {
+                points.push(*hole_first);
+            }
+            let after_hole = hole_last.saturating_add(1);
+            if after_hole > first && after_hole <= last {
+                points.push(after_hole);
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+
+        let mut answer: Option<RangeState> = None;
+        for point in points {
+            let Some(current) = class(point) else {
+                return RangeState::Unknown;
+            };
+            match answer {
+                None => answer = Some(current),
+                Some(previous) if previous != current => return RangeState::Unknown,
+                Some(_) => {}
+            }
+        }
+        answer.unwrap_or(RangeState::Present)
+    }
+
+    #[cfg(test)]
+    pub fn holes_for_test(&self) -> Vec<(u64, u64)> {
+        self.holes.ranges.clone()
+    }
+
+    /// Test-only: make every ambiguous range answer `Unknown`, as a full hole
+    /// index does.
+    #[cfg(test)]
+    pub fn force_holes_incomplete_for_test(&self) {
+        self.holes_incomplete.store(true, Ordering::Release);
+    }
+
+    /// Test-only: mark the spool poisoned so `replay`/`tail` fail.
+    #[cfg(test)]
+    pub fn poison_for_test(&self) {
+        self.metrics.poisoned.store(true, Ordering::Release);
     }
 
     /// Test-only: nudge the writer without waiting for durability.

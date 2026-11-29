@@ -53,7 +53,10 @@ pub const SEGMENT_MAX: u64 = 64 * 1024;
 
 /// Hard bound for `state.json` (the path is the only variable-length field).
 pub const STATE_MAX: usize = 16 * 1024;
-pub const STATE_VERSION: u32 = 1;
+/// On-disk state layout. Bumped to 2 for the checksummed envelope: an older
+/// (v1) file is refused rather than trusted, which recovers conservatively with
+/// ack floor 0 instead of trimming on an unverified watermark.
+pub const STATE_VERSION: u32 = 2;
 const MAX_PATH_BYTES: usize = 4096;
 
 /// Reflected CRC32C (Castagnoli). Self-contained to avoid a dependency whose
@@ -220,6 +223,13 @@ pub struct State {
     pub spool_path: String,
     /// Highest durable sequence the writer has committed (readable watermark).
     pub durable_seq: u64,
+    /// Highest sequence that was ever durable: valid records, or the watermark a
+    /// trusted state file proved. Above this, a sequence was never assigned, so it
+    /// can only be `NeverDurable` — never "lost". Recovery derives holes only up
+    /// to this bound, which is what lets a proven hole above `durable_seq` be
+    /// reported without inventing durability across an unfsynced tail.
+    #[serde(default)]
+    pub resolved_through: u64,
     /// Next sequence the writer will assign. Persisted separately from
     /// `durable_seq` so a recovered loss never lets a sequence be reused.
     #[serde(default)]
@@ -245,6 +255,7 @@ impl State {
             epoch: epoch.to_owned(),
             spool_path: spool_path.to_owned(),
             durable_seq: 0,
+            resolved_through: 0,
             next_seq: 1,
             acked_floor: 0,
             segment_index: 1,
@@ -264,8 +275,11 @@ impl State {
         if self.spool_path.is_empty() || self.spool_path.len() > MAX_PATH_BYTES {
             return Err(invalid("invalid capture spool state path"));
         }
-        if self.acked_floor > self.durable_seq {
-            return Err(invalid("capture spool acked floor exceeds durable"));
+        if self.resolved_through < self.durable_seq {
+            return Err(invalid("capture spool resolved bound below durable"));
+        }
+        if self.acked_floor > self.resolved_through {
+            return Err(invalid("capture spool acked floor exceeds resolved bound"));
         }
         if self.next_seq != 0 && self.next_seq <= self.durable_seq {
             return Err(invalid("capture spool next sequence not after durable"));
@@ -280,9 +294,27 @@ impl State {
     }
 }
 
+/// Checksummed on-disk envelope for [`State`].
+///
+/// The state file controls trimming, so it needs the same integrity guarantee as
+/// the records: a bit flip that leaves valid JSON (for example `acked_floor: 5`
+/// becoming `9`) must not be trusted, because trusting it would delete unacked
+/// records. `checksum` is CRC32C over the canonical serialization of `state`.
+#[derive(Debug, Deserialize)]
+struct StateEnvelope {
+    version: u32,
+    checksum: u32,
+    state: State,
+}
+
 /// Load `state.json`. `Ok(None)` means absent; a corrupt file is an error so the
 /// caller can count `spool_state_missing` and treat every valid record as
 /// unacked.
+///
+/// Every rejection path here is conservative: a missing file, a syntax error, a
+/// checksum mismatch and an unknown version all yield `Err`/`None`, and recovery
+/// then trusts no watermark at all (all records unacked, ack floor 0). Nothing is
+/// deleted on the strength of an unverified state file.
 pub fn load_state(path: &Path) -> io::Result<Option<State>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -296,9 +328,17 @@ pub fn load_state(path: &Path) -> io::Result<Option<State>> {
     if bytes.len() > STATE_MAX {
         return Err(invalid("capture spool state exceeds bound"));
     }
-    let state: State = serde_json::from_slice(&bytes).map_err(|_| invalid("invalid state json"))?;
-    state.validate()?;
-    Ok(Some(state))
+    let envelope: StateEnvelope =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid state json"))?;
+    if envelope.version != STATE_VERSION {
+        return Err(invalid("unsupported capture spool state envelope version"));
+    }
+    let canonical = serde_json::to_vec(&envelope.state).map_err(io::Error::other)?;
+    if crc32c(&canonical) != envelope.checksum {
+        return Err(invalid("capture spool state checksum mismatch"));
+    }
+    envelope.state.validate()?;
+    Ok(Some(envelope.state))
 }
 
 /// Atomically replace `state.json`: temp file, fsync, rename, directory fsync.
@@ -307,7 +347,18 @@ pub fn load_state(path: &Path) -> io::Result<Option<State>> {
 pub fn save_state(dir: &Path, state: &State) -> io::Result<()> {
     let temp = dir.join("state.json.tmp");
     let canonical = dir.join("state.json");
-    let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
+    let body = serde_json::to_vec(state).map_err(io::Error::other)?;
+    let mut bytes = Vec::with_capacity(body.len() + 48);
+    bytes.extend_from_slice(
+        format!(
+            "{{\"version\":{},\"checksum\":{},\"state\":",
+            STATE_VERSION,
+            crc32c(&body)
+        )
+        .as_bytes(),
+    );
+    bytes.extend_from_slice(&body);
+    bytes.push(b'}');
     if bytes.len() > STATE_MAX {
         return Err(invalid("capture spool state exceeds bound"));
     }

@@ -24,7 +24,7 @@ use hydra_wire::v1;
 use prost::Message;
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{self, File},
     io::{self, Write},
     os::unix::fs::FileExt,
     path::PathBuf,
@@ -42,6 +42,8 @@ const BATCH_WINDOW: Duration = Duration::from_millis(100);
 const IDLE_PARK: Duration = Duration::from_millis(20);
 const BATCH_PARK: Duration = Duration::from_millis(5);
 const MAX_REPLAY_EVENTS: usize = 256;
+/// Consecutive failed batches before admission is halted (design §9.11).
+const HALT_AFTER_FAILURES: u32 = 3;
 const MAX_BATCH_EVENTS: usize = 128;
 const MAX_BATCH_REPLAY_BYTES: usize = 256 * 1024;
 
@@ -60,6 +62,10 @@ pub enum Control {
         epoch: String,
         after: u64,
         max: usize,
+        /// Record `late_after_floor` for this call. `tail` accounts it once for
+        /// the whole call and disables it for its internal replays, so a bounded
+        /// wait can never inflate the counter.
+        late: bool,
         reply: oneshot::Sender<io::Result<Vec<v1::EventBatch>>>,
     },
     Ack {
@@ -79,6 +85,8 @@ pub struct Disk {
     pub current_len: u64,
     pub next_seq: u64,
     pub durable_seq: u64,
+    /// Highest sequence that was ever durable (records or trusted state).
+    pub resolved_through: u64,
     pub acked_floor: u64,
     refs: Vec<RecordRef>,
     head: usize,
@@ -87,6 +95,8 @@ pub struct Disk {
     holes: Holes,
     pub poisoned: bool,
     pub degraded: bool,
+    /// Consecutive failed batches; drives the §9.11 admission halt.
+    failures: u32,
 }
 
 impl Disk {
@@ -110,6 +120,7 @@ impl Disk {
             current_len,
             next_seq: recovered.next_seq,
             durable_seq: recovered.durable_seq,
+            resolved_through: recovered.resolved_through,
             acked_floor: recovered.acked_floor,
             refs: recovered.refs,
             head: 0,
@@ -118,6 +129,7 @@ impl Disk {
             holes: recovered.holes,
             poisoned: recovered.poisoned,
             degraded: recovered.degraded,
+            failures: 0,
         })
     }
 
@@ -125,10 +137,6 @@ impl Disk {
         self.refs
             .get(self.head)
             .map_or(self.durable_seq.saturating_add(1), |record| record.seq)
-    }
-
-    pub fn holes(&self) -> &Holes {
-        &self.holes
     }
 
     fn save_state(&self) -> io::Result<()> {
@@ -139,6 +147,7 @@ impl Disk {
                 epoch: self.epoch.clone(),
                 spool_path: self.spool_path.clone(),
                 durable_seq: self.durable_seq,
+                resolved_through: self.resolved_through,
                 next_seq: self.next_seq,
                 acked_floor: self.acked_floor,
                 segment_index: self.current_index,
@@ -160,7 +169,13 @@ impl Disk {
         }
         let file = segments::create_segment(&self.dir, next)?;
         // The new directory entry must be durable before any record is exposed.
-        format::sync_dir(&self.dir.join("segments"))?;
+        // If that fsync fails the empty file must not survive: it would make
+        // every later rotation fail with `AlreadyExists` until a restart.
+        if let Err(error) = format::sync_dir(&self.dir.join("segments")) {
+            drop(file);
+            let _ = fs::remove_file(format::segment_path(&self.dir, next));
+            return Err(error);
+        }
         self.current = file;
         self.current_index = next;
         self.current_len = 0;
@@ -169,6 +184,7 @@ impl Disk {
             first_seq: 0,
             last_seq: 0,
             bytes: 0,
+            per_service: Vec::new(),
         });
         Ok(())
     }
@@ -207,8 +223,9 @@ impl Disk {
         let mut buf = Vec::with_capacity(64 * 1024);
         let mut new_refs = Vec::with_capacity(batch.len());
         let mut new_records = Vec::with_capacity(batch.len());
-        // Per-segment first/last sequence and byte totals for this batch.
-        let mut segments_touched: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+        // Per-segment first/last sequence, byte totals and per-service bytes for
+        // this batch, so a later unlink can release exactly what it freed.
+        let mut segments_touched: HashMap<u32, Touched> = HashMap::new();
         let mut last_seq = 0u64;
         let mut failure: Option<io::Error> = None;
         for admission in batch {
@@ -255,9 +272,15 @@ impl Disk {
             new_records.push((admission.service.clone(), admission.size));
             let segment = segments_touched
                 .entry(self.current_index as u32)
-                .or_insert((seq, seq, 0));
-            segment.1 = seq;
-            segment.2 = segment.2.saturating_add(encoded as u64);
+                .or_insert_with(|| Touched {
+                    first: seq,
+                    last: seq,
+                    bytes: 0,
+                    services: HashMap::new(),
+                });
+            segment.last = seq;
+            segment.bytes = segment.bytes.saturating_add(encoded as u64);
+            *segment.services.entry(service).or_default() += encoded as u64;
             last_seq = seq;
             self.current_len = self.current_len.saturating_add(encoded as u64);
             self.next_seq = self.next_seq.saturating_add(1);
@@ -270,6 +293,10 @@ impl Disk {
         }
         if failure.is_none() {
             self.durable_seq = last_seq;
+            // The persisted state must already carry the high bound: a state file
+            // whose `resolved_through` lags `durable_seq` fails validation and
+            // would be discarded as untrusted on the next start.
+            self.resolved_through = self.resolved_through.max(last_seq);
             if let Err(error) = self.save_state() {
                 failure = Some(error);
             }
@@ -288,17 +315,23 @@ impl Disk {
         }
 
         self.refs.extend(new_refs);
-        for (segment, (segment_first, segment_last, bytes)) in segments_touched {
+        for (segment, touched) in segments_touched {
             if let Some(meta) = self
                 .segments
                 .iter_mut()
                 .find(|meta| meta.index == u64::from(segment))
             {
                 if meta.first_seq == 0 {
-                    meta.first_seq = segment_first;
+                    meta.first_seq = touched.first;
                 }
-                meta.last_seq = segment_last;
-                meta.bytes = meta.bytes.saturating_add(bytes);
+                meta.last_seq = touched.last;
+                meta.bytes = meta.bytes.saturating_add(touched.bytes);
+                for (service, bytes) in touched.services {
+                    match meta.per_service.iter_mut().find(|(id, _)| *id == service) {
+                        Some((_, total)) => *total = total.saturating_add(bytes),
+                        None => meta.per_service.push((service, bytes)),
+                    }
+                }
             }
         }
         {
@@ -308,10 +341,20 @@ impl Disk {
                 .bytes
                 .store(account.durable_bytes(), Ordering::Release);
         }
+        self.failures = 0;
         metrics
             .durable_seq
             .store(self.durable_seq, Ordering::Release);
+        metrics
+            .resolved
+            .store(self.resolved_through, Ordering::Release);
         metrics.earliest.store(self.earliest(), Ordering::Release);
+        // A successful commit proves the device works again.
+        metrics.resume();
+        // Bounded retry (one pass) for segments whose unlink previously failed.
+        if self.acked_floor > 0 {
+            self.trim_acked(account, metrics);
+        }
     }
 
     /// Roll a failed batch back to the pre-batch offset and sequence.
@@ -364,14 +407,23 @@ impl Disk {
         }
         loss.record(reason, batch.len() as u64);
         self.degraded = true;
+        // A failed batch lost data, so the spool is degraded immediately. Design
+        // §9.11 additionally requires a *persistent* ENOSPC/EIO to stop admission
+        // instead of burning CPU and counters on a device that keeps failing; a
+        // short streak tolerance keeps one transient error from disabling capture
+        // for the whole process.
         metrics.mark_degraded();
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= HALT_AFTER_FAILURES {
+            metrics.halt();
+        }
     }
 
     fn mark_poisoned(&mut self, metrics: &Metrics, loss: &LossLedger) {
         self.poisoned = true;
         self.degraded = true;
         metrics.poisoned.store(true, Ordering::Release);
-        metrics.mark_degraded();
+        metrics.halt();
         loss.record(LossReason::SpoolWriteError, 1);
     }
 
@@ -382,6 +434,7 @@ impl Disk {
         after: u64,
         max: usize,
         loss: &LossLedger,
+        late: bool,
     ) -> io::Result<Vec<v1::EventBatch>> {
         if self.poisoned {
             return Err(io::Error::other(
@@ -394,8 +447,10 @@ impl Disk {
             after = 0;
         }
         if after < self.acked_floor {
-            if same_epoch {
-                // The consumer asked for records this spool already trimmed.
+            if same_epoch && late {
+                // The consumer asked for records this spool already trimmed. One
+                // record per explicit request; `tail` accounts once per call and
+                // passes `late = false` for its internal replays.
                 loss.record(LossReason::LateAfterFloor, 1);
             }
             after = self.acked_floor;
@@ -468,10 +523,10 @@ impl Disk {
                 "capture spool ACK epoch mismatch",
             ));
         }
-        if through > self.durable_seq {
+        if through > self.resolved_through {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture spool ACK beyond durable sequence",
+                "capture spool ACK beyond the resolved durable bound",
             ));
         }
         if through <= self.acked_floor {
@@ -479,10 +534,7 @@ impl Disk {
         }
 
         let mut end = self.head;
-        let mut per_service: HashMap<u32, u64> = HashMap::new();
         while end < self.refs.len() && self.refs[end].seq <= through {
-            *per_service.entry(self.refs[end].service).or_default() +=
-                u64::from(self.refs[end].len);
             end += 1;
         }
 
@@ -492,40 +544,47 @@ impl Disk {
             self.acked_floor = old_floor;
             return Err(error);
         }
+        // Logical ACK is now durable. Physical space is released only by
+        // `trim_acked`, after each unlink/truncate is verified.
         self.head = end;
         if self.head > 4096 && self.head * 2 > self.refs.len() {
             self.refs.drain(..self.head);
             self.head = 0;
         }
-        let per_service: Vec<(String, u64)> = per_service
-            .into_iter()
-            .map(|(id, bytes)| (self.services.name(id).to_owned(), bytes))
-            .collect();
-        {
-            let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
-            account.ack(&per_service);
-            metrics
-                .bytes
-                .store(account.durable_bytes(), Ordering::Release);
-        }
         metrics.acked_floor.store(through, Ordering::Release);
         metrics.earliest.store(self.earliest(), Ordering::Release);
+        self.trim_acked(account, metrics);
+        Ok(through)
+    }
 
-        // Trim after the state is durable: state → unlink → directory fsync.
-        let mut removed = Vec::new();
-        for meta in &self.segments {
-            if meta.index == self.current_index {
+    /// Delete/truncate fully acknowledged segments and release quota **only** for
+    /// the space actually freed.
+    ///
+    /// Order is state → unlink → directory fsync (design §9.6). A failed unlink or
+    /// truncate keeps the bytes accounted and the segment tracked, so admissions
+    /// cannot grow the spool past the quota while acked data still occupies the
+    /// disk. The retry is bounded: one pass here, and one more at the end of the
+    /// next successful commit. No loop, no unbounded churn.
+    fn trim_acked(&mut self, account: &Arc<Mutex<Account>>, metrics: &Metrics) {
+        let through = self.acked_floor;
+        let mut released: Vec<(u32, u64)> = Vec::new();
+        let mut keep: Vec<SegmentMeta> = Vec::with_capacity(self.segments.len());
+        for meta in std::mem::take(&mut self.segments) {
+            if meta.index == self.current_index || meta.last_seq == 0 || meta.last_seq > through {
+                keep.push(meta);
                 continue;
             }
-            if meta.last_seq > 0 && meta.last_seq <= through {
-                removed.push(meta.index);
+            match segments::remove_segment(&self.dir, meta.index) {
+                Ok(()) => released.extend(meta.per_service.iter().copied()),
+                Err(_) => {
+                    // The file still occupies disk: keep it tracked and accounted.
+                    metrics.mark_degraded();
+                    keep.push(meta);
+                }
             }
         }
-        for index in removed {
-            let _ = segments::remove_segment(&self.dir, index);
-        }
-        self.segments
-            .retain(|meta| format::segment_path(&self.dir, meta.index).exists());
+        self.segments = keep;
+
         // A fully acked current segment is truncated, not unlinked, so the next
         // append reuses its index without a new directory entry.
         if let Some(meta) = self
@@ -534,19 +593,44 @@ impl Disk {
             .find(|meta| meta.index == self.current_index)
             && meta.last_seq > 0
             && meta.last_seq <= through
-            && self
+        {
+            match self
                 .current
                 .set_len(0)
                 .and_then(|_| self.current.sync_all())
-                .is_ok()
-        {
-            self.current_len = 0;
-            meta.first_seq = 0;
-            meta.last_seq = 0;
-            meta.bytes = 0;
+            {
+                Ok(()) => {
+                    released.extend(meta.per_service.iter().copied());
+                    self.current_len = 0;
+                    meta.first_seq = 0;
+                    meta.last_seq = 0;
+                    meta.bytes = 0;
+                    meta.per_service.clear();
+                }
+                Err(_) => metrics.mark_degraded(),
+            }
         }
-        Ok(through)
+
+        if !released.is_empty() {
+            let per_service: Vec<(String, u64)> = released
+                .into_iter()
+                .map(|(id, bytes)| (self.services.name(id).to_owned(), bytes))
+                .collect();
+            let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
+            account.ack(&per_service);
+            metrics
+                .bytes
+                .store(account.durable_bytes(), Ordering::Release);
+        }
     }
+}
+
+/// Per-segment totals for one committed batch.
+struct Touched {
+    first: u64,
+    last: u64,
+    bytes: u64,
+    services: HashMap<u32, u64>,
 }
 
 fn batch_events(epoch: &str, events: Vec<v1::Event>) -> Vec<v1::EventBatch> {
@@ -612,9 +696,18 @@ pub fn run(
                     epoch,
                     after,
                     max,
+                    late,
                     reply,
                 }) => {
-                    let result = disk.replay(&epoch, after, max, &loss);
+                    // A poisoned spool (durability uncertain) must never answer a
+                    // replay with a stream that merely looks contiguous.
+                    let result = if metrics.poisoned.load(Ordering::Acquire) {
+                        Err(io::Error::other(
+                            "capture spool durability uncertain; restart required",
+                        ))
+                    } else {
+                        disk.replay(&epoch, after, max, &loss, late)
+                    };
                     if result.is_err() {
                         disk.mark_poisoned(&metrics, &loss);
                     }

@@ -67,6 +67,26 @@ fn final_event(service: &str, event_id: &str) -> v1::Event {
     }
 }
 
+/// Byte offset of each valid record in a segment file.
+pub(crate) fn record_offsets_for_test(bytes: &[u8]) -> Vec<usize> {
+    record_offsets(bytes)
+}
+
+fn record_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match super::format::decode_record(&bytes[offset..]) {
+            Ok((_, used)) => {
+                offsets.push(offset);
+                offset += used;
+            }
+            Err(_) => break,
+        }
+    }
+    offsets
+}
+
 fn cleanup(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
     if let Some(parent) = path.parent() {
@@ -486,9 +506,9 @@ async fn recovery_adopts_records_above_the_state_watermark() {
 
     // Simulate a crash after the segment fsync but before the state rename.
     let state_path = path.join("state.json");
-    let mut state: super::format::State =
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let mut state = super::format::load_state(&state_path).unwrap().unwrap();
     state.durable_seq = 1;
+    state.resolved_through = 1;
     state.next_seq = 2;
     super::format::save_state(&path, &state).unwrap();
 
@@ -511,11 +531,11 @@ async fn path_mismatch_refuses_to_mix_directories() {
     spool.flush_for_test();
     drop(spool);
 
+    // Re-save a *trusted* state (valid checksum) that names another directory.
     let state_path = path.join("state.json");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-    value["spool_path"] = serde_json::Value::String("/tmp/another-spool".into());
-    std::fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut state = super::format::load_state(&state_path).unwrap().unwrap();
+    state.spool_path = "/tmp/another-spool".into();
+    super::format::save_state(&path, &state).unwrap();
     assert!(CaptureSpool::open(&config).is_err());
     cleanup(&path);
 }
@@ -817,6 +837,346 @@ async fn concurrent_producers_never_duplicate_or_gap_a_sequence() {
     let sequences = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
     assert_eq!(sequences.len() as u64, total);
     assert_eq!(sequences, (1..=total).collect::<Vec<_>>());
+    drop(spool);
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 regressions (task-10-review.md C1/I1–I6)
+// ---------------------------------------------------------------------------
+
+/// C1: `range_state` must answer a category only for a **uniform** range.
+#[tokio::test]
+async fn range_state_is_uniform_only_and_never_mixes_categories() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..10 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(spool.ack(&epoch, 5).await.unwrap(), 5);
+    assert_eq!(spool.earliest_seq(), 6);
+    assert_eq!(spool.status().durable_seq, 10);
+
+    // Trimmed below the floor, present above it: one category cannot describe it.
+    assert_eq!(spool.range_state(3, 8), RangeState::Unknown);
+    assert_eq!(spool.range_state(3, 5), RangeState::Trimmed);
+    assert_eq!(spool.range_state(6, 8), RangeState::Present);
+    // Present up to the watermark, never-durable above it.
+    assert_eq!(spool.range_state(9, 12), RangeState::Unknown);
+    assert_eq!(spool.range_state(11, 12), RangeState::NeverDurable);
+    assert_eq!(spool.range_state(10, 10), RangeState::Present);
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// C1: a recovered hole is `Lost` even when it sits below `earliest`, and a range
+/// that straddles a hole is `Unknown` rather than `Lost`.
+#[tokio::test]
+async fn range_state_reports_leading_holes_and_refuses_to_span_them() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..8 {
+        spool.try_admit(event("svc", 3, 200));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // Corrupt record 5 so recovery truncates from it: records 1..4 valid,
+    // resolved bound 8, hole 5..8.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    let mut corrupted = bytes.clone();
+    let offsets = record_offsets(&bytes);
+    assert_eq!(offsets.len(), 8, "expected 8 valid records");
+    let index = offsets[4] + 8;
+    corrupted[index] ^= 0xff;
+    std::fs::write(&segment, &corrupted).unwrap();
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.status().durable_seq, 4);
+    assert_eq!(spool.status().resolved_through, 8);
+    // The hole is above the valid records but below the resolved bound.
+    assert_eq!(spool.lost_range_after(0), Some((5, 8)));
+    assert_eq!(spool.lost_range_after(4), Some((5, 8)));
+    assert_eq!(spool.lost_range_after(8), None);
+    assert_eq!(spool.range_state(5, 5), RangeState::Lost);
+    assert_eq!(spool.range_state(5, 8), RangeState::Lost);
+    // Straddling valid records and the hole is not one category.
+    assert_eq!(spool.range_state(3, 6), RangeState::Unknown);
+    assert_eq!(spool.range_state(1, 4), RangeState::Present);
+    // Above the resolved bound nothing was ever assigned: never "lost".
+    assert_eq!(spool.range_state(9, 9), RangeState::NeverDurable);
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// I1: re-detecting the same hole on every restart must not consume new slots.
+#[tokio::test]
+async fn repeated_restarts_do_not_grow_the_hole_list() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..6 {
+        spool.try_admit(event("svc", 3, 200));
+    }
+    spool.flush_for_test();
+    drop(spool);
+
+    // Truncate the last record: a permanent hole at 6 that every restart re-finds.
+    let segment = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let len = std::fs::metadata(&segment).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap();
+    file.set_len(len - 8).unwrap();
+    drop(file);
+
+    for _ in 0..80 {
+        let spool = CaptureSpool::open(&config).unwrap();
+        assert_eq!(
+            spool.holes_for_test(),
+            vec![(6, 6)],
+            "holes must not duplicate"
+        );
+        // A present range still answers Present, i.e. the index did not overflow.
+        assert_eq!(spool.range_state(1, 5), RangeState::Present);
+        assert_eq!(spool.range_state(6, 6), RangeState::Lost);
+        drop(spool);
+    }
+    cleanup(&path);
+}
+
+/// I2: a cursor at 0 on a fully trimmed spool is clamped once, counted once, and
+/// does not spin on the writer's control lane.
+#[tokio::test]
+async fn tail_clamps_a_trimmed_cursor_and_counts_late_once() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..5 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    spool.ack(&epoch, 5).await.unwrap();
+    assert_eq!(spool.earliest_seq(), 6);
+
+    let started = std::time::Instant::now();
+    let batches = spool.tail(&epoch, 0, 128).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(batches.is_empty());
+    // One accounting record for the whole call, not one per wait iteration.
+    assert_eq!(
+        spool.loss().late_after_floor,
+        1,
+        "late_after_floor must not inflate"
+    );
+    // It waits (bounded) for new appends instead of returning instantly or spinning.
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "tail returned after {elapsed:?}; it must wait for a durable append"
+    );
+    assert!(elapsed < Duration::from_secs(5));
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// I3: a brand-new spool is healthy; only a real recovery problem degrades it.
+#[tokio::test]
+async fn a_fresh_spool_is_not_degraded() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(!spool.status().degraded, "a fresh spool has nothing wrong");
+    assert_eq!(spool.loss().spool_state_missing, 0);
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    assert!(!spool.status().degraded);
+    drop(spool);
+
+    // Reopening an intact spool is still healthy.
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert!(!spool.status().degraded);
+    assert_eq!(spool.loss().spool_state_missing, 0);
+    drop(spool);
+    cleanup(&path);
+}
+
+/// I4: an unlink that fails must keep the bytes accounted, so quota cannot be
+/// overrun while acked data still occupies the disk.
+#[tokio::test]
+async fn a_failed_unlink_does_not_free_quota() {
+    let (path, config) = temp_config(256 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    // Force several segments (SEGMENT_MAX is 64 KiB under test).
+    for _ in 0..200 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 700)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    let before = spool.status().bytes;
+    assert!(before > 0);
+
+    // Replace the oldest segment with a non-empty directory: unlink now fails
+    // with EISDIR regardless of uid, while the file's bytes still occupy disk.
+    let mut segments: Vec<std::path::PathBuf> = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    segments.sort();
+    let victim = segments.first().unwrap().clone();
+    let stash = victim.with_extension("stash");
+    std::fs::rename(&victim, &stash).unwrap();
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::write(victim.join("blocker"), b"x").unwrap();
+
+    // ACK everything: the logical floor advances, but the bytes are not freed.
+    spool.ack(&epoch, spool.status().durable_seq).await.unwrap();
+    assert_eq!(spool.status().acked_floor, spool.status().durable_seq);
+    assert!(
+        spool.status().bytes > 0,
+        "quota was freed for data still on disk ({before} -> 0)"
+    );
+    // The victim segment's bytes are still accounted, so the bound still holds.
+    assert!(spool.status().bytes <= before);
+    assert!(spool.status().degraded);
+
+    // Restore the file and ACK again: the retry releases the space.
+    std::fs::remove_dir_all(&victim).unwrap();
+    std::fs::rename(&stash, &victim).unwrap();
+    let stuck = spool.status().bytes;
+    // One commit retries the trim; the restored segment is now unlinked and its
+    // bytes released.
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert!(
+        spool.status().bytes < stuck / 2,
+        "retry did not release the segment: {stuck} -> {}",
+        spool.status().bytes
+    );
+    assert!(
+        spool.status().bytes <= 1024,
+        "only the newly appended record should remain accounted"
+    );
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// I5: a persistent write failure stops admission instead of churning.
+#[tokio::test]
+async fn a_persistent_write_failure_stops_admission() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+
+    // Every commit now fails: the state temp path is a directory.
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    let mut rejected = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        match spool.try_admit(event("svc", 3, 32)) {
+            super::AdmissionOutcome::Admitted => {
+                // Give the writer a chance to fail this batch; never wait for a
+                // commit that cannot happen.
+                spool.wake_for_test();
+                let until = std::time::Instant::now() + Duration::from_millis(50);
+                while std::time::Instant::now() < until && !spool.halted() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            super::AdmissionOutcome::QuotaFull => rejected += 1,
+            other => panic!("unexpected admission: {other:?}"),
+        }
+        if spool.halted() && rejected > 0 {
+            break;
+        }
+    }
+    assert!(spool.halted(), "a persistent failure must stop admission");
+    assert!(spool.status().degraded);
+    assert!(spool.loss().admission_halted > 0);
+    // The failure is bounded: a handful of batches, not an unbounded loop.
+    assert!(
+        spool.loss().spool_write_error <= 8,
+        "unbounded retry churn: {} failed batches",
+        spool.loss().spool_write_error
+    );
+    // Existing data is kept and still replayable.
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(
+        replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap()),
+        vec![1]
+    );
+
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+    drop(spool);
+    cleanup(&path);
+}
+
+/// I6: a value-corrupt (but still valid JSON) state file must not be trusted, so
+/// no unacked record is trimmed.
+#[tokio::test]
+async fn a_value_corrupt_state_file_never_trims_unacked_records() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..5 {
+        spool.try_admit(event("svc", 3, 32));
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    spool.ack(&epoch, 3).await.unwrap();
+    drop(spool);
+
+    // Flip the acked floor 3 -> 4 while keeping the JSON valid.
+    let state_path = path.join("state.json");
+    let raw = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        raw.contains("\"acked_floor\":3"),
+        "fixture must ack 3: {raw}"
+    );
+    std::fs::write(
+        &state_path,
+        raw.replace("\"acked_floor\":3", "\"acked_floor\":4"),
+    )
+    .unwrap();
+
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(
+        spool.loss().spool_state_missing,
+        1,
+        "checksum must reject it"
+    );
+    assert_eq!(
+        spool.status().acked_floor,
+        0,
+        "an unverified floor is not trusted"
+    );
+    assert_eq!(spool.status().durable_seq, 5);
+    // No unacked record was deleted on the strength of the corrupt file.
+    assert_eq!(
+        replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap()),
+        vec![1, 2, 3, 4, 5]
+    );
     drop(spool);
     cleanup(&path);
 }

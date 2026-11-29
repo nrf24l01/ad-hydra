@@ -35,6 +35,8 @@ pub struct Recovered {
     pub epoch: String,
     pub spool_path: String,
     pub durable_seq: u64,
+    /// Highest sequence that was ever durable (records or trusted state).
+    pub resolved_through: u64,
     pub acked_floor: u64,
     pub segment_index: u64,
     pub current_len: u64,
@@ -71,13 +73,18 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         }
     };
 
-    let mut state_missing_counted = false;
-    let mut state = match format::load_state(&canonical.join("state.json")) {
+    // Distinguish "no state file yet" (a brand-new spool: not a loss) from "the
+    // state file existed but cannot be trusted" (a real loss). Only the latter
+    // is degraded, and only the latter counts `spool_state_missing`.
+    let state_path = canonical.join("state.json");
+    let state_existed = state_path.exists();
+    let mut state_lost = false;
+    let mut state = match format::load_state(&state_path) {
         Ok(Some(state)) => Some(state),
         Ok(None) => None,
         Err(_) => {
             loss.record(LossReason::SpoolStateMissing, 1);
-            state_missing_counted = true;
+            state_lost = true;
             None
         }
     };
@@ -101,28 +108,44 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
     }
 
     let listed = segments::list_segments(&canonical)?;
-    if state.is_none() && !state_missing_counted && (had_epoch || !listed.is_empty()) {
+    if state.is_none() && !state_lost && state_existed {
+        // The file is gone but a spool already existed: the watermark is lost.
         loss.record(LossReason::SpoolStateMissing, 1);
+        state_lost = true;
+    } else if state.is_none() && !state_lost && (had_epoch || !listed.is_empty()) {
+        // Data without a watermark (crash before the first state write, or an
+        // older layout): every valid record is unacked. Counted, not degraded
+        // for a spool that never had a state file.
+        loss.record(LossReason::SpoolStateMissing, 1);
+        state_lost = true;
     }
     if epoch.is_empty() {
         epoch = uuid::Uuid::new_v4().to_string();
         format::save_epoch(&canonical, &epoch)?;
     }
 
-    let (state_durable, state_acked, state_next, state_index, state_holes, state_holes_complete) =
-        state
-            .as_ref()
-            .map(|state| {
-                (
-                    state.durable_seq,
-                    state.acked_floor,
-                    state.next_seq,
-                    state.segment_index,
-                    state.holes.clone(),
-                    state.holes_complete,
-                )
-            })
-            .unwrap_or((0, 0, 0, 1, Vec::new(), true));
+    let (
+        state_durable,
+        state_resolved,
+        state_acked,
+        state_next,
+        state_index,
+        state_holes,
+        state_holes_complete,
+    ) = state
+        .as_ref()
+        .map(|state| {
+            (
+                state.durable_seq,
+                state.resolved_through.max(state.durable_seq),
+                state.acked_floor,
+                state.next_seq,
+                state.segment_index,
+                state.holes.clone(),
+                state.holes_complete,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 1, Vec::new(), true));
 
     let mut scan = Scan::new(state_acked);
     for (index, file_path) in &listed {
@@ -157,7 +180,14 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
 
     let readable = scan.max_valid.max(state_acked);
     let durable = readable;
-    let mut next = state_next.max(durable.saturating_add(1));
+    // The high bound comes only from evidence: CRC-valid records, or a *trusted*
+    // (checksummed) state watermark. An untrusted state contributes nothing, so a
+    // sequence is never declared lost merely because a corrupt file mentioned it.
+    let resolved_through = readable.max(state_resolved).max(state_durable);
+    let mut next = state_next.max(resolved_through.saturating_add(1));
+    // Holes are normalized by `Holes::add`: re-detecting a permanent gap on every
+    // restart merges into the existing range instead of consuming a new slot, so
+    // the bounded list cannot be exhausted by restarts.
     let mut holes = Holes::new();
     for (first, last) in &state_holes {
         holes.add(*first, *last);
@@ -166,25 +196,37 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         holes.add(*first, *last);
     }
     holes.complete = holes.complete && state_holes_complete && scan.holes.complete;
-    let mut degraded = scan.truncated || scan.poisoned || state.is_none();
-    if state_durable > readable {
+    // Only an actual recovery/durability problem degrades the spool. A fresh
+    // directory with no data is healthy.
+    let mut degraded = scan.truncated || scan.poisoned || state_lost;
+    // A trusted watermark above the readable records proves those sequences were
+    // durable and are now gone: a real, reportable hole (FormerDurableLost).
+    if resolved_through > readable {
         let first = readable.saturating_add(1);
-        if first <= state_durable {
-            holes.add(first, state_durable);
-            loss.record(LossReason::SpoolTailTruncated, state_durable - readable);
+        if first <= resolved_through {
+            holes.add(first, resolved_through);
         }
-        next = next.max(state_durable.saturating_add(1));
         degraded = true;
     }
-    if next <= durable {
-        next = durable.saturating_add(1);
+    if next <= resolved_through {
+        next = resolved_through.saturating_add(1);
     }
-    if scan.truncated {
-        loss.record(LossReason::SpoolTailTruncated, 1);
+    // `spool_tail_truncated` counts *sequences* proven lost, in one unit, so it
+    // can be compared with Core's `capture_loss.count`. When the exact count is
+    // unknowable (no trusted state to say which sequences were assigned), one
+    // truncation event is reported as a single lost sequence.
+    let lost_tail = state_next
+        .saturating_sub(1)
+        .max(resolved_through)
+        .saturating_sub(readable);
+    if scan.truncated || state_durable > readable {
+        loss.record(LossReason::SpoolTailTruncated, lost_tail.max(1));
     }
     if scan.poisoned {
         loss.record(LossReason::SpoolWriteError, 1);
     }
+    // A hole at or below the acked floor was deliberately trimmed, not lost.
+    holes.prune(state_acked);
 
     // Current segment: the truncated tail if recovery stopped, otherwise the
     // highest file or the state's next segment (which may not exist yet).
@@ -247,6 +289,7 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
                 meta.first_seq = 0;
                 meta.last_seq = 0;
                 meta.bytes = 0;
+                meta.per_service.clear();
             }
             meta
         });
@@ -258,6 +301,7 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         first_seq: 0,
         last_seq: 0,
         bytes: 0,
+        per_service: Vec::new(),
     }));
     scan.segments.sort_by_key(|meta| meta.index);
 
@@ -267,6 +311,7 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         epoch: epoch.clone(),
         spool_path: spool_path.clone(),
         durable_seq: durable,
+        resolved_through,
         next_seq: next,
         acked_floor: state_acked,
         segment_index: current_index,
@@ -280,6 +325,7 @@ pub fn recover(path: &Path, loss: &LossLedger) -> Result<Recovered> {
         epoch,
         spool_path,
         durable_seq: durable,
+        resolved_through,
         acked_floor: state_acked,
         segment_index: current_index,
         current_len,
@@ -345,6 +391,7 @@ impl Scan {
                 first_seq: 0,
                 last_seq: 0,
                 bytes: 0,
+                per_service: Vec::new(),
             });
             return Ok(true);
         }
@@ -360,6 +407,7 @@ impl Scan {
         let mut first_seq = 0u64;
         let mut last_seq = 0u64;
         let mut bytes = 0u64;
+        let mut segment_services: HashMap<u32, u64> = HashMap::new();
         while offset < data.len() {
             let (record, used) = match format::decode_record(&data[offset..]) {
                 Ok(decoded) => decoded,
@@ -398,6 +446,7 @@ impl Scan {
                     .per_service
                     .entry(record.event.service_id.clone())
                     .or_default() += used as u64;
+                *segment_services.entry(service).or_default() += used as u64;
             }
             self.prev_seq = record.seq;
             self.max_valid = self.max_valid.max(record.seq);
@@ -418,6 +467,7 @@ impl Scan {
             first_seq,
             last_seq,
             bytes,
+            per_service: segment_services.into_iter().collect(),
         });
         Ok(!self.truncated && !self.poisoned)
     }
