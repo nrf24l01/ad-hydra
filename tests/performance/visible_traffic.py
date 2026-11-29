@@ -1,0 +1,1145 @@
+#!/usr/bin/env python3
+"""Real-process capture load/matrix harness for visible traffic (Task 14).
+
+Sibling of ``tests/performance/loopback.py``: that file remains the throughput
+baseline for the relay; this file measures the *capture* path.  It starts a real
+``hydra-core`` + ``hydra-proxy`` pair on a private loopback fixture with capture
+enabled and a real HTTP/1.1 backend, then records raw JSON.
+
+What it measures (spec §16.6 dimensions that fit 2 vCPU / 2 GiB):
+
+* message size 1 KiB, 64 KiB, 1 MiB, 8 MiB, 8 MiB + 1 (cap);
+* read/write chunk size 1 KiB, 16 KiB, 64 KiB (1-byte writes on 1 KiB only);
+* placement mix (RAM threshold default: small = ram, large = disk);
+* concurrency 1/16/64/128 in the mixed sweep;
+* mixed HTTP valid + malformed + raw TCP + UDP, capture on;
+* per-cell forwarded-byte exactness, body paging exactness and raw hash;
+* RSS/CPU from ``/proc``, telemetry drop counters before/after.
+
+Not measured here, and reported as such (never inferred): store-full, queue-full,
+tmpfs disk-full, and the 1 h soak.  ``--soak`` runs a bounded soak instead of
+claiming one.
+
+Host conditions are enforced, not labelled: the two children run with
+``RLIMIT_AS`` (default 2 GiB) and a 2-CPU affinity mask.  When the caller has no
+cgroup limit, that is recorded as ``cgroup: unavailable`` and the actual
+enforced values are recorded.
+
+Exit codes: 0 pass, 1 real assertion failed, 2 blocked (missing/unstamped
+binaries, capture not negotiated).
+
+Every cell is a real two-process observation with the same build stamp rule as
+the E2E gate: a run is release evidence only if the stamped source fingerprint
+still matches the tree at the end.
+
+    cargo build --release -p hydra-core -p hydra-proxy
+    python3 tests/performance/visible_traffic.py --duration 60
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import itertools
+import json
+import os
+import pathlib
+import socket
+import sys
+import threading
+import time
+import traceback
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
+
+from visible_traffic_harness import (  # noqa: E402
+    Blocked,
+    CaptureMismatch,
+    Fixture,
+    HOST,
+    LoopbackBackend,
+    MAX_BODY_LIMIT,
+    MAX_MESSAGE_BYTES,
+    classify_capture_length,
+    default_output_dir,
+    exchange,
+    fixed_message,
+    host_limits,
+    page_ranges,
+    pattern_bytes,
+    preflight_capture,
+    read_process,
+    request_bytes,
+    write_report,
+)
+
+SIZES = [
+    ("1KiB", 1024),
+    ("64KiB", 65_536),
+    ("1MiB", 1_048_576),
+    ("8MiB", MAX_MESSAGE_BYTES),
+    ("cap+1", MAX_MESSAGE_BYTES + 1),
+]
+CHUNKS = [("1KiB", 1024), ("16KiB", 16_384), ("64KiB", 65_536)]
+CONCURRENCY = [1, 16, 64, 128]
+NOT_MEASURED = {
+    "store_full": "not measured: the store quota minimum is 32 MiB and filling it "
+    "would evict the cells under test; Task 12/13 own quota disposition",
+    "queue_full": "not measured: worker queue saturation needs a slow-disk fixture "
+    "and is covered by the Proxy worker unit tests",
+    "tmpfs_disk_full": "not measured: requires a dedicated tmpfs mount, which this "
+    "harness does not create",
+    "soak_1h": "not measured by default; run --soak 3600 for a bounded soak",
+}
+
+
+def token() -> str:
+    return os.urandom(8).hex()
+
+
+def self_check() -> int:
+    checks = []
+    for label, total in SIZES:
+        message = fixed_message(total)
+        checks.append((f"length_{label}", len(message) == total))
+        expected = classify_capture_length(total)
+        checks.append((f"cap_{label}", expected["prefix_len"] == min(total, MAX_MESSAGE_BYTES)))
+        checks.append((f"state_{label}", expected["state"] in ("final", "incomplete")))
+    checks.append(("cap_reason", classify_capture_length(MAX_MESSAGE_BYTES + 1)["reason"] == "message_cap"))
+    checks.append(("at_cap_final", classify_capture_length(MAX_MESSAGE_BYTES)["entire_parse"] is True))
+    for _, chunk in CHUNKS:
+        request = request_bytes("POST", "/p/x/echo", pattern_bytes(4096, 1), chunked=True, chunk=chunk)
+        checks.append((f"chunk_{chunk}", request.endswith(b"0\r\n\r\n")))
+    for level in CONCURRENCY:
+        checks.append((f"concurrency_{level}", 1 <= level <= 128))
+    pages = page_ranges(MAX_MESSAGE_BYTES)
+    checks.append(("pages_exact", sum(length for _, length in pages) == MAX_MESSAGE_BYTES))
+    checks.append(("pages_bounded", all(length <= MAX_BODY_LIMIT for _, length in pages)))
+    # The direct baseline must build the same workload as the proxied run.
+    kinds = {build_mixed_item(index)["kind"] for index in range(10)}
+    checks.append(("mixed_workload_covers_all_kinds", len(kinds) == 6))
+    error = _error_detail("connect", ConnectionRefusedError(111, "refused"), 1.5)
+    checks.append(("error_detail_is_bounded", len(error["message"]) <= 160))
+    checks.append(("error_detail_has_stage", error["stage"] == "connect" and error["errno"] == 111))
+    # The no-Hydra control and the proxied run must expose the same ports.
+    class _Fake:
+        def __init__(self):
+            self.http_port, self.raw_port, self.udp_port = 1, 2, 3
+    direct = DirectTarget(_Fake())
+    checks.append(("direct_target_ports", direct.ports["visible-http"] == 1
+                   and direct.ports["visible-raw"] == 2 and direct.ports["visible-udp"] == 3))
+    report = {
+        "status": "pass" if all(ok for _, ok in checks) else "failed",
+        "kind": "helper-self-check-only",
+        "note": "Deterministic helper validation only; not a performance or E2E claim.",
+        "checks": [{"name": name, "ok": ok} for name, ok in checks],
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["status"] == "pass" else 1
+
+
+# ---------------------------------------------------------------------------
+# matrix
+# ---------------------------------------------------------------------------
+
+
+def matrix_cell(fixture: Fixture, label: str, total: int, chunk_label: str, chunk: int) -> dict:
+    """One size x chunk cell.  Every cell asserts relay and body exactness."""
+    tag = token()
+    fill = (total + chunk) % 251
+    request = request_bytes(
+        "GET", f"/p/{tag}/fixed?n={total}&fill={fill}&w={chunk}"
+    )
+    started = time.monotonic()
+    received, client_port = exchange(
+        fixture.ports[fixture.http_service],
+        request,
+        write_chunk=chunk if total <= 64 * 1024 else max(chunk, 65_536),
+        timeout=300,
+    )
+    elapsed = time.monotonic() - started
+    sent = fixture.backend.record(tag)["sent"]
+    if received != sent:
+        raise CaptureMismatch(
+            f"{label}/{chunk_label}: relay changed bytes "
+            f"({len(received)} received vs {len(sent)} sent)"
+        )
+    expected = classify_capture_length(total)
+    row = fixture.verify_exchange(
+        service_id=fixture.http_service,
+        request=request,
+        received=received,
+        client_port=client_port,
+        expected_sent=sent,
+        expect_state=expected["state"],
+        expect_reason=expected["reason"] or None,
+        expect_prefix=expected["prefix_len"],
+        timeout=120,
+    )
+    if expected["capped"] and row["entire_parse"] is not False:
+        raise CaptureMismatch(f"{label}: capped message claims entire_parse")
+    if not expected["capped"] and row["entire_parse"] is not True:
+        raise CaptureMismatch(f"{label}: full message did not entire_parse")
+    if row["body_pages"]:
+        for page in row["body_pages"]:
+            if page["length"] > MAX_BODY_LIMIT:
+                raise CaptureMismatch(f"{label}: body page above the 256 KiB cap")
+        if row["body_pages"][-1]["eof"] is not True:
+            raise CaptureMismatch(f"{label}: last body page is not EOF")
+    if row["preview_chars"] > 4096:
+        raise CaptureMismatch(f"{label}: preview above the 4 KiB cap")
+    placement = (row.get("placement") or {})
+    return {
+        **row,
+        "label": label,
+        "chunk_label": chunk_label,
+        "chunk_bytes": chunk,
+        "wire_bytes": total,
+        "relay_seconds": round(elapsed, 4),
+        "relay_bytes_exact": True,
+        "placement": placement,
+        "preview_not_raw": row["preview_chars"] <= 4096,
+    }
+
+
+def run_matrix(fixture: Fixture, args) -> dict:
+    report = {"cells": {}, "not_measured": dict(NOT_MEASURED), "failures": []}
+    sizes = SIZES
+    if args.quick:
+        sizes = [SIZES[0], SIZES[1], SIZES[3], SIZES[4]]
+    for label, total in sizes:
+        for chunk_label, chunk in CHUNKS:
+            if args.quick and total >= MAX_MESSAGE_BYTES and chunk_label != "64KiB":
+                continue
+            cell_id = f"{label}/{chunk_label}"
+            started = time.monotonic()
+            fixture.sample(f"matrix:{cell_id}:before")
+            try:
+                cell = matrix_cell(fixture, label, total, chunk_label, chunk)
+                cell["seconds"] = round(time.monotonic() - started, 3)
+                report["cells"][cell_id] = cell
+            except (CaptureMismatch, AssertionError, OSError) as error:
+                report["failures"].append({"cell": cell_id, "error": str(error)})
+                report["cells"][cell_id] = {
+                    "label": label,
+                    "chunk_label": chunk_label,
+                    "relay_bytes_exact": False,
+                    "error": str(error),
+                }
+            fixture.sample(f"matrix:{cell_id}:after")
+    report["ok"] = not report["failures"] and bool(report["cells"])
+    return report
+
+
+# ---------------------------------------------------------------------------
+# mixed load
+# ---------------------------------------------------------------------------
+
+
+def build_mixed_item(index: int) -> dict:
+    """One workload item. Identical traffic for the proxied and the direct run."""
+    kind = index % 10
+    tag = token()
+    if kind in (0, 1, 2, 3, 4):
+        size = 8 * 1024 if kind % 2 else 64 * 1024
+        return {
+            "kind": "http",
+            "tag": tag,
+            "request": request_bytes(
+                "GET", f"/p/{tag}/fixed?n={size}&fill={index % 7}&w=16384"
+            ),
+        }
+    if kind == 5:
+        body = pattern_bytes(16 * 1024, index)
+        return {
+            "kind": "chunked",
+            "tag": tag,
+            "request": request_bytes(
+                "POST", f"/p/{tag}/echo", body, chunked=True, chunk=4096
+            ),
+        }
+    if kind == 6:
+        return {
+            "kind": "malformed",
+            "tag": tag,
+            "request": (
+                f"POST /p/{tag}/drain HTTP/1.1\r\nHost: {HOST}\r\n"
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                "zz\r\nmalformed body stays visible\r\n"
+            ).encode(),
+        }
+    if kind == 7:
+        return {"kind": "raw", "tag": tag, "payload": pattern_bytes(8 * 1024, index)}
+    if kind == 8:
+        return {"kind": "udp", "tag": tag, "payload": pattern_bytes(1024, index)}
+    return {
+        "kind": "binary",
+        "tag": tag,
+        "request": request_bytes(
+            "GET", f"/p/{tag}/binary?n=262144&fill={index % 5}&w=65536"
+        ),
+    }
+
+
+def _error_detail(stage: str, error: BaseException, elapsed_ms: float) -> dict:
+    """Bounded, structured error detail: never a payload dump."""
+    errno_value = getattr(error, "errno", None)
+    return {
+        "stage": stage,
+        "type": type(error).__name__,
+        "errno": errno_value,
+        "errno_name": errno.errorcode.get(errno_value) if errno_value else None,
+        "message": str(error)[:160],
+        "elapsed_ms": round(elapsed_ms, 1),
+    }
+
+
+def run_mixed_item(target, item: dict) -> dict:
+    """One exchange through `target`, classifying the exact failure stage.
+
+    `target` is a `Fixture` (proxied) or a `DirectTarget` (no Hydra): both expose
+    `.ports`, `.http_service`, `.raw_service`, `.udp_service`, `.backend`.
+    Returns a dict; it never raises, so a failure is data, not a lost sample.
+    """
+    started = time.monotonic()
+    kind = item["kind"]
+    try:
+        if kind == "udp":
+            sock = socket.socket(type=socket.SOCK_DGRAM)
+            try:
+                sock.bind((HOST, 0))
+                sock.settimeout(10)
+                client_port = sock.getsockname()[1]
+                try:
+                    sock.sendto(item["payload"], (HOST, target.ports[target.udp_service]))
+                except OSError as error:
+                    return {"ok": False, "kind": kind, "client_port": client_port,
+                            "error": _error_detail("send", error, (time.monotonic() - started) * 1000)}
+                try:
+                    received, _ = sock.recvfrom(65_507)
+                except (TimeoutError, socket.timeout) as error:
+                    return {"ok": False, "kind": kind, "client_port": client_port,
+                            "error": _error_detail("receive_timeout", error, (time.monotonic() - started) * 1000)}
+            finally:
+                sock.close()
+            if received != item["payload"]:
+                return {"ok": False, "kind": kind, "client_port": client_port,
+                        "error": {"stage": "verify", "type": "PayloadMismatch",
+                                  "errno": None, "errno_name": None,
+                                  "message": f"udp echo {len(received)}B != {len(item['payload'])}B",
+                                  "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}}
+            return {"ok": True, "kind": kind, "client_port": client_port,
+                    "bytes": len(received), "request": item["payload"],
+                    "expected": item["payload"]}
+
+        port = (
+            target.ports[target.raw_service]
+            if kind == "raw"
+            else target.ports[target.http_service]
+        )
+        payload = item.get("payload") or item["request"]
+        sock = socket.create_connection((HOST, port), timeout=60)
+        sock.settimeout(60)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client_port = sock.getsockname()[1]
+        try:
+            try:
+                sock.sendall(payload)
+            except OSError as error:
+                return {"ok": False, "kind": kind, "client_port": client_port,
+                        "error": _error_detail("send", error, (time.monotonic() - started) * 1000)}
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            received = bytearray()
+            try:
+                while True:
+                    part = sock.recv(65_536)
+                    if not part:
+                        break
+                    received.extend(part)
+            except (TimeoutError, socket.timeout) as error:
+                return {"ok": False, "kind": kind, "client_port": client_port,
+                        "error": _error_detail("receive_timeout", error, (time.monotonic() - started) * 1000)}
+        finally:
+            sock.close()
+
+        expected = (
+            item["payload"]
+            if kind == "raw"
+            else target.backend.take_record(item["tag"]).get("sent")
+        )
+        if expected is None:
+            return {"ok": False, "kind": kind, "client_port": client_port,
+                    "error": {"stage": "backend_record", "type": "MissingRecord",
+                              "errno": None, "errno_name": None,
+                              "message": "the backend recorded no response for this request",
+                              "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}}
+        if bytes(received) != expected:
+            return {"ok": False, "kind": kind, "client_port": client_port,
+                    "error": {"stage": "verify", "type": "PayloadMismatch",
+                              "errno": None, "errno_name": None,
+                              "message": f"received {len(received)}B != expected {len(expected)}B",
+                              "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}}
+        return {"ok": True, "kind": kind, "client_port": client_port,
+                "bytes": len(expected), "request": payload, "expected": expected}
+    except (OSError, AssertionError, CaptureMismatch) as error:
+        stage = "connect" if isinstance(error, (ConnectionRefusedError,)) else "exchange"
+        return {"ok": False, "kind": kind, "client_port": None,
+                "error": _error_detail(stage, error, (time.monotonic() - started) * 1000)}
+
+
+class DirectTarget:
+    """Backend-only target: the same workload with no Hydra process in the path."""
+
+    def __init__(self, backend, http_service="visible-http", raw_service="visible-raw",
+                 udp_service="visible-udp"):
+        self.backend = backend
+        self.http_service = http_service
+        self.raw_service = raw_service
+        self.udp_service = udp_service
+        self.ports = {
+            http_service: backend.http_port,
+            raw_service: backend.raw_port,
+            udp_service: backend.udp_port,
+        }
+        self.samples = []
+
+    def sample(self, label: str = "") -> dict:
+        """The load generator and the backend are this process, so sample it."""
+        record = {
+            "at_ms": int(time.time() * 1000),
+            "label": label,
+            "processes": {"harness": read_process(os.getpid())},
+        }
+        self.samples.append(record)
+        return record
+
+    def resource_summary(self) -> dict:
+        values = [
+            sample["processes"]["harness"]
+            for sample in self.samples
+            if "harness" in sample["processes"]
+        ]
+        if not values:
+            return {"samples": 0}
+        return {
+            "samples": len(values),
+            "rss_first_bytes": values[0]["rss_bytes"],
+            "rss_peak_bytes": max(value["rss_bytes"] for value in values),
+            "rss_last_bytes": values[-1]["rss_bytes"],
+            "threads_peak": max(value["threads"] for value in values),
+            "cpus_allowed": values[-1].get("cpus_allowed"),
+        }
+
+
+def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False) -> dict:
+    """One concurrency level. Errors are classified, never just counted."""
+    stop = threading.Event()
+    counters = {
+        "http": 0, "chunked": 0, "malformed": 0, "raw": 0, "udp": 0, "binary": 0,
+        "bytes": 0, "requests": 0, "errors": 0,
+    }
+    lock = threading.Lock()
+    samples = []
+    error_classes: dict[str, int] = {}
+    error_stages: dict[str, int] = {}
+    error_kinds: dict[str, int] = {}
+    error_samples: list[dict] = []
+    started = time.monotonic()
+
+    # One shared counter so every concurrency level exercises all six kinds;
+    # a fixed per-thread index would make level 1 run only `http`.
+    sequence = itertools.count()
+
+    def worker(index: int):
+        while not stop.is_set():
+            item = build_mixed_item(next(sequence))
+            try:
+                result = run_mixed_item(target, item)
+            except Exception as error:  # a harness bug must be visible, not silent
+                result = {
+                    "ok": False,
+                    "kind": item["kind"],
+                    "client_port": None,
+                    "error": _error_detail(
+                        "harness", error, 0.0
+                    ),
+                }
+            with lock:
+                if result["ok"]:
+                    counters["requests"] += 1
+                    counters[result["kind"]] = counters.get(result["kind"], 0) + 1
+                    counters["bytes"] += result["bytes"]
+                else:
+                    counters["errors"] += 1
+                    detail = result["error"]
+                    key = f"{detail['stage']}/{detail['type']}"
+                    error_classes[key] = error_classes.get(key, 0) + 1
+                    error_stages[detail["stage"]] = error_stages.get(detail["stage"], 0) + 1
+                    error_kinds[result["kind"]] = error_kinds.get(result["kind"], 0) + 1
+                    if len(error_samples) < 12:
+                        error_samples.append({**detail, "kind": result["kind"]})
+
+    def sampler():
+        while not stop.is_set():
+            samples.append(target.sample(f"mixed:{workers}"))
+            time.sleep(1.0)
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(workers)]
+    sampler_thread = threading.Thread(target=sampler, daemon=True)
+    for thread in threads:
+        thread.start()
+    sampler_thread.start()
+    time.sleep(seconds)
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=10)
+    sampler_thread.join(timeout=5)
+    elapsed = max(0.001, time.monotonic() - started)
+
+    result = {
+        "workers": workers,
+        "seconds": round(elapsed, 3),
+        "requests": counters["requests"],
+        "errors": counters["errors"],
+        "bytes": counters["bytes"],
+        "kinds": {key: counters[key] for key in ("http", "chunked", "malformed", "raw", "udp", "binary")},
+        "requests_per_second": round(counters["requests"] / elapsed, 2),
+        "bytes_per_second": round(counters["bytes"] / elapsed, 1),
+        "error_classes": error_classes,
+        "error_stages": error_stages,
+        "error_kinds": error_kinds,
+        "error_samples": error_samples,
+        "samples": len(samples),
+    }
+    if direct:
+        # No Hydra: there is no capture row or body route to assert.
+        result["integrity_verified"] = 1 if counters["errors"] == 0 else 0
+        result["direct"] = True
+        return result
+
+    # Path integrity is checked on explicit HTTP exchanges after the segment, so
+    # the assertion does not depend on which worker finished last.  A fresh flow
+    # is retried a few times: the store may still be draining this segment, and a
+    # persistent failure is the real result.
+    integrity = {"verified": 0, "probe_attempts": 0, "probe_errors": []}
+    last_error = None
+    for attempt in range(1, 3):
+        integrity["probe_attempts"] = attempt
+        tag = token()
+        probe = request_bytes("GET", f"/p/{tag}/fixed?n=32768&fill=77&w=16384")
+        probe_received, probe_port = exchange(
+            target.ports[target.http_service], probe, timeout=30
+        )
+        probe_sent = target.backend.record(tag)["sent"]
+        if probe_received != probe_sent:
+            raise CaptureMismatch("mixed segment probe relay mismatch")
+        try:
+            row = target.wait_message(
+                target.flow(target.http_service, probe_port, timeout=8)["flow_id"],
+                2,
+                timeout=5,
+            )
+            body, _ = target.read_body(row, timeout=10)
+        except CaptureMismatch as error:
+            last_error = str(error)
+            integrity["probe_errors"].append(last_error[:200])
+            time.sleep(0.5)
+            continue
+        if body != probe_sent[: int(row["prefix_len"])]:
+            last_error = "mixed segment body is not the exact raw prefix"
+            integrity["probe_errors"].append(last_error)
+            time.sleep(0.5)
+            continue
+        integrity["verified"] = 1
+        integrity["probe_prefix_len"] = int(row["prefix_len"])
+        break
+    if not integrity["verified"]:
+        integrity["probe_error"] = (
+            "no fresh message was fully captured after the mixed segment in "
+            f"{integrity['probe_attempts']} attempts: {last_error}"
+        )
+    integrity["coverage"] = capture_coverage(target, sample=40)
+    result.update(
+        {
+            "integrity_verified": integrity["verified"],
+            "probe_attempts": integrity["probe_attempts"],
+            "probe_errors": integrity["probe_errors"],
+            "probe_error": integrity.get("probe_error"),
+            "capture_coverage": integrity.get("coverage"),
+        }
+    )
+    return result
+
+
+def run_direct_baseline(levels, seconds_per_level: float) -> dict:
+    """Same workload, no Hydra: measures the fixture backend's own capacity.
+
+    This is the control that decides whether a client error observed through the
+    Proxy belongs to the Python fixture (backlog, thread limits) or to Hydra.
+    """
+    backend = LoopbackBackend()
+    target = DirectTarget(backend)
+    server_class = type(backend.http)
+    segments = []
+    try:
+        for level in levels:
+            segments.append(mixed_segment(target, level, seconds_per_level, direct=True))
+    finally:
+        backend.close()
+    totals = {
+        "requests": sum(segment["requests"] for segment in segments),
+        "errors": sum(segment["errors"] for segment in segments),
+        "bytes": sum(segment["bytes"] for segment in segments),
+    }
+    return {
+        "target": "direct_upstream_no_hydra",
+        "backend": {
+            "server_class": server_class.__name__,
+            "request_queue_size": server_class.request_queue_size,
+            "threading": "ThreadingTCPServer: one thread per connection, unbounded",
+            "daemon_threads": getattr(server_class, "daemon_threads", None),
+            "http_port": "loopback ephemeral",
+        },
+        "segments": segments,
+        "totals": totals,
+        "resources": target.resource_summary(),
+        "ok": totals["errors"] == 0,
+    }
+
+#: The actual wire shape of `GET /api/v1/system/proxy` as committed in
+#: `addf8ac`: capture counters are a **nested** object, present only when the
+#: Proxy advertises capture protocol v1. A flat `capture_store_bytes` field does
+#: not exist and must never be invented here.
+CAPTURE_NESTED_FIELDS = (
+    "store_bytes",
+    "store_messages",
+    "store_evicted",
+    "spool_path_hash",
+    "spool_durable_sequence",
+    "spool_acked_floor",
+    "spool_degraded",
+    "worker_queue_depth",
+    "reparse_lag",
+    "protocol_version",
+)
+TOP_LEVEL_COUNTERS = (
+    "telemetry_dropped",
+    "rejected_flows",
+    "dropped_udp_datagrams",
+    "events_received",
+    "indexing_dropped",
+    "connected",
+)
+
+
+def _capture_status(status: dict) -> dict:
+    """Read the nested `capture` DTO exactly as Core serialises it.
+
+    `capture` is `Option<CaptureStatus>`: `null` when the Proxy reports protocol
+    version 0 (an older Proxy). A `null` is reported as `not_measured`, never as
+    zero, because zero would be a false "capture is idle" claim.
+    """
+    capture = status.get("capture")
+    present: dict = {}
+    missing: list[str] = []
+    if isinstance(capture, dict):
+        for key in CAPTURE_NESTED_FIELDS:
+            if key in capture:
+                present[key] = capture[key]
+            else:
+                missing.append(f"capture.{key}")
+    else:
+        missing.extend(f"capture.{key}" for key in CAPTURE_NESTED_FIELDS)
+    for key in TOP_LEVEL_COUNTERS:
+        if key in status:
+            present[key] = status[key]
+        else:
+            missing.append(key)
+    return {
+        "capture_present": isinstance(capture, dict),
+        "capture_not_measured_reason": (
+            None
+            if isinstance(capture, dict)
+            else "Core returned capture=null (Proxy advertises capture_protocol_version 0)"
+        ),
+        "present": present,
+        "missing": missing,
+    }
+
+
+def capture_coverage(fixture: Fixture, sample: int = 60) -> dict:
+    """Count captured vs empty messages over the most recent flows.
+
+    A message with `prefix_len == 0` is a message whose raw bytes are *not*
+    visible: the store refused every append.  It is reported as a count, never
+    averaged away.
+    """
+    empty = 0
+    captured = 0
+    flows = 0
+    failures = 0
+    missing = 0
+    for row in fixture.api.flows(fixture.http_service, fixture.token)[:sample]:
+        flows += 1
+        try:
+            rows = fixture.capture_rows(row["flow_id"], wait=2.0)
+        except CaptureMismatch:
+            failures += 1
+            continue
+        if not rows:
+            # Capture reaches Core on its own durable path; a flow with no row
+            # after the bounded wait is counted, never assumed healthy.
+            missing += 1
+            continue
+        for message in rows:
+            if int(message.get("prefix_len") or 0) == 0:
+                empty += 1
+            else:
+                captured += 1
+    return {
+        "flows_inspected": flows,
+        "messages": captured + empty,
+        "captured_messages": captured,
+        "empty_messages": empty,
+        "flows_without_rows": missing,
+        "list_failures": failures,
+    }
+
+
+def run_mixed(fixture: Fixture, args) -> dict:
+    before = fixture.status()
+    fixture.sample("mixed:before")
+    segments = []
+    if args.concurrency_sweep:
+        levels = CONCURRENCY
+        per = max(1.0, args.duration / len(levels))
+    else:
+        levels = [args.concurrency]
+        per = args.duration
+    for level in levels:
+        try:
+            segments.append(mixed_segment(fixture, level, per))
+        except Exception as error:
+            segments.append(
+                {
+                    "workers": level,
+                    "ok": False,
+                    "requests": 0,
+                    "errors": 0,
+                    "bytes": 0,
+                    "integrity_verified": 0,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+    fixture.sample("mixed:after")
+    after = fixture.status()
+    coverage = capture_coverage(fixture)
+    before_capture = _capture_status(before)
+    after_capture = _capture_status(after)
+
+    def delta(key: str):
+        present_before = before_capture["present"]
+        present_after = after_capture["present"]
+        if key not in present_before or key not in present_after:
+            return None
+        try:
+            return int(present_after[key]) - int(present_before[key])
+        except (TypeError, ValueError):
+            return None
+
+    requests = sum(segment["requests"] for segment in segments)
+    errors = sum(segment["errors"] for segment in segments)
+    bytes_received = sum(segment["bytes"] for segment in segments)
+    total_seconds = sum(segment["seconds"] for segment in segments)
+    # Aggregate the classified failures across concurrency levels.
+    error_classes: dict[str, int] = {}
+    error_stages: dict[str, int] = {}
+    error_kinds: dict[str, int] = {}
+    for segment in segments:
+        for key, count in (segment.get("error_classes") or {}).items():
+            error_classes[key] = error_classes.get(key, 0) + count
+        for key, count in (segment.get("error_stages") or {}).items():
+            error_stages[key] = error_stages.get(key, 0) + count
+        for key, count in (segment.get("error_kinds") or {}).items():
+            error_kinds[key] = error_kinds.get(key, 0) + count
+    return {
+        "segments": segments,
+        "requests": requests,
+        "errors": errors,
+        "error_classes": error_classes,
+        "error_stages": error_stages,
+        "error_kinds": error_kinds,
+        "bytes": bytes_received,
+        "requests_per_second": round(requests / max(total_seconds, 0.001), 2),
+        "bytes_per_second": round(bytes_received / max(total_seconds, 0.001), 1),
+        "integrity_verified": sum(segment["integrity_verified"] for segment in segments),
+        "drops": {
+            "telemetry_dropped": delta("telemetry_dropped"),
+            "rejected_flows": delta("rejected_flows"),
+            "dropped_udp_datagrams": delta("dropped_udp_datagrams"),
+            "indexing_dropped": delta("indexing_dropped"),
+            "capture_store_evicted": delta("store_evicted"),
+            "capture_worker_queue_depth": after_capture["present"].get("worker_queue_depth"),
+            "capture_reparse_lag": after_capture["present"].get("reparse_lag"),
+            "capture_store_bytes": after_capture["present"].get("store_bytes"),
+            "capture_store_messages": after_capture["present"].get("store_messages"),
+            "capture_spool_durable_sequence": after_capture["present"].get("spool_durable_sequence"),
+            "capture_spool_acked_floor": after_capture["present"].get("spool_acked_floor"),
+            "capture_spool_degraded": after_capture["present"].get("spool_degraded"),
+            "capture_protocol_version": after_capture["present"].get("protocol_version"),
+        },
+        "capture_coverage": coverage,
+        "status_before": before_capture,
+        "status_after": after_capture,
+        "ok": (
+            errors == 0
+            and requests > 0
+            and coverage["empty_messages"] == 0
+            and coverage["flows_without_rows"] == 0
+            and all(segment.get("integrity_verified") for segment in segments)
+        ),
+    }
+
+
+def run_soak(fixture: Fixture, seconds: float, workers: int) -> dict:
+    before = fixture.status()
+    fixture.sample("soak:before")
+    segment = mixed_segment(fixture, workers, seconds)
+    fixture.sample("soak:after")
+    after = fixture.status()
+    samples = fixture.samples
+    rss = [
+        sample["processes"]["core"]["rss_bytes"] + sample["processes"]["proxy"]["rss_bytes"]
+        for sample in samples
+        if "core" in sample["processes"] and "proxy" in sample["processes"]
+    ]
+    window = max(1, len(rss) // 5)
+    growth = (sum(rss[-window:]) / window - sum(rss[:window]) / window) if len(rss) >= 2 * window else 0
+    return {
+        "seconds": seconds,
+        "workers": workers,
+        "segment": segment,
+        "rss_samples": len(rss),
+        "rss_first_window_mean_bytes": int(sum(rss[:window]) / window) if rss else 0,
+        "rss_last_window_mean_bytes": int(sum(rss[-window:]) / window) if rss else 0,
+        "rss_growth_bytes": int(growth),
+        "bounded_growth": growth < 32 * 1024 * 1024,
+        "status_before": _capture_status(before),
+        "status_after": _capture_status(after),
+        "ok": segment["errors"] == 0 and growth < 32 * 1024 * 1024,
+    }
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+
+def compare_direct_vs_proxy(direct: dict | None, mixed: dict) -> dict:
+    """Per-level direct vs proxied counts, so a fixture bottleneck is visible."""
+    if not direct:
+        return {"available": False, "reason": "direct baseline was not run"}
+    by_level = {segment["workers"]: segment for segment in mixed.get("segments", [])}
+    rows = []
+    for segment in direct.get("segments", []):
+        level = segment["workers"]
+        proxied = by_level.get(level)
+        rows.append(
+            {
+                "workers": level,
+                "direct": {
+                    "requests": segment["requests"],
+                    "errors": segment["errors"],
+                    "requests_per_second": segment["requests_per_second"],
+                    "error_classes": segment.get("error_classes") or {},
+                },
+                "proxied": {
+                    "requests": proxied["requests"] if proxied else None,
+                    "errors": proxied["errors"] if proxied else None,
+                    "requests_per_second": proxied["requests_per_second"] if proxied else None,
+                    "error_classes": (proxied or {}).get("error_classes") or {},
+                },
+            }
+        )
+    direct_errors = sum(row["direct"]["errors"] for row in rows)
+    proxied_errors = sum(
+        row["proxied"]["errors"] or 0 for row in rows if row["proxied"]["errors"] is not None
+    )
+    return {
+        "available": True,
+        "rows": rows,
+        "direct_errors_total": direct_errors,
+        "proxied_errors_total": proxied_errors,
+        "attribution": (
+            "the fixture backend itself fails at these levels: fix the harness "
+            "before attributing client errors to Hydra"
+            if direct_errors
+            else "the fixture backend is clean at every level, so client errors "
+            "seen only through the Proxy belong to the proxied path"
+        ),
+    }
+
+
+def run(args, direct: dict | None = None) -> tuple[int, dict]:
+    started = time.monotonic()
+    report = {
+        "kind": "capture-performance-matrix",
+        "status": "running",
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "commands": {
+            "build": "cargo build --locked --release -p hydra-core -p hydra-proxy",
+            "matrix": "python3 tests/performance/visible_traffic.py --duration 60",
+            "soak": "python3 tests/performance/visible_traffic.py --duration 60 --soak 3600",
+        },
+        "profile": args.profile,
+        "host": host_limits(),
+        "conditions": {
+            "enforced_cpus_per_child": args.cpus,
+            "enforced_rss_bytes_per_child": (args.rss_mib * 1024 * 1024) if args.rss_mib else None,
+            "per_child_note": (
+                "sched_setaffinity + RLIMIT_AS are applied to EACH child, so the "
+                "two-process fixture has a 4 vCPU / 4 GiB ceiling in total, not a "
+                "2 vCPU / 2 GiB global one"
+            ),
+            "combined_ceiling": {
+                "cpus": (len(args.cpus) * 2) if args.cpus else None,
+                "rss_bytes": (args.rss_mib * 2 * 1024 * 1024) if args.rss_mib else None,
+            },
+            "global_cgroup_limit": host_limits()["cgroup"],
+            "global_cgroup_note": (
+                "the session cgroup sets no memory or cpu limit, so no global "
+                "2 GiB/2 vCPU bound is claimed; only the per-child limits above "
+                "are real"
+            ),
+        },
+        "not_measured": dict(NOT_MEASURED),
+    }
+    fixture = Fixture(
+        profile=args.profile,
+        cpus=args.cpus,
+        rss_bytes=(args.rss_mib * 1024 * 1024) if args.rss_mib else None,
+        capture=True,
+        verbose=args.verbose,
+    )
+    report["workdir"] = str(fixture.workdir)
+    report["provenance"] = fixture.provenance
+    try:
+        fixture.start()
+        report["process_identity"] = fixture.process_identity
+        report["preflight"] = preflight_capture(fixture)
+        # Each section records its own failure so the report always carries the
+        # measured cells, resources and provenance, even when a later stage
+        # fails. A section that raised is a failed section, never a skipped one.
+        try:
+            report["matrix"] = run_matrix(fixture, args)
+        except Exception as error:
+            report["matrix"] = {
+                "ok": False,
+                "cells": {},
+                "failures": [{"cell": "<matrix>", "error": f"{type(error).__name__}: {error}"}],
+            }
+        try:
+            report["mixed"] = run_mixed(fixture, args)
+        except Exception as error:
+            report["mixed"] = {
+                "ok": False,
+                "segments": [],
+                "requests": 0,
+                "errors": 0,
+                "bytes": 0,
+                "integrity_verified": 0,
+                "drops": {},
+                "capture_coverage": None,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        report["direct_baseline"] = direct
+        report["direct_vs_proxy"] = compare_direct_vs_proxy(direct, report["mixed"])
+        report["resources"] = fixture.resource_summary()
+        report["status_after"] = fixture.status()
+        if args.soak:
+            try:
+                report["soak"] = run_soak(fixture, args.soak, args.concurrency)
+            except Exception as error:
+                report["soak"] = {"ok": False, "error": f"{type(error).__name__}: {error}"}
+        else:
+            report["soak"] = {"measured": False, "reason": NOT_MEASURED["soak_1h"]}
+        report["provenance_after"] = fixture.provenance_after()
+        ok = (
+            report["matrix"]["ok"]
+            and report["mixed"]["ok"]
+            and report["mixed"]["integrity_verified"] > 0
+            and (not args.soak or report["soak"]["ok"])
+        )
+        report["status"] = "pass" if ok else "failed"
+        report["summary"] = _summary(report, started)
+        return (0 if ok else 1), report
+    except Blocked as error:
+        report["status"] = "blocked"
+        report["blocked"] = error.as_dict()
+        report["summary"] = _summary(report, started)
+        return 2, report
+    except Exception as error:
+        report["status"] = "failed"
+        report["error"] = {
+            "type": type(error).__name__,
+            "message": str(error),
+            "traceback": traceback.format_exc(limit=8),
+        }
+        report["summary"] = _summary(report, started)
+        return 1, report
+    finally:
+        fixture.stop()
+
+
+def _summary(report: dict, started: float) -> dict:
+    """A summary is always written, even for a failed or blocked run."""
+    matrix = report.get("matrix") or {}
+    mixed = report.get("mixed") or {}
+    resources = report.get("resources") or {}
+    provenance = report.get("provenance_after") or {}
+    return {
+        "matrix_cells": len(matrix.get("cells") or {}),
+        "matrix_failures": len(matrix.get("failures") or []),
+        "mixed_requests": mixed.get("requests"),
+        "mixed_errors": mixed.get("errors"),
+        "mixed_requests_per_second": mixed.get("requests_per_second"),
+        "mixed_bytes_per_second": mixed.get("bytes_per_second"),
+        "mixed_integrity_verified": mixed.get("integrity_verified"),
+        "capture_coverage": mixed.get("capture_coverage"),
+        "combined_rss_peak_bytes": resources.get("combined_rss_peak_bytes"),
+        "source_changed_mid_run": provenance.get("source_changed_mid_run"),
+        "release_evidence": provenance.get("release_evidence"),
+        "direct_errors_total": (report.get("direct_vs_proxy") or {}).get("direct_errors_total"),
+        "proxied_errors_total": (report.get("direct_vs_proxy") or {}).get("proxied_errors_total"),
+        "error_attribution": (report.get("direct_vs_proxy") or {}).get("attribution"),
+        "seconds": round(time.monotonic() - started, 3),
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", default=os.environ.get("HYDRA_BUILD_PROFILE", "release"))
+    parser.add_argument("--output", type=pathlib.Path)
+    parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--duration", type=float, default=60.0)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--concurrency-sweep", action="store_true", default=True)
+    parser.add_argument("--no-concurrency-sweep", dest="concurrency_sweep", action="store_false")
+    parser.add_argument("--soak", type=float, default=0.0)
+    parser.add_argument(
+        "--direct-baseline",
+        action="store_true",
+        default=True,
+        help="run the same workload against the backend with no Hydra (default on)",
+    )
+    parser.add_argument(
+        "--skip-direct", dest="direct_baseline", action="store_false",
+        help="skip the no-Hydra control run",
+    )
+    parser.add_argument(
+        "--direct-seconds",
+        type=float,
+        default=5.0,
+        help="seconds per concurrency level for the no-Hydra control",
+    )
+    parser.add_argument(
+        "--direct-only",
+        action="store_true",
+        help="run only the no-Hydra control (needs no binaries or build stamp)",
+    )
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--rss-mib", type=int, default=2048)
+    parser.add_argument("--no-limits", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    if args.duration < 5 or args.duration > 3600:
+        parser.error("--duration must be 5..3600 seconds")
+    if args.concurrency < 1 or args.concurrency > 128:
+        parser.error("--concurrency must be 1..128")
+    if args.soak and not 60 <= args.soak <= 7200:
+        parser.error("--soak must be 60..7200 seconds")
+    if not 1 <= args.direct_seconds <= 60:
+        parser.error("--direct-seconds must be 1..60")
+    if args.self_check:
+        return self_check()
+    if args.no_limits:
+        args.cpus = None
+        args.rss_mib = 0
+    else:
+        args.cpus = sorted(os.sched_getaffinity(0))[:2]
+    output = args.output or default_output_dir("performance")
+    report: dict = {"status": "running"}
+    started = time.monotonic()
+    try:
+        if args.direct_only:
+            # No Hydra and no build stamp: this control only measures the
+            # fixture backend, so it is valid on any checkout state.
+            report = {
+                "kind": "direct-baseline-only",
+                "status": "running",
+                "host": host_limits(),
+                "conditions": {
+                    "enforced_cpus_per_child": args.cpus,
+                    "enforced_rss_bytes_per_child": (args.rss_mib * 1024 * 1024) if args.rss_mib else None,
+                    "note": "no Hydra process in the path; only the harness runs",
+                },
+            }
+            direct = run_direct_baseline(
+                [1, 16, 64, 128], args.direct_seconds
+            )
+            report["direct_baseline"] = direct
+            report["status"] = "pass" if direct["ok"] else "failed"
+            report["summary"] = {
+                "direct_requests": direct["totals"]["requests"],
+                "direct_errors": direct["totals"]["errors"],
+                "backend_request_queue_size": direct["backend"]["request_queue_size"],
+                "resources": direct["resources"],
+            }
+            code = 0 if direct["ok"] else 1
+        elif args.preflight_only:
+            fixture = Fixture(
+                profile=args.profile,
+                cpus=args.cpus,
+                rss_bytes=(args.rss_mib * 1024 * 1024) if args.rss_mib else None,
+                capture=True,
+                verbose=args.verbose,
+            )
+            try:
+                fixture.start()
+                report = {
+                    "kind": "preflight-only",
+                    "status": "pass",
+                    "provenance": fixture.provenance,
+                    "host": host_limits(),
+                    "preflight": preflight_capture(fixture),
+                }
+            finally:
+                fixture.stop()
+            code = 0
+        else:
+            direct = None
+            if args.direct_baseline:
+                # Control first, while the machine is otherwise idle, so the
+                # comparison is not polluted by the Proxy's own load.
+                direct = run_direct_baseline(
+                    [1, 16, 64, 128] if args.concurrency_sweep else [args.concurrency],
+                    args.direct_seconds,
+                )
+            code, report = run(args, direct)
+    except Blocked as error:
+        code, report = 2, {"kind": "capture-performance-matrix", "status": "blocked",
+                           "blocked": error.as_dict()}
+    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    path = write_report(output / "report.json", report)
+    print(json.dumps({"status": report.get("status"), "report": str(path),
+                      "elapsed_seconds": report.get("elapsed_seconds")}, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
