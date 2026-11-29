@@ -941,3 +941,102 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// An overflow that also fails to ACK must still request the reset immediately.
+/// The commit is already durable, so the cursor is correct and the ACK is simply
+/// retried after the reconnect — but the reader must stop this stream now, not
+/// after the window fills again.
+#[tokio::test]
+async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    ack.refuse();
+    let resync = CancellationToken::new();
+    let mut writer = Writer {
+        traffic: traffic.clone(),
+        ack: ack.clone(),
+        window: ReorderWindow::new(0, 2, DEFAULT_MAX_BYTES),
+        next_expected: 1,
+        epoch: "epoch".into(),
+        proofs: Vec::new(),
+        counters: ConsumerCounters::default(),
+        resync: resync.clone(),
+    };
+    // 1 and 2 are contiguous; 4/5 jump ahead so 3 is missing and the window fills.
+    let error = writer
+        .apply(batch(
+            "epoch",
+            vec![
+                event(1, "epoch", "flow1", 4, 1),
+                event(2, "epoch", "flow2", 4, 1),
+                event(4, "epoch", "flow4", 4, 1),
+                event(5, "epoch", "flow5", 4, 1),
+            ],
+        ))
+        .await
+        .expect_err("overflow must request a reset even when the ACK failed");
+    let resync_error = error
+        .downcast_ref::<ResyncRequired>()
+        .expect("the error must be the explicit resync signal");
+    // The contiguous prefix is durable, so the reset resumes after real data.
+    assert_eq!(resync_error.committed, 2);
+    assert_eq!(cursor(&traffic, "epoch").await, Some(2));
+    // The ACK failure is counted but does not rewind or lose the prefix.
+    assert_eq!(writer.counters.ack_failures, 1);
+    assert_eq!(writer.counters.acks, 0);
+    assert!(ack.sent().is_empty());
+    assert!(traffic.message("flow1:2:1".into()).await.unwrap().is_some());
+    assert!(traffic.message("flow2:2:1".into()).await.unwrap().is_some());
+    // A resync is not a loss.
+    let losses: i64 = traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_loss", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(losses, 0);
+
+    // The session token is cancelled, so the reader stops this stream.
+    writer.resync.cancel();
+    assert!(resync.is_cancelled());
+
+    // A fresh writer at the committed cursor replays 3..5 and succeeds; its ACK
+    // works because the transport is only failing for the old one.
+    let healthy_ack = Arc::new(Recorder::default());
+    let mut resumed = Writer {
+        traffic: traffic.clone(),
+        ack: healthy_ack.clone(),
+        window: ReorderWindow::new(2, 8, DEFAULT_MAX_BYTES),
+        next_expected: 3,
+        epoch: "epoch".into(),
+        proofs: Vec::new(),
+        counters: ConsumerCounters::default(),
+        resync: CancellationToken::new(),
+    };
+    resumed
+        .apply(batch(
+            "epoch",
+            vec![
+                event(3, "epoch", "flow3", 4, 1),
+                event(4, "epoch", "flow4", 4, 1),
+                event(5, "epoch", "flow5", 4, 1),
+            ],
+        ))
+        .await
+        .expect("the resumed stream commits the re-requested range");
+    assert_eq!(cursor(&traffic, "epoch").await, Some(5));
+    assert_eq!(healthy_ack.sent(), vec![("epoch".to_string(), 5)]);
+    for flow in ["flow3", "flow4", "flow5"] {
+        assert!(
+            traffic
+                .message(format!("{flow}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "{flow} is retained after the resync"
+        );
+    }
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

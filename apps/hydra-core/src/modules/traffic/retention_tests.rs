@@ -848,17 +848,36 @@ async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
         .await
         .unwrap();
     assert_eq!(outcome.late_after_floor, 1);
-    // A different epoch never applies this tombstone.
+    // The SAME flow id in a new epoch never applies this tombstone: the proof is
+    // (epoch, sequence), so an epoch change starts clean rather than dropping a
+    // legitimate new row. A distinct ordinal keeps this an insert, so the
+    // assertion actually exercises the guard instead of a revision duplicate.
+    let mut next_epoch = crate::modules::traffic::ingest::tests::capture_message("reused", 4, 1);
+    next_epoch.ordinal = 2;
+    next_epoch.message_id = "reused:2:2".into();
+    next_epoch.body_ref.as_mut().unwrap().message_id = "reused:2:2".into();
+    let mut event =
+        crate::modules::traffic::ingest::tests::capture_event("e2", "reused", "svc", next_epoch);
+    event.capture_sequence = 2;
+    event.spool_epoch_id = "epoch-2".into();
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
             epoch: "epoch-2".into(),
             through_sequence: 2,
-            events: vec![durable_event(2, "epoch-2", "reused2")],
+            events: vec![event],
             losses: Vec::new(),
         })
         .await
         .unwrap();
     assert_eq!(outcome.late_after_floor, 0);
+    assert_eq!(outcome.accepted, 1, "the new epoch's row is stored");
+    assert!(
+        traffic
+            .message("reused:2:2".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();

@@ -465,18 +465,23 @@ impl Writer {
         self.next_expected = through + 1;
         self.counters.last_committed_sequence = through;
         // Only now, after the commit returned, may the watermark advance.
-        if let Err(error) = self.ack.ack(self.epoch.clone(), through).await {
-            // A failed ACK costs a replay, never correctness: the cursor is
-            // already durable, so the Proxy simply resends.
-            self.counters.ack_failures += 1;
-            tracing::debug!(%error, through, "capture ACK failed; replay will resend");
-            return Ok(());
+        match self.ack.ack(self.epoch.clone(), through).await {
+            Ok(()) => self.counters.acks += 1,
+            Err(error) => {
+                // A failed ACK costs a replay, never correctness: the cursor is
+                // already durable, so the Proxy simply resends.
+                self.counters.ack_failures += 1;
+                tracing::debug!(%error, through, "capture ACK failed; replay will resend");
+            }
         }
-        self.counters.acks += 1;
         if let Some(dropped) = resync {
-            // Everything committable is durable and ACKed. The dropped tail is
-            // only recoverable from a fresh stream at the committed cursor, so
-            // end this session explicitly instead of stalling silently.
+            // Everything committable is durable (and ACKed when the transport
+            // allowed it). The dropped tail is only recoverable from a fresh
+            // stream at the committed cursor, so end this session explicitly.
+            // This must be evaluated even after an ACK failure: the reader would
+            // otherwise keep consuming a stream that has already passed the
+            // discarded sequences, stalling until the window fills again. On
+            // reconnect the cursor is committed and the ACK is retried.
             return Err(ResyncRequired {
                 committed: self.next_expected.saturating_sub(1),
                 dropped,
