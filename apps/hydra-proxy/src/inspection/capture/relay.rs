@@ -264,6 +264,9 @@ pub struct CapturePipeline {
     store: Arc<CaptureStore>,
     workers: Arc<CaptureWorkers>,
     service_id: String,
+    /// The service's configured protocol id, reported verbatim on every capture
+    /// event. A raw/utf8/WASM service must never be published as HTTP.
+    protocol_id: String,
     flow_id: String,
     direction: CaptureDirection,
     enabled: bool,
@@ -309,6 +312,7 @@ impl CapturePipeline {
             store,
             workers,
             service_id: service.id.clone(),
+            protocol_id: service.protocol_id.clone(),
             flow_id: flow_id.to_owned(),
             direction,
             enabled,
@@ -815,6 +819,13 @@ impl CapturePipeline {
             },
             ..StartLine::default()
         });
+        // The event must name the service's real protocol and only claim a
+        // whole-prefix reparse when this pipeline is native HTTP. A raw/UTF-8/
+        // WASM service keeps its raw bytes visible but never looks like HTTP.
+        let outcome = outcome.with_protocol(
+            native_protocol_id(&self.protocol_id),
+            self.framing_supported,
+        );
         self.workers.observe_terminal(
             message.id.clone(),
             self.service_id.clone(),
@@ -905,6 +916,21 @@ impl CapturePipeline {
         if let Some(link) = &self.link {
             link.note_request_tunnel(signal);
         }
+    }
+}
+
+/// Map a configured service protocol id to the bounded id reported on a
+/// terminal capture event.
+///
+/// The worker API takes a `&'static str` and itself collapses any unbounded id
+/// to `raw` with no reparse claim, so an unknown plugin id is reported as
+/// `raw` here rather than being mislabelled as HTTP. Only native HTTP keeps
+/// `entire_parse_supported = true`.
+fn native_protocol_id(protocol_id: &str) -> &'static str {
+    match protocol_id {
+        "http" | "http1" | "http1.1" => "http",
+        "utf8" | "utf-8" | "text" => "utf8",
+        _ => "raw",
     }
 }
 

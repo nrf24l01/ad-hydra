@@ -321,7 +321,22 @@ class CaptureRelay(unittest.TestCase):
                     rows,
                     'no capture response row reached Core within 30 s: the durable consumer '
                     'did not ingest the captured message')
-                response_row = rows[0]
+
+                def final_response_row():
+                    # A capture row may legitimately be a `partial` milestone: the
+                    # geometric schedule publishes at B0 and above, and a milestone
+                    # can be ingested before the final pass. Wait for the `final`
+                    # revision instead of asserting on whichever row arrived first.
+                    current = capture_rows()
+                    return next((i for i in current
+                                 if i.get('parse_state') == 'final'
+                                 and i.get('prefix_len') == len(RESPONSE)), None)
+
+                response_row = wait_for(final_response_row, 30)
+                self.assertIsNotNone(
+                    response_row,
+                    'no final capture response row with the full prefix reached Core '
+                    'within 30 s (a partial milestone alone is not acceptance)')
                 self.assertEqual(response_row['parse_state'], 'final')
                 self.assertEqual(response_row['prefix_len'], len(RESPONSE))
                 body_ref = response_row['body_ref']

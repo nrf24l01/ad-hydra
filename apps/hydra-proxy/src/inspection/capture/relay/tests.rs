@@ -320,8 +320,10 @@ fn an_unframed_protocol_captures_the_whole_observed_prefix() {
     let opaque = terminal_in(&events, CaptureDirection::ClientToServer, 0).expect("raw terminal");
     assert_eq!(opaque.message.state, CaptureState::Opaque);
     assert_eq!(opaque.message.reason, "unsupported_protocol");
-    // The relay never claims an entire parse for a raw profile: no start line
-    // was framed, so there is nothing to reparse.
+    // A raw profile never claims a whole-prefix reparse, and the event names
+    // the real protocol instead of defaulting to HTTP.
+    assert!(!opaque.message.entire_parse_supported);
+    assert_eq!(opaque.message.protocol_id, "raw");
     assert!(!opaque.message.entire_parse);
     assert_eq!(opaque.message.prefix_len, bytes.len() as u64);
     let body = opaque.message.body_ref.clone().expect("body ref");
@@ -838,4 +840,52 @@ fn a_backpressured_append_reports_the_admitted_prefix() {
         "the event reports the admitted prefix, not the pre-chunk value"
     );
     assert!(terminal.message.body_ref.is_some());
+}
+
+/// N1 regression: a terminal event must name the service's real protocol and
+/// only claim a whole-prefix reparse for native HTTP.
+///
+/// An `opaque` HTTP message keeps the *capability* claim (`entire_parse_supported
+/// = true`: L2 could have reparsed it) while `entire_parse` stays false because
+/// this particular message never completed. A raw service claims neither.
+#[test]
+fn terminal_events_name_the_real_protocol_and_capability() {
+    // Same malformed header block on every service; each protocol must describe
+    // itself honestly. One harness per protocol keeps the flow ids (and thus the
+    // publishers) separate, so an event can only come from its own pipeline.
+    let malformed: &[u8] = b"GET /x HTTP/1.1\r\nHost: x\r\n bad-fold\r\n\r\n";
+    let cases = [
+        ("http", "http", true),
+        ("http1", "http", true),
+        ("raw", "raw", false),
+        ("utf8", "utf8", false),
+        ("plugin-x", "raw", false),
+    ];
+    for (configured, expected_protocol, expected_supported) in cases {
+        let harness = Harness::new(&format!("protocol-{configured}"));
+        let mut pipeline =
+            harness.pipeline(&service(configured), CaptureDirection::ClientToServer, true);
+        pipeline.on_bytes(malformed);
+        pipeline.finish("eof");
+        let events = harness.publisher.wait_for(1, Duration::from_secs(5));
+        let event = terminal_in(&events, CaptureDirection::ClientToServer, 0)
+            .unwrap_or_else(|| panic!("no terminal for {configured}"));
+        assert_eq!(
+            event.message.protocol_id, expected_protocol,
+            "a {configured} service must name its own protocol"
+        );
+        assert_eq!(
+            event.message.entire_parse_supported, expected_supported,
+            "{configured}: only native HTTP may claim a whole-prefix reparse"
+        );
+        assert!(
+            !event.message.entire_parse,
+            "{configured}: an opaque message was never entirely parsed"
+        );
+        assert_eq!(
+            event.message.prefix_len,
+            malformed.len() as u64,
+            "{configured}: every observed byte is captured"
+        );
+    }
 }
