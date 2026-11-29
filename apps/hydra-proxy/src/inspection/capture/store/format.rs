@@ -54,6 +54,34 @@ pub(crate) struct MessageMeta {
     pub final_event_id: Option<String>,
     #[serde(default)]
     pub final_revision: Option<u64>,
+    /// Parse context that produced the persisted final. Without it a recovered
+    /// final cannot be reproduced: close-delimited framing needs the clean-EOF
+    /// context and a bodyless `HEAD` response needs the L1 `None` hint, neither
+    /// of which can be re-derived from the raw bytes. Absent on older sidecars
+    /// and on messages that never reached a successful final.
+    #[serde(default)]
+    pub final_context: Option<PersistedFinalContext>,
+}
+
+/// Serializable start-line context for a persisted final.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedStartLine {
+    pub method: Option<String>,
+    pub target: Option<String>,
+    pub version: String,
+    pub status: Option<u16>,
+    pub reason: Option<String>,
+    pub message_type: String,
+}
+
+/// Serializable final parse context: start line, body framing and completion.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistedFinalContext {
+    pub start: PersistedStartLine,
+    /// `none` / `fixed` / `chunked` / `close_delimited`.
+    pub framing: String,
+    /// `open` / `clean_eof` / `aborted`.
+    pub completion: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -409,6 +437,7 @@ mod tests {
             durable_prefix: 0,
             final_event_id: None,
             final_revision: None,
+            final_context: None,
         };
         let bytes = write_meta_atomic(&directory, "stem", &meta).unwrap();
         assert!(bytes > 0);

@@ -19,12 +19,14 @@ pub(crate) use message::{MessageState, write_message_meta};
 
 use super::append::{CleanupWaiter, Job, Queue, SealWaiter};
 use crate::inspection::capture::store::format::{
-    MAX_CHUNK_DATA, flow_dir_name, message_stem, now_ms, safe_directory,
+    MAX_CHUNK_DATA, PersistedFinalContext, PersistedStartLine, flow_dir_name, message_stem, now_ms,
+    safe_directory,
 };
 use crate::inspection::capture::store::ram::RamArena;
 use hydra_domain::capture::{
     CaptureMessageId, CapturePlacement, CaptureState, MAX_MESSAGE_BYTES, RAM_MESSAGE_THRESHOLD,
 };
+use hydra_protocol_runtime::http_stream::{BodyFraming, ParseCompletion, StartLine};
 use std::{
     collections::HashMap,
     fmt,
@@ -217,6 +219,94 @@ pub struct RecoveredFinal {
     pub event_id: String,
     pub revision: u64,
     pub durable_prefix: u64,
+    /// Parse context that produced the persisted final. `None` on older
+    /// sidecars, in which case the recovered final cannot be reproduced and
+    /// must not reuse the persisted identity for a different state.
+    pub context: Option<FinalParseContext>,
+}
+
+/// L1 + completion context that produced a successful final pass.
+///
+/// Persisted with the final `event_id`/`revision` so a restart republishes the
+/// same result. Two pieces cannot be re-derived from the raw bytes: a
+/// close-delimited body needs `CleanEof`, and a bodyless `HEAD` response needs
+/// the L1 `BodyFraming::None` hint. Deriving hints from bytes alone silently
+/// downgrades those finals to `incomplete` under their own final identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalParseContext {
+    pub start: StartLine,
+    pub framing: BodyFraming,
+    pub completion: ParseCompletion,
+}
+
+impl FinalParseContext {
+    pub(crate) fn to_persisted(&self) -> PersistedFinalContext {
+        PersistedFinalContext {
+            start: PersistedStartLine {
+                method: self.start.method.clone(),
+                target: self.start.target.clone(),
+                version: self.start.version.clone(),
+                status: self.start.status,
+                reason: self.start.reason.clone(),
+                message_type: self.start.message_type.to_owned(),
+            },
+            framing: framing_label(self.framing).to_owned(),
+            completion: self.completion.as_str().to_owned(),
+        }
+    }
+
+    pub(crate) fn from_persisted(persisted: &PersistedFinalContext) -> Option<Self> {
+        Some(Self {
+            start: StartLine {
+                method: persisted.start.method.clone(),
+                target: persisted.start.target.clone(),
+                version: persisted.start.version.clone(),
+                status: persisted.start.status,
+                reason: persisted.start.reason.clone(),
+                message_type: message_type_static(&persisted.start.message_type),
+            },
+            framing: framing_from_label(&persisted.framing)?,
+            completion: completion_from_label(&persisted.completion)?,
+        })
+    }
+}
+
+fn framing_label(framing: BodyFraming) -> &'static str {
+    match framing {
+        BodyFraming::None => "none",
+        BodyFraming::Fixed => "fixed",
+        BodyFraming::Chunked => "chunked",
+        BodyFraming::CloseDelimited => "close_delimited",
+    }
+}
+
+fn framing_from_label(label: &str) -> Option<BodyFraming> {
+    match label {
+        "none" => Some(BodyFraming::None),
+        "fixed" => Some(BodyFraming::Fixed),
+        "chunked" => Some(BodyFraming::Chunked),
+        "close_delimited" => Some(BodyFraming::CloseDelimited),
+        _ => None,
+    }
+}
+
+fn completion_from_label(label: &str) -> Option<ParseCompletion> {
+    match label {
+        "open" => Some(ParseCompletion::Open),
+        "clean_eof" => Some(ParseCompletion::CleanEof),
+        "aborted" => Some(ParseCompletion::Aborted),
+        _ => None,
+    }
+}
+
+/// `StartLine::message_type` is a `&'static str`; persist only the known values.
+fn message_type_static(value: &str) -> &'static str {
+    match value {
+        "request" => "request",
+        "response" => "response",
+        "informational" => "informational",
+        _ => "",
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -927,24 +1017,42 @@ impl CaptureStore {
         Ok(self.inner.message(handle)?.status())
     }
 
-    /// Persist the final `event_id`/`revision` checkpoint. Task 5 calls this
-    /// before publishing; recovery republishes the same pair idempotently.
+    /// Persist the final `event_id`/`revision` **and the parse context that
+    /// produced them**. Task 5 calls this before publishing; recovery
+    /// republishes the same pair idempotently.
+    ///
+    /// The persisted revision is authoritative: a lower revision is refused
+    /// rather than overwriting a durable checkpoint (a revision regression
+    /// would make the republished final look stale at Core).
     pub fn record_final_checkpoint(
         &self,
         handle: &MessageHandle,
         event_id: &str,
         revision: u64,
+        context: &FinalParseContext,
     ) -> Result<(), StoreError> {
         let message = self.inner.message(handle)?;
         let _admission = message.admission.lock().unwrap_or_else(|e| e.into_inner());
         if event_id.is_empty() {
             return Err(StoreError::new(StoreErrorKind::Invalid, "empty_event_id"));
         }
+        {
+            let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(persisted) = core.final_revision
+                && revision < persisted
+            {
+                return Err(StoreError::new(
+                    StoreErrorKind::Stale,
+                    "checkpoint_revision_regression",
+                ));
+            }
+        }
         let waiter = Arc::new(SealWaiter::default());
         self.enqueue(Job::Checkpoint {
             message: message.clone(),
             event_id: event_id.to_owned(),
             revision,
+            context: context.to_persisted(),
             waiter: waiter.clone(),
         })?;
         waiter.wait().map(|_| ())

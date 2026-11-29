@@ -58,6 +58,7 @@ pub(crate) enum Job {
         message: Arc<MessageState>,
         event_id: String,
         revision: u64,
+        context: super::store::format::PersistedFinalContext,
         waiter: Arc<SealWaiter>,
     },
     Cleanup {
@@ -466,12 +467,27 @@ fn process(inner: &Arc<StoreInner>, job: Job) {
             message,
             event_id,
             revision,
+            context,
             waiter,
         } => {
             {
                 let mut core = message.core.lock().unwrap_or_else(|e| e.into_inner());
+                // The persisted checkpoint is authoritative: never lower a
+                // durable revision or replace its identity with a newer one.
+                if let Some(persisted) = core.final_revision
+                    && revision < persisted
+                {
+                    drop(core);
+                    waiter.complete(Err(StoreError::new(
+                        StoreErrorKind::Stale,
+                        "checkpoint_revision_regression",
+                    )));
+                    finish_pending(&message);
+                    return;
+                }
                 core.final_event_id = Some(event_id);
                 core.final_revision = Some(revision);
+                core.final_context = Some(context);
             }
             match persist_meta(inner, &message) {
                 Ok(()) => waiter.complete(Ok(SealedMessage {
@@ -1105,8 +1121,8 @@ fn evictable(message: &MessageState) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::inspection::capture::store::{
-        AppendOutcome, CaptureStore, CaptureStoreConfig, MessageHandle, StoreErrorKind,
-        format::now_ms as current_ms,
+        AppendOutcome, CaptureStore, CaptureStoreConfig, FinalParseContext, MessageHandle,
+        StoreErrorKind, format::now_ms as current_ms,
     };
     use hydra_domain::capture::{
         CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState, MAX_MESSAGE_BYTES,
@@ -1132,6 +1148,20 @@ mod tests {
         config.append_chunks = 64;
         config.append_bytes = 1024 * 1024;
         config
+    }
+
+    fn final_context() -> FinalParseContext {
+        FinalParseContext {
+            start: hydra_protocol_runtime::http_stream::StartLine {
+                method: Some("GET".to_owned()),
+                target: Some("/".to_owned()),
+                version: "HTTP/1.1".to_owned(),
+                message_type: "request",
+                ..Default::default()
+            },
+            framing: hydra_protocol_runtime::http_stream::BodyFraming::None,
+            completion: hydra_protocol_runtime::http_stream::ParseCompletion::CleanEof,
+        }
     }
 
     fn id(flow: &str, ordinal: u32) -> CaptureMessageId {
@@ -1548,7 +1578,7 @@ mod tests {
         let sealed = store.seal(&handle, 27).unwrap();
         assert_eq!(sealed.durable_prefix, 27);
         store
-            .record_final_checkpoint(&handle, "event-1", 7)
+            .record_final_checkpoint(&handle, "event-1", 7, &final_context())
             .unwrap();
         drop(store);
 
@@ -1575,7 +1605,7 @@ mod tests {
         store.append(&handle, b"Host: x\r\n\r\n").unwrap();
         store.seal(&handle, 27).unwrap();
         store
-            .record_final_checkpoint(&handle, "event-2", 3)
+            .record_final_checkpoint(&handle, "event-2", 3, &final_context())
             .unwrap();
         drop(store);
 

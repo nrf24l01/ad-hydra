@@ -4,7 +4,7 @@
 //! never call a network path: Task 5 is deliberately not wired to the relay.
 
 use super::*;
-use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig};
+use crate::inspection::capture::store::{CaptureStore, CaptureStoreConfig, FinalParseContext};
 use hydra_domain::capture::{CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState};
 use hydra_protocol_runtime::http_stream::{BodyFraming, ParseCompletion, StartLine};
 use std::{
@@ -178,6 +178,21 @@ fn start(
         },
         CancellationToken::new(),
     )
+}
+
+fn find_meta_file(directory: &Path) -> PathBuf {
+    let mut stack = vec![directory.to_owned()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("meta") {
+                return path;
+            }
+        }
+    }
+    panic!("metadata file not found");
 }
 
 fn find_message_file(directory: &Path) -> PathBuf {
@@ -354,11 +369,13 @@ fn final_job_not_admitted_marks_incomplete() {
         publisher: publisher.clone(),
         queue: Mutex::new(JobQueue::new(1, 8 * 1024 * 1024, 250)),
         recovery: Mutex::new(VecDeque::new()),
+        rejections: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
         index: Mutex::new(ActiveIndex::new(256)),
         stop: AtomicBool::new(false),
         shutdown: CancellationToken::new(),
         stale: AtomicU64::new(0),
+        rejection_dropped: AtomicU64::new(0),
         alive: AtomicUsize::new(1),
     });
     let filler = ReparseJob::milestone(
@@ -374,6 +391,16 @@ fn final_job_not_admitted_marks_incomplete() {
         submit_shared(&shared, final_job(&handle, 27, ParseCompletion::CleanEof)),
         SubmitOutcome::FinalRejected
     );
+    // `submit` must not call the publisher: the rejection waits in the bounded
+    // lane and a worker publishes it.
+    assert!(publisher.events().is_empty());
+    let rejection = shared
+        .rejections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
+        .expect("queued rejection");
+    publish_rejected(&shared, &rejection.job, rejection.reason);
     let events = publisher.wait_for(1, Duration::from_secs(2));
     assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];
@@ -566,7 +593,16 @@ fn recovery_republishes_the_exact_final_event_id_and_revision() {
     let sealed = store.seal_durable(&handle, 27).unwrap();
     assert_eq!(sealed.durable_prefix, 27);
     store
-        .record_final_checkpoint(&handle, "recovered-event", 7)
+        .record_final_checkpoint(
+            &handle,
+            "recovered-event",
+            7,
+            &FinalParseContext {
+                start: request_start(),
+                framing: BodyFraming::None,
+                completion: ParseCompletion::CleanEof,
+            },
+        )
         .unwrap();
     drop(store);
 
@@ -933,6 +969,431 @@ fn publication_does_not_hold_a_store_lock() {
     let result = receiver.recv_timeout(Duration::from_secs(2));
     publisher.release();
     assert_eq!(result, Ok((true, true)));
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 regressions
+// ---------------------------------------------------------------------------
+
+fn response_start(status: u16, reason: &str) -> StartLine {
+    StartLine {
+        status: Some(status),
+        version: "HTTP/1.1".to_owned(),
+        reason: Some(reason.to_owned()),
+        message_type: "response",
+        ..StartLine::default()
+    }
+}
+
+/// Critical 1: a persisted close-delimited final must be republished as
+/// `Final` under its own `event_id`/`revision` after a restart.
+#[test]
+fn recovered_close_delimited_final_stays_final_with_its_identity() {
+    let directory = temp_dir("recover-close");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"HTTP/1.1 200 OK\r\n\r\nhello";
+    let handle = begin(
+        &store,
+        "recover-close",
+        CaptureDirection::ServerToClient,
+        1,
+        bytes,
+    );
+    let context = FinalParseContext {
+        start: response_start(200, "OK"),
+        framing: BodyFraming::CloseDelimited,
+        completion: ParseCompletion::CleanEof,
+    };
+    assert_eq!(
+        store
+            .seal_durable(&handle, bytes.len() as u64)
+            .unwrap()
+            .durable_prefix,
+        bytes.len() as u64
+    );
+    store
+        .record_final_checkpoint(&handle, "close-final", 5, &context)
+        .unwrap();
+    drop(store);
+
+    let reopened = CaptureStore::open(&config(&directory)).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.finals.len(), 1, "{report:?}");
+    assert_eq!(report.finals[0].context.as_ref(), Some(&context));
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.event_id, "close-final");
+    assert_eq!(event.message.revision, 5);
+    assert_eq!(event.message.state, CaptureState::Final);
+    assert!(event.message.entire_parse);
+    assert_eq!(event.message.counters.entity_bytes, 5);
+    assert_eq!(event.message.counters.wire_bytes, bytes.len() as u64);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Critical 1: a recovered bodyless-`HEAD` final needs the L1 `None` hint, which
+/// bytes alone cannot reproduce. It must stay `Final` with its identity.
+#[test]
+fn recovered_head_final_stays_final_with_its_identity() {
+    let directory = temp_dir("recover-head");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
+    let handle = begin(
+        &store,
+        "recover-head",
+        CaptureDirection::ServerToClient,
+        1,
+        bytes,
+    );
+    let context = FinalParseContext {
+        start: response_start(200, "OK"),
+        framing: BodyFraming::None,
+        completion: ParseCompletion::CleanEof,
+    };
+    store.seal_durable(&handle, bytes.len() as u64).unwrap();
+    store
+        .record_final_checkpoint(&handle, "head-final", 3, &context)
+        .unwrap();
+    drop(store);
+
+    let reopened = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.event_id, "head-final");
+    assert_eq!(event.message.revision, 3);
+    assert_eq!(event.message.state, CaptureState::Final);
+    assert!(event.message.entire_parse);
+    assert_eq!(event.message.counters.entity_bytes, 0);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A persisted final without a context (older sidecar) must not reuse the final
+/// identity for a downgraded state.
+#[test]
+fn recovered_final_without_context_never_reuses_the_final_identity() {
+    let directory = temp_dir("recover-no-context");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"HTTP/1.1 200 OK\r\n\r\nhello";
+    let handle = begin(
+        &store,
+        "recover-no-context",
+        CaptureDirection::ServerToClient,
+        1,
+        bytes,
+    );
+    store
+        .record_final_checkpoint(
+            &handle,
+            "legacy-final",
+            9,
+            &FinalParseContext {
+                start: response_start(200, "OK"),
+                framing: BodyFraming::CloseDelimited,
+                completion: ParseCompletion::CleanEof,
+            },
+        )
+        .unwrap();
+    store.seal_durable(&handle, bytes.len() as u64).unwrap();
+    drop(store);
+
+    // Simulate an older sidecar: the checkpoint exists but carries no context,
+    // so the final cannot be reproduced.
+    let meta_path = find_meta_file(&directory);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta.as_object_mut()
+        .expect("meta object")
+        .remove("final_context");
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let reopened = CaptureStore::open(&config(&directory)).unwrap();
+    let report = reopened.recovery();
+    assert_eq!(report.finals.len(), 1, "{report:?}");
+    assert!(report.finals[0].context.is_none());
+    let publisher = RecordingPublisher::new();
+    let workers = start(reopened.clone(), publisher.clone(), 64);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_ne!(event.event_id, "legacy-final");
+    assert_ne!(event.message.state, CaptureState::Final);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Important 1: `submit` must never call the publisher, even when a worker is
+/// parked inside `publish`.
+#[test]
+fn submit_does_not_block_on_a_parked_publisher() {
+    let directory = temp_dir("submit-nonblocking");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "submit-nonblocking",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = GatePublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    assert!(publisher.wait_entered(Duration::from_secs(2)));
+    // A worker is parked inside `publish`; submits from another thread must
+    // still return promptly.
+    let (sender, receiver) = mpsc::channel();
+    let probe = workers.clone();
+    let probe_handle = handle.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let outcome = probe.submit(final_job(&probe_handle, 27, ParseCompletion::CleanEof));
+        let _ = sender.send((outcome, started.elapsed()));
+    });
+    let (outcome, elapsed) = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("submit returned while the publisher was parked");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "submit blocked for {elapsed:?}"
+    );
+    assert!(matches!(
+        outcome,
+        SubmitOutcome::Queued
+            | SubmitOutcome::Coalesced
+            | SubmitOutcome::Dropped
+            | SubmitOutcome::FinalRejected
+    ));
+    publisher.release();
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Important 4: coalescing (stale suppression) is not loss.
+#[test]
+fn stale_suppression_does_not_set_capture_lag() {
+    let directory = temp_dir("lag-semantics");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "lag-semantics",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let key = handle.id.as_string();
+    workers
+        .shared
+        .index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ensure(&key, 4096)
+        .unwrap();
+    process_job(
+        &workers.shared,
+        ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        ),
+    );
+    let counters = workers.counters();
+    assert_eq!(counters.stale, 1);
+    assert!(!counters.lag, "stale coalescing must not latch capture lag");
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Important 5: a panicking publisher must not let a later milestone publish a
+/// `partial` after the terminal event.
+#[test]
+fn panicking_publisher_cannot_be_followed_by_a_partial() {
+    struct PanicOnce {
+        state: Mutex<usize>,
+        events: Mutex<Vec<CaptureEvent>>,
+        wake: Condvar,
+    }
+    impl CapturePublisher for PanicOnce {
+        fn publish(&self, event: CaptureEvent) {
+            let mut count = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            if *count == 1 {
+                panic!("sink failure");
+            }
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
+            self.wake.notify_all();
+        }
+    }
+    let publisher = Arc::new(PanicOnce {
+        state: Mutex::new(0),
+        events: Mutex::new(Vec::new()),
+        wake: Condvar::new(),
+    });
+    let directory = temp_dir("panic-publisher");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let handle = begin(
+        &store,
+        "panic-publisher",
+        CaptureDirection::ClientToServer,
+        1,
+        REQUEST,
+    );
+    let workers = start(store.clone(), publisher.clone(), 64);
+    // First publication (the final) panics inside the sink.
+    assert_eq!(
+        workers.submit(final_job(&handle, 27, ParseCompletion::CleanEof)),
+        SubmitOutcome::Queued
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if *publisher.state.lock().unwrap_or_else(|e| e.into_inner()) >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "publisher never called");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A later milestone for the same message must be suppressed as stale.
+    let key = handle.id.as_string();
+    workers
+        .shared
+        .index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ensure(&key, 27)
+        .unwrap();
+    process_job(
+        &workers.shared,
+        ReparseJob::milestone(
+            handle.id.clone(),
+            "svc",
+            27,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        ),
+    );
+    let events = publisher.events.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.message.state != CaptureState::Partial),
+        "a partial published after a terminal: {events:?}"
+    );
+    drop(events);
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Important 3: production milestones go through the geometric schedule; a
+/// caller that submits per chunk cannot create a pass per chunk.
+#[test]
+fn observe_creates_only_geometric_passes() {
+    let directory = temp_dir("observe-schedule");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let publisher = RecordingPublisher::new();
+    let workers = CaptureWorkers::start(
+        store.clone(),
+        publisher,
+        WorkersConfig {
+            workers: 1,
+            jobs: 64,
+            metadata_bytes: 8 * 1024 * 1024,
+            gate_ms: 0,
+        },
+        CancellationToken::new(),
+    );
+    let id = id("observe", CaptureDirection::ClientToServer, 1);
+    // Per-chunk observations below B0 create nothing.
+    for len in (1..4096).step_by(512) {
+        assert_eq!(
+            workers.observe(
+                id.clone(),
+                "svc",
+                len,
+                request_start(),
+                BodyFraming::None,
+                CapturePlacement::Ram,
+            ),
+            SubmitOutcome::Coalesced
+        );
+    }
+    // Crossing B0 creates exactly one pass, at the threshold (not per chunk).
+    assert_eq!(
+        workers.observe(
+            id.clone(),
+            "svc",
+            4096,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        ),
+        SubmitOutcome::Queued
+    );
+    // A later observation that crosses no new threshold creates nothing.
+    assert_eq!(
+        workers.observe(
+            id.clone(),
+            "svc",
+            5000,
+            request_start(),
+            BodyFraming::None,
+            CapturePlacement::Ram,
+        ),
+        SubmitOutcome::Coalesced
+    );
+    drop(workers);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Minor 2/3: `wire_bytes` is the observed L1 total and an `opaque` event
+/// reports an offset presence.
+#[test]
+fn opaque_event_reports_wire_bytes_and_offset_presence() {
+    let directory = temp_dir("opaque-fields");
+    let store = CaptureStore::open(&config(&directory)).unwrap();
+    let bytes = b"GET / HTTP/1.1\r\nBad Header\r\n\r\n";
+    let handle = begin(
+        &store,
+        "opaque-fields",
+        CaptureDirection::ClientToServer,
+        1,
+        bytes,
+    );
+    let publisher = RecordingPublisher::new();
+    let workers = start(store.clone(), publisher.clone(), 64);
+    let job = final_job(&handle, bytes.len() as u64, ParseCompletion::CleanEof)
+        .with_observed_len(bytes.len() as u64 + 500);
+    assert_eq!(workers.submit(job), SubmitOutcome::Queued);
+    let events = publisher.wait_for(1, Duration::from_secs(2));
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.message.state, CaptureState::Opaque);
+    assert_eq!(
+        event.message.counters.wire_bytes,
+        bytes.len() as u64 + 500,
+        "wire_bytes is the observed L1 total"
+    );
+    assert_eq!(event.message.prefix_len, bytes.len() as u64);
+    assert_eq!(event.message.opaque_offset, Some(0));
     drop(workers);
     let _ = std::fs::remove_dir_all(&directory);
 }

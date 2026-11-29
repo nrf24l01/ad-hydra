@@ -8,6 +8,10 @@
 //!
 //! - A worker parses exactly `0..generation` from its job. It never reads the
 //!   store's later length under an older generation.
+//! - Non-final passes are owned here: [`CaptureWorkers::observe`] routes an
+//!   observed prefix through that message's [`MilestoneSchedule`], so the
+//!   geometric thresholds (and the proven `< 3n` work bound) have exactly one
+//!   owner and cannot be skipped by a caller that submits per chunk.
 //! - `final` requires the store durability fence (`durable_prefix >=
 //!   final_len`) *and* a successful full-prefix pass. A queue-full, fsync or
 //!   parse failure is published as an honest terminal state, never as `final`.
@@ -15,6 +19,9 @@
 //!   store still holds the message, including `opaque`/`incomplete` results.
 //! - Blocking work (store seal/checkpoint, disk reads, parsing) never runs on
 //!   the relay or a Tokio worker thread. The pool is fixed and spawned once.
+//! - `submit`/`observe` never block on a publisher, a parse or disk. A rejected
+//!   final is handed to the bounded rejection lane and published by a worker,
+//!   so the relay never waits on the capture sink.
 //! - Shutdown is bounded: queued jobs are dropped, an in-flight pass aborts at
 //!   its next bounded read window, and worker threads are joined.
 
@@ -22,17 +29,19 @@ pub(crate) mod publish;
 pub(crate) mod queue;
 
 use crate::inspection::capture::store::{
-    CaptureStore, MessageHandle, MessageStatus, RecoveredFinal, RecoveryReport, SealedMessage,
+    CaptureStore, FinalParseContext, MessageHandle, MessageStatus, RecoveredFinal, RecoveryReport,
+    SealedMessage,
 };
 use hydra_domain::capture::{
     CaptureDirection, CaptureMessageId, CapturePlacement, CaptureState, MAX_MESSAGE_BYTES,
 };
 use hydra_protocol_runtime::http_stream::{
-    BodyFraming, BoundaryFramer, BoundarySink, MessageEnd, MessageReader, ParseCompletion,
-    ParseFailure, StartLine, parse_full, parse_full_with_completion,
+    BodyFraming, BoundaryFramer, BoundarySink, MessageEnd, MessageReader, MilestoneSchedule,
+    ParseCompletion, ParseFailure, StartLine, parse_full, parse_full_with_completion,
 };
 use std::{
     collections::{HashMap, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -48,6 +57,9 @@ pub use publish::{CaptureEvent, CapturePublisher};
 /// Hard bound on the startup recovery backlog. The store's active-message cap
 /// is smaller, so this only guards against a malformed recovery report.
 const RECOVERY_BACKLOG_MAX: usize = 4096;
+/// Hard bound on the rejection lane: finals that could not be admitted are
+/// published by a worker, never on the caller's thread.
+const REJECTION_LANE_MAX: usize = 256;
 
 /// Fixed worker pool and queue bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +99,12 @@ pub struct ReparseJob {
     pub placement: CapturePlacement,
     /// Completion context for a final pass (Open for milestones).
     pub completion: ParseCompletion,
-    /// Recovery jobs derive their L1 hints from the durable bytes.
+    /// Raw L1 bytes accumulated for the message. This is `wire_bytes`; it can
+    /// exceed `generation` for a capped or backpressured message.
+    pub observed_len: u64,
+    /// Recovery jobs derive their L1 hints from the durable bytes. A recovered
+    /// final with a persisted context sets this to `false` and supplies the
+    /// exact original context instead.
     pub recovered: bool,
     /// Persisted final identity, republished verbatim on recovery.
     pub checkpoint: Option<FinalCheckpoint>,
@@ -104,6 +121,11 @@ pub struct FinalCheckpoint {
 }
 
 impl ReparseJob {
+    /// Build an already-scheduled milestone job.
+    ///
+    /// Production callers use [`CaptureWorkers::observe`], which derives the
+    /// generation from the message's geometric schedule. This constructor is
+    /// the low-level path for tests and for recovery.
     pub fn milestone(
         message_id: CaptureMessageId,
         service_id: impl Into<String>,
@@ -122,6 +144,7 @@ impl ReparseJob {
             framing,
             placement,
             completion: ParseCompletion::Open,
+            observed_len: generation,
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
@@ -147,6 +170,7 @@ impl ReparseJob {
             framing,
             placement,
             completion,
+            observed_len: final_len,
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
@@ -160,21 +184,43 @@ impl ReparseJob {
         durable_prefix: u64,
         checkpoint: Option<FinalCheckpoint>,
         recovery_reason: Option<&'static str>,
+        context: Option<FinalParseContext>,
     ) -> Self {
+        // A persisted final carries the exact context that produced it. Without
+        // one (older sidecar) the bytes alone cannot reproduce a
+        // close-delimited or bodyless-`HEAD` final, so the job derives hints and
+        // is treated as aborted; it then publishes with a fresh event id rather
+        // than reusing the persisted final identity for a different state.
+        let (start, framing, completion, recovered) = match context {
+            Some(context) => (context.start, context.framing, context.completion, false),
+            None => (
+                StartLine::default(),
+                BodyFraming::None,
+                ParseCompletion::Aborted,
+                true,
+            ),
+        };
         Self {
             direction: id.direction,
             message_id: id,
             service_id: service_id.into(),
             generation: durable_prefix,
             final_len: Some(durable_prefix),
-            start: StartLine::default(),
-            framing: BodyFraming::None,
+            start,
+            framing,
             placement,
-            completion: ParseCompletion::Aborted,
-            recovered: true,
+            completion,
+            observed_len: durable_prefix,
+            recovered,
             checkpoint,
             recovery_reason,
         }
+    }
+
+    /// Record the raw L1 byte total for `wire_bytes`.
+    pub fn with_observed_len(mut self, observed_len: u64) -> Self {
+        self.observed_len = observed_len;
+        self
     }
 
     pub fn is_final(&self) -> bool {
@@ -184,11 +230,15 @@ impl ReparseJob {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubmitOutcome {
+    /// The job was admitted to the queue.
     Queued,
+    /// An existing queued job for the message already covers this generation,
+    /// or no new geometric threshold was crossed.
     Coalesced,
-    /// A non-final job was discarded because the queue is full.
+    /// A non-final job was discarded because the queue was full.
     Dropped,
-    /// A final job could not be admitted; an incomplete event was published.
+    /// A final job could not be admitted; a worker publishes an incomplete
+    /// event from the bounded rejection lane.
     FinalRejected,
 }
 
@@ -196,13 +246,17 @@ pub enum SubmitOutcome {
 pub struct WorkerCounters {
     /// Cumulative jobs admitted to the queue.
     pub queued: u64,
-    /// Non-final jobs dropped because the queue was full.
+    /// Non-final jobs dropped because the queue (or the service share) was full.
     pub dropped_non_final: u64,
     /// Final jobs that could not be admitted.
     pub final_rejected: u64,
-    /// Dispatched jobs discarded because a newer generation existed.
+    /// Dispatched jobs discarded because a newer generation existed. This is the
+    /// expected coalescing outcome and is **not** loss.
     pub stale: u64,
-    /// Any loss (drop, rejection or stale discard) happened.
+    /// Rejections dropped because the bounded rejection lane was full.
+    pub rejection_dropped: u64,
+    /// Any actual loss happened (dropped non-final, rejected final or a dropped
+    /// rejection). Stale suppression does not set this.
     pub lag: bool,
 }
 
@@ -218,12 +272,20 @@ struct Shared {
     /// Bounded recovery work. It bypasses the live queue so a persisted final
     /// can never be rejected as `worker_queue_full` during startup catch-up.
     recovery: Mutex<VecDeque<ReparseJob>>,
+    /// Bounded terminal lane for rejections. `submit` never calls the publisher.
+    rejections: Mutex<VecDeque<Rejection>>,
     wake: Condvar,
     index: Mutex<ActiveIndex>,
     stop: AtomicBool,
     shutdown: CancellationToken,
     stale: AtomicU64,
+    rejection_dropped: AtomicU64,
     alive: AtomicUsize,
+}
+
+struct Rejection {
+    job: ReparseJob,
+    reason: &'static str,
 }
 
 impl CaptureWorkers {
@@ -244,6 +306,7 @@ impl CaptureWorkers {
                 config.gate_ms,
             )),
             recovery: Mutex::new(VecDeque::new()),
+            rejections: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             index: Mutex::new(ActiveIndex::new(
                 (config.jobs.max(1).saturating_mul(64)).clamp(256, 8192),
@@ -251,6 +314,7 @@ impl CaptureWorkers {
             stop: AtomicBool::new(false),
             shutdown,
             stale: AtomicU64::new(0),
+            rejection_dropped: AtomicU64::new(0),
             alive: AtomicUsize::new(0),
         });
         let mut threads = Vec::with_capacity(workers);
@@ -276,26 +340,99 @@ impl CaptureWorkers {
         })
     }
 
-    /// Admit one reparse job. Never blocks on parsing or disk.
-    pub fn submit(&self, job: ReparseJob) -> SubmitOutcome {
+    /// Production milestone entry point.
+    ///
+    /// Routes the observed L1 prefix through this message's geometric
+    /// [`MilestoneSchedule`]. A pass exists only when a `B0`/doubling threshold
+    /// was crossed; the 250 ms gate only coalesces already-created jobs, and
+    /// elapsed time never creates one. The returned job's generation is the
+    /// immutable prefix to parse (`0..generation`).
+    ///
+    /// `Coalesced` means no new pass was created (no threshold crossed, or the
+    /// crossing merged into a queued job).
+    pub fn observe(
+        &self,
+        message_id: CaptureMessageId,
+        service_id: impl Into<String>,
+        observed_len: u64,
+        start: StartLine,
+        framing: BodyFraming,
+        placement: CapturePlacement,
+    ) -> SubmitOutcome {
+        let generation = {
+            let mut index = self.shared.index.lock().unwrap_or_else(|e| e.into_inner());
+            if index.ensure(&message_id.as_string(), 0).is_err() {
+                return SubmitOutcome::Dropped;
+            }
+            index.observe(&message_id.as_string(), observed_len)
+        };
+        let Some(generation) = generation else {
+            return SubmitOutcome::Coalesced;
+        };
+        let job = ReparseJob::milestone(
+            message_id, service_id, generation, start, framing, placement,
+        )
+        .with_observed_len(observed_len);
+        submit_shared(&self.shared, job)
+    }
+
+    /// Production final entry point. Records the mandatory final pass in the
+    /// message's schedule, then submits it.
+    #[allow(clippy::too_many_arguments)] // Mirrors ReparseJob's explicit context fields.
+    pub fn observe_final(
+        &self,
+        message_id: CaptureMessageId,
+        service_id: impl Into<String>,
+        final_len: u64,
+        start: StartLine,
+        framing: BodyFraming,
+        placement: CapturePlacement,
+        completion: ParseCompletion,
+    ) -> SubmitOutcome {
+        {
+            let mut index = self.shared.index.lock().unwrap_or_else(|e| e.into_inner());
+            let key = message_id.as_string();
+            if index.ensure(&key, final_len).is_err() {
+                let job = ReparseJob::final_pass(
+                    message_id, service_id, final_len, start, framing, placement, completion,
+                );
+                enqueue_rejection(&self.shared, &job, "worker_index_full");
+                return SubmitOutcome::FinalRejected;
+            }
+            index.finalize(&key, final_len);
+        }
+        let job = ReparseJob::final_pass(
+            message_id, service_id, final_len, start, framing, placement, completion,
+        );
+        submit_shared(&self.shared, job)
+    }
+
+    /// Admit an already-scheduled job. Used by recovery and tests; production
+    /// milestones go through [`CaptureWorkers::observe`] so the geometric bound
+    /// has a single owner.
+    pub(crate) fn submit(&self, job: ReparseJob) -> SubmitOutcome {
         submit_shared(&self.shared, job)
     }
 
     pub fn counters(&self) -> WorkerCounters {
         let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = queue.stats();
+        let rejection_dropped = self.shared.rejection_dropped.load(Ordering::Relaxed);
         WorkerCounters {
-            queued: queue.stats().queued,
-            dropped_non_final: queue.stats().dropped_non_final,
-            final_rejected: queue.stats().final_rejected,
+            queued: stats.queued,
+            dropped_non_final: stats.dropped_non_final,
+            final_rejected: stats.final_rejected,
             stale: self.shared.stale.load(Ordering::Relaxed),
-            lag: queue.stats().lag || self.shared.stale.load(Ordering::Relaxed) > 0,
+            rejection_dropped,
+            lag: stats.dropped_non_final > 0 || stats.final_rejected > 0 || rejection_dropped > 0,
         }
     }
 
     /// Re-enqueue durable-but-unparsed messages and republish persisted finals.
     ///
     /// `start` already performs this for the store's recovery report; this is
-    /// exposed for tests and for a later explicit restart hook.
+    /// exposed for tests and for a later explicit restart hook. Repeated calls
+    /// are coalesced by message id.
     pub fn resume(&self, report: &RecoveryReport) -> usize {
         resume_shared(&self.shared, report)
     }
@@ -326,7 +463,7 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         // Every worker thread failed to spawn. Never accept a job that no one
         // can run: a final becomes an explicit incomplete event.
         if job.is_final() {
-            publish_rejected(shared, &job, "worker_unavailable");
+            enqueue_rejection(shared, &job, "worker_unavailable");
             return SubmitOutcome::FinalRejected;
         }
         return SubmitOutcome::Dropped;
@@ -339,28 +476,39 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         .ensure(&key, job.generation);
     if ensured.is_err() {
         if job.is_final() {
-            publish_rejected(shared, &job, "worker_index_full");
+            enqueue_rejection(shared, &job, "worker_index_full");
             return SubmitOutcome::FinalRejected;
         }
         return SubmitOutcome::Dropped;
     }
-    let rejected = if job.is_final() {
-        Some(job.clone())
-    } else {
-        None
-    };
     let outcome = shared
         .queue
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .submit(job);
+        .submit(job.clone());
     shared.wake.notify_all();
-    if outcome == SubmitOutcome::FinalRejected
-        && let Some(job) = rejected
-    {
-        publish_rejected(shared, &job, "worker_queue_full");
+    if outcome == SubmitOutcome::FinalRejected {
+        enqueue_rejection(shared, &job, "worker_queue_full");
     }
     outcome
+}
+
+/// Hand a rejected final to the bounded terminal lane.
+///
+/// Never blocks on the publisher and never takes a store lock: `submit` must be
+/// safe on the relay task (design §5.5.4 "The relay is never blocked").
+fn enqueue_rejection(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str) {
+    let mut lane = shared.rejections.lock().unwrap_or_else(|e| e.into_inner());
+    if lane.len() >= REJECTION_LANE_MAX {
+        shared.rejection_dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    lane.push_back(Rejection {
+        job: job.clone(),
+        reason,
+    });
+    drop(lane);
+    shared.wake.notify_all();
 }
 
 fn resume_shared(shared: &Arc<Shared>, report: &RecoveryReport) -> usize {
@@ -390,6 +538,7 @@ fn resume_shared(shared: &Arc<Shared>, report: &RecoveryReport) -> usize {
                 revision: final_pass.revision,
             }),
             message.reason,
+            final_pass.context.clone(),
         ));
     }
     for message in &report.messages {
@@ -404,11 +553,19 @@ fn resume_shared(shared: &Arc<Shared>, report: &RecoveryReport) -> usize {
             message.durable_prefix,
             None,
             message.reason,
+            None,
         ));
     }
     let mut pending = shared.recovery.lock().unwrap_or_else(|e| e.into_inner());
     let mut enqueued = 0usize;
     for job in jobs {
+        if pending.iter().any(|queued| {
+            queued.message_id == job.message_id
+                && queued.generation == job.generation
+                && queued.checkpoint == job.checkpoint
+        }) {
+            continue;
+        }
         if pending.len() >= RECOVERY_BACKLOG_MAX {
             tracing::warn!("capture recovery backlog is full; remaining messages stay durable");
             break;
@@ -422,9 +579,8 @@ fn resume_shared(shared: &Arc<Shared>, report: &RecoveryReport) -> usize {
 }
 
 fn run_worker(shared: Arc<Shared>) {
-    // If a worker ever exits early (including a panic in a publisher), the
-    // pool stops advertising capacity and `submit` fails honestly instead of
-    // queueing work no thread will run.
+    // If a worker ever exits early, the pool stops advertising capacity and
+    // `submit` fails honestly instead of queueing work no thread will run.
     struct Alive(Arc<Shared>);
     impl Drop for Alive {
         fn drop(&mut self) {
@@ -435,6 +591,15 @@ fn run_worker(shared: Arc<Shared>) {
     loop {
         if shared.stop.load(Ordering::Acquire) || shared.shutdown.is_cancelled() {
             break;
+        }
+        if let Some(rejection) = shared
+            .rejections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        {
+            publish_rejected(&shared, &rejection.job, rejection.reason);
+            continue;
         }
         let job = if let Some(job) = shared
             .recovery
@@ -588,7 +753,8 @@ fn process_final(
     framing: BodyFraming,
 ) {
     let initial = store_status(shared, handle, job);
-    let sealed = if job.recovered && initial.state == CaptureState::Final {
+    let sealed = if initial.state == CaptureState::Final {
+        // Already sealed (a recovered final). No second fsync, no new fence.
         Ok(SealedMessage {
             durable_prefix: initial.durable_prefix,
             placement: initial.placement,
@@ -791,6 +957,8 @@ fn publish_unavailable(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static 
     );
 }
 
+/// Publish the honest `incomplete` outcome of a final that could not be
+/// admitted. Runs on a worker thread, never on the caller's.
 fn publish_rejected(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str) {
     // The message is still in the store: a queue-full final must not hide the
     // raw bytes. Only a message the store no longer holds loses its body_ref.
@@ -824,7 +992,9 @@ fn publish_rejected(shared: &Arc<Shared>, job: &ReparseJob, reason: &'static str
             parse: None,
             work_bytes: 0,
             terminal: true,
-            checkpoint: job.checkpoint.clone(),
+            // A rejected final never reuses a persisted final identity: the
+            // published state is not the payload that identity describes.
+            checkpoint: None,
         },
     );
 }
@@ -853,47 +1023,42 @@ struct PublicationRequest<'a> {
     checkpoint: Option<FinalCheckpoint>,
 }
 
+/// Decide the revision, record the terminal state, then emit.
+///
+/// The index mutex is the single authority: the state transition (including
+/// `terminal`) happens before the publisher is called, so a panicking sink
+/// cannot let a later milestone publish a `partial` after a terminal event.
+/// No lock is held across `publish`, and `submit` never takes this path.
 fn publish(shared: &Arc<Shared>, request: PublicationRequest<'_>) {
     let key = request.job.message_id.as_string();
-    let lock = {
+    let reservation = {
         let mut index = shared.index.lock().unwrap_or_else(|e| e.into_inner());
-        if index.lock_for(&key).is_none() {
-            // Recovery jobs bypass the live queue, so make sure their
-            // generation/revision entry exists before publication.
-            let _ = index.ensure(&key, request.generation);
-        }
-        index.lock_for(&key)
-    };
-    let Some(lock) = lock else {
-        if !request.terminal {
-            // A milestone must not publish without its revision entry: that
-            // could regress a later final's revision.
-            return;
-        }
-        // A terminal event is still published honestly; it simply cannot be
-        // revision-ordered.
-        let revision = request
-            .checkpoint
-            .as_ref()
-            .map_or(1, |checkpoint| checkpoint.revision);
-        publish_event(shared, request, revision, None);
-        return;
-    };
-    let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let (stale, revision, prior) = {
-        let mut index = shared.index.lock().unwrap_or_else(|e| e.into_inner());
-        index.prepare(
+        index.reserve(
             &key,
             request.generation,
             request.terminal,
-            request.checkpoint.as_ref().map(|c| c.revision),
+            request
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.revision),
         )
     };
-    if stale {
-        shared.stale.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    let (revision, prior) = match reservation {
+        Reservation::Stale => {
+            shared.stale.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Reservation::Publish { revision, prior } => (revision, prior),
+    };
     publish_event(shared, request, revision, prior);
+}
+
+enum Reservation {
+    Stale,
+    Publish {
+        revision: u64,
+        prior: Option<PriorCounters>,
+    },
 }
 
 fn publish_event(
@@ -912,7 +1077,9 @@ fn publish_event(
     let reparse_count = prior.reparse_count.saturating_add(u32::from(success));
     let bytes_reparsed = prior.work_bytes.saturating_add(request.work_bytes);
     let counters = hydra_domain::capture::CaptureCounters {
-        wire_bytes: request.generation,
+        // Raw L1 bytes accumulated, not the parsed generation (a capped or
+        // backpressured message has more wire bytes than prefix bytes).
+        wire_bytes: request.job.observed_len,
         durable_prefix: request.status.durable_prefix,
         entity_bytes: request.parse.map_or(0, |p| p.entity_bytes),
         parsed_through,
@@ -923,15 +1090,27 @@ fn publish_event(
     };
     let mut state = request.state;
     let mut reason = request.reason;
-    let event_id = if let Some(checkpoint) = &request.checkpoint {
+    // A persisted final identity may only be reused for the same successful
+    // final. Any other state gets a fresh id so Core never records a downgraded
+    // state under a final's `event_id`.
+    let mut checkpoint = request.checkpoint;
+    if checkpoint.is_some() && state != CaptureState::Final {
+        checkpoint = None;
+    }
+    let event_id = if let Some(checkpoint) = &checkpoint {
         checkpoint.event_id.clone()
     } else if request.terminal && state == CaptureState::Final {
         let event_id = uuid::Uuid::new_v4().to_string();
+        let context = FinalParseContext {
+            start: request.job.start.clone(),
+            framing: request.job.framing,
+            completion: request.job.completion,
+        };
         let handle = shared.store.handle(&request.job.message_id).ok();
         let persisted = handle.as_ref().is_some_and(|handle| {
             shared
                 .store
-                .record_final_checkpoint(handle, &event_id, revision)
+                .record_final_checkpoint(handle, &event_id, revision, &context)
                 .is_ok()
         });
         if !persisted {
@@ -959,7 +1138,14 @@ fn publish_event(
         revision,
         terminal,
     });
-    shared.publisher.publish(event);
+    // A misbehaving sink must not take a worker (and its terminal state) down.
+    let emitted = catch_unwind(AssertUnwindSafe(|| shared.publisher.publish(event)));
+    if emitted.is_err() {
+        tracing::error!(
+            message = %request.job.message_id.as_string(),
+            "capture publisher panicked; event dropped"
+        );
+    }
     shared
         .index
         .lock()
@@ -969,7 +1155,6 @@ fn publish_event(
             parsed_through,
             reparse_count,
             bytes_reparsed,
-            terminal,
         );
 }
 
@@ -988,7 +1173,6 @@ fn record_work(shared: &Arc<Shared>, job: &ReparseJob, work: u64, success: bool)
         },
         prior.reparse_count.saturating_add(u32::from(success)),
         prior.work_bytes.saturating_add(work),
-        false,
     );
 }
 
@@ -1086,7 +1270,10 @@ impl BoundarySink for HintSink {
     }
 }
 
-/// Re-derive L1 hints from the durable bytes of a recovered message.
+/// Re-derive L1 hints from the durable bytes of a recovered message that has no
+/// persisted final context (a durable-but-unparsed message, or an older
+/// sidecar). Such a final is never claimed: close-delimited framing cannot be
+/// proven from bytes alone.
 fn derive_hints(
     shared: &Arc<Shared>,
     handle: &MessageHandle,
@@ -1118,7 +1305,8 @@ fn derive_hints(
             }
             consumed += outcome.consumed;
         }
-        offset += read as u64;
+        // Advance by what the framer actually consumed, never by what was read.
+        offset += consumed as u64;
     }
     if !sink.complete {
         let _ = framer.finish(&mut sink);
@@ -1143,13 +1331,16 @@ struct IndexEntry {
     reparse_count: u32,
     work_bytes: u64,
     terminal: bool,
-    lock: Arc<Mutex<()>>,
+    schedule: MilestoneSchedule,
 }
 
-/// Bounded per-message generation/revision index.
+/// Bounded per-message generation/revision/schedule index.
+///
+/// Every operation is O(1) or amortized O(1): entries are evicted by popping a
+/// FIFO of terminal keys, so the submit path never scans the whole index.
 struct ActiveIndex {
     entries: HashMap<String, IndexEntry>,
-    order: VecDeque<String>,
+    terminal_order: VecDeque<String>,
     max: usize,
 }
 
@@ -1157,7 +1348,7 @@ impl ActiveIndex {
     fn new(max: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            terminal_order: VecDeque::new(),
             max: max.max(1),
         }
     }
@@ -1168,20 +1359,20 @@ impl ActiveIndex {
             return Ok(());
         }
         if self.entries.len() >= self.max {
-            let victim = self
-                .order
-                .iter()
-                .position(|candidate| {
-                    self.entries
-                        .get(candidate)
-                        .is_some_and(|entry| entry.terminal)
-                })
-                .and_then(|position| self.order.remove(position));
-            match victim {
-                Some(victim) => {
+            // Amortized O(1): drop the oldest terminal entries until a slot is
+            // free. Stale queue keys are skipped as they are popped.
+            while let Some(victim) = self.terminal_order.pop_front() {
+                if self
+                    .entries
+                    .get(&victim)
+                    .is_some_and(|entry| entry.terminal)
+                {
                     self.entries.remove(&victim);
+                    break;
                 }
-                None => return Err(()),
+            }
+            if self.entries.len() >= self.max {
+                return Err(());
             }
         }
         self.entries.insert(
@@ -1193,15 +1384,24 @@ impl ActiveIndex {
                 reparse_count: 0,
                 work_bytes: 0,
                 terminal: false,
-                lock: Arc::new(Mutex::new(())),
+                schedule: MilestoneSchedule::new(),
             },
         );
-        self.order.push_back(key.to_owned());
         Ok(())
     }
 
-    fn lock_for(&self, key: &str) -> Option<Arc<Mutex<()>>> {
-        self.entries.get(key).map(|entry| entry.lock.clone())
+    /// Route an observed prefix through this message's geometric schedule.
+    fn observe(&mut self, key: &str, observed_len: u64) -> Option<u64> {
+        self.entries
+            .get_mut(key)
+            .and_then(|entry| entry.schedule.observe(observed_len))
+    }
+
+    /// Record the mandatory final pass (idempotent).
+    fn finalize(&mut self, key: &str, final_len: u64) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.schedule.final_pass(final_len);
+        }
     }
 
     fn is_stale(&self, key: &str, generation: u64) -> bool {
@@ -1210,26 +1410,33 @@ impl ActiveIndex {
             .is_some_and(|entry| entry.terminal || entry.latest_generation > generation)
     }
 
-    fn prepare(
+    /// Reserve a publication slot and record the terminal transition.
+    ///
+    /// The terminal flag is set here, before the event is emitted, so a
+    /// panicking sink cannot let a later milestone publish after a terminal.
+    fn reserve(
         &mut self,
         key: &str,
         generation: u64,
         terminal: bool,
         checkpoint_revision: Option<u64>,
-    ) -> (bool, u64, Option<PriorCounters>) {
+    ) -> Reservation {
         let Some(entry) = self.entries.get_mut(key) else {
             if !terminal {
                 // Every admitted job had an entry; its absence means the index
                 // evicted a terminal record. A late milestone is stale.
-                return (true, 0, None);
+                return Reservation::Stale;
             }
-            return (false, checkpoint_revision.unwrap_or(1), None);
+            return Reservation::Publish {
+                revision: checkpoint_revision.unwrap_or(1),
+                prior: None,
+            };
         };
         if !terminal && (entry.terminal || entry.latest_generation > generation) {
-            return (true, 0, None);
+            return Reservation::Stale;
         }
         if terminal && entry.terminal && checkpoint_revision.is_none() {
-            return (true, 0, None);
+            return Reservation::Stale;
         }
         let revision = match checkpoint_revision {
             Some(revision) => {
@@ -1246,7 +1453,14 @@ impl ActiveIndex {
             reparse_count: entry.reparse_count,
             work_bytes: entry.work_bytes,
         };
-        (false, revision, Some(prior))
+        if terminal && !entry.terminal {
+            entry.terminal = true;
+            self.terminal_order.push_back(key.to_owned());
+        }
+        Reservation::Publish {
+            revision,
+            prior: Some(prior),
+        }
     }
 
     fn snapshot(&self, key: &str) -> Option<PriorCounters> {
@@ -1257,21 +1471,11 @@ impl ActiveIndex {
         })
     }
 
-    fn finish(
-        &mut self,
-        key: &str,
-        parsed_through: u64,
-        reparse_count: u32,
-        work_bytes: u64,
-        terminal: bool,
-    ) {
+    fn finish(&mut self, key: &str, parsed_through: u64, reparse_count: u32, work_bytes: u64) {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.parsed_through = entry.parsed_through.max(parsed_through);
             entry.reparse_count = entry.reparse_count.max(reparse_count);
             entry.work_bytes = entry.work_bytes.max(work_bytes);
-            if terminal {
-                entry.terminal = true;
-            }
         }
     }
 }

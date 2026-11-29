@@ -1,4 +1,5 @@
-//! Bounded reparse job queue with a reserved final share and a coalescing gate.
+//! Bounded reparse job queue with a reserved final share, a per-service fair
+//! share and a coalescing gate.
 //!
 //! The queue is deliberately clock-free: it stores a deadline and exposes it to
 //! the worker loop, which owns the monotonic clock. Elapsed time only opens the
@@ -6,7 +7,7 @@
 
 use super::{ReparseJob, SubmitOutcome};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -20,7 +21,13 @@ pub(crate) struct QueueStats {
     pub(crate) queued: u64,
     pub(crate) dropped_non_final: u64,
     pub(crate) final_rejected: u64,
-    pub(crate) lag: bool,
+}
+
+/// Non-final jobs and metadata bytes currently queued for one service.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ServiceUsage {
+    jobs: usize,
+    bytes: u64,
 }
 
 pub(crate) struct JobQueue {
@@ -28,11 +35,17 @@ pub(crate) struct JobQueue {
     max_bytes: u64,
     final_reserve_jobs: usize,
     final_reserve_bytes: u64,
+    /// Per-service cap on non-final jobs and metadata bytes. Half of the
+    /// non-final share, so at least two services always make progress; one busy
+    /// service cannot consume the whole non-final budget (design §5.5.4).
+    service_jobs: usize,
+    service_bytes: u64,
     gate_ms: u64,
     gate_open: bool,
     gate_deadline: Option<Instant>,
     jobs: VecDeque<ReparseJob>,
     bytes: u64,
+    services: HashMap<String, ServiceUsage>,
     closed: bool,
     stats: QueueStats,
 }
@@ -41,16 +54,25 @@ impl JobQueue {
     pub(crate) fn new(max_jobs: usize, max_bytes: u64, gate_ms: u64) -> Self {
         let max_jobs = max_jobs.max(1);
         let max_bytes = max_bytes.max(1);
+        let final_reserve_jobs = (max_jobs / 8).max(usize::from(max_jobs > 1));
+        let final_reserve_bytes = (max_bytes / 8).max(u64::from(max_bytes > 1));
+        let non_final_jobs = max_jobs.saturating_sub(final_reserve_jobs).max(1);
+        let non_final_bytes = max_bytes
+            .saturating_sub(final_reserve_bytes)
+            .max(JOB_METADATA_OVERHEAD + 1);
         Self {
             max_jobs,
             max_bytes,
-            final_reserve_jobs: (max_jobs / 8).max(usize::from(max_jobs > 1)),
-            final_reserve_bytes: (max_bytes / 8).max(u64::from(max_bytes > 1)),
+            final_reserve_jobs,
+            final_reserve_bytes,
+            service_jobs: (non_final_jobs / 2).max(1),
+            service_bytes: (non_final_bytes / 2).max(JOB_METADATA_OVERHEAD + 1),
             gate_ms,
             gate_open: false,
             gate_deadline: None,
             jobs: VecDeque::new(),
             bytes: 0,
+            services: HashMap::new(),
             closed: false,
             stats: QueueStats::default(),
         }
@@ -59,12 +81,7 @@ impl JobQueue {
     pub(crate) fn submit(&mut self, job: ReparseJob) -> SubmitOutcome {
         let final_job = job.is_final();
         if self.closed {
-            if final_job {
-                self.stats.final_rejected = self.stats.final_rejected.saturating_add(1);
-            } else {
-                self.stats.dropped_non_final = self.stats.dropped_non_final.saturating_add(1);
-            }
-            self.stats.lag = true;
+            self.count_rejection(final_job);
             return if final_job {
                 SubmitOutcome::FinalRejected
             } else {
@@ -85,14 +102,12 @@ impl JobQueue {
                     if self.jobs[position].checkpoint.is_some() && job.checkpoint.is_none() {
                         return SubmitOutcome::Coalesced;
                     }
-                    let old = job_metadata_bytes(&self.jobs[position]);
-                    self.jobs[position] = job;
-                    let new = job_metadata_bytes(&self.jobs[position]);
-                    self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+                    self.replace(position, job);
                     return SubmitOutcome::Coalesced;
                 }
                 let removed = self.jobs.remove(position).expect("position");
                 self.bytes = self.bytes.saturating_sub(job_metadata_bytes(&removed));
+                self.release_service(&removed);
             }
         } else if let Some(position) = self
             .jobs
@@ -104,10 +119,7 @@ impl JobQueue {
                 // must not displace it.
                 return SubmitOutcome::Coalesced;
             }
-            let old = job_metadata_bytes(&self.jobs[position]);
-            self.jobs[position] = job;
-            let new = job_metadata_bytes(&self.jobs[position]);
-            self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+            self.replace(position, job);
             return SubmitOutcome::Coalesced;
         }
         let (limit_jobs, limit_bytes) = if final_job {
@@ -119,13 +131,37 @@ impl JobQueue {
             )
         };
         if self.jobs.len() >= limit_jobs || self.bytes.saturating_add(bytes) > limit_bytes {
-            self.stats.lag = true;
-            if final_job {
-                self.stats.final_rejected = self.stats.final_rejected.saturating_add(1);
-                return SubmitOutcome::FinalRejected;
+            self.count_rejection(final_job);
+            return if final_job {
+                SubmitOutcome::FinalRejected
+            } else {
+                SubmitOutcome::Dropped
+            };
+        }
+        if !final_job {
+            // Per-service fairness: a service that already holds its share
+            // cannot add more non-final work. A single job larger than the
+            // share is still admitted when the service holds nothing, so a
+            // message can always make progress.
+            let usage = self
+                .services
+                .get(&job.service_id)
+                .copied()
+                .unwrap_or_default();
+            if usage.jobs > 0
+                && (usage.jobs >= self.service_jobs
+                    || usage.bytes.saturating_add(bytes) > self.service_bytes)
+            {
+                self.count_rejection(false);
+                return SubmitOutcome::Dropped;
             }
-            self.stats.dropped_non_final = self.stats.dropped_non_final.saturating_add(1);
-            return SubmitOutcome::Dropped;
+            self.services.insert(
+                job.service_id.clone(),
+                ServiceUsage {
+                    jobs: usage.jobs.saturating_add(1),
+                    bytes: usage.bytes.saturating_add(bytes),
+                },
+            );
         }
         self.jobs.push_back(job);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -134,6 +170,50 @@ impl JobQueue {
             self.gate_deadline = Some(Instant::now() + Duration::from_millis(self.gate_ms));
         }
         SubmitOutcome::Queued
+    }
+
+    /// Replace a queued job in place, keeping byte and service accounting exact.
+    fn replace(&mut self, position: usize, job: ReparseJob) {
+        let old = job_metadata_bytes(&self.jobs[position]);
+        let new = job_metadata_bytes(&job);
+        let previous = std::mem::replace(&mut self.jobs[position], job);
+        if !previous.is_final() {
+            self.release_service(&previous);
+        }
+        self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+        if !self.jobs[position].is_final() {
+            let service = self.jobs[position].service_id.clone();
+            let usage = self.services.get(&service).copied().unwrap_or_default();
+            self.services.insert(
+                service,
+                ServiceUsage {
+                    jobs: usage.jobs.saturating_add(1),
+                    bytes: usage.bytes.saturating_add(new),
+                },
+            );
+        }
+    }
+
+    fn release_service(&mut self, job: &ReparseJob) {
+        if job.is_final() {
+            return;
+        }
+        let Some(usage) = self.services.get_mut(&job.service_id) else {
+            return;
+        };
+        usage.jobs = usage.jobs.saturating_sub(1);
+        usage.bytes = usage.bytes.saturating_sub(job_metadata_bytes(job));
+        if usage.jobs == 0 {
+            self.services.remove(&job.service_id);
+        }
+    }
+
+    fn count_rejection(&mut self, final_job: bool) {
+        if final_job {
+            self.stats.final_rejected = self.stats.final_rejected.saturating_add(1);
+        } else {
+            self.stats.dropped_non_final = self.stats.dropped_non_final.saturating_add(1);
+        }
     }
 
     pub(crate) fn open_gate(&mut self) {
@@ -167,6 +247,7 @@ impl JobQueue {
         }
         let job = self.jobs.pop_front()?;
         self.bytes = self.bytes.saturating_sub(job_metadata_bytes(&job));
+        self.release_service(&job);
         if !self.jobs.iter().any(|queued| !queued.is_final()) {
             self.gate_open = false;
         }
@@ -187,6 +268,7 @@ impl JobQueue {
         self.gate_deadline = None;
         self.jobs.clear();
         self.bytes = 0;
+        self.services.clear();
     }
 
     pub(crate) fn stats(&self) -> QueueStats {
@@ -199,6 +281,13 @@ impl JobQueue {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service_usage(&self, service: &str) -> (usize, u64) {
+        self.services
+            .get(service)
+            .map_or((0, 0), |usage| (usage.jobs, usage.bytes))
     }
 }
 
@@ -223,10 +312,10 @@ mod tests {
     use hydra_domain::capture::{CaptureDirection, CaptureMessageId, CapturePlacement};
     use hydra_protocol_runtime::http_stream::{BodyFraming, ParseCompletion, StartLine};
 
-    fn job(ordinal: u32, generation: u64, final_len: Option<u64>) -> ReparseJob {
+    fn job_for(ordinal: u32, service: &str, generation: u64, final_len: Option<u64>) -> ReparseJob {
         ReparseJob {
             message_id: CaptureMessageId::new("flow", CaptureDirection::ClientToServer, ordinal),
-            service_id: "svc".to_owned(),
+            service_id: service.to_owned(),
             direction: CaptureDirection::ClientToServer,
             generation,
             final_len,
@@ -243,10 +332,15 @@ mod tests {
             } else {
                 ParseCompletion::Open
             },
+            observed_len: generation,
             recovered: false,
             checkpoint: None,
             recovery_reason: None,
         }
+    }
+
+    fn job(ordinal: u32, generation: u64, final_len: Option<u64>) -> ReparseJob {
+        job_for(ordinal, "svc", generation, final_len)
     }
 
     fn generations(jobs: Vec<ReparseJob>) -> Vec<u64> {
@@ -271,10 +365,11 @@ mod tests {
     #[test]
     fn final_job_uses_the_reserved_share_while_milestones_are_dropped() {
         let mut queue = JobQueue::new(8, 1024 * 1024, 250);
-        // Non-final capacity is 8 - 1 reserved slot = 7.
+        // Non-final capacity is 8 - 1 reserved slot = 7. Distinct services keep
+        // this a global-bound test, not a fairness test.
         for ordinal in 0..7 {
             assert_eq!(
-                queue.submit(job(ordinal, 4096, None)),
+                queue.submit(job_for(ordinal, &format!("s{ordinal}"), 4096, None)),
                 SubmitOutcome::Queued
             );
         }
@@ -286,7 +381,6 @@ mod tests {
         let stats = queue.stats();
         assert_eq!(stats.dropped_non_final, 1);
         assert_eq!(stats.final_rejected, 0);
-        assert!(stats.lag);
         assert_eq!(queue.len(), 8);
     }
 
@@ -305,7 +399,6 @@ mod tests {
         );
         let stats = queue.stats();
         assert_eq!(stats.final_rejected, 1);
-        assert!(stats.lag);
         assert_eq!(queue.len(), 2);
     }
 
@@ -321,6 +414,8 @@ mod tests {
         // A final is always eligible, even with the gate closed.
         assert_eq!(generations(queue.take_eligible()), vec![8192]);
         assert!(queue.take_eligible().is_empty());
+        // The superseded milestone released its service accounting.
+        assert_eq!(queue.service_usage("svc"), (0, 0));
     }
 
     #[test]
@@ -356,19 +451,21 @@ mod tests {
         let mut queue = JobQueue::new(64, 8 * 1024 * 1024, 250);
         queue.submit(job(1, 4096, None));
         let first_bytes = queue.bytes();
+        let first_service = queue.service_usage("svc");
         queue.submit(job(1, 8192, None));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.bytes(), first_bytes);
+        // Coalescing must not double-count the service either.
+        assert_eq!(queue.service_usage("svc"), first_service);
     }
 
     #[test]
     fn metadata_bytes_bound_admission() {
         let mut queue = JobQueue::new(64, 100, 250);
-        // The fixed overhead alone exceeds this budget, so even a milestone is
-        // dropped rather than admitted over the byte bound.
+        // The fixed overhead alone exceeds the non-final byte budget, so even a
+        // milestone is dropped rather than admitted over the byte bound.
         assert_eq!(queue.submit(job(1, 4096, None)), SubmitOutcome::Dropped);
         assert!(queue.bytes() <= 100);
-        assert!(queue.stats().lag);
     }
 
     #[test]
@@ -393,5 +490,64 @@ mod tests {
         let deadline = queue.gate_deadline();
         queue.submit(job(2, 8192, Some(8192)));
         assert_eq!(queue.gate_deadline(), deadline);
+    }
+
+    #[test]
+    fn one_service_cannot_consume_the_non_final_share() {
+        // 64 jobs => 8 reserved, 56 non-final, per-service cap 28.
+        let mut queue = JobQueue::new(64, 8 * 1024 * 1024, 250);
+        for ordinal in 0..28 {
+            assert_eq!(
+                queue.submit(job_for(ordinal, "busy", 4096, None)),
+                SubmitOutcome::Queued,
+                "job {ordinal} should fit the busy service's share"
+            );
+        }
+        assert_eq!(
+            queue.submit(job_for(99, "busy", 8192, None)),
+            SubmitOutcome::Dropped
+        );
+        // A second service still has room: fairness is not a global stop.
+        assert_eq!(
+            queue.submit(job_for(100, "quiet", 4096, None)),
+            SubmitOutcome::Queued
+        );
+        assert_eq!(queue.stats().dropped_non_final, 1);
+        assert_eq!(queue.len(), 29);
+        assert_eq!(queue.service_usage("busy").0, 28);
+        assert_eq!(queue.service_usage("quiet").0, 1);
+    }
+
+    #[test]
+    fn service_share_is_released_when_a_job_is_dispatched() {
+        let mut queue = JobQueue::new(64, 8 * 1024 * 1024, 250);
+        for ordinal in 0..28 {
+            queue.submit(job_for(ordinal, "busy", 4096, None));
+        }
+        assert_eq!(
+            queue.submit(job_for(99, "busy", 8192, None)),
+            SubmitOutcome::Dropped
+        );
+        queue.open_gate();
+        let dispatched = queue.pop_eligible().expect("dispatched");
+        assert!(!dispatched.is_final());
+        // Sustained fairness: the released slot admits the next milestone.
+        assert_eq!(
+            queue.submit(job_for(99, "busy", 8192, None)),
+            SubmitOutcome::Queued
+        );
+    }
+
+    #[test]
+    fn finals_bypass_the_per_service_share() {
+        let mut queue = JobQueue::new(64, 8 * 1024 * 1024, 250);
+        for ordinal in 0..28 {
+            queue.submit(job_for(ordinal, "busy", 4096, None));
+        }
+        // A final for the same service is never blocked by the non-final share.
+        assert_eq!(
+            queue.submit(job_for(200, "busy", 8192, Some(8192))),
+            SubmitOutcome::Queued
+        );
     }
 }

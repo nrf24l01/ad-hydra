@@ -621,20 +621,36 @@ git commit -m "feat(proxy): bounded capture store with RAM tier, disk backing an
   `MessageHandle`; Task 1 `CaptureMessage`, `CaptureState`.
 - Produces:
   - `pub struct WorkersConfig { pub workers: usize, pub jobs: usize, pub metadata_bytes: u64, pub gate_ms: u64 }`
-  - `pub struct CaptureWorkers` with `start(store: Arc<CaptureStore>, publisher: Arc<dyn CapturePublisher>, config: WorkersConfig, shutdown: CancellationToken) -> Arc<Self>`, `submit(ReparseJob) -> SubmitOutcome`, `counters() -> WorkerCounters`, `resume(&RecoveryReport) -> usize`
-  - `pub struct ReparseJob { pub message_id: CaptureMessageId, pub service_id: String, pub direction: CaptureDirection, pub generation: u64, pub final_len: Option<u64>, pub start: StartLine, pub framing: BodyFraming, pub placement: CapturePlacement, pub completion: ParseCompletion, pub recovered: bool, pub checkpoint: Option<FinalCheckpoint>, pub recovery_reason: Option<&'static str> }`
+  - `pub struct CaptureWorkers` with `start(store: Arc<CaptureStore>, publisher: Arc<dyn CapturePublisher>, config: WorkersConfig, shutdown: CancellationToken) -> Arc<Self>`, `observe(...) -> SubmitOutcome` (production milestone entry), `observe_final(...) -> SubmitOutcome` (production final entry), `counters() -> WorkerCounters`, `resume(&RecoveryReport) -> usize`
+  - `pub struct ReparseJob { pub message_id: CaptureMessageId, pub service_id: String, pub direction: CaptureDirection, pub generation: u64, pub final_len: Option<u64>, pub start: StartLine, pub framing: BodyFraming, pub placement: CapturePlacement, pub completion: ParseCompletion, pub observed_len: u64, pub recovered: bool, pub checkpoint: Option<FinalCheckpoint>, pub recovery_reason: Option<&'static str> }`
   - `pub enum SubmitOutcome { Queued, Coalesced, Dropped, FinalRejected }`
   - `pub trait CapturePublisher: Send + Sync { fn publish(&self, event: CaptureEvent); }`
   - `pub struct CaptureEvent { pub event_id: String, pub message: CaptureMessage, pub terminal: bool }`
-  - `pub struct WorkerCounters { pub queued: u64, pub dropped_non_final: u64, pub final_rejected: u64, pub stale: u64, pub lag: bool }`
+  - `pub struct WorkerCounters { pub queued: u64, pub dropped_non_final: u64, pub final_rejected: u64, pub stale: u64, pub rejection_dropped: u64, pub lag: bool }`
 - Additive interface rulings (recorded in `task-5-report.md`):
   - `SubmitOutcome::Dropped` distinguishes a queue-full non-final from a coalesced one;
     returning `Queued`/`Coalesced` for a discarded job would be a false admission.
   - `ReparseJob::completion` carries Task 3's `ParseCompletion` so a close-delimited final uses
     `CleanEof` and a reset direction stays `aborted`, never `final`.
+  - `observed_len` is the raw L1 byte total (`wire_bytes`); `generation` is the parsed prefix.
   - `recovered` + `checkpoint` + `recovery_reason` let Task 5 re-enqueue `RecoveryReport.messages`,
     republish the persisted final `event_id`/`revision` verbatim, and keep a torn recovery tail
     `incomplete` even if the shortened prefix happens to parse.
+  - **Schedule ownership:** `MilestoneSchedule` is owned by this task's worker facade, not by the
+    caller. Task 7 must call `observe`/`observe_final`; `ReparseJob::milestone` is the low-level
+    path for recovery/tests and is not a production entry point, so a per-chunk caller cannot
+    create a per-chunk pass and the `< 3n` bound has exactly one owner.
+  - **Recovered final context:** the store persists the final `start`/`framing`/`completion` with
+    the checkpoint. Bytes alone cannot reproduce a close-delimited final (`CleanEof`) or a
+    bodyless-`HEAD` response (`BodyFraming::None`), so a recovered final without a persisted
+    context is published under a fresh `event_id` and never reuses the final identity for a
+    downgraded state.
+  - **Fairness and lag:** the queue enforces a per-service share of the non-final budget in
+    addition to the global count/byte bounds; `lag` reflects actual loss (dropped non-final,
+    rejected final, dropped rejection), never stale coalescing.
+  - **Rejections are off the caller's thread:** `submit` never calls the publisher; a rejected
+    final is handed to a bounded rejection lane and published by a worker, so the relay never
+    waits on the capture sink.
   - Task 4 gains `CaptureStore::handle(&CaptureMessageId)` (typed lookup, no I/O) and
     `CaptureStore::seal_durable(handle, final_len)`. `seal_durable` spills a RAM prefix to the disk
     tier and fsyncs before returning a durable fence; `seal` alone is only a process-local RAM
@@ -643,17 +659,21 @@ git commit -m "feat(proxy): bounded capture store with RAM tier, disk backing an
     separate crash-durability fence (0 until fsync). Only `final` requires
     `durable_prefix >= final_len`. This matches spec §5.4.3 (`pending` may precede durability).
 
+
 - [ ] **Step 1: Write failing worker tests**
 
 ```rust
 #[test]
 fn gate_coalesces_but_never_creates_a_pass() {
-    let mut q = JobQueue::new(64, 8 * 1024 * 1024);
+    // The queue is clock-free: the worker loop owns the monotonic clock and calls
+    // `open_gate()` when the stored deadline expires.
+    let mut q = JobQueue::new(64, 8 * 1024 * 1024, 250);
     q.submit(job(4096, false));
-    q.submit(job(8192, false)); // crosses 8192 before the gate opens
-    q.open_gate(now_ms(250));
-    assert_eq!(q.take_eligible(now_ms(250)), vec![8192]);
-    assert!(q.take_eligible(now_ms(10_000)).is_empty()); // elapsed time alone creates nothing
+    q.submit(job(8192, false)); // coalesces onto the 8192 generation
+    assert!(q.take_eligible().is_empty()); // gate still closed
+    q.open_gate();
+    assert_eq!(q.take_eligible().len(), 1);
+    assert!(q.take_eligible().is_empty()); // elapsed time alone creates nothing
 }
 #[test]
 fn stale_generation_is_discarded() {
@@ -662,8 +682,8 @@ fn stale_generation_is_discarded() {
 }
 #[test]
 fn final_job_not_admitted_marks_incomplete() {
-    // Fill the queue with non-final jobs, submit final; outcome is FinalRejected and the
-    // publisher receives an incomplete event with reason "worker_queue_full".
+    // Fill the queue with non-final jobs, submit final; outcome is FinalRejected and a
+    // worker publishes an incomplete event with reason "worker_queue_full".
 }
 ```
 

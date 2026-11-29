@@ -105,7 +105,11 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         fields,
         fields_truncated: false,
         reason: parts.reason.to_owned(),
-        opaque_offset: None,
+        // Presence, not absence: an `opaque` message reports the failure offset.
+        // The L2 parser reports a reason, not a byte offset, so the only honest
+        // value available here is 0 (opaque from the start); Task 6/9 may refine
+        // it from a parser offset without changing presence semantics.
+        opaque_offset: (parts.state == CaptureState::Opaque).then_some(0),
         counters: parts.counters,
         placement: parts.status.placement,
         body_ref,
@@ -142,6 +146,7 @@ mod tests {
             framing: BodyFraming::None,
             placement: CapturePlacement::Disk,
             completion: ParseCompletion::CleanEof,
+            observed_len: 27,
             recovered: false,
             checkpoint: None,
             recovery_reason: None,

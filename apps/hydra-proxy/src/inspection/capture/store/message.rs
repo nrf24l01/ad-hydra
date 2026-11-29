@@ -76,6 +76,10 @@ pub(crate) struct MsgCore {
     pub(crate) updated_ms: i64,
     pub(crate) final_event_id: Option<String>,
     pub(crate) final_revision: Option<u64>,
+    /// Parse context that produced the persisted final (see
+    /// `FinalParseContext`). Needed to reproduce a close-delimited or
+    /// bodyless-`HEAD` final after a restart.
+    pub(crate) final_context: Option<super::format::PersistedFinalContext>,
 }
 
 pub(crate) struct MessageState {
@@ -147,6 +151,7 @@ impl MessageState {
                 updated_ms: created_ms,
                 final_event_id: None,
                 final_revision: None,
+                final_context: None,
             }),
         }
     }
@@ -221,6 +226,7 @@ impl MessageState {
             durable_prefix: self.durable_prefix.load(Ordering::Relaxed),
             final_event_id: core.final_event_id.clone(),
             final_revision: core.final_revision,
+            final_context: core.final_context.clone(),
         }
     }
 }

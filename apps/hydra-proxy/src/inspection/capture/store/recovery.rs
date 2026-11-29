@@ -14,8 +14,8 @@ use super::format::{
     MessageMeta, read_meta, remove_message_file, remove_meta, safe_file, scan_file, truncate_file,
 };
 use super::{
-    CaptureMessageId, CapturePlacement, CaptureState, MessageState, RecoveredFinal,
-    RecoveredMessage, RecoveryReport, StoreInner,
+    CaptureMessageId, CapturePlacement, CaptureState, FinalParseContext, MessageState,
+    RecoveredFinal, RecoveredMessage, RecoveryReport, StoreInner,
 };
 use hydra_domain::capture::{CaptureDirection, MAX_MESSAGE_BYTES};
 use std::{
@@ -183,6 +183,7 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                 core.updated_ms = meta.updated_ms;
                 core.final_event_id = meta.final_event_id.clone();
                 core.final_revision = meta.final_revision;
+                core.final_context = meta.final_context.clone();
             }
 
             let mut data_len = 0u64;
@@ -291,6 +292,13 @@ pub(crate) fn recover(inner: &Arc<StoreInner>) -> anyhow::Result<RecoveryReport>
                     event_id,
                     revision,
                     durable_prefix: data_len,
+                    // An older sidecar has no context. The caller must not
+                    // reuse the persisted identity for a state it cannot
+                    // reproduce; it falls back to a fresh event id.
+                    context: meta
+                        .final_context
+                        .as_ref()
+                        .and_then(FinalParseContext::from_persisted),
                 });
             }
             inner
@@ -403,6 +411,7 @@ mod tests {
             durable_prefix: prefix_len,
             final_event_id: None,
             final_revision: None,
+            final_context: None,
         }
     }
 
