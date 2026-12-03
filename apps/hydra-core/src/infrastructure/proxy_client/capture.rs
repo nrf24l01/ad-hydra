@@ -31,6 +31,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
+mod live_batch;
+use live_batch::LiveBatch;
+
 /// Capture protocol version Core requires for the durable path.
 pub const CAPTURE_PROTOCOL_VERSION: u32 = 1;
 
@@ -600,6 +603,10 @@ impl Writer {
         // The contiguous run is accumulated as events arrive so an overflow can
         // commit what is already committable instead of discarding it.
         let mut run: Vec<v1::Event> = Vec::new();
+        // Live-only events in this delivered batch. The buffer is bounded by the
+        // existing 256-event ingest cap and the 256 KiB input-weight bound, and is
+        // flushed before any durable event and at the delivered-batch boundary.
+        let mut live = LiveBatch::new(MAX_EVENTS_PER_COMMIT);
         let mut through = self.next_expected.saturating_sub(1);
         let mut resync: Option<usize> = None;
         for event in batch.events {
@@ -607,19 +614,20 @@ impl Writer {
             if sequence == 0 {
                 // Live-only: ingest for visibility, but it cannot advance ACK.
                 self.counters.live_only += 1;
-                self.traffic.consumer_probe().phase(Phase::Live);
-                let ingested = self
-                    .traffic
-                    .ingest(v1::EventBatch {
-                        events: vec![event],
-                        ..Default::default()
-                    })
-                    .await
-                    .is_ok();
-                self.traffic.consumer_probe().note_live(ingested);
-                self.traffic.consumer_probe().phase(Phase::ApplyLoop);
+                let mut slot = Some(event);
+                // `try_push` leaves the event in the slot when the buffer must
+                // flush first. An empty buffer always accepts, so this cannot spin.
+                while !live.try_push(&mut slot) {
+                    self.flush_live(&mut live).await;
+                }
+                if live.is_full() {
+                    self.flush_live(&mut live).await;
+                }
                 continue;
             }
+            // A durable event must never be committed before live events that were
+            // delivered ahead of it. This preserves the old per-event ordering.
+            self.flush_live(&mut live).await;
             if let Some((first, last)) = loss_range(&event) {
                 // Definitive spool proof. Never inferred from arrival order.
                 self.proofs.push((first, last, loss_reason(&event)));
@@ -710,13 +718,28 @@ impl Writer {
                 }
                 break;
             }
-            self.commit_chunk(
-                std::mem::take(&mut run),
-                std::mem::take(&mut losses),
-                through,
-            )
-            .await?;
+            if let Err(error) = self
+                .commit_chunk(
+                    std::mem::take(&mut run),
+                    std::mem::take(&mut losses),
+                    through,
+                )
+                .await
+            {
+                // A durable failure must not additionally drop live events that were
+                // already delivered in this batch. They were ingested per event before
+                // r13, so they are still ingested here, best-effort, before the error
+                // propagates. Nothing durable is touched by this flush.
+                self.flush_live(&mut live).await;
+                return Err(error);
+            }
         }
+
+        // Delivered-batch boundary: flush any live events that followed the last
+        // durable event. This runs after the durable chunks, so `[live A, live B,
+        // durable C, live D]` keeps A/B before C and D after it. It also runs before
+        // the resync return, so an overflow `break` never strands a live tail.
+        self.flush_live(&mut live).await;
 
         if let Some(dropped) = resync {
             // Everything committable is durable (and ACKed chunk by chunk). The dropped
@@ -732,6 +755,36 @@ impl Writer {
             .into());
         }
         Ok(())
+    }
+
+    /// Ingest one bounded live run, best-effort, and never propagate an error.
+    ///
+    /// `Phase::Live` wraps the whole flush, so its total remains comparable to the
+    /// old per-event sum while its histogram is the new, separately named
+    /// `live_batch[ms]`. `note_live` still fires once per event, so `live_events`
+    /// and `live_ingested` stay true event counts; `note_live_batch` counts flushes.
+    async fn flush_live(&mut self, live: &mut LiveBatch) -> bool {
+        if live.is_empty() {
+            return true;
+        }
+        let events = live.take();
+        let count = events.len();
+        let probe = self.probe.clone();
+        probe.phase(Phase::Live);
+        let ingested = self
+            .traffic
+            .ingest(v1::EventBatch {
+                events,
+                ..Default::default()
+            })
+            .await
+            .is_ok();
+        for _ in 0..count {
+            probe.note_live(ingested);
+        }
+        probe.note_live_batch();
+        probe.phase(Phase::ApplyLoop);
+        ingested
     }
 
     /// Durably commit one bounded chunk, then ACK at its cursor.

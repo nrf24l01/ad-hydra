@@ -5,6 +5,7 @@
 //! ACK transport is injected, because it is the one piece that needs the
 //! `AckCapture` RPC.
 
+use super::live_batch::{LiveBatch, MAX_LIVE_BATCH_BYTES};
 use super::*;
 use crate::modules::traffic::ingest::consumer_probe::{Counters, FakeClock};
 use crate::{
@@ -471,6 +472,49 @@ fn event(seq: u64, epoch: &str, flow: &str, state: i32, revision: u64) -> proto:
     }
 }
 
+/// One live-only event (`capture_sequence == 0`) with a unique flow, message and
+/// event id, so several can share one delivered batch without colliding.
+fn live_event(index: usize) -> proto::Event {
+    let flow = format!("live-{index}");
+    let mut event = event(0, "epoch", &flow, proto::CaptureState::Final as i32, 1);
+    event.event_id = flow;
+    event
+}
+
+/// A live event whose input weight is dominated by header bytes, used only to
+/// exercise the byte bound. The preview stays inside the wire cap, so the event
+/// is still storable; only its input-source cost is large.
+fn heavy_live_event(index: usize, headers: usize) -> proto::Event {
+    let mut event = live_event(index);
+    if let Some(Payload::Capture(capture)) = event.payload.as_mut() {
+        capture.headers = (0..headers)
+            .map(|n| proto::HeaderField {
+                name: format!("x-heavy-{n}"),
+                value: "v".repeat(4096),
+            })
+            .collect();
+    }
+    event
+}
+
+/// Stored message JSON without the read-model-only `stream_sequence`, so two
+/// databases can be compared on the row the ingest path actually wrote.
+async fn stored_message(traffic: &Traffic, id: &str) -> String {
+    let id = id.to_owned();
+    traffic
+        .auth
+        .db
+        .run(move |db| {
+            Ok(db.query_row(
+                "SELECT data FROM traffic_messages WHERE id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
 /// One durable event delivered as its own batch — the shape a live spool produces,
 /// because `tail` returns whatever is available rather than waiting to fill a batch.
 fn batch_with_sequence(epoch: &str, sequence: u64) -> proto::EventBatch {
@@ -733,6 +777,584 @@ async fn a_live_only_event_cannot_advance_the_cursor() {
     assert_eq!(writer.counters.live_only, 1);
     // It is still visible in the read model.
     assert!(traffic.message("flow:2:1".into()).await.unwrap().is_some());
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T1 (RED first): one contiguous live run inside one delivered batch must open
+/// **one** transaction, not one FULL-sync transaction per event. The delivered
+/// batch cap is 128 in practice and 256 is the existing `ingest` safety bound, so
+/// this shape always expects exactly one commit, never `ceil(N/256)`.
+#[tokio::test]
+async fn one_contiguous_live_run_uses_one_transaction() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    const N: usize = 64;
+    let events: Vec<_> = (0..N).map(live_event).collect();
+
+    let before = traffic.auth.db.commits_for_test();
+    writer
+        .apply(batch("epoch", events))
+        .await
+        .expect("live is best-effort and the stream stays Ok");
+    let after = traffic.auth.db.commits_for_test();
+
+    assert_eq!(
+        after - before,
+        1,
+        "one contiguous live run must open exactly one transaction"
+    );
+    assert!(ack.sent().is_empty(), "live never ACKs");
+    assert_eq!(cursor(&traffic, "epoch").await, None);
+    assert_eq!(writer.counters.live_only, N as u64);
+    for index in 0..N {
+        assert!(
+            traffic
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "live event {index} must still be visible"
+        );
+    }
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T2: batching must not change the stored row or the result totals. The same
+/// live events are ingested as N single calls into one fresh DB and as one batch
+/// into another; both the rows and every `IngestResult` total must agree.
+#[tokio::test]
+async fn single_and_batched_live_ingest_store_identical_rows() {
+    let (singles, singles_path) = setup().await;
+    let (batched, batched_path) = setup().await;
+    const N: usize = 16;
+    let events: Vec<_> = (0..N).map(live_event).collect();
+
+    let mut single_totals = Vec::with_capacity(N);
+    for event in events.clone() {
+        single_totals.push(
+            singles
+                .ingest(proto::EventBatch {
+                    events: vec![event],
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    let batched_total = batched
+        .ingest(proto::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        single_totals
+            .iter()
+            .map(|result| result.accepted)
+            .sum::<usize>(),
+        batched_total.accepted
+    );
+    assert_eq!(
+        single_totals
+            .iter()
+            .map(|result| result.duplicates)
+            .sum::<usize>(),
+        batched_total.duplicates
+    );
+    assert_eq!(
+        single_totals
+            .iter()
+            .map(|result| result.rejected)
+            .sum::<usize>(),
+        batched_total.rejected
+    );
+    assert_eq!(
+        single_totals
+            .iter()
+            .map(|result| result.stale)
+            .sum::<usize>(),
+        batched_total.stale
+    );
+    assert_eq!(
+        single_totals
+            .iter()
+            .map(|result| result.refused)
+            .sum::<usize>(),
+        batched_total.refused
+    );
+    assert_eq!(batched_total.accepted, N);
+    assert_eq!(batched_total.rejected, 0);
+    assert!(batched_total.quota_exhausted.is_none());
+
+    for index in 0..N {
+        let id = format!("live-{index}:2:1");
+        assert_eq!(
+            stored_message(&singles, &id).await,
+            stored_message(&batched, &id).await,
+            "row {id} must be byte-identical"
+        );
+    }
+
+    drop(singles);
+    drop(batched);
+    std::fs::remove_dir_all(singles_path).unwrap();
+    std::fs::remove_dir_all(batched_path).unwrap();
+}
+
+/// T3: `ingest` already filters poison per event. A batch must keep the healthy
+/// neighbours and report exactly one rejection, matching the N-call baseline.
+#[tokio::test]
+async fn poison_is_isolated_inside_a_batched_live_ingest() {
+    let (singles, singles_path) = setup().await;
+    let (batched, batched_path) = setup().await;
+    const N: usize = 8;
+    let poison_index = 3;
+    let mut events: Vec<_> = (0..N).map(live_event).collect();
+    events[poison_index].service_id.clear();
+
+    let mut baseline_accepted = 0;
+    let mut baseline_rejected = 0;
+    for event in events.clone() {
+        let result = singles
+            .ingest(proto::EventBatch {
+                events: vec![event],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        baseline_accepted += result.accepted;
+        baseline_rejected += result.rejected;
+    }
+    let result = batched
+        .ingest(proto::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(result.rejected, 1, "exactly the poison event");
+    assert_eq!(result.rejected, baseline_rejected);
+    assert_eq!(result.accepted, N - 1);
+    assert_eq!(result.accepted, baseline_accepted);
+    assert!(
+        batched
+            .message(format!("live-{poison_index}:2:1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for index in 0..N {
+        if index == poison_index {
+            continue;
+        }
+        assert!(
+            batched
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "healthy neighbour {index} must survive"
+        );
+    }
+
+    drop(singles);
+    drop(batched);
+    std::fs::remove_dir_all(singles_path).unwrap();
+    std::fs::remove_dir_all(batched_path).unwrap();
+}
+
+/// T4/S5: one saturated-DB refusal now loses the whole live batch. The stream is
+/// still `Ok`, no row is written, no commit is counted, and the per-event probe
+/// counts still say N events were seen and none ingested.
+#[tokio::test]
+async fn a_saturated_database_drops_the_whole_live_batch_and_keeps_the_stream_ok() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    const N: usize = 8;
+    let events: Vec<_> = (0..N).map(live_event).collect();
+
+    let before = traffic.auth.db.commits_for_test();
+    let held = traffic.auth.db.exhaust_for_test();
+    let result = writer.apply(batch("epoch", events)).await;
+    let after = traffic.auth.db.commits_for_test();
+    drop(held);
+
+    assert!(
+        result.is_ok(),
+        "a best-effort live failure must not fail the capture stream"
+    );
+    assert_eq!(after - before, 0, "a refused run is not a commit");
+    assert_eq!(writer.counters.live_only, N as u64);
+    for index in 0..N {
+        assert!(
+            traffic
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the whole batch was dropped, not a prefix"
+        );
+    }
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.live_events, N as u64);
+    assert_eq!(counters.live_ingested, 0);
+    assert_eq!(counters.live_batches, 1);
+    assert!(ack.sent().is_empty());
+    assert_eq!(cursor(&traffic, "epoch").await, None);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T5: `[live A, live B, durable C, live D]`. A/B are flushed before C's durable
+/// transaction, D after it; live never advances the cursor or ACKs.
+#[tokio::test]
+async fn live_and_durable_events_keep_their_order_and_live_never_advances_the_cursor() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    writer
+        .apply(batch(
+            "epoch",
+            vec![
+                live_event(0),
+                live_event(1),
+                event(1, "epoch", "durable", proto::CaptureState::Final as i32, 1),
+                live_event(2),
+            ],
+        ))
+        .await
+        .unwrap();
+
+    for index in 0..3 {
+        assert!(
+            traffic
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "live event {index} is visible"
+        );
+    }
+    assert!(
+        traffic
+            .message("durable:2:1".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+    assert_eq!(ack.sent(), vec![("epoch".to_string(), 1)]);
+    assert_eq!(writer.counters.live_only, 3);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T5 (ordering proof): the live prefix is durable even when the following
+/// durable commit fails. That is only possible if the flush happened first.
+#[tokio::test]
+async fn live_is_flushed_before_a_durable_commit_that_then_fails() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TABLE capture_ack;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let result = writer
+        .apply(batch(
+            "epoch",
+            vec![
+                live_event(0),
+                live_event(1),
+                event(1, "epoch", "durable", proto::CaptureState::Final as i32, 1),
+                // Delivered after the durable event, so it sits in the live buffer
+                // when the durable commit fails.
+                live_event(2),
+            ],
+        ))
+        .await;
+
+    assert!(result.is_err(), "the durable commit failed");
+    for index in 0..3 {
+        assert!(
+            traffic
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "live event {index} must not be lost because a durable commit failed"
+        );
+    }
+    assert!(
+        traffic
+            .message("durable:2:1".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "the failed durable transaction wrote nothing"
+    );
+    assert!(ack.sent().is_empty());
+    // `capture_ack` was dropped to force the failure, so the cursor cannot be read
+    // here; no ACK plus no row is the proof that nothing durable happened.
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T6: per-event counters stay event counts, the flush counter counts flushes,
+/// and the live duration histogram is published under its new batch name.
+#[tokio::test]
+async fn probe_reports_event_counts_and_one_batch_sample_per_flush() {
+    let (mut traffic, path) = setup().await;
+    let clock = std::sync::Arc::new(FakeClock::ticking(7));
+    let probe = ConsumerProbe::with_clock(clock);
+    assert!(traffic.install_consumer_probe(probe.clone()));
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    const N: usize = 8;
+
+    let mut cycle = probe.begin_cycle();
+    writer
+        .apply(batch("epoch", (0..N).map(live_event).collect()))
+        .await
+        .unwrap();
+    cycle.phase(Phase::ApplyLoop);
+    cycle.finish(CycleCounts {
+        events: N as u32,
+        batches: 1,
+    });
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.live_events, N as u64);
+    assert_eq!(counters.live_ingested, N as u64);
+    assert_eq!(counters.live_batches, 1);
+    assert!(
+        probe.phases_for_test()[Phase::Live.index()] > 0,
+        "the live flush span is measured"
+    );
+
+    probe.finish();
+    let summary = probe.take_summary().expect("summary");
+    assert!(summary.contains("live_events=8"), "{summary}");
+    assert!(summary.contains("live_ingested=8"), "{summary}");
+    assert!(summary.contains("live_batches=1"), "{summary}");
+    assert!(summary.contains(" live=us:"), "{summary}");
+    assert!(summary.contains(" live_batch[ms]:"), "{summary}");
+    assert!(!summary.contains(" live[ms]:"), "{summary}");
+    assert_eq!(
+        summary.matches("live_batches=").count(),
+        1,
+        "the counter appears exactly once"
+    );
+    // Source contract the operator parser relies on: one `live_batch` sample per
+    // flush, so the histogram's total equals `live_batches`. It is asserted from
+    // the emitted line, which is exactly what the parser consumes.
+    assert_eq!(
+        histogram_total(&summary, "live_batch[ms]"),
+        counters.live_batches,
+        "sum(live_batch hist) == live_batches"
+    );
+    // 9 phases + cycle + commit_events + commit_rows = 12 histograms, unchanged.
+    assert_eq!(
+        summary.matches("[ms]:").count()
+            + summary.matches("[us]:").count()
+            + summary.matches("[count]:").count(),
+        12,
+        "histogram count stays 12: {summary}"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Sum one histogram from an emitted summary line, as the operator parser reads
+/// it. Returns 0 for a missing histogram so a rename shows up as a failed total
+/// rather than a panic.
+fn histogram_total(line: &str, label: &str) -> u64 {
+    let needle = format!("{label}:");
+    line.split(&needle)
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .map(|buckets| {
+            buckets
+                .trim_start_matches('[')
+                .split(',')
+                .filter_map(|value| value.parse::<u64>().ok())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// T7: the accumulator itself is a fixed-size header plus the moved events. It
+/// holds no channel, timer or second copy, so its own footprint cannot grow.
+#[test]
+fn live_batch_header_is_small_and_fixed() {
+    let bytes = std::mem::size_of::<LiveBatch>();
+    println!("measured size_of::<LiveBatch>() = {bytes} bytes");
+    assert!(bytes <= 64, "live batch header is {bytes} bytes");
+}
+
+/// T7: the accumulator stops at the existing 256-event cap. `is_full` is what
+/// makes the caller flush without inventing a new budget.
+#[test]
+fn live_batch_stops_at_the_existing_event_cap() {
+    let mut live = LiveBatch::new(MAX_EVENTS_PER_COMMIT);
+    for index in 0..MAX_EVENTS_PER_COMMIT {
+        let mut slot = Some(live_event(index));
+        assert!(live.try_push(&mut slot));
+    }
+    assert_eq!(live.len(), MAX_EVENTS_PER_COMMIT);
+    assert!(live.is_full());
+    let mut refused = Some(live_event(MAX_EVENTS_PER_COMMIT));
+    assert!(
+        !live.try_push(&mut refused),
+        "the 257th event must wait for a flush"
+    );
+    assert!(
+        refused.is_some(),
+        "the refused event is left in the slot, not dropped"
+    );
+    let events = live.take();
+    assert_eq!(events.len(), MAX_EVENTS_PER_COMMIT);
+    assert!(live.is_empty());
+    assert_eq!(live.bytes(), 0);
+}
+
+/// T7: the byte bound stops a batch before it can widen the single retention
+/// pass. The estimator is the existing reorder-window weight, not a new one.
+#[test]
+fn live_batch_stops_at_the_byte_bound() {
+    let mut live = LiveBatch::new(MAX_EVENTS_PER_COMMIT);
+    // 24 × ~4 KiB headers ≈ 98 KiB of input weight per event: two fit, three do not.
+    let headers = 24;
+    let mut first = Some(heavy_live_event(0, headers));
+    let mut second = Some(heavy_live_event(1, headers));
+    assert!(live.try_push(&mut first));
+    assert!(live.try_push(&mut second));
+    assert!(!live.is_full(), "two ~98 KiB events still fit");
+    assert!(live.bytes() <= MAX_LIVE_BATCH_BYTES);
+    let mut refused = Some(heavy_live_event(2, headers));
+    assert!(
+        !live.try_push(&mut refused),
+        "a third event must wait for a flush"
+    );
+    assert_eq!(live.len(), 2);
+}
+
+/// T7: a single event larger than the byte bound keeps today's per-event
+/// behaviour: it is accepted into an empty buffer and flushed alone.
+#[test]
+fn a_single_oversize_live_event_is_flushed_alone() {
+    let mut live = LiveBatch::new(MAX_EVENTS_PER_COMMIT);
+    // 64 × ~4 KiB headers exceeds the 256 KiB input bound on its own.
+    let mut oversize = Some(heavy_live_event(0, 64));
+    assert!(live.try_push(&mut oversize));
+    assert!(oversize.is_none(), "the event was consumed, not copied");
+    assert!(live.is_full());
+    assert!(live.bytes() > MAX_LIVE_BATCH_BYTES);
+    assert_eq!(live.take().len(), 1);
+    assert!(live.is_empty());
+}
+
+/// T7: an empty flush is a no-op: no ingest call, no commit, no event count.
+#[tokio::test]
+async fn an_empty_live_flush_is_a_noop() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    let mut live = LiveBatch::new(MAX_EVENTS_PER_COMMIT);
+
+    let before = traffic.auth.db.commits_for_test();
+    assert!(writer.flush_live(&mut live).await);
+    assert_eq!(traffic.auth.db.commits_for_test(), before);
+    assert_eq!(writer.counters.live_only, 0);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T7: a live-only batch does not touch the reorder window, and a following
+/// durable batch still commits normally with no added waiting.
+#[tokio::test]
+async fn live_only_batch_leaves_the_reorder_window_and_durable_path_untouched() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    let free_before = writer.window.free_events();
+
+    writer
+        .apply(batch("epoch", (0..8).map(live_event).collect()))
+        .await
+        .unwrap();
+    assert_eq!(writer.window.free_events(), free_before);
+    assert!(writer.window.overflow().is_empty());
+    assert!(ack.sent().is_empty());
+
+    writer
+        .apply(batch(
+            "epoch",
+            vec![event(
+                1,
+                "epoch",
+                "durable",
+                proto::CaptureState::Final as i32,
+                1,
+            )],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+    assert_eq!(ack.sent(), vec![("epoch".to_string(), 1)]);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// T7: the byte bound also applies through the real writer. Four 100 KiB live
+/// events split into two flushes (two transactions), not four.
+#[tokio::test]
+async fn a_byte_bound_live_run_flushes_in_bounded_groups() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    const N: usize = 4;
+    // ~98 KiB each: two per byte-bounded flush.
+    let events: Vec<_> = (0..N).map(|index| heavy_live_event(index, 24)).collect();
+
+    let before = traffic.auth.db.commits_for_test();
+    writer.apply(batch("epoch", events)).await.unwrap();
+    let after = traffic.auth.db.commits_for_test();
+
+    assert_eq!(after - before, 2, "two byte-bounded live flushes");
+    assert_eq!(writer.counters.live_only, N as u64);
+    for index in 0..N {
+        assert!(
+            traffic
+                .message(format!("live-{index}:2:1"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();

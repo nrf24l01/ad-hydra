@@ -97,7 +97,9 @@ pub(crate) enum Phase {
     Merge,
     /// The rest of `apply`: reorder window, epoch check, proofs.
     ApplyLoop,
-    /// Ingesting one live-only event, which opens its own transaction.
+    /// One bounded live flush. r13 ingests a contiguous live run per flush, so
+    /// this is a **batch** span; its histogram is published as `live_batch[ms]`,
+    /// never under the old per-event name.
     Live,
     /// Validating and projecting before the transaction.
     Prepare,
@@ -155,6 +157,17 @@ impl Phase {
         }
     }
 
+    /// Histogram name. `Live` is deliberately different from its phase-total name
+    /// (`live`): r13's span is a batch, so publishing it under the old per-event
+    /// name would invite a false cross-version comparison. Every other phase uses
+    /// its total name unchanged.
+    pub(crate) fn hist_name(self) -> &'static str {
+        match self {
+            Self::Live => "live_batch",
+            _ => self.as_str(),
+        }
+    }
+
     /// Millisecond buckets for spans that routinely exceed a millisecond; a
     /// microsecond base would put them all in the overflow bucket.
     pub(crate) fn unit(self) -> Unit {
@@ -201,6 +214,9 @@ pub(crate) struct Counters {
     pub(crate) delivered_events_in_commits: u64,
     pub(crate) live_events: u64,
     pub(crate) live_ingested: u64,
+    /// Live flushes attempted (one `ingest` call per non-empty flush). This is
+    /// the denominator for `live_batch[ms]`, never for `live_events`.
+    pub(crate) live_batches: u64,
     pub(crate) ack_calls: u64,
     pub(crate) ack_failures: u64,
     pub(crate) uncommitted_cycles: u64,
@@ -316,8 +332,9 @@ impl View {
         format!(
             "events_delivered={} batches_delivered={} tx_commits={} chunk_commits={} \
              epoch_reset_commits={} zero_row_commits={} commit_failures={} rows_accepted={} \
-             delivered_events_in_commits={} live_events={} live_ingested={} ack_calls={} \
-             ack_failures={} uncommitted_cycles={} unfinished_cycles={}",
+             delivered_events_in_commits={} live_events={} live_ingested={} \
+             live_batches={} ack_calls={} ack_failures={} uncommitted_cycles={} \
+             unfinished_cycles={}",
             c.events_delivered,
             c.batches_delivered,
             c.tx_commits,
@@ -329,6 +346,7 @@ impl View {
             c.delivered_events_in_commits,
             c.live_events,
             c.live_ingested,
+            c.live_batches,
             c.ack_calls,
             c.ack_failures,
             c.uncommitted_cycles,
@@ -356,7 +374,7 @@ impl View {
         for phase in Phase::ALL {
             out.push_str(&format!(
                 " {}[{}]:{}",
-                phase.as_str(),
+                phase.hist_name(),
                 unit_label(phase.unit()),
                 join(&self.hist[phase.index()])
             ));
@@ -589,6 +607,16 @@ impl ConsumerProbe {
         if ingested {
             state.counters.live_ingested += 1;
         }
+    }
+
+    /// One live flush was attempted. This counts flushes, not events, and is the
+    /// denominator for the `live_batch[ms]` histogram. It is recorded even when
+    /// the ingest failed, because the flush still happened and still has a span.
+    pub(crate) fn note_live_batch(&self) {
+        let Some(shared) = self.0.as_ref() else {
+            return;
+        };
+        lock(&shared.state).counters.live_batches += 1;
     }
 
     /// Track the source epoch. A change is flagged so a reader never mixes two
@@ -916,6 +944,7 @@ mod tests {
         probe.note_commit(CommitSource::Chunk, 3, 3);
         probe.note_ack(true);
         probe.note_live(true);
+        probe.note_live_batch();
         probe.note_commit_failure();
         probe.set_epoch("e");
         assert!(probe.maybe_snapshot().is_none());
@@ -1112,6 +1141,58 @@ mod tests {
         assert_eq!(st.counters.rows_accepted, 0);
         assert_eq!(st.counters.zero_row_commits, 1);
         assert_eq!(st.counters.delivered_events_in_commits, 4);
+    }
+
+    /// r13/S1: the live phase total keeps the old name, but its histogram is the
+    /// new batch name. Comparing a batch span to the old per-event series would be
+    /// a false improvement, so the two names must never converge again.
+    #[test]
+    fn live_batch_histogram_is_renamed_while_the_total_keeps_live() {
+        let (probe, clock) = enabled();
+        assert_eq!(Phase::Live.as_str(), "live");
+        assert_eq!(Phase::Live.hist_name(), "live_batch");
+        for phase in Phase::ALL {
+            if phase != Phase::Live {
+                assert_eq!(phase.hist_name(), phase.as_str());
+            }
+        }
+        {
+            let mut cycle = probe.begin_cycle();
+            cycle.phase(Phase::Live);
+            clock.advance(22_030);
+            cycle.phase(Phase::ApplyLoop);
+            cycle.finish(CycleCounts {
+                events: 4,
+                batches: 1,
+            });
+        }
+        // One flush = one sample in the Live histogram, in ms.
+        assert_eq!(state(&probe).hist[Phase::Live.index()][4], 1);
+        probe.finish();
+        let line = probe.take_summary().expect("summary");
+        assert!(line.contains(" live=us:"), "{line}");
+        assert!(line.contains(" live_batch[ms]:"), "{line}");
+        assert!(!line.contains(" live[ms]:"), "{line}");
+    }
+
+    /// r13: `live_batches` counts flushes, while `note_live` stays per event. The
+    /// two denominators must not be conflated.
+    #[test]
+    fn note_live_batch_counts_flushes_not_events() {
+        let (probe, _clock) = enabled();
+        for _ in 0..7 {
+            probe.note_live(true);
+        }
+        probe.note_live_batch();
+        let counters = probe.counters_for_test();
+        assert_eq!(counters.live_events, 7);
+        assert_eq!(counters.live_ingested, 7);
+        assert_eq!(counters.live_batches, 1);
+        probe.finish();
+        let line = probe.take_summary().expect("summary");
+        assert!(line.contains("live_events=7"), "{line}");
+        assert!(line.contains("live_ingested=7"), "{line}");
+        assert!(line.contains("live_batches=1"), "{line}");
     }
 
     /// M1: the histogram **write path** must apply the declared unit. A write site

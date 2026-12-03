@@ -15,6 +15,14 @@ pub struct Database {
     slots: Arc<Semaphore>,
     /// Canonical file path, so read-only siblings open the same database.
     path: Option<std::path::PathBuf>,
+    /// Test-only: successful [`Database::run`] calls on this instance.
+    ///
+    /// Incremented **after** the operation closure returns `Ok`, so a refused
+    /// `try_acquire_owned` ("database busy") or a rolled-back transaction is
+    /// never counted. It counts successful `run` invocations, not proven SQLite
+    /// `COMMIT`s; the T1 window contains only `ingest` transactions.
+    #[cfg(test)]
+    commits: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Database {
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -70,7 +78,13 @@ impl Database {
                 }
             }
             tx.commit()?;
-            Ok(Self {connection:Arc::new(Mutex::new(connection)), slots:Arc::new(Semaphore::new(32)), path:Some(path.clone())})
+            Ok(Self {
+                connection: Arc::new(Mutex::new(connection)),
+                slots: Arc::new(Semaphore::new(32)),
+                path: Some(path.clone()),
+                #[cfg(test)]
+                commits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            })
         }).await?
     }
     pub async fn run<T, F>(&self, operation: F) -> anyhow::Result<T>
@@ -84,12 +98,22 @@ impl Database {
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("database busy"))?;
         let connection = self.connection.clone();
+        #[cfg(test)]
+        let commits = self.commits.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut guard = connection
                 .lock()
                 .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
-            operation(&mut guard)
+            let result = operation(&mut guard);
+            // Only a successful operation is a completed `run`. A busy refusal
+            // never reaches this closure; a rollback returns `Err` and is not
+            // counted. This is a successful-call count, not a COMMIT counter.
+            #[cfg(test)]
+            if result.is_ok() {
+                commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            result
         })
         .await?
     }
@@ -101,6 +125,15 @@ impl Database {
         (0..self.slots.available_permits())
             .filter_map(|_| self.slots.clone().try_acquire_owned().ok())
             .collect()
+    }
+
+    /// Test-only: successful [`Database::run`] calls on this instance.
+    ///
+    /// This is deliberately a successful-call count, not a claim about SQLite
+    /// `COMMIT`s: it increments only after the operation closure returned `Ok`.
+    #[cfg(test)]
+    pub(crate) fn commits_for_test(&self) -> u64 {
+        self.commits.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 impl Database {
