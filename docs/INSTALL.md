@@ -86,3 +86,13 @@ Running the same command again upgrades binaries while preserving existing users
 The installer stops Core before taking a consistent SQLite backup, then verifies both services, gRPC and the HTTPS console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
 
 Standard paths are `/etc/hydra/`, `/var/lib/hydra-core/`, `/var/lib/hydra-proxy/` and `/usr/local/bin/hydra-{core,proxy}`. Existing deployments with custom Core database, key or operations paths must use their normal deployment procedure. This script does not overwrite custom unit files. Console access stays on loopback; Proxy listeners bind the addresses configured in Services, including low ports through its restricted bind capability.
+
+### Service backends and downgrading (2026-12-01)
+
+Services now carry an optional backend block (M1). Proxy-only installations keep working unchanged: existing services still serialize without a `backend` key, the Proxy receives only proxy-scoped snapshots, and the new migration only adds a per-data-plane state table. Applied state is tracked per data plane, so a service reported `pending` because it targets the Guard backend is not a Proxy failure.
+
+The Guard data plane is **not installed by this script and is not available in this release**. A service configured for `guard` is stored and validated but stays unapplied with an explicit reason, and `strict_response` is refused. Do not plan a Guard deployment from this installer.
+
+Before downgrading to a Core build from before this change, either restore a coherent pre-upgrade Core database and configuration backup, or remove every Guard-backed service through the authenticated console/API while the current Core is still running. A pre-M1 Core cannot deserialize a service record that carries a `backend` key, so its Services/Filters views and Proxy reconciliation fail until that record is gone; proxy-only installations are unaffected. Never delete rows or tables in SQLite by hand.
+
+See [service backends and downgrade safety](service-backends.md) for the applied-state, registry and backup details.

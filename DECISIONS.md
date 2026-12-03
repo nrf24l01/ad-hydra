@@ -635,3 +635,124 @@ referenced commit; the detail lives in [`docs/VERIFICATION.md`](docs/VERIFICATIO
   equality). `rust-embed`'s `deterministic-timestamps` feature pins the embedded asset timestamps.
   The feature is never enabled for shipped binaries, so it does not affect the reproducibility
   claim for releases.
+
+## 041 — Multi-backend network plane: optional Guard, Aya-first eBPF and independent mirroring (2026-12-01)
+
+Explicit user product amendment, 2026-12-01. The normative decision record is
+[`docs/adr/ADR-041-multi-backend-network-plane.md`](docs/adr/ADR-041-multi-backend-network-plane.md);
+the approved design input is [`docs/HYDRA_MULTI_BACKEND_SPEC.md`](docs/HYDRA_MULTI_BACKEND_SPEC.md);
+live delivery status and gates are in [`docs/multi-backend-progress.md`](docs/multi-backend-progress.md).
+This entry changes documentation only; it makes no build, test or runtime claim.
+
+- **Topology.** Core always runs. The default is exactly one data plane: `hydra-proxy` or
+  `hydra-guard`. A mixed three-process installation is allowed only with an explicit,
+  non-overlapping enforcement owner per service. Proxy and Guard never depend on each other as
+  Cargo packages and neither imports Core. An absent optional data plane is a reported degraded
+  state, not a control-plane failure. This supersedes earlier two-process-only topology wording
+  (for example the historical note in DECISIONS016) **only as to topology**; the rest of those
+  decisions stands.
+- **Guard.** Independent optional Linux data plane using Aya-first eBPF in `ebpf/hydra-ebpf` with
+  a versioned ABI in `crates/hydra-ebpf-common`. No Python, WASM, general regex, filesystem or
+  application parser in the kernel. Runtime rule updates do not require rebuilding. Kernel
+  decisions apply only to packets processed after the decision; asynchronous capture is never
+  labelled strict.
+- **Proxy.** Preserved and now optional. Existing buffered/TLS/decoder/checker behavior, contracts
+  and last-known-good configuration remain compatible.
+- **Modes.** Guard OBSERVE, SHADOW, FAST and STRICT_RESPONSE are distinct from Proxy buffered
+  enforcement. STRICT_RESPONSE stays unavailable in UI/API until the documented first-response,
+  persistent-session, multiple-outstanding-request, incomplete-scope and fault gates pass.
+  Unsupported framing remains unavailable; the existing Proxy remains the supported option for
+  strict request prevention.
+- **Mirroring.** An independent diagnostic `MirrorPolicy` to approved collectors or a bounded
+  local archive only. It is not forwarding, not flag substitution, not a response selector and not
+  a filtering mode. It defaults off, has independent queue/worker/retention budgets, cannot apply
+  backpressure to the service, deduplicates observations, prevents recursive self-capture, never
+  fans out to arbitrary/opposing hosts, never automatically replays observed production requests or
+  submits observed secrets, and never uses a mirror response as the service response. Ownership is
+  a design proposal, not implemented: the queue, worker and bounded archive live in the active data
+  plane that owns the capture source (Proxy-side for the proxy-backed default, Guard-side for
+  guard-backed services); Core holds policy, revisions, stats and audit only.
+- **Rules and completeness.** One canonical rule model with capability validation per
+  service/backend/action tuple. Capture completeness (`complete_for_scope`, `partial`, `gap`,
+  `opaque`, `unknown`) is separate from verdict and enforcement outcome. Unsupported combinations
+  are rejected rather than silently reordered or downgraded.
+- **Contracts and storage.** Preserve `contracts/hydra/proxy/v1/proxy.proto` descriptors and field
+  numbers; add `contracts/hydra/guard/v1/guard.proto` only for genuinely new Guard operations.
+  Core remains the only SQLite owner; Guard keeps bounded local state and last-known-good config.
+  Desired and applied revisions remain separate; migrations backfill existing rows as
+  proxy-backed.
+- **Safety boundary.** Workspace `unsafe_code = "forbid"` remains. Only the isolated kernel
+  crate/boundary may carry a narrow documented exception and review. Core/UI get no permanent
+  kernel capabilities. Attachments are limited to configured services/interfaces; no wildcard
+  interception, arbitrary-host execution, packet injection or third-party fan-out.
+- **Evidence.** The baseline is owned by `docs/multi-backend-baseline.md` (concurrent pass) and is
+  not duplicated here. Historical milestone statements are not current evidence. Privileged
+  network tests that cannot run are reported **NOT RUN**, never PASS.
+- **Generated protobuf location — resolved (Option A, 2026-12-01).** Manager decision: the
+  repository-relative `<repository>/target/generated/hydra-wire`, exported through
+  `cargo:rustc-env=OUT_DIR`, is the accepted implementation of the design spec's "generated Rust
+  stays in Cargo `OUT_DIR`" intent, recorded as a documented deviation from the literal wording.
+  DECISIONS040's reproducibility rationale stands unchanged: the path is repository-relative, so no
+  checkout/target path reaches the binary; moving to Cargo's own `OUT_DIR` would embed absolute
+  paths in `prost` panic locations and needs a remap/`trim-paths` proof that does not exist.
+  Conditions: a future `guard.proto` is compiled by the **same** `hydra-wire` build into the **same**
+  directory with the same staging-rename publishing and exported `OUT_DIR`; `proxy.proto` keeps its
+  canonical path, package, field numbers and generated output; no codegen rewrite; no hand-edited
+  generated code; and the existing caveat that two builds of **different revisions** of one checkout
+  must not run concurrently stays in force. When `guard.proto` lands, `check-contracts.sh` must
+  compile both protos with `--include_imports` and `check-architecture.py` must assert both canonical
+  paths plus the absence of an app-local copy. No Guard codegen is implemented by this decision and
+  no code changed; see ADR-041 §11.
+- **Socket convention (documentation decision, 2026-12-01).** The deployed UDS path is
+  `/run/hydra-proxy/proxy.sock` (installer, systemd units, `config/proxy.example.json`); Guard follows
+  the same per-service-directory pattern as `/run/hydra-guard/guard.sock`. The `hydra-core` CLI
+  compiled default `/run/hydra/proxy.sock` remains a standalone/developer default and is not the
+  deployment convention. No code changed.
+
+## 042 — r14 live committed-ID coalescer: prepare-first validation and bounded known-ID suppression (2026-12-03)
+
+Manager ruling on the r14 live coalescer, recorded before implementation. Design:
+[`docs/multi-backend-r14-live-coalescer-design.md`](docs/multi-backend-r14-live-coalescer-design.md);
+independent review: [`docs/multi-backend-r14-live-coalescer-design-review.md`](docs/multi-backend-r14-live-coalescer-design-review.md);
+plan: [`docs/superpowers/plans/2026-12-03-r14-live-coalescer.md`](docs/superpowers/plans/2026-12-03-r14-live-coalescer.md).
+This is a **performance-mechanism** decision, not an SLO/gate claim. It adds no config, API, proto,
+schema, queue, worker or durable-storage feature. Gate 3 remains **FAILED at r12's 39.058 s**; r13
+is **UNMEASURED**; r14 is **NOT RUN**.
+
+- **Purpose.** Core's v0 reconcile subscriber and v1 capture subscriber receive the same live
+  non-capture event with the same `event_id`. Today both call `Traffic::ingest`; the second copy
+  pays a projection, one FULL-sync SQL transaction and one retention pass before the DB `UNIQUE`
+  constraint reports `duplicates`. The r14 cache removes that second transaction/retention (not the
+  projection) for a known committed ID.
+- **D1 — prepare-first, poison signal preserved.** Validation/projection (`prepare`) runs for every
+  capped input event **before** any cache filter, exactly as today. The cache filters prepared
+  `Prepared::Legacy` live rows only. Therefore a malformed reuse of a committed ID remains
+  `rejected`, keeps the existing poison warning and `indexing_dropped` accounting, writes no row
+  and drops no valid neighbour. The accepted cost is that projection is not eliminated on cache
+  hits; no projection-cost claim is made. No cheap incomplete validator is introduced.
+- **M1 — mixed-batch accounting.** The outer front-filter `duplicates` count is carried into the
+  actual `db.run` `IngestResult` initializer and added to authoritative drops, so a mixed
+  `[cached A, new B]` batch reports the cached hit. All-cached, empty and all-rejected batches skip
+  `db.run`/retention because no new row is proposed; the next non-cached ingest runs retention.
+- **D2 — intentional bounded known-ID suppression.** The cache is capacity-only FIFO, 32 768
+  entries, no TTL or global clock. A committed ID remains known until FIFO eviction even if
+  retention later deletes its row. A re-delivery of that known ID is suppressed during the window,
+  so it cannot resurrect a pruned row. This is an **intentional bounded ID-idempotency extension
+  of the performance cache**, not a restatement of existing live semantics: today a live
+  re-delivery after retention deletion can re-insert. Retention's right to delete is unchanged,
+  new unique IDs are never suppressed, and after FIFO eviction the existing DB uniqueness/dedup
+  behavior applies. The only cost if the trade-off is judged wrong is that a known-ID re-delivery
+  is suppressed for at most the 32 768-entry window; first-seen events are unaffected. No
+  invalidation hook is added (it would require extra retention queries).
+- **Scope and safety.** Only `Traffic::ingest` uses the cache; `commit_durable`, ACK/cursor,
+  capture/reparse revisions, the Proxy wire, auth/audit, the 256-event cap, retention budgets,
+  queue/worker sizes, fsync/WAL settings and the 8 s/15 s/60 s/90 s gates are untouched. The cache
+  is per `Traffic` via `Arc<Runtime>`; `with_runtime` preserves it; two independently opened
+  `Traffic` instances are isolated. Cache insertion happens only after a successful `tx.commit()`
+  while the connection lock is held; rejected/refused/stale/pinned/uncommitted IDs are never
+  cached. The DB remains authoritative.
+- **Verification.** Pure SQLite/temp-dir unit tests only: RED duplicate transaction count 2 -> GREEN
+  1, mixed M1 accounting, D1 malformed-reuse rejection, D2 retention-delete/eviction window,
+  concurrent barrier one transaction, failed/busy/rollback no cache entry, capture/durable bypass,
+  clone/instance isolation, full-key byte bounds and both 36-byte/128-byte memory estimates. No
+  Hydra, fixture, e2e, network or runtime was run by the implementer.
