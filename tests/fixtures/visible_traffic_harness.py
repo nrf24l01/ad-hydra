@@ -938,6 +938,72 @@ class LoopbackBackend:
 # raw client exchanges
 # ---------------------------------------------------------------------------
 
+class ClientPort(int):
+    """An int-compatible port carrying same-host connection-open bounds."""
+
+    def __new__(cls, port, connection):
+        value = super().__new__(cls, port)
+        value.connection = connection
+        return value
+
+
+def verify_probe_identity(flow_id: str, target: str, response: dict, rows: list[dict]) -> None:
+    """Association check after metadata lookup, never part of the metadata SLO.
+
+    Fixed backend responses are tag-independent. Matching bytes alone cannot
+    identify a probe. No latency/integrity result is valid without this check.
+    """
+    ordinal = response.get("ordinal")
+    generation = response.get("generation")
+    reference = response.get("body_ref") or {}
+    if (
+        response.get("flow_id") != flow_id
+        or response.get("direction") != 2
+        or not isinstance(ordinal, int)
+        or response.get("message_id") != f"{flow_id}:2:{ordinal}"
+        or not isinstance(generation, int) or generation <= 0
+        or generation != response.get("prefix_len")
+        or not isinstance(response.get("revision"), int) or response["revision"] <= 0
+        or reference.get("message_id") != response["message_id"]
+        or reference.get("generation") != generation
+    ):
+        raise CaptureMismatch("probe response identity/generation/revision does not match")
+    if not any(
+        row.get("flow_id") == flow_id and row.get("direction") == 1
+        and ((row.get("fields") or {}).get("http.path") or {}).get("value") == target
+        for row in rows
+    ):
+        raise CaptureMismatch("probe request URI was not associated with the selected flow")
+
+
+def _identified_connection(port: int, timeout: float):
+    # Reserve the exact local endpoint before taking the lower bound. No older
+    # connection can subsequently open on this tuple while we own the socket.
+    # Cross one epoch-ms boundary *before* connect so Core's rounded timestamp
+    # cannot confuse an earlier same-ms open with this connection. This is used
+    # only by verification exchanges; the load generator is unchanged.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.bind((HOST, 0))
+        reserved_ms = time.time_ns() // 1_000_000
+        time.sleep(0.001)
+        started_ms = time.time_ns() // 1_000_000
+        if started_ms <= reserved_ms:
+            raise CaptureMismatch("wall clock did not advance across connection reservation")
+        sock.connect((HOST, port))
+        client_ip, client_port = sock.getsockname()
+        return sock, ClientPort(client_port, {
+            "client_ip": client_ip,
+            "reserved_ms": reserved_ms,
+            "started_ms": started_ms,
+            "ended_ms": None,
+            "listener_port": port,
+        })
+    except BaseException:
+        sock.close()
+        raise
+
 
 def exchange(
     port: int,
@@ -950,13 +1016,12 @@ def exchange(
 ) -> tuple[bytes, int]:
     """Send raw bytes through the proxy and read until close.
 
-    Returns ``(received, client_port)``.  ``client_port`` is what Core records
-    as the flow client endpoint, so the caller can find the exact flow row.
+    Returns ``(received, client_port)``. The port remains int-compatible but
+    carries reserved-endpoint/open-time bounds for identity-safe metadata lookup.
     """
-    sock = socket.create_connection((HOST, port), timeout=timeout)
+    sock, client_port = _identified_connection(port, timeout)
     sock.settimeout(timeout)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    client_port = sock.getsockname()[1]
     try:
         step = max(1, write_chunk)
         for offset in range(0, len(request), step):
@@ -974,6 +1039,7 @@ def exchange(
             if not part:
                 break
             received.extend(part)
+        client_port.connection["ended_ms"] = time.time_ns() // 1_000_000
         return bytes(received), client_port
     finally:
         sock.close()
@@ -983,9 +1049,7 @@ def expect_continue(
     port: int, head: bytes, body: bytes, *, timeout: float = 30.0
 ) -> tuple[bytes, int, bytes]:
     """Send an Expect: 100-continue request in two phases."""
-    sock = socket.create_connection((HOST, port), timeout=timeout)
-    sock.settimeout(timeout)
-    client_port = sock.getsockname()[1]
+    sock, client_port = _identified_connection(port, timeout)
     try:
         sock.sendall(head)
         interim = bytearray()
@@ -1002,6 +1066,7 @@ def expect_continue(
             if not part:
                 break
             received.extend(part)
+        client_port.connection["ended_ms"] = time.time_ns() // 1_000_000
         return bytes(interim), client_port, bytes(received)
     finally:
         sock.close()
@@ -1098,21 +1163,80 @@ class CoreApi:
         body = self.good("POST", "/auth/login", {"username": username, "password": password})
         return body["access_token"]
 
-    def flows(self, service_id: str, token: str) -> list[dict]:
+    def flows(
+        self, service_id: str, token: str, *,
+        connection: dict | None = None, transport: int | None = None,
+        destination_ip: str | None = None, deadline: float | None = None,
+        diagnostics: dict | None = None,
+    ) -> list[dict]:
+        # Default aggregate callers retain their newest 1000-ingestion-row window.
+        # Connection lookup narrows the SQL scope BEFORE pagination; newest seq
+        # alone does not exclude old-event-time backfill ahead of a real probe.
+        params = {"service_id": service_id, "newest_first": "true", "limit": 100}
+        if connection is not None:
+            params.update(
+                since_ms=connection["started_ms"], until_ms=connection["ended_ms"],
+                source_ip=connection["client_ip"], transport=transport,
+                destination_ip=destination_ip,
+            )
+        if diagnostics is not None:
+            diagnostics["last_query_complete"] = False
         items: list[dict] = []
         after = None
-        while True:
-            path = (
-                f"/traffic/flows?service_id={urllib.parse.quote(service_id)}"
-                "&newest_first=true&limit=100"
-                + (f"&after={after}" if after is not None else "")
-            )
-            body = self.good("GET", path, token=token)
+        seen = set()
+        for _ in range(10):
+            started = time.monotonic()
+            remaining = 15.0 if deadline is None else min(15.0, deadline - started)
+            if remaining <= 0:
+                if diagnostics is not None:
+                    diagnostics["stop_reason"] = "deadline"
+                return items
+            query = dict(params)
+            if after is not None:
+                query["after"] = after
+            path = "/traffic/flows?" + urllib.parse.urlencode(query)
+            sample = {"after": after, "returned": 0, "next_cursor": None}
+            try:
+                body = self.good("GET", path, token=token, timeout=remaining)
+                page = body.get("items", [])
+                if not isinstance(page, list) or len(page) > 100:
+                    raise CaptureMismatch("invalid bounded flow-list page")
+                next_cursor = body.get("next_cursor")
+                if next_cursor is not None and not isinstance(next_cursor, int):
+                    raise CaptureMismatch("invalid flow-list cursor")
+                sample.update(returned=len(page), next_cursor=next_cursor)
+            except (OSError, http.client.HTTPException, CaptureMismatch) as error:
+                sample["error"] = type(error).__name__
+                if diagnostics is not None:
+                    diagnostics["stop_reason"] = "query_error"
+                raise
+            finally:
+                duration = time.monotonic() - started
+                if diagnostics is not None:
+                    diagnostics["page_count"] += 1
+                    diagnostics["returned_rows"] += sample["returned"]
+                    diagnostics["query_seconds"] += duration
+                    sample.update(poll=diagnostics["poll_count"], seconds=round(duration, 6))
+                    if len(diagnostics["pages"]) < 32:
+                        diagnostics["pages"].append(sample)
+                    else:
+                        diagnostics["page_samples_dropped"] += 1
             page = body.get("items", [])
             items.extend(page)
-            after = body.get("next_cursor")
-            if after is None or not page or len(items) >= 1000:
+            after = next_cursor
+            if after is None:
+                if diagnostics is not None:
+                    diagnostics["last_query_complete"] = True
+                    diagnostics["stop_reason"] = "end"
                 return items
+            if not page or after in seen:
+                if diagnostics is not None:
+                    diagnostics["stop_reason"] = "invalid_pagination"
+                return items
+            seen.add(after)
+        if diagnostics is not None:
+            diagnostics["stop_reason"] = "page_cap"
+        return items
 
     def messages(self, flow_id: str, token: str) -> list[dict]:
         items: list[dict] = []
@@ -1456,7 +1580,17 @@ class Fixture:
         )
 
     def stop(self):
+        # Keep Core-first order: changing it would hide independent Core shutdown
+        # behavior. Persist bounded per-child outcomes so a missing trace can be
+        # distinguished from a forced kill, clean empty flush, or earlier error.
+        self.shutdown_outcomes = []
         for child in reversed(self.processes):
+            outcome = {
+                "name": "core" if child is getattr(self, "core", None) else "proxy",
+                "pid": child.pid,
+                "started_monotonic": time.monotonic(),
+                "forced_kill": False,
+            }
             if child.poll() is None:
                 try:
                     child.terminate()
@@ -1465,8 +1599,14 @@ class Fixture:
             try:
                 child.wait(timeout=10)
             except subprocess.TimeoutExpired:
+                outcome["forced_kill"] = True
+                outcome["kill_monotonic"] = time.monotonic()
                 child.kill()
                 child.wait(timeout=10)
+            outcome["returncode"] = child.returncode
+            outcome["finished_monotonic"] = time.monotonic()
+            self.shutdown_outcomes.append(outcome)
+        (self.workdir / "shutdown.json").write_text(json.dumps(self.shutdown_outcomes, indent=2))
         self.backend.close()
         try:
             self.log.close()
@@ -1522,19 +1662,105 @@ class Fixture:
             return {}
         return self.api.system_proxy(self.token)
 
-    def flow(self, service_id: str, client_port: int, timeout: float = 20.0) -> dict:
+    def flow(
+        self, service_id: str, client_port: int, timeout: float = 20.0, *,
+        diagnostics: dict | None = None,
+    ) -> dict:
+        service = next(item for item in self.services if item["id"] == service_id)
+        upstream_ip, upstream_port = service["upstream_address"].rsplit(":", 1)
+        transport = {"tcp": 1, "udp": 2}[service["transport"]]
+        connection = getattr(client_port, "connection", None)
+        started = time.monotonic()
+        deadline = started + timeout
+        debug = diagnostics if diagnostics is not None else {}
+        debug.update(
+            budget_seconds=timeout, poll_count=0, page_count=0, returned_rows=0,
+            query_seconds=0.0, pages=[], page_samples_dropped=0, rejections={},
+            page_limit=100, max_pages_per_poll=10, page_sample_limit=32,
+            selected_flow_id=None, last_query_complete=False,
+            scope={"service_id": service_id, "newest_first": True,
+                   "since_ms": connection["started_ms"] if connection else None,
+                   "until_ms": connection["ended_ms"] if connection else None},
+        )
+
+        def reject(reason):
+            debug["rejections"][reason] = debug["rejections"].get(reason, 0) + 1
+
+        if connection:
+            if connection["ended_ms"] is None or connection["ended_ms"] < connection["started_ms"]:
+                raise CaptureMismatch("invalid or backwards connection wall clock bounds")
+            if connection.get("listener_port", self.ports.get(service_id)) != self.ports.get(service_id):
+                raise CaptureMismatch("connection listener does not match the requested service")
+
         def find():
-            for row in self.api.flows(service_id, self.token):
+            debug["poll_count"] += 1
+            matches = []
+            try:
+                rows = self.api.flows(
+                    service_id, self.token, connection=connection, transport=transport,
+                    destination_ip=upstream_ip, deadline=deadline, diagnostics=debug,
+                )
+            except (OSError, http.client.HTTPException, CaptureMismatch):
+                reject("query_error")
+                raise
+            for row in rows:
                 client = row.get("client") or {}
-                if client.get("port") == client_port:
-                    return row
-            return None
+                upstream = row.get("upstream") or {}
+                if row.get("service_id") != service_id:
+                    reject("service_id")
+                    continue
+                if row.get("transport") != transport:
+                    reject("transport")
+                    continue
+                if client.get("port") != client_port:
+                    reject("client_port")
+                    continue
+                if upstream != {"ip": upstream_ip, "port": int(upstream_port)}:
+                    reject("upstream")
+                    continue
+                if row.get("synthetic") or row.get("metadata_missing"):
+                    reject("metadata_stub")
+                    continue
+                if connection:
+                    if client.get("ip") != connection["client_ip"]:
+                        reject("client_ip")
+                        continue
+                    opened = row.get("occurred_ms")
+                    if (
+                        not isinstance(opened, int)
+                        # The reservation precedes connect by a full timestamp
+                        # boundary. Equal/earlier ms are unambiguously old.
+                        or opened <= connection.get("reserved_ms", connection["started_ms"] - 1)
+                        or opened < connection["started_ms"]
+                        or opened > connection["ended_ms"]
+                    ):
+                        reject("open_time_bounds")
+                        continue
+                matches.append(row)
+            if connection and not debug["last_query_complete"]:
+                reject("incomplete_listing")
+                return None
+            if time.monotonic() >= deadline:
+                reject("deadline")
+                return None
+            if len(matches) > 1:
+                reject("ambiguous")
+            elif not matches:
+                reject("no_match")
+            # Never choose first/latest among unresolved or capped connections.
+            return matches[0] if len(matches) == 1 else None
 
         row = _wait_for(find, timeout, interval=0.1)
+        debug["elapsed_seconds"] = round(time.monotonic() - started, 6)
+        debug["query_seconds"] = round(debug["query_seconds"], 6)
         if not row:
+            debug["status"] = "not_found_in_bounded_listing"
             raise CaptureMismatch(
-                f"Core did not index the {service_id} flow for client port {client_port}"
+                f"bounded flow listing did not yield one qualifying {service_id} "
+                f"connection for client port {client_port}"
             )
+        debug["status"] = "selected"
+        debug["selected_flow_id"] = row["flow_id"]
         return row
 
     def saturation_probe(self, *, limit: int = 600, timeout: float = 120.0) -> dict:

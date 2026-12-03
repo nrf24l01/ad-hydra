@@ -73,6 +73,7 @@ from visible_traffic_harness import (  # noqa: E402
     preflight_capture,
     read_process,
     request_bytes,
+    verify_probe_identity,
     write_report,
 )
 
@@ -569,18 +570,60 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
     last_error = None
     for attempt in range(1, 3):
         integrity["probe_attempts"] = attempt
-        tag = token()
-        probe = request_bytes("GET", f"/p/{tag}/fixed?n=32768&fill=77&w=16384")
+        # The exact value the operator must export for this run.
+        integrity["probe_path_prefix"] = "/p/zzprobe"
+        # A probe-only tag prefix: `/p/` is shared with the matrix and load generators,
+        # so a prefix that broad would pin unrelated flows. `token()` is hex only, and
+        # "zzprobe" contains non-hex characters, so `/p/zzprobe` can never match a
+        # matrix or load path. The backend route (`/p/<tag>/<action>`) still matches.
+        tag = "zzprobe" + token()
+        probe_target = f"/p/{tag}/fixed?n=32768&fill=77&w=16384"
+        probe = request_bytes("GET", probe_target)
+        # Monotonic clock at send time: every later stage is recorded as a wall-clock
+        # stamp on this same process clock, so the deltas are directly comparable.
+        probe_sent_at = time.monotonic()
         probe_received, probe_port = exchange(
             target.ports[target.http_service], probe, timeout=30
         )
         probe_sent = target.backend.record(tag)["sent"]
         if probe_received != probe_sent:
             raise CaptureMismatch("mixed segment probe relay mismatch")
+        # Record the full stable identifiers and the monotonic clock at every stage.
+        # A client port alone is not enough: it is reused by the OS, and attempt 1 of
+        # the r6 run timed out with only the port in the record, so the failure could
+        # not be re-examined afterwards.
+        attempt_record = {
+            "attempt": attempt,
+            "tag": tag,
+            "client_port": probe_port,
+            "connection": probe_port.connection,
+            "identity_verified": False,
+            "t_sent": round(probe_sent_at, 6),
+            "flow_id": None,
+            "t_flow_found": None,
+            "metadata_seconds": None,
+            "t_row_found": None,
+            "row_message_id": None,
+            "row_revision": None,
+            "row_generation": None,
+            "row_capture_sequence": None,
+            "error": None,
+        }
+        integrity.setdefault("attempts", []).append(attempt_record)
         try:
-            flow_id = target.flow(target.http_service, probe_port, timeout=8)["flow_id"]
+            found = target.flow(
+                target.http_service, probe_port, timeout=8,
+                diagnostics=attempt_record.setdefault("metadata_lookup", {}),
+            )
+            flow_id = found["flow_id"]
+            attempt_record["flow_id"] = flow_id
+            attempt_record["t_flow_found"] = round(time.monotonic(), 6)
+            attempt_record["metadata_seconds"] = round(
+                attempt_record["t_flow_found"] - probe_sent_at, 3
+            )
         except CaptureMismatch as error:
             last_error = str(error)
+            attempt_record["error"] = last_error[:200]
             integrity["probe_errors"].append(last_error[:200])
             time.sleep(0.5)
             continue
@@ -609,6 +652,14 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
             ]
             if candidates:
                 row = max(candidates, key=lambda item: item.get("ordinal", 0))
+                attempt_record["t_row_found"] = round(time.monotonic(), 6)
+                attempt_record["row_message_id"] = row.get("message_id")
+                attempt_record["row_revision"] = row.get("revision")
+                attempt_record["row_generation"] = row.get("generation")
+                attempt_record["row_capture_sequence"] = row.get("capture_sequence")
+                attempt_record["unverified_send_to_row_seconds"] = round(
+                    attempt_record["t_row_found"] - probe_sent_at, 3
+                )
                 break
             time.sleep(0.05)
         integrity["arrival_seconds"] = round(time.monotonic() - started, 3)
@@ -620,6 +671,25 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
             integrity["probe_errors"].append(last_error[:200])
             time.sleep(0.5)
             continue
+        # Metadata was timed independently without awaiting parsing. Now check
+        # the unique request URI and the terminal response's exact key/reference
+        # before accepting a publication latency or fetching its body. Identical
+        # fixed replies cannot substitute for connection identity.
+        try:
+            verify_probe_identity(flow_id, probe_target, row, rows)
+        except CaptureMismatch as error:
+            last_error = str(error)
+            attempt_record["error"] = last_error
+            attempt_record["unverified_arrival_seconds"] = integrity["arrival_seconds"]
+            integrity["arrival_seconds"] = None
+            integrity["probe_errors"].append(last_error)
+            time.sleep(0.5)
+            continue
+        attempt_record["identity_verified"] = True
+        # Backwards-compatible diagnostic field, now only emitted for an
+        # associated probe. It is send→row, unlike arrival_seconds, whose clock
+        # starts after metadata lookup (the unchanged publication gate).
+        attempt_record["publish_seconds"] = attempt_record["unverified_send_to_row_seconds"]
         # Recorded even when it exceeds the ceiling: the number is the evidence.
         integrity["latency_ok"] = (
             1 if integrity["arrival_seconds"] <= PROBE_LATENCY_CEILING_SECONDS else 0
@@ -675,6 +745,10 @@ def mixed_segment(target, workers: int, seconds: float, *, direct: bool = False)
             "probe_latency_ok": integrity["latency_ok"],
             "probe_latency_limit_seconds": PROBE_LATENCY_LIMIT_SECONDS,
             "probe_latency_ceiling_seconds": PROBE_LATENCY_CEILING_SECONDS,
+            # Per-attempt identities and stage timestamps: metadata lookup time is a
+            # separate quantity from publish time and both must be visible, not just
+            # the winning attempt's aggregate.
+            "probe_attempts_detail": integrity.get("attempts", []),
         }
     )
     return result
@@ -983,21 +1057,42 @@ def retention_depth(
     coverage: dict,
     after_capture: dict,
     durable_delta: int | None,
-    seconds: float,
+    *,
+    status_window_seconds: float | None,
+    load_seconds: float | None,
+    window_basis: str,
+    epoch_compatible: bool,
     quota_bytes: int | None,
+    epochs_present: bool = True,
 ) -> dict:
     """How much traffic the store currently holds, expressed in seconds.
 
     Reported as data so a retention regression is visible even when the
     classification invariant holds. `store_messages` is the live retained
-    count; the message rate comes from the durable capture sequence delta, so
-    the ratio is real seconds of load the store can still serve.
+    count. The rate uses the **observed status window**, not the load window:
+    the before/after counters are sampled after the probe wait, so dividing
+    their delta by the load-only duration would overstate the rate.
+
+    The rate is deliberately `None` when the two status samples cannot be
+    compared: a missing delta, a spool epoch change, or a non-positive window.
+    A guessed rate is worse than an explicit unknown.
     """
     retained = after_capture.get("store_messages")
     store_bytes = after_capture.get("store_bytes")
     rate = None
-    if durable_delta is not None and seconds > 0:
-        rate = durable_delta / seconds
+    unknown = None
+    if durable_delta is None:
+        unknown = "durable sequence delta unavailable"
+    elif not epochs_present:
+        # Both status reads simply lacked an epoch. That is *not* a resync, and
+        # calling it one would hide a missing field behind a plausible story.
+        unknown = "spool epoch unavailable in the status samples"
+    elif not epoch_compatible:
+        unknown = "spool epoch changed between the status samples"
+    elif status_window_seconds is None or status_window_seconds <= 0:
+        unknown = "status sample window unavailable"
+    else:
+        rate = durable_delta / status_window_seconds
     seconds_covered = None
     if retained is not None and rate:
         seconds_covered = round(retained / rate, 3)
@@ -1009,14 +1104,135 @@ def retention_depth(
         "store_bytes": store_bytes,
         "quota_bytes": quota_bytes,
         "store_percent_of_quota": percent_of_quota,
-        "messages_per_second": round(rate, 2) if rate else None,
+        "messages_per_second": round(rate, 2) if rate is not None else None,
         "seconds_of_load_covered": seconds_covered,
+        "status_window_seconds": (
+            round(status_window_seconds, 3) if status_window_seconds is not None else None
+        ),
+        "load_seconds": round(load_seconds, 3) if load_seconds is not None else None,
+        "window_basis": window_basis,
+        "rate_unknown_reason": unknown,
+        "durable_delta": durable_delta,
         "messages_sampled": coverage.get("messages"),
     }
 
 
+class CaptureStatusSampler:
+    """Bounded <=1 Hz capture-status sampler, independent of request producers.
+
+    The before/after status pair alone cannot show *when* the spool head and ACK
+    floor moved during the probe wait. This sampler records only the durable
+    head, ACK floor, store gauges, source epoch and a monotonic timestamp. It is
+    deliberately not driven by the request generator: a per-request poll would
+    change the workload it is supposed to observe.
+    """
+
+    def __init__(self, fixture, *, interval: float = 1.0, max_samples: int = 256,
+                 max_bytes: int = 64 * 1024, status_timeout: float = 15.0):
+        self.fixture = fixture
+        self.interval = interval
+        self.max_samples = max_samples
+        self.max_bytes = max_bytes
+        # `Fixture.status()` uses a 15 s HTTP timeout. A stop must cover one
+        # in-flight read, or the daemon thread would outlive its join.
+        self.status_timeout = status_timeout
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self.series: list[dict] = []
+        self.bytes = 0
+        self.dropped = 0
+        self.errors = 0
+        self.truncated = False
+        self.incomplete = False
+        self.stop_timeout_seconds = 0.0
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="capture-status-sampler", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            # Cover one blocked status read (bounded by the fixture's own HTTP
+            # timeout) plus a small margin. If the thread still refuses to
+            # finish, say so instead of pretending the join was clean.
+            self.stop_timeout_seconds = self.status_timeout + 1.0
+            self._thread.join(timeout=self.stop_timeout_seconds)
+            self.incomplete = self._thread.is_alive()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.sample_once()
+            self._stop.wait(self.interval)
+
+    def sample_once(self) -> None:
+        """Take one bounded sample. Never raises into the measurement."""
+        t = time.monotonic()
+        try:
+            status = self.fixture.status()
+            capture = _capture_status(status if isinstance(status, dict) else {})
+            present = capture["present"]
+            record = {
+                "t": round(t, 6),
+                "capture_present": capture["capture_present"],
+                "spool_durable_sequence": present.get("spool_durable_sequence"),
+                "spool_acked_floor": present.get("spool_acked_floor"),
+                "store_messages": present.get("store_messages"),
+                "store_bytes": present.get("store_bytes"),
+                "spool_degraded": present.get("spool_degraded"),
+                "proxy_epoch_id": (
+                    status.get("proxy_epoch_id") if isinstance(status, dict) else None
+                ),
+            }
+            is_error = False
+        except Exception as error:  # a diagnostic read must not fail the run
+            record = {"t": round(t, 6), "error_type": type(error).__name__}
+            is_error = True
+        size = len(json.dumps(record, separators=(",", ":")).encode("utf-8"))
+        with self._lock:
+            if len(self.series) >= self.max_samples or self.bytes + size > self.max_bytes:
+                self.dropped += 1
+                self.truncated = True
+                return
+            self.series.append(record)
+            self.bytes += size
+            if is_error:
+                self.errors += 1
+
+    def summary(self) -> dict:
+        with self._lock:
+            series = list(self.series)
+            return {
+                "interval_seconds": self.interval,
+                "max_samples": self.max_samples,
+                "max_bytes": self.max_bytes,
+                "samples": len(series),
+                "bytes": self.bytes,
+                "dropped": self.dropped,
+                "errors": self.errors,
+                "truncated": self.truncated,
+                "incomplete": self.incomplete,
+                "stop_timeout_seconds": round(self.stop_timeout_seconds, 3),
+                "first_t": series[0]["t"] if series else None,
+                "last_t": series[-1]["t"] if series else None,
+                "series": series,
+            }
+
+
 def run_mixed(fixture: Fixture, args) -> dict:
+    # The status pair must be timestamped on the same monotonic clock as the
+    # probe. `after` is sampled *after* the probe wait, so the counter delta
+    # spans load + probe wait; dividing it by the load duration alone would
+    # overstate the rate. The sampler runs across both phases so the probe wait
+    # is observable even when the before/after pair is all we keep.
+    sampler = CaptureStatusSampler(fixture)
+    sampler.start()
+    t_before = time.monotonic()
     before = fixture.status()
+    t_before_done = time.monotonic()
     fixture.sample("mixed:before")
     segments = []
     if args.concurrency_sweep:
@@ -1041,10 +1257,35 @@ def run_mixed(fixture: Fixture, args) -> dict:
                 }
             )
     fixture.sample("mixed:after")
+    t_after = time.monotonic()
     after = fixture.status()
+    t_after_done = time.monotonic()
+    sampler.stop()
     coverage = capture_coverage(fixture)
     before_capture = _capture_status(before)
     after_capture = _capture_status(after)
+
+    # The rate window is the interval between the *two status reads*, not the
+    # load interval. Use the read midpoints: the counter values describe the
+    # state somewhere inside each request, so the honest window is midpoint to
+    # midpoint. The read duration is recorded separately, never folded in.
+    before_mid = (t_before + t_before_done) / 2.0
+    after_mid = (t_after + t_after_done) / 2.0
+    status_window = max(0.0, after_mid - before_mid)
+    epoch_before = before.get("proxy_epoch_id") if isinstance(before, dict) else None
+    epoch_after = after.get("proxy_epoch_id") if isinstance(after, dict) else None
+    epochs_present = bool(epoch_before) and bool(epoch_after)
+    epoch_compatible = epochs_present and epoch_before == epoch_after
+    if not epochs_present:
+        # A missing field is not a resync. Keep the two reasons distinct so the
+        # report says what actually happened.
+        window_basis = "status_reads_epoch_missing"
+    elif epoch_before != epoch_after:
+        window_basis = "status_reads_epoch_changed"
+    elif status_window > 0:
+        window_basis = "status_reads"
+    else:
+        window_basis = "unavailable"
 
     def delta(key: str):
         present_before = before_capture["present"]
@@ -1130,9 +1371,28 @@ def run_mixed(fixture: Fixture, args) -> dict:
             coverage,
             after_capture["present"],
             delta("spool_durable_sequence"),
-            total_seconds,
-            capture_quota_bytes(fixture),
+            status_window_seconds=status_window,
+            load_seconds=total_seconds,
+            window_basis=window_basis,
+            epoch_compatible=epoch_compatible,
+            quota_bytes=capture_quota_bytes(fixture),
+            epochs_present=epochs_present,
         ),
+        "capture_status_window": {
+            "t_before": round(t_before, 6),
+            "t_before_done": round(t_before_done, 6),
+            "t_after": round(t_after, 6),
+            "t_after_done": round(t_after_done, 6),
+            "status_window_seconds": round(status_window, 3),
+            "load_seconds": round(total_seconds, 3),
+            "probe_wait_in_window": round(status_window - total_seconds, 3),
+            "epoch_before": epoch_before,
+            "epoch_after": epoch_after,
+            "epochs_present": epochs_present,
+            "epoch_compatible": epoch_compatible,
+            "window_basis": window_basis,
+        },
+        "capture_status_series": sampler.summary(),
         "latency": {
             "levels": latency_levels,
             "median_arrival_seconds": median_arrival,

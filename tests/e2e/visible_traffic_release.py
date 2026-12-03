@@ -77,6 +77,7 @@ from visible_traffic_harness import (  # noqa: E402
     preflight_capture,
     preview_fits,
     request_bytes,
+    verify_probe_identity,
     sha256_hex,
     write_report,
 )
@@ -1148,9 +1149,8 @@ def run(args) -> tuple[int, dict]:
             for attempt in range(1, 6):
                 probe_attempts = attempt
                 tag = token()
-                probe = request_bytes(
-                    "GET", f"/p/{tag}/fixed?n=32768&fill=77&w=16384"
-                )
+                probe_target = f"/p/{tag}/fixed?n=32768&fill=77&w=16384"
+                probe = request_bytes("GET", probe_target)
                 probe_received, probe_port = exchange(http_port, probe, timeout=60)
                 probe_sent = fixture.backend.record(tag)["sent"]
                 if probe_received != probe_sent:
@@ -1158,6 +1158,10 @@ def run(args) -> tuple[int, dict]:
                 try:
                     flow = fixture.flow(fixture.http_service, probe_port, timeout=30)
                     row = fixture.wait_message(flow["flow_id"], 2, timeout=30)
+                    verify_probe_identity(
+                        flow["flow_id"], probe_target, row,
+                        fixture.capture_rows(flow["flow_id"]),
+                    )
                     body, _ = fixture.read_body(row)
                 except CaptureMismatch as error:
                     last_error = str(error)
