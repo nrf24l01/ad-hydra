@@ -57,6 +57,10 @@ pub struct Admission {
     /// This record was admitted as the single halted-recovery probe, so a
     /// successful commit of its batch is the probe that restored service.
     pub probe: bool,
+    /// Diagnostic identity, present only when a spool observer is installed.
+    /// It lets the writer label the assigned/durable stages without re-parsing
+    /// the event or depending on the tracer.
+    pub trace: Option<super::SpoolTraceIdentity>,
 }
 
 /// Management commands. They share one bounded lane and never bypass the writer.
@@ -217,6 +221,7 @@ impl Disk {
         account: &Arc<Mutex<Account>>,
         metrics: &Metrics,
         loss: &LossLedger,
+        observer: Option<&dyn super::SpoolObserver>,
     ) {
         if batch.is_empty() {
             return;
@@ -253,6 +258,20 @@ impl Disk {
                     "capture spool sequence exhausted",
                 ));
                 break;
+            }
+            // Sequence assigned, before any bytes are written or fsynced. This
+            // separates queue wait from the durable append.
+            if let (Some(observer), Some(identity)) = (observer, &admission.trace) {
+                observer.observe(super::SpoolObservation {
+                    stage: super::SpoolStage::Assigned,
+                    flow_id: &identity.flow_id,
+                    direction: identity.direction,
+                    ordinal: identity.ordinal,
+                    generation: identity.generation,
+                    revision: identity.revision,
+                    sequence: seq,
+                    state: identity.state,
+                });
             }
             let encoded = match format::encode_record(seq, &admission.event, &mut buf) {
                 Ok(encoded) => encoded,
@@ -337,6 +356,24 @@ impl Disk {
             return;
         }
 
+        // Durable: the segment bytes and `state.json` are fsynced and the
+        // watermark has advanced. Only now may a record be labelled durable.
+        if let Some(observer) = observer {
+            for (admission, record) in batch.iter().zip(new_refs.iter()) {
+                if let Some(identity) = &admission.trace {
+                    observer.observe(super::SpoolObservation {
+                        stage: super::SpoolStage::Durable,
+                        flow_id: &identity.flow_id,
+                        direction: identity.direction,
+                        ordinal: identity.ordinal,
+                        generation: identity.generation,
+                        revision: identity.revision,
+                        sequence: record.seq,
+                        state: identity.state,
+                    });
+                }
+            }
+        }
         self.refs.extend(new_refs);
         for (segment, touched) in segments_touched {
             if let Some(meta) = self
@@ -927,6 +964,7 @@ pub fn run(
     loss: Arc<LossLedger>,
     notify: Arc<Notify>,
     gate: Option<Arc<Gate>>,
+    observer: Option<Arc<dyn super::SpoolObserver>>,
 ) {
     if let Some(gate) = gate {
         gate.wait();
@@ -998,7 +1036,7 @@ pub fn run(
         let window_elapsed = last_flush.elapsed() >= BATCH_WINDOW;
         let full = batch.len() >= BATCH_RECORDS || batch_bytes >= BATCH_BYTES;
         if !batch.is_empty() && (full || window_elapsed || admit_closed || control_closed) {
-            disk.commit(&batch, &account, &metrics, &loss);
+            disk.commit(&batch, &account, &metrics, &loss, observer.as_deref());
             batch.clear();
             batch_bytes = 0;
             last_flush = Instant::now();
@@ -1017,7 +1055,7 @@ pub fn run(
     }
     // Drop flushes whatever was accepted before shutdown.
     if !batch.is_empty() {
-        disk.commit(&batch, &account, &metrics, &loss);
+        disk.commit(&batch, &account, &metrics, &loss, observer.as_deref());
     }
 }
 

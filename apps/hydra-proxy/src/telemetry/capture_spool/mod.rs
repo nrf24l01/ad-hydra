@@ -121,6 +121,67 @@ pub enum AdmissionOutcome {
     QuotaFull,
 }
 
+/// Diagnostic stage observed on the durable path. The spool itself has no
+/// knowledge of the probe tracer; the application composes an observer, so this
+/// module stays free of `inspection`/crate-root dependencies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpoolStage {
+    /// `try_admit` entered admission for this event. Recorded after the
+    /// observer's `wants` filter and identity extraction, before the encoded
+    /// size, poison/halt, quota/account and channel checks. It is an attempt,
+    /// not a success: a refusal follows with `Dropped`.
+    AdmitAttempt,
+    /// The channel `try_send` returned `Ok`. This is the only success stage;
+    /// it is never emitted for a refused send.
+    Admitted,
+    /// `try_admit` refused the event (any reason).
+    Dropped,
+    /// The single writer assigned a durable sequence.
+    Assigned,
+    /// The record bytes and `state.json` are fsynced; the sequence is durable.
+    Durable,
+}
+
+/// Message identity extracted from an admitted event. Owned only when an
+/// observer is installed; the default path allocates nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpoolTraceIdentity {
+    pub flow_id: String,
+    pub direction: i32,
+    /// Wire ordinal (`uint64`); the tracer narrows it for display.
+    pub ordinal: u64,
+    pub generation: u64,
+    /// Producer publication revision. Two publications of the same message are
+    /// different observations and must not share a durable timeline.
+    pub revision: u64,
+    pub state: i32,
+}
+
+/// One observation handed to a [`SpoolObserver`]. Primitives only: the spool
+/// never imports the tracer.
+#[derive(Clone, Copy, Debug)]
+pub struct SpoolObservation<'a> {
+    pub stage: SpoolStage,
+    pub flow_id: &'a str,
+    pub direction: i32,
+    pub ordinal: u64,
+    pub generation: u64,
+    pub revision: u64,
+    /// Assigned/durable sequence; 0 for attempt/admission observations.
+    pub sequence: u64,
+    pub state: i32,
+}
+
+/// Optional diagnostic sink, installed only when the probe tracer is enabled.
+pub trait SpoolObserver: Send + Sync {
+    /// Cheap pre-filter called before any identity is cloned. Returning false
+    /// keeps the default-OFF cost at one predicate per event: no `String`, no
+    /// observation, no tracer lock. The spool itself stays tracer-free.
+    fn wants(&self, flow_id: &str) -> bool;
+
+    fn observe(&self, observation: SpoolObservation<'_>);
+}
+
 /// Status snapshot for Task 13.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpoolStatus {
@@ -179,25 +240,53 @@ pub struct CaptureSpool {
     notify: Arc<Notify>,
     /// Test-only writer park; `Drop` opens it before joining.
     gate: Option<Arc<Gate>>,
+    /// Optional diagnostic observer. `None` is the default: no allocation, no
+    /// call, no tracer dependency on the hot path.
+    observer: Option<Arc<dyn SpoolObserver>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CaptureSpool {
     /// Open (or recover) the spool. Blocking startup-only filesystem access.
     pub fn open(config: &CaptureSpoolConfig) -> anyhow::Result<Arc<Self>> {
-        Self::open_inner(config, None)
+        Self::open_inner(config, None, None, admission::QUEUE_COUNT)
+    }
+
+    /// Open with an optional diagnostic observer. The application composes this
+    /// only when the probe tracer is enabled; the spool stays tracer-free.
+    pub fn open_with_observer(
+        config: &CaptureSpoolConfig,
+        observer: Arc<dyn SpoolObserver>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_inner(config, None, Some(observer), admission::QUEUE_COUNT)
     }
 
     /// Test-only: start with the writer parked on `gate` so admission can be
     /// observed before any record is durable.
     #[cfg(test)]
     pub fn open_paused(config: &CaptureSpoolConfig, gate: Arc<Gate>) -> anyhow::Result<Arc<Self>> {
-        Self::open_inner(config, Some(gate))
+        Self::open_inner(config, Some(gate), None, admission::QUEUE_COUNT)
+    }
+
+    /// Test-only: a paused writer plus an observer and a deliberately small
+    /// channel. The account still admits, so a later `try_send` can fail after
+    /// the reservation exactly as it can in production when the queue races
+    /// full. Used to prove a refused send never emits `Admitted`.
+    #[cfg(test)]
+    pub fn open_paused_with_observer(
+        config: &CaptureSpoolConfig,
+        gate: Arc<Gate>,
+        observer: Arc<dyn SpoolObserver>,
+        channel_capacity: usize,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_inner(config, Some(gate), Some(observer), channel_capacity.max(1))
     }
 
     fn open_inner(
         config: &CaptureSpoolConfig,
         gate: Option<Arc<Gate>>,
+        observer: Option<Arc<dyn SpoolObserver>>,
+        channel_capacity: usize,
     ) -> anyhow::Result<Arc<Self>> {
         if config.path.as_os_str().is_empty() {
             bail!("capture spool path is required");
@@ -256,7 +345,7 @@ impl CaptureSpool {
             Disk::from_recovered(dir, recovered, holes.clone()).context("capture spool writer")?;
         let epoch = disk.epoch.clone();
 
-        let (admit_tx, admit_rx) = mpsc::sync_channel(admission::QUEUE_COUNT);
+        let (admit_tx, admit_rx) = mpsc::sync_channel(channel_capacity);
         let (control_tx, control_rx) = tokio_mpsc::channel(CONTROL_QUEUE);
         let account = Arc::new(Mutex::new(account));
         let notify = Arc::new(Notify::new());
@@ -265,6 +354,7 @@ impl CaptureSpool {
         let writer_loss = loss.clone();
         let writer_notify = notify.clone();
         let worker_gate = gate.clone();
+        let writer_observer = observer.clone();
         let worker = thread::Builder::new()
             .name("capture-spool".into())
             .spawn(move || {
@@ -277,6 +367,7 @@ impl CaptureSpool {
                     writer_loss,
                     writer_notify,
                     worker_gate,
+                    writer_observer,
                 );
             })
             .context("capture spool writer thread")?;
@@ -295,8 +386,42 @@ impl CaptureSpool {
             holes,
             notify,
             gate,
+            observer,
             worker: Some(worker),
         }))
+    }
+
+    /// Emit one diagnostic observation, if an observer is installed.
+    fn observe(&self, stage: SpoolStage, identity: &SpoolTraceIdentity, sequence: u64) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        observer.observe(SpoolObservation {
+            stage,
+            flow_id: &identity.flow_id,
+            direction: identity.direction,
+            ordinal: identity.ordinal,
+            generation: identity.generation,
+            revision: identity.revision,
+            sequence,
+            state: identity.state,
+        });
+    }
+
+    /// Extract the message identity used by the tracer. `None` for a non-capture
+    /// payload; the spool only ever carries capture events on this path.
+    fn trace_identity(event: &v1::Event) -> Option<SpoolTraceIdentity> {
+        let v1::event::Payload::Capture(message) = event.payload.as_ref()? else {
+            return None;
+        };
+        Some(SpoolTraceIdentity {
+            flow_id: event.flow_id.clone(),
+            direction: message.direction,
+            ordinal: message.ordinal,
+            generation: message.generation,
+            revision: message.revision,
+            state: message.state,
+        })
     }
 
     /// Enqueue one capture event. Never performs I/O, never assigns a sequence and
@@ -313,12 +438,34 @@ impl CaptureSpool {
         // is a directory property; never duplicate them inside every event.
         event.capture_sequence = 0;
         event.spool_epoch_id.clear();
+        // Extracted once, only when an observer is installed **and** wants this
+        // flow. `wants` is the cheap pre-filter, so an unrelated flow costs one
+        // predicate and never clones its id or locks the tracer.
+        let trace = self.observer.as_ref().and_then(|observer| {
+            observer
+                .wants(&event.flow_id)
+                .then(|| Self::trace_identity(&event))
+                .flatten()
+        });
+        // Attempt is the pre-check bracket: it is recorded before the encoded
+        // size, poison/halt, quota and channel checks. `Admitted` is recorded
+        // only after `try_send` returns `Ok`, so a refused attempt can never
+        // look like a success to a generic observer.
+        if let Some(identity) = &trace {
+            self.observe(SpoolStage::AdmitAttempt, identity, 0);
+        }
         let encoded = event.encoded_len();
         if encoded > EVENT_ENCODED_MAX {
+            if let Some(identity) = &trace {
+                self.observe(SpoolStage::Dropped, identity, 0);
+            }
             self.loss.record(LossReason::AdmissionOversize, 1);
             return AdmissionOutcome::Oversize;
         }
         if self.metrics.poisoned.load(Ordering::Acquire) {
+            if let Some(identity) = &trace {
+                self.observe(SpoolStage::Dropped, identity, 0);
+            }
             self.loss.record(LossReason::SpoolWriteError, 1);
             return AdmissionOutcome::QuotaFull;
         }
@@ -342,6 +489,9 @@ impl CaptureSpool {
             match self.metrics.try_claim_probe() {
                 Some(claim) => probe = Some(claim),
                 None => {
+                    if let Some(identity) = &trace {
+                        self.observe(SpoolStage::Dropped, identity, 0);
+                    }
                     self.metrics.reject_halted();
                     self.loss.record(LossReason::AdmissionHalted, 1);
                     return AdmissionOutcome::QuotaFull;
@@ -355,6 +505,9 @@ impl CaptureSpool {
             // `probe` is still held here, so this early return releases the claim
             // through the guard's `Drop` — no leak, no permanent halt.
             let Ok(mut account) = self.account.try_lock() else {
+                if let Some(identity) = &trace {
+                    self.observe(SpoolStage::Dropped, identity, 0);
+                }
                 self.loss.record(LossReason::AdmissionBusy, 1);
                 return AdmissionOutcome::QueueFull;
             };
@@ -367,43 +520,78 @@ impl CaptureSpool {
                     service: service.clone(),
                     size,
                     probe: probe.is_some(),
+                    trace,
                 };
-                let sent = self
-                    .admit_tx
-                    .as_ref()
-                    .is_some_and(|sender| sender.try_send(admission).is_ok());
-                if sent {
-                    // The writer now owns the slot: it clears it on success
-                    // (`note_progress`) or on failure (`record_probe_failure`).
-                    if let Some(claim) = probe.take() {
-                        claim.disarm();
+                // Keep the identity for the post-send success callback. The
+                // writer may assign a sequence as soon as `try_send` succeeds,
+                // so `Assigned` can be observed before this `Admitted` callback.
+                // That race is expected; the queue wait is bracketed by
+                // `AdmitAttempt` (before the send) and `Admitted` (after it),
+                // never by `Assigned - Admitted`.
+                let admitted = admission.trace.clone();
+                let refused = match self.admit_tx.as_ref() {
+                    Some(sender) => match sender.try_send(admission) {
+                        Ok(()) => None,
+                        Err(mpsc::TrySendError::Full(admission))
+                        | Err(mpsc::TrySendError::Disconnected(admission)) => Some(admission),
+                    },
+                    None => Some(admission),
+                };
+                match refused {
+                    None => {
+                        // Success is recorded only after the channel accepted
+                        // the event. A generic observer therefore never sees
+                        // `Admitted` for a refused send.
+                        if let Some(identity) = &admitted {
+                            self.observe(SpoolStage::Admitted, identity, 0);
+                        }
+                        // The writer now owns the slot: it clears it on success
+                        // (`note_progress`) or on failure (`record_probe_failure`).
+                        if let Some(claim) = probe.take() {
+                            claim.disarm();
+                        }
+                        self.wake.unpark();
+                        AdmissionOutcome::Admitted
                     }
-                    self.wake.unpark();
-                    AdmissionOutcome::Admitted
-                } else {
-                    // The channel raced full after the reservation. Undo it with a
-                    // bounded spin, never a blocking lock on the relay thread.
-                    if self.release_reservation(&service, size) {
-                        self.loss.record(LossReason::AdmissionQueueFull, 1);
-                    } else {
-                        // Could not undo in time; the account stays conservative
-                        // (over-counted) and the condition is visible.
-                        self.loss.record(LossReason::AdmissionBusy, 1);
+                    Some(admission) => {
+                        // The channel raced full after the reservation. Undo it
+                        // with a bounded spin, never a blocking lock on the relay
+                        // thread. The attempt already has its `AdmitAttempt`
+                        // observation; only `Dropped` is added here.
+                        if let Some(identity) = &admission.trace {
+                            self.observe(SpoolStage::Dropped, identity, 0);
+                        }
+                        if self.release_reservation(&service, size) {
+                            self.loss.record(LossReason::AdmissionQueueFull, 1);
+                        } else {
+                            // Could not undo in time; the account stays
+                            // conservative (over-counted) and is visible.
+                            self.loss.record(LossReason::AdmissionBusy, 1);
+                        }
+                        AdmissionOutcome::QueueFull
                     }
-                    AdmissionOutcome::QueueFull
                 }
             }
             admission::Verdict::QueueFull => {
+                if let Some(identity) = &trace {
+                    self.observe(SpoolStage::Dropped, identity, 0);
+                }
                 self.loss.record(LossReason::AdmissionQueueFull, 1);
                 AdmissionOutcome::QueueFull
             }
             admission::Verdict::Budget => {
                 // Ordinary per-service fairness pressure. This is not a spool
                 // health problem, so it must not mark the spool degraded.
+                if let Some(identity) = &trace {
+                    self.observe(SpoolStage::Dropped, identity, 0);
+                }
                 self.loss.record(LossReason::AdmissionBudget, 1);
                 AdmissionOutcome::QuotaFull
             }
             admission::Verdict::Full => {
+                if let Some(identity) = &trace {
+                    self.observe(SpoolStage::Dropped, identity, 0);
+                }
                 self.loss.record(LossReason::SpoolFull, 1);
                 self.metrics.note_capacity_pressure();
                 AdmissionOutcome::QuotaFull

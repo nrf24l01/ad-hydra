@@ -235,6 +235,15 @@ impl JobQueue {
         }
     }
 
+    /// Final jobs currently queued.
+    ///
+    /// The probe trace records this at enqueue and at dequeue: the end-of-run total
+    /// queue depth says nothing about how many terminals were pending when one specific
+    /// message was handed over or picked up.
+    pub(crate) fn queued_finals(&self) -> usize {
+        self.jobs.iter().filter(|job| job.is_final()).count()
+    }
+
     pub(crate) fn pop_eligible(&mut self) -> Option<ReparseJob> {
         // Final jobs are always eligible and take priority over milestones.
         if let Some(position) = self.jobs.iter().position(|job| job.is_final()) {

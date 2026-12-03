@@ -14,6 +14,7 @@
 //! consumers of the store's read API.
 
 pub(crate) mod append;
+pub(crate) mod probe_trace;
 pub mod relay;
 pub mod store;
 pub mod workers;

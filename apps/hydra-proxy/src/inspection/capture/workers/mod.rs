@@ -28,6 +28,7 @@
 pub(crate) mod publish;
 pub(crate) mod queue;
 
+use super::probe_trace::{self, Stage};
 use crate::inspection::capture::store::{
     CaptureStore, FinalParseContext, MessageHandle, MessageStatus, RecoveredFinal, RecoveryReport,
     SealedMessage,
@@ -555,6 +556,13 @@ impl CaptureWorkers {
             enqueue_rejection(&self.shared, &job, "worker_index_full", true);
             return SubmitOutcome::FinalRejected;
         }
+        probe_trace::ProbeTrace::global().mark(
+            Stage::EnqueueAttempt,
+            &message_key(&job),
+            pass_kind(&job),
+            job.generation,
+            0,
+        );
         submit_shared(&self.shared, job)
     }
 
@@ -687,6 +695,32 @@ impl Drop for CaptureWorkers {
         for handle in threads {
             let _ = handle.join();
         }
+        // Bounded, secret-free probe summary: only printed when the opt-in prefix was
+        // set AND something matching it was actually traced. Nothing per packet.
+        if let Some(summary) = probe_trace::ProbeTrace::global().flush() {
+            tracing::info!(%summary, "capture probe trace");
+        }
+    }
+}
+
+/// The full identity of the message a job belongs to.
+///
+/// Keying the tracer by flow alone would let a request's enqueue and a response's
+/// seal share one timeline, so direction and ordinal are part of the key.
+fn message_key(job: &ReparseJob) -> probe_trace::MessageKey {
+    probe_trace::MessageKey {
+        flow_id: job.message_id.flow_id.clone(),
+        direction: job.message_id.direction.code(),
+        ordinal: u64::from(job.message_id.ordinal),
+    }
+}
+
+/// Whether this job is the terminal pass or an earlier milestone pass.
+fn pass_kind(job: &ReparseJob) -> probe_trace::Pass {
+    if job.is_final() || job.terminal.is_some() {
+        probe_trace::Pass::Final
+    } else {
+        probe_trace::Pass::Milestone
     }
 }
 
@@ -713,11 +747,25 @@ fn submit_shared(shared: &Arc<Shared>, job: ReparseJob) -> SubmitOutcome {
         }
         return SubmitOutcome::Dropped;
     }
-    let outcome = shared
-        .queue
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submit(job.clone());
+    let trace = probe_trace::ProbeTrace::global();
+    let tracing = trace.enabled();
+    let (outcome, queued_finals) = {
+        let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = queue.submit(job.clone());
+        // Only counted when tracing: this scans the queue, and the disabled path must
+        // stay a single cached-flag branch with no extra work per submit.
+        let queued_finals = if tracing { queue.queued_finals() } else { 0 };
+        (outcome, queued_finals)
+    };
+    if tracing && outcome == SubmitOutcome::Queued {
+        trace.mark(
+            Stage::Enqueued,
+            &message_key(&job),
+            pass_kind(&job),
+            job.generation,
+            queued_finals as u64,
+        );
+    }
     shared.wake.notify_all();
     if outcome == SubmitOutcome::FinalRejected {
         // `JobQueue::submit` already counted this refusal.
@@ -877,6 +925,29 @@ fn run_worker(shared: Arc<Shared>) {
 fn process_job(shared: &Arc<Shared>, job: ReparseJob) {
     if shared.stop.load(Ordering::Acquire) || shared.shutdown.is_cancelled() {
         return;
+    }
+    {
+        let trace = probe_trace::ProbeTrace::global();
+        if trace.enabled() {
+            // Only when tracing: parse the pool ordinal out of "capture-reparse-N".
+            let worker: u32 = std::thread::current()
+                .name()
+                .and_then(|name| name.rsplit('-').next())
+                .and_then(|index| index.parse::<u32>().ok())
+                .unwrap_or(0);
+            let still_queued = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queued_finals();
+            trace.mark(
+                Stage::DequeueStart,
+                &message_key(&job),
+                pass_kind(&job),
+                job.generation,
+                u64::from(worker | (still_queued.min(u16::MAX as usize) as u32) << 16),
+            );
+        }
     }
     let handle = match shared.store.handle(&job.message_id) {
         Ok(handle) => handle,
@@ -1095,6 +1166,10 @@ fn process_final(
     framing: BodyFraming,
 ) {
     let initial = store_status(shared, handle, job);
+    let trace = probe_trace::ProbeTrace::global();
+    let tracing = trace.enabled();
+    let key = message_key(job);
+    let pass = pass_kind(job);
     let sealed = if initial.state == CaptureState::Final {
         // Already sealed (a recovered final). No second fsync, no new fence.
         Ok(SealedMessage {
@@ -1102,7 +1177,14 @@ fn process_final(
             placement: initial.placement,
         })
     } else {
-        shared.store.seal_durable(handle, final_len)
+        if tracing {
+            trace.mark(Stage::SealBegin, &key, pass, job.generation, 0);
+        }
+        let sealed = shared.store.seal_durable(handle, final_len);
+        if tracing {
+            trace.mark(Stage::SealEnd, &key, pass, job.generation, 0);
+        }
+        sealed
     };
     let sealed = match sealed {
         Ok(sealed) => sealed,
@@ -1180,6 +1262,9 @@ fn process_final(
         job.completion,
     );
     let work = reader.bytes_read();
+    if trace.enabled() {
+        trace.mark(Stage::ParseEnd, &key, pass, generation, 0);
+    }
     if shared.stop.load(Ordering::Acquire) || shared.shutdown.is_cancelled() {
         return;
     }
@@ -1209,6 +1294,9 @@ fn process_final(
                 } else {
                     (CaptureState::Incomplete, "incomplete", false)
                 };
+            if trace.enabled() {
+                trace.mark(Stage::Publish, &key, pass, generation, 0);
+            }
             publish(
                 shared,
                 PublicationRequest {
@@ -1486,12 +1574,32 @@ fn publish_event(
             completion: request.job.completion,
         };
         let handle = shared.store.handle(&request.job.message_id).ok();
+        let trace = probe_trace::ProbeTrace::global();
+        let tracing = trace.enabled();
+        if tracing {
+            trace.mark(
+                Stage::CheckpointBegin,
+                &message_key(request.job),
+                pass_kind(request.job),
+                request.generation,
+                0,
+            );
+        }
         let persisted = handle.as_ref().is_some_and(|handle| {
             shared
                 .store
                 .record_final_checkpoint(handle, &event_id, revision, &context)
                 .is_ok()
         });
+        if tracing {
+            trace.mark(
+                Stage::CheckpointEnd,
+                &message_key(request.job),
+                pass_kind(request.job),
+                request.generation,
+                0,
+            );
+        }
         if !persisted {
             state = CaptureState::Incomplete;
             reason = "store_meta_failed";

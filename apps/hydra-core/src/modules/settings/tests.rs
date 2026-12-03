@@ -3,6 +3,16 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::PathBuf,
 };
+
+/// `hydra_compression` keeps the active level in a process-global atomic, and a successful
+/// `update_settings` writes it. Two tests in this binary therefore contend for one piece of
+/// global state: whichever saves last wins, so a parallel run made
+/// `history_updates_are_live_audited_and_pending_until_proxy_acknowledges` fail at its
+/// `level() == 7` and `!compression_apply_pending` assertions (2 of 3 runs before this lock).
+///
+/// Serializing the tests that touch that global is the isolation fix. It does not change any
+/// assertion: the history test still requires level 7 and a cleared pending flag.
+static COMPRESSION_GLOBAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Fixture {
     dir: PathBuf,
     path: PathBuf,
@@ -161,6 +171,7 @@ fn bounded_private_file_and_no_config_readonly() {
 }
 #[tokio::test]
 async fn save_actor_audit_outcome_and_restart_view_are_real() {
+    let _compression = COMPRESSION_GLOBAL.lock().await;
     let fixture = Fixture::new();
     let auth = AuthState::new(
         crate::infrastructure::db::Database::open(fixture.dir.join("db"))
@@ -311,6 +322,7 @@ fn history_defaults_and_bounds_preserve_existing_configuration() {
 
 #[tokio::test]
 async fn history_updates_are_live_audited_and_pending_until_proxy_acknowledges() {
+    let _compression = COMPRESSION_GLOBAL.lock().await;
     let fixture = Fixture::new();
     let auth = AuthState::new(
         crate::infrastructure::db::Database::open(fixture.dir.join("db"))

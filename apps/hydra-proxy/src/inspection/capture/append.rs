@@ -326,13 +326,6 @@ impl Queue {
         self.wake.notify_all();
     }
 
-    /// Test hook: resume workers parked in [`Queue::wait_timeout`] after the
-    /// store's `pause_worker` hook.
-    #[cfg(test)]
-    pub(crate) fn wake(&self) {
-        self.wake.notify_all();
-    }
-
     pub(crate) fn wait_timeout(&self, duration: Duration) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
@@ -3052,7 +3045,6 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(20_000);
-        let n = n;
         let directory = temp_dir("measure-index");
         let mut config = CaptureStoreConfig::new(&directory);
         config.quota_bytes = 2 * 1024 * 1024 * 1024; // the maximum legal quota

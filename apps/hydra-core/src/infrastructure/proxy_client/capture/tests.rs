@@ -6,6 +6,7 @@
 //! `AckCapture` RPC.
 
 use super::*;
+use crate::modules::traffic::ingest::consumer_probe::{Counters, FakeClock};
 use crate::{
     infrastructure::{crypto::Crypto, db::Database},
     modules::{auth::AuthState, traffic::Query},
@@ -26,6 +27,379 @@ async fn setup() -> (Traffic, std::path::PathBuf) {
             .unwrap(),
         path,
     )
+}
+
+#[tokio::test]
+async fn shutdown_cancels_an_idle_capture_stream_without_proxy_exit() {
+    let (traffic, path) = setup().await;
+    let shutdown = CancellationToken::new();
+    let consumer = CaptureConsumer::new(
+        traffic,
+        PathBuf::new(),
+        Arc::new(Recorder::default()),
+        shutdown.clone(),
+        ConsumerConfig::default(),
+    );
+    let (sender, mut receiver) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        consumer
+            .read(
+                tokio_stream::pending(),
+                sender,
+                Arc::new(Semaphore::new(1024)),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        receiver.recv().await.is_none(),
+        "reader must drop its sender"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_capture_admission_when_the_writer_queue_is_full() {
+    let (traffic, path) = setup().await;
+    let shutdown = CancellationToken::new();
+    let ack = Arc::new(Recorder::default());
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        PathBuf::new(),
+        ack.clone(),
+        shutdown.clone(),
+        ConsumerConfig::default(),
+    );
+    let (sender, receiver) = mpsc::channel(1);
+    let mut task = tokio::spawn(async move {
+        consumer
+            .read(
+                tokio_stream::iter([
+                    Ok(batch_with_sequence("epoch", 1)),
+                    Ok(batch_with_sequence("epoch", 2)),
+                ]),
+                sender,
+                Arc::new(Semaphore::new(1024 * 1024)),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    // Let the reader fill the queue and reach the second send, without taking it.
+    while receiver.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(100), &mut task).await;
+    if result.is_err() {
+        task.abort();
+    }
+    assert!(result.is_ok(), "full send queue ignored shutdown");
+    let counters = make_writer(&traffic, ack.clone(), "epoch", 0)
+        .run(receiver)
+        .await;
+    assert_eq!(counters.last_committed_sequence, 1);
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+    assert_eq!(ack.sent(), vec![("epoch".into(), 1)]);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// r12 consumer probe: real writer paths, real outcomes
+// ---------------------------------------------------------------------------
+
+/// An enabled probe with a scripted clock, installed on `traffic`.
+fn install_probe(traffic: &mut Traffic) -> (ConsumerProbe, std::sync::Arc<FakeClock>) {
+    let clock = std::sync::Arc::new(FakeClock::new());
+    let probe = ConsumerProbe::with_clock(clock.clone());
+    assert!(traffic.install_consumer_probe(probe.clone()));
+    (probe, clock)
+}
+
+fn probe_counters(probe: &ConsumerProbe) -> Counters {
+    probe.counters_for_test()
+}
+
+#[tokio::test]
+async fn consumer_probe_counts_a_chunk_commit_and_changes_no_ack() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]))
+        .await
+        .unwrap();
+
+    // Behaviour is unchanged: the same ACK, the same cursor.
+    assert_eq!(ack.sent(), vec![("epoch".to_string(), 1)]);
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.tx_commits, 1);
+    assert_eq!(counters.chunk_commits, 1);
+    assert_eq!(counters.rows_accepted, 1);
+    assert_eq!(counters.delivered_events_in_commits, 1);
+    assert_eq!(counters.ack_calls, 1);
+    assert_eq!(counters.ack_failures, 0);
+    assert_eq!(counters.commit_failures, 0);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn consumer_probe_counts_a_duplicate_only_commit_as_zero_rows() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    let one = || batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]);
+
+    writer.apply(one()).await.unwrap();
+    // A duplicate is refused by the reorder window *before* any transaction, so
+    // it must not fabricate a commit or a delivered event.
+    writer.apply(one()).await.unwrap();
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.tx_commits, 1, "only the real transaction");
+    assert_eq!(counters.rows_accepted, 1);
+    assert_eq!(counters.zero_row_commits, 0);
+    assert_eq!(counters.delivered_events_in_commits, 1);
+    assert_eq!(
+        writer.counters.duplicates, 1,
+        "the writer saw the duplicate"
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// M3(a): a successful commit whose ACK fails is still a committed transaction
+/// with accepted rows. The ACK is a separate failure class.
+#[tokio::test]
+async fn consumer_probe_commit_success_with_failed_ack_counts_rows() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    ack.refuse();
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]))
+        .await
+        .unwrap();
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.tx_commits, 1);
+    assert_eq!(counters.rows_accepted, 1);
+    assert_eq!(counters.commit_failures, 0);
+    assert_eq!(counters.ack_calls, 1);
+    assert_eq!(counters.ack_failures, 1);
+    assert_eq!(cursor(&traffic, "epoch").await, Some(1));
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// M3(b): a failed transaction is not a commit and accepts no rows.
+#[tokio::test]
+async fn consumer_probe_commit_failure_counts_no_rows_and_no_commit() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TABLE capture_ack;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let result = writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]))
+        .await;
+    assert!(result.is_err(), "the failure must be reported");
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.tx_commits, 0);
+    assert_eq!(counters.rows_accepted, 0);
+    assert_eq!(counters.commit_failures, 1);
+    assert_eq!(counters.ack_calls, 0);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// M2: the epoch-reset commit is a real commit. Its failure must be counted, not
+/// lost on the `?` before `commit_chunk` ever runs.
+#[tokio::test]
+async fn consumer_probe_counts_a_failed_epoch_reset_commit() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    // Start in epoch "a" so the delivered batch is an epoch change.
+    let mut writer = make_writer(&traffic, ack.clone(), "a", 0);
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TABLE capture_ack;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let result = writer
+        .apply(batch("b", vec![event(1, "b", "flow", 4, 1)]))
+        .await;
+    assert!(result.is_err(), "the reset commit failure must be reported");
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.tx_commits, 0, "a failed commit is not a commit");
+    assert_eq!(counters.rows_accepted, 0);
+    assert_eq!(counters.commit_failures, 1);
+    assert_eq!(counters.epoch_reset_commits, 0);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// M2 companion: a *successful* epoch reset is counted as its own source and does
+/// not look like a chunk that accepted no rows.
+#[tokio::test]
+async fn consumer_probe_counts_a_successful_epoch_reset() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "a", 0);
+
+    writer
+        .apply(batch("b", vec![event(1, "b", "flow", 4, 1)]))
+        .await
+        .unwrap();
+
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.epoch_reset_commits, 1);
+    assert_eq!(counters.chunk_commits, 1, "the row commit still happens");
+    assert_eq!(counters.rows_accepted, 1);
+    assert_eq!(counters.zero_row_commits, 0);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// M4: the real writer loop, aborted mid-cycle. `Drop` must close the cycle as
+/// unfinished without inventing a residual.
+#[tokio::test]
+async fn consumer_probe_marks_the_writer_error_path_unfinished() {
+    let (mut traffic, path) = setup().await;
+    let (probe, _clock) = install_probe(&mut traffic);
+    let ack = Arc::new(Recorder::default());
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TABLE capture_ack;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel(4);
+    sender
+        .send(Queued {
+            batch: batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]),
+            _permit: Arc::new(Semaphore::new(64))
+                .acquire_many_owned(1)
+                .await
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    drop(sender);
+
+    let counters = make_writer(&traffic, ack.clone(), "epoch", 0)
+        .run(receiver)
+        .await;
+    assert_eq!(
+        counters.commit_failures, 1,
+        "the writer reported the failure"
+    );
+
+    let summary = probe.take_summary();
+    assert!(
+        summary.is_none(),
+        "run() has not finished yet in this harness"
+    );
+    let counters = probe_counters(&probe);
+    assert_eq!(counters.commit_failures, 1);
+    assert_eq!(counters.tx_commits, 0);
+    // The error returned through `?` while a cycle was open; the guard closed it
+    // as unfinished without inventing a residual.
+    assert_eq!(counters.unfinished_cycles, 1);
+    assert_eq!(
+        probe.take_summary(),
+        None,
+        "an unfinished cycle must not fabricate a summary"
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn install_consumer_probe_is_once_only() {
+    let (mut traffic, path) = setup().await;
+    let first = ConsumerProbe::with_clock(std::sync::Arc::new(FakeClock::new()));
+    let second = ConsumerProbe::with_clock(std::sync::Arc::new(FakeClock::new()));
+    assert!(traffic.install_consumer_probe(first.clone()));
+    assert!(
+        !traffic.install_consumer_probe(second.clone()),
+        "second install is refused"
+    );
+    first.note_commit(CommitSource::Chunk, 1, 1);
+    assert_eq!(probe_counters(traffic.consumer_probe()).rows_accepted, 1);
+    assert_eq!(probe_counters(&second).rows_accepted, 0);
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn consumer_probe_splits_prepare_tx_and_index() {
+    let (mut traffic, path) = setup().await;
+    // A ticking clock, so each real span is non-zero without the test reaching
+    // into probe state.
+    let clock = std::sync::Arc::new(FakeClock::ticking(7));
+    let probe = ConsumerProbe::with_clock(clock.clone());
+    assert!(traffic.install_consumer_probe(probe.clone()));
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    let mut cycle = probe.begin_cycle();
+    writer
+        .apply(batch("epoch", vec![event(1, "epoch", "flow", 4, 1)]))
+        .await
+        .unwrap();
+    cycle.phase(Phase::ApplyLoop);
+    cycle.finish(CycleCounts {
+        events: 1,
+        batches: 1,
+    });
+
+    let phases = probe.phases_for_test();
+    assert!(phases[Phase::Prepare.index()] > 0, "prepare marked");
+    // B1: the local ACK bookkeeping must land in its own phase, not in `index`.
+    assert!(phases[Phase::AckLocal.index()] > 0, "ack_local measured");
+    assert!(phases[Phase::Tx.index()] > 0, "tx marked");
+    assert!(phases[Phase::Index.index()] > 0, "index marked");
+    let total: u64 = phases.iter().sum();
+    assert!(total <= probe.longest_cycle_for_test(), "Σ phases ≤ cycle");
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// Records every ACK Core asked for, and can refuse.
@@ -97,6 +471,21 @@ fn event(seq: u64, epoch: &str, flow: &str, state: i32, revision: u64) -> proto:
     }
 }
 
+/// One durable event delivered as its own batch — the shape a live spool produces,
+/// because `tail` returns whatever is available rather than waiting to fill a batch.
+fn batch_with_sequence(epoch: &str, sequence: u64) -> proto::EventBatch {
+    batch(
+        epoch,
+        vec![event(
+            sequence,
+            epoch,
+            &format!("flow-{sequence}"),
+            proto::CaptureState::Final as i32,
+            1,
+        )],
+    )
+}
+
 fn batch(epoch: &str, events: Vec<proto::Event>) -> proto::EventBatch {
     proto::EventBatch {
         proxy_epoch_id: epoch.into(),
@@ -116,6 +505,7 @@ fn make_writer(traffic: &Traffic, ack: Arc<dyn CaptureAck>, epoch: &str, after: 
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
         resync: CancellationToken::new(),
+        probe: traffic.consumer_probe().clone(),
     }
 }
 
@@ -401,6 +791,7 @@ async fn an_overflowing_window_drops_bounded_and_never_invents_a_gap() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
     };
     // Three out-of-order events cannot all be held. Nothing is committable, so
@@ -468,16 +859,19 @@ async fn an_overflow_commits_the_contiguous_prefix_and_keeps_the_cursor_honest()
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
     };
-    // Sequence 1 is contiguous; 2 fills the window; 3 overflows it.
+    // Sequence 1 is contiguous; the rest jump ahead so the window fills and then
+    // overflows. They are deliberately *not* contiguous with the head: after the fix,
+    // a batch that supplies the expected head drains instead of overflowing.
     let error = writer
         .apply(batch(
             "epoch",
             vec![
                 event(1, "epoch", "flow1", 4, 1),
-                event(2, "epoch", "flow2", 4, 1),
-                event(3, "epoch", "flow3", 4, 1),
+                event(400, "epoch", "flow400", 4, 1),
+                event(401, "epoch", "flow401", 4, 1),
             ],
         ))
         .await
@@ -859,6 +1253,7 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: resync.clone(),
     };
     // 1 and 2 are contiguous, 4/5 jump ahead, 3 is missing so the window fills.
@@ -870,6 +1265,9 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
                 event(2, "epoch", "flow2", 4, 1),
                 event(4, "epoch", "flow4", 4, 1),
                 event(5, "epoch", "flow5", 4, 1),
+                // One more ahead-of-cursor event: after the prefix drains, the head is
+                // the missing 3, so this push is a genuine capacity overflow.
+                event(6, "epoch", "flow6", 4, 1),
             ],
         ))
         .await
@@ -906,6 +1304,7 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
     };
     resumed
@@ -960,6 +1359,7 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: resync.clone(),
     };
     // 1 and 2 are contiguous; 4/5 jump ahead so 3 is missing and the window fills.
@@ -971,6 +1371,9 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
                 event(2, "epoch", "flow2", 4, 1),
                 event(4, "epoch", "flow4", 4, 1),
                 event(5, "epoch", "flow5", 4, 1),
+                // One more ahead-of-cursor event: after the prefix drains, the head is
+                // the missing 3, so this push is a genuine capacity overflow.
+                event(6, "epoch", "flow6", 4, 1),
             ],
         ))
         .await
@@ -1011,6 +1414,7 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
         epoch: "epoch".into(),
         proofs: Vec::new(),
         counters: ConsumerCounters::default(),
+        probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
     };
     resumed
@@ -1038,5 +1442,427 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
     }
 
     drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The production writer loop, not a helper: a backlog of ready single-event batches
+/// must not cost one durable transaction each.
+///
+/// A live spool hands over roughly one event per `tail`, and `synchronous=FULL` makes
+/// every commit an fsync, so a one-batch-per-commit writer is capped at one event per
+/// fsync (team1: fsync ~96/s against ~2 events per batch ⇒ ~192 ev/s ceiling). Draining
+/// what is *already admitted* costs no extra memory (the queue is already bounded) and
+/// no added latency for the first batch.
+#[tokio::test]
+async fn the_writer_commits_a_backlog_of_ready_batches_as_fewer_transactions() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    let (sender, receiver) = mpsc::channel::<Queued>(64);
+    let permits = Arc::new(Semaphore::new(1 << 20));
+    for sequence in 1..=40 {
+        sender
+            .send(Queued {
+                batch: batch_with_sequence("epoch", sequence),
+                _permit: permits.clone().acquire_owned().await.unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    drop(sender);
+    let counters = writer.run(receiver).await;
+
+    assert_eq!(
+        counters.batches, 40,
+        "every delivered batch must still be accounted for"
+    );
+    assert!(
+        counters.commits < 40,
+        "40 ready single-event batches cost {} durable transactions; they must be \
+         coalesced into far fewer, or throughput stays capped at one event per fsync",
+        counters.commits
+    );
+    assert_eq!(
+        counters.committed_events, 40,
+        "coalescing must not drop an event"
+    );
+
+    // ACK only after the durable commit: every acknowledged watermark must already be
+    // readable from SQLite, and never above it.
+    for (epoch, through) in ack.sent() {
+        assert_eq!(
+            cursor(&traffic, &epoch).await,
+            Some(through),
+            "ACKed watermark {through} must already be durable"
+        );
+    }
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(40),
+        "the final durable cursor must cover every event"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Queue `count` single-event batches for `epoch`, starting at `first`, and run the
+/// production writer loop to completion.
+async fn run_backlog(
+    traffic: &Traffic,
+    ack: Arc<Recorder>,
+    epoch: &str,
+    after: u64,
+    batches: Vec<proto::EventBatch>,
+) -> ConsumerCounters {
+    let writer = make_writer(traffic, ack, epoch, after);
+    let (sender, receiver) = mpsc::channel::<Queued>(batches.len().max(1));
+    let permits = Arc::new(Semaphore::new(1 << 22));
+    for batch in batches {
+        sender
+            .send(Queued {
+                batch,
+                _permit: permits.clone().acquire_owned().await.unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    drop(sender);
+    writer.run(receiver).await
+}
+
+#[tokio::test]
+async fn a_grouped_commit_never_spans_an_epoch_change() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    // Old epoch, then a new epoch reusing the same sequence numbers.
+    let batches = vec![
+        batch_with_sequence("old", 1),
+        batch_with_sequence("old", 2),
+        // Distinct flow ids: a new epoch reuses sequence numbers, and reusing the flow
+        // id too would make the rows legitimate duplicates instead of new data.
+        batch("new", vec![event(1, "new", "flow-new-1", 4, 1)]),
+        batch("new", vec![event(2, "new", "flow-new-2", 4, 1)]),
+    ];
+    let counters = run_backlog(&traffic, ack.clone(), "old", 0, batches).await;
+
+    assert_eq!(
+        counters.epoch_resets, 1,
+        "the epoch change must be recorded"
+    );
+    assert_eq!(
+        counters.committed_events, 4,
+        "events from both epochs must be committed"
+    );
+    // Each epoch has its own durable cursor at its own highest sequence.
+    assert_eq!(cursor(&traffic, "old").await, Some(2));
+    assert_eq!(cursor(&traffic, "new").await, Some(2));
+    // An ACK never names a sequence that belongs to the other epoch.
+    for (epoch, through) in ack.sent() {
+        assert!(
+            through <= 2,
+            "ACK {epoch}:{through} is beyond both epochs' committed extent"
+        );
+    }
+    assert!(
+        ack.sent().iter().any(|(e, t)| e == "new" && *t == 2),
+        "the new epoch must be ACKed at its own cursor: {:?}",
+        ack.sent()
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_grouped_commit_respects_the_event_bound() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    // More events than one commit may carry, so the group must split.
+    let total = 300u64;
+    let batches = (1..=total)
+        .map(|sequence| batch_with_sequence("epoch", sequence))
+        .collect();
+    let counters = run_backlog(&traffic, ack.clone(), "epoch", 0, batches).await;
+
+    assert_eq!(counters.committed_events, total, "no event may be dropped");
+    assert!(
+        counters.commits >= 2,
+        "{total} events must not fit in one commit; got {}",
+        counters.commits
+    );
+    assert_eq!(cursor(&traffic, "epoch").await, Some(total));
+    // ACKed watermarks must be non-decreasing and never ahead of the final durable
+    // cursor. "ACK only after commit" is proven separately by the failed-commit test;
+    // re-reading the cursor here would compare against a later, advanced value.
+    let acked: Vec<u64> = ack.sent().iter().map(|(_, through)| *through).collect();
+    assert!(
+        acked.windows(2).all(|pair| pair[0] <= pair[1]),
+        "ACK watermarks must not go backwards: {acked:?}"
+    );
+    assert_eq!(
+        acked.last().copied(),
+        Some(total),
+        "the last ACK must cover every event: {acked:?}"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_grouped_commit_still_records_a_definitive_gap() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    // A proven gap sits between real events inside one drained group.
+    let gap = proto::Event {
+        event_id: "gap".into(),
+        service_id: "svc".into(),
+        // Non-zero: a zero sequence is the live-only path, not a durable proof.
+        capture_sequence: 2,
+        spool_epoch_id: "epoch".into(),
+        payload: Some(Payload::Loss(proto::EventLoss {
+            spool_epoch_id: "epoch".into(),
+            first_sequence: 2,
+            last_sequence: 2,
+            count: 1,
+            reason: "spool_trimmed".into(),
+        })),
+        ..Default::default()
+    };
+    let batches = vec![
+        batch_with_sequence("epoch", 1),
+        batch("epoch", vec![gap]),
+        batch_with_sequence("epoch", 3),
+    ];
+    let counters = run_backlog(&traffic, ack.clone(), "epoch", 0, batches).await;
+
+    assert_eq!(counters.gaps, 1, "the definitive gap must be recorded once");
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(3),
+        "the cursor may skip a provably absent range"
+    );
+    assert_eq!(
+        ack.sent().last(),
+        Some(&("epoch".to_string(), 3)),
+        "the final ACK covers the skipped range"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_poison_event_inside_a_group_is_isolated_and_counted() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut poison = event(2, "epoch", "flow", 4, 1);
+    poison.service_id.clear();
+    let batches = vec![
+        batch_with_sequence("epoch", 1),
+        batch("epoch", vec![poison]),
+        batch_with_sequence("epoch", 3),
+    ];
+    let counters = run_backlog(&traffic, ack.clone(), "epoch", 0, batches).await;
+
+    assert_eq!(
+        counters.rejected, 1,
+        "the poison event must be counted, not silently dropped"
+    );
+    assert_eq!(
+        counters.committed_events, 2,
+        "the valid events in the same group must still be committed"
+    );
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(3),
+        "a poison event must not wedge the cursor"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn no_ack_is_sent_when_the_grouped_commit_fails() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let batches: Vec<_> = (1..=5)
+        .map(|sequence| batch_with_sequence("epoch", sequence))
+        .collect();
+    // Break the commit target so the transaction cannot complete.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TABLE capture_ack;")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let counters = run_backlog(&traffic, ack.clone(), "epoch", 0, batches).await;
+
+    assert_eq!(counters.commit_failures, 1, "the failure must be counted");
+    assert!(
+        ack.sent().is_empty(),
+        "a failed durable commit must never be acknowledged: {:?}",
+        ack.sent()
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// One batch of `events` durable events starting at `first`, all distinct flows.
+fn batch_of(epoch: &str, first: u64, events: u64) -> proto::EventBatch {
+    batch(
+        epoch,
+        (first..first + events)
+            .map(|sequence| {
+                event(
+                    sequence,
+                    epoch,
+                    &format!("flow-{sequence}"),
+                    proto::CaptureState::Final as i32,
+                    1,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A batch that fills the expected gap must not overflow a partly-full window.
+///
+/// This is the shape the earlier `drain_ready` budget could not fix: `apply` pushes
+/// every event of the incoming batch before it drains anything, so the window's
+/// occupancy is `held + batch` at its peak, not `held + budget`. Here the window holds
+/// 200 genuinely out-of-order events (129..=328) and the expected head (1..=128) is
+/// missing; the next wire batch (≤128 events, the protocol cap) supplies that head.
+/// Pushing all of it first needs 200 + 128 = 328 slots and overflows a 256-slot window,
+/// forcing a resync for data that is perfectly processable.
+#[tokio::test]
+async fn a_batch_that_fills_the_expected_gap_does_not_overflow_the_window() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    // 200 out-of-order events, none of them the expected head 1..=128.
+    for sequence in 129..=328u64 {
+        assert!(matches!(
+            writer.window.push(
+                sequence,
+                event(sequence, "epoch", &format!("flow-{sequence}"), 4, 1)
+            ),
+            ReorderOutcome::Held
+        ));
+    }
+    assert_eq!(writer.window.held(), 200, "window should hold 200 events");
+
+    // The next wire batch supplies the missing head 1..=128. Pushed wholesale that is
+    // 200 + 128 = 328 slots in a 256-slot window.
+    writer
+        .apply(batch_of("epoch", 1, 128))
+        .await
+        .expect("filling the expected gap must not force a resync");
+
+    assert_eq!(
+        writer.counters.overflowed, 0,
+        "filling an expected gap is not a capacity overflow"
+    );
+    assert_eq!(
+        writer.counters.last_committed_sequence, 328,
+        "the whole contiguous run 1..=328 must commit"
+    );
+    assert_eq!(cursor(&traffic, "epoch").await, Some(328));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Genuinely out-of-order events beyond the window must still overflow and resync.
+///
+/// The bound is not weakened: capacity is still `DEFAULT_MAX_EVENTS`, so 257 distinct
+/// pending sequences with no expected head cannot all be held.
+#[tokio::test]
+async fn genuinely_out_of_order_events_still_overflow_at_the_capacity_bound() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+
+    // Cursor expects 1; every event is out of order and undrainable.
+    writer
+        .apply(batch_of("epoch", 2, 256))
+        .await
+        .expect("256 undrainable events exactly fill the window, but do not overflow it");
+    // One more truly out-of-order event cannot be held: the bound is unchanged.
+    let error = writer
+        .apply(batch_of("epoch", 258, 1))
+        .await
+        .expect_err("a 257th undrainable event must not fit");
+    assert!(
+        error.downcast_ref::<ResyncRequired>().is_some(),
+        "a real capacity overflow must report a resync, not a commit error"
+    );
+    assert_eq!(writer.counters.overflowed, 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A full group arriving while the next event is already buffered must still commit.
+///
+/// The reorder window holds at most `DEFAULT_MAX_EVENTS` (256) events and
+/// `commit_durable` rejects more than 256 per commit, so the merged group must fit
+/// **both**. Merging a full 256-event group into a window that already holds one event
+/// used to overflow the window and force a needless resync: no data was lost, but a
+/// perfectly valid reorder shape restarted the stream. The merge now respects the
+/// window's remaining capacity, so the group is trimmed and the surplus batch is carried
+/// to the next flush.
+///
+/// Shape: 64 batches of 4 events (the coalescing batch cap is 64, so this is a *full*
+/// group of 256 events) with one event already held in the window at sequence 257.
+#[tokio::test]
+async fn a_full_group_plus_a_held_event_commits_instead_of_resyncing() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    // Capacity equals the number of batches, so preloading never blocks: the consumer
+    // starts only after every batch is queued.
+    let (sender, receiver) = mpsc::channel::<Queued>(64);
+    let permits = Arc::new(Semaphore::new(1 << 22));
+
+    {
+        let mut writer = writer;
+        // One event is already buffered in the window, ahead of the cursor.
+        assert!(matches!(
+            writer
+                .window
+                .push(257, event(257, "epoch", "flow-257", 4, 1)),
+            ReorderOutcome::Held
+        ));
+        // A full group: 64 batches × 4 events = 256 events, the coalescing batch cap
+        // and the commit/window event cap at once.
+        for batch_index in 0..64u64 {
+            sender
+                .send(Queued {
+                    batch: batch_of("epoch", batch_index * 4 + 1, 4),
+                    _permit: permits.clone().acquire_owned().await.unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(sender);
+        let counters = writer.run(receiver).await;
+
+        assert_eq!(
+            counters.overflowed, 0,
+            "a full group plus one held event is a valid shape and must not overflow"
+        );
+        assert_eq!(
+            counters.commit_failures, 0,
+            "no commit may exceed the 256-event cap"
+        );
+        assert_eq!(
+            counters.committed_events, 257,
+            "every event, including the buffered one, must be committed"
+        );
+        assert_eq!(
+            cursor(&traffic, "epoch").await,
+            Some(257),
+            "the durable cursor must reach the last event"
+        );
+        for (_, through) in ack.sent() {
+            assert!(
+                through <= 257,
+                "no ACK beyond the committed extent: {through}"
+            );
+        }
+    }
     std::fs::remove_dir_all(path).unwrap();
 }

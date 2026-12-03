@@ -5,16 +5,17 @@
 //! the one-line `pub mod capture_spool;` export).
 
 use super::{
-    CaptureSpool, CaptureSpoolConfig,
+    CaptureSpool, CaptureSpoolConfig, SpoolObservation, SpoolObserver, SpoolStage,
     admission::QUEUE_BYTES,
     format::SEGMENT_MAX,
     state::{Gate, RangeState},
 };
 use hydra_wire::v1::{self, event::Payload};
+use std::sync::Mutex;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn temp_config(quota: u64) -> (PathBuf, CaptureSpoolConfig) {
@@ -201,6 +202,242 @@ fn sequence_is_assigned_only_on_append() {
     spool.flush_for_test();
     // Only the admitted record consumed a sequence.
     assert_eq!(spool.status().durable_seq, 1);
+    drop(spool);
+    cleanup(&path);
+}
+
+/// One recorded observer call: stage, flow id, direction, ordinal, sequence,
+/// revision, and the single-clock instant at which it was observed.
+type RecordedObservation = (SpoolStage, String, u32, u64, u64, u64, Instant);
+
+/// Captures observer calls so ordering can be asserted without a tracer.
+#[derive(Default)]
+struct Recorder {
+    seen: Mutex<Vec<RecordedObservation>>,
+}
+
+impl Recorder {
+    fn snapshot(&self) -> Vec<RecordedObservation> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl SpoolObserver for Recorder {
+    fn wants(&self, _flow_id: &str) -> bool {
+        true
+    }
+
+    fn observe(&self, observation: SpoolObservation<'_>) {
+        // One process-wide monotonic clock: the attempt and return brackets are
+        // directly comparable, and a writer callback can be interleaved between
+        // them without inventing a negative duration.
+        let at = Instant::now();
+        self.seen.lock().unwrap().push((
+            observation.stage,
+            observation.flow_id.to_owned(),
+            observation.direction as u32,
+            observation.ordinal,
+            observation.sequence,
+            observation.revision,
+            at,
+        ));
+    }
+}
+
+#[test]
+fn a_default_spool_installs_no_observer() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    // Default-off: nothing is composed, so the durable path has no observer to call.
+    assert!(spool.observer.is_none());
+    drop(spool);
+    cleanup(&path);
+}
+
+#[test]
+fn an_observer_sees_attempt_then_admission_then_assignment_then_durability() {
+    let (path, config) = temp_config(1024 * 1024);
+    let recorder = Arc::new(Recorder::default());
+    let spool = CaptureSpool::open_with_observer(&config, recorder.clone()).unwrap();
+
+    let mut admitted = event("svc", 4, 32);
+    admitted.flow_id = "flow-observed".to_owned();
+    if let Some(Payload::Capture(message)) = admitted.payload.as_mut() {
+        message.direction = 2;
+        message.ordinal = 7;
+        message.generation = 4096;
+    }
+    assert_eq!(spool.try_admit(admitted), super::AdmissionOutcome::Admitted);
+
+    wait_until(&spool, "durable", Duration::from_secs(5), |spool| {
+        spool.status().durable_seq >= 1
+    });
+
+    let seen = recorder.snapshot();
+    let stages: Vec<SpoolStage> = seen.iter().map(|(stage, ..)| *stage).collect();
+    // The writer races the relay thread, so `Assigned` (and even `Durable`) can
+    // be observed before the post-send `Admitted` callback. The attempt is
+    // always first, admission is observed exactly once, and assignment precedes
+    // durability. No refused stage is present.
+    assert_eq!(
+        stages.first(),
+        Some(&SpoolStage::AdmitAttempt),
+        "{stages:?}"
+    );
+    for expected in [
+        SpoolStage::Admitted,
+        SpoolStage::Assigned,
+        SpoolStage::Durable,
+    ] {
+        assert_eq!(
+            stages.iter().filter(|stage| **stage == expected).count(),
+            1,
+            "{expected:?} must be observed exactly once: {stages:?}"
+        );
+    }
+    assert!(
+        !stages.contains(&SpoolStage::Dropped),
+        "an admitted event must not be reported dropped: {stages:?}"
+    );
+    let position = |stage: SpoolStage| stages.iter().position(|item| *item == stage).unwrap();
+    assert!(
+        position(SpoolStage::AdmitAttempt) < position(SpoolStage::Admitted),
+        "{stages:?}"
+    );
+    assert!(
+        position(SpoolStage::AdmitAttempt) < position(SpoolStage::Assigned),
+        "{stages:?}"
+    );
+    assert!(
+        position(SpoolStage::Assigned) < position(SpoolStage::Durable),
+        "{stages:?}"
+    );
+    // Timestamp bounds on one clock. `AdmitAttempt` is before the send, so it is
+    // never later than admission, assignment or durability. Assignment is before
+    // durability. `Admitted` is a post-send callback and may legitimately be
+    // observed after `Assigned`/`Durable`; that race is accepted, and queue wait
+    // must be taken from `AdmitAttempt..Admitted`, never `Assigned - Admitted`.
+    let at = |stage: SpoolStage| seen[position(stage)].6;
+    assert!(
+        at(SpoolStage::AdmitAttempt) <= at(SpoolStage::Admitted),
+        "{stages:?}"
+    );
+    assert!(
+        at(SpoolStage::AdmitAttempt) <= at(SpoolStage::Assigned),
+        "{stages:?}"
+    );
+    assert!(
+        at(SpoolStage::Assigned) <= at(SpoolStage::Durable),
+        "{stages:?}"
+    );
+    for (stage, flow, direction, ordinal, sequence, _revision, _at) in seen {
+        assert_eq!(flow, "flow-observed");
+        assert_eq!(direction, 2);
+        assert_eq!(ordinal, 7);
+        match stage {
+            // Attempt and admission are before any sequence exists.
+            SpoolStage::AdmitAttempt | SpoolStage::Admitted => assert_eq!(sequence, 0),
+            // Assignment and durability label the same durable position.
+            SpoolStage::Assigned | SpoolStage::Durable => assert_eq!(sequence, 1),
+            SpoolStage::Dropped => panic!("an admitted event must not be reported dropped"),
+        }
+    }
+
+    drop(spool);
+    cleanup(&path);
+}
+
+#[test]
+fn an_oversized_event_is_attempted_then_dropped_without_a_sequence() {
+    let (path, config) = temp_config(1024 * 1024);
+    let recorder = Arc::new(Recorder::default());
+    let spool = CaptureSpool::open_with_observer(&config, recorder.clone()).unwrap();
+
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 70_000)),
+        super::AdmissionOutcome::Oversize
+    );
+    let seen = recorder.snapshot();
+    let stages: Vec<SpoolStage> = seen.iter().map(|(stage, ..)| *stage).collect();
+    assert_eq!(
+        stages,
+        vec![SpoolStage::AdmitAttempt, SpoolStage::Dropped],
+        "an oversize attempt must never be reported admitted: {seen:?}"
+    );
+    assert_eq!(seen[1].4, 0, "a refused event consumes no sequence");
+
+    drop(spool);
+    cleanup(&path);
+}
+
+#[test]
+fn a_post_reservation_send_failure_is_attempt_then_drop_never_admitted() {
+    let (path, config) = temp_config(1024 * 1024);
+    let gate = Arc::new(Gate::new());
+    let recorder = Arc::new(Recorder::default());
+    // A one-slot channel with a parked writer: the account (4096-event bound)
+    // still admits the second event, so its real `try_send` fails `Full` after
+    // the reservation, exactly the production race this test must cover.
+    let spool = CaptureSpool::open_paused_with_observer(&config, gate.clone(), recorder.clone(), 1)
+        .unwrap();
+    // Declared after `spool` so the guard drops (and releases the writer) first.
+    let mut release = Release {
+        gate: gate.clone(),
+        released: false,
+    };
+
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Admitted
+    );
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::QueueFull
+    );
+
+    let seen = recorder.snapshot();
+    let stages: Vec<SpoolStage> = seen.iter().map(|(stage, ..)| *stage).collect();
+    assert_eq!(
+        stages,
+        vec![
+            SpoolStage::AdmitAttempt,
+            SpoolStage::Admitted,
+            SpoolStage::AdmitAttempt,
+            SpoolStage::Dropped,
+        ],
+        "the refused post-reservation send must never be observed as admitted: {seen:?}"
+    );
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|stage| **stage == SpoolStage::Admitted)
+            .count(),
+        1,
+        "only the successful send may be admitted: {seen:?}"
+    );
+    // The writer is still parked, so neither event has a sequence yet.
+    assert_eq!(spool.status().durable_seq, 0);
+
+    release.release();
+    wait_until(&spool, "durable", Duration::from_secs(5), |spool| {
+        spool.status().durable_seq >= 1
+    });
+    let seen = recorder.snapshot();
+    assert_eq!(
+        seen.iter()
+            .filter(|(stage, ..)| *stage == SpoolStage::Assigned)
+            .count(),
+        1,
+        "only the first event may be assigned: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|(stage, ..)| *stage == SpoolStage::Durable)
+            .count(),
+        1,
+        "only the first event may become durable: {seen:?}"
+    );
+
     drop(spool);
     cleanup(&path);
 }
@@ -738,6 +975,55 @@ async fn a_failed_commit_never_advances_the_durable_fence() {
         replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap()),
         vec![1, 2]
     );
+    drop(spool);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn a_state_write_failure_emits_assigned_but_never_durable() {
+    let (path, config) = temp_config(1024 * 1024);
+    let recorder = Arc::new(Recorder::default());
+    let spool = CaptureSpool::open_with_observer(&config, recorder.clone()).unwrap();
+    // Sequence 1 commits normally, so the observer has a real durable baseline.
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 1);
+
+    // Force `save_state` to fail after the segment append. The batch must be
+    // rolled back and must never be labelled `Durable`, even though the writer
+    // already observed `Assigned` for it.
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.wake_for_test();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while spool.loss().spool_write_error == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(spool.loss().spool_write_error, 1);
+    assert_eq!(spool.status().durable_seq, 1);
+
+    let seen = recorder.snapshot();
+    let durable: Vec<u64> = seen
+        .iter()
+        .filter(|(stage, ..)| *stage == SpoolStage::Durable)
+        .map(|(.., sequence, _revision, _at)| *sequence)
+        .collect();
+    assert_eq!(
+        durable,
+        vec![1],
+        "a failed save_state must never emit Durable: {seen:?}"
+    );
+    let assigned: Vec<u64> = seen
+        .iter()
+        .filter(|(stage, ..)| *stage == SpoolStage::Assigned)
+        .map(|(.., sequence, _revision, _at)| *sequence)
+        .collect();
+    assert!(
+        assigned.contains(&2),
+        "the writer assigned sequence 2 before the state write failed: {seen:?}"
+    );
+
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
     drop(spool);
     cleanup(&path);
 }

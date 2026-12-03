@@ -19,11 +19,16 @@
 use super::request;
 use crate::modules::traffic::{
     DurableBatch, LossRow, Traffic,
-    ingest::{DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENTS, ReorderOutcome, ReorderWindow},
+    ingest::{
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENTS, ReorderOutcome, ReorderWindow,
+        consumer_probe::{CommitSource, ConsumerProbe, CycleCounts, Phase, TARGET},
+        probe_trace::IngestTrace,
+    },
 };
 use hydra_wire::v1;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 /// Capture protocol version Core requires for the durable path.
@@ -52,6 +57,16 @@ impl std::fmt::Display for ResyncRequired {
 impl std::error::Error for ResyncRequired {}
 /// Pending definitive gap proofs held while the cursor catches up.
 const MAX_PENDING_PROOFS: usize = 32;
+
+/// How many already-admitted batches one durable transaction may cover.
+///
+/// This bounds the *commit's* SQL work, not memory: the receive queue is already
+/// bounded by `ConsumerConfig::queue_batches`/`queue_bytes`, and a drained batch
+/// releases its byte permit exactly as it did before.
+const MAX_COALESCE_BATCHES: usize = 64;
+
+/// Hard cap on events per durable commit, matching `commit_durable`'s own bound.
+const MAX_EVENTS_PER_COMMIT: usize = 256;
 
 /// Bounded receive queue (design §10.1: count *and* bytes).
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +114,13 @@ pub trait CaptureAck: Send + Sync {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConsumerCounters {
     pub batches: u64,
+    /// Durable transactions actually executed.
+    ///
+    /// Compared with `batches` this is the coalescing factor. With
+    /// `synchronous=FULL` every commit is an fsync, so commits per second is the
+    /// ceiling of this path; a live spool delivers roughly one event per `tail`,
+    /// so a one-batch-per-commit writer can never outrun one event per fsync.
+    pub commits: u64,
     pub committed_events: u64,
     pub duplicates: u64,
     pub rejected: u64,
@@ -126,6 +148,10 @@ pub struct CaptureConsumer {
     ack: Arc<dyn CaptureAck>,
     shutdown: CancellationToken,
     config: ConsumerConfig,
+    /// The process's one capture probe, installed by `app.rs` before this
+    /// consumer was spawned. Cloned, so the writer can mark phases without
+    /// borrowing `traffic` mutably.
+    probe: ConsumerProbe,
 }
 
 impl CaptureConsumer {
@@ -136,18 +162,30 @@ impl CaptureConsumer {
         shutdown: CancellationToken,
         config: ConsumerConfig,
     ) -> Self {
+        // No environment read here: `app.rs` installs the probe once for the
+        // whole process, so a reconnect cannot re-read it or reset its counters.
+        let probe = traffic.consumer_probe().clone();
         Self {
             traffic,
             socket,
             ack,
             shutdown,
             config,
+            probe,
         }
     }
 
     /// Supervise the stream until shutdown. Reconnects with a bounded backoff;
     /// a Proxy without capture capability is waited for, never busy-looped.
+    ///
+    /// The probe summary is finished **here**, after every session has ended, so a
+    /// mid-run reconnect can never consume it early.
     pub async fn run(self) {
+        self.run_inner().await;
+        self.probe.finish();
+    }
+
+    async fn run_inner(&self) {
         loop {
             if self.shutdown.is_cancelled() {
                 return;
@@ -214,33 +252,46 @@ impl CaptureConsumer {
                 proofs: Vec::new(),
                 counters: ConsumerCounters::default(),
                 resync: resync.clone(),
+                probe: self.probe.clone(),
             }
             .run(receiver),
         );
         let result = self.read(stream, sender, bytes, resync).await;
         // Dropping the sender closes the writer; wait for its final commit so a
         // shutdown never abandons a batch mid-transaction.
-        writer
+        let counters = writer
             .await
             .map_err(|error| anyhow::anyhow!("capture writer task: {error}"))?;
+        tracing::debug!(
+            batches = counters.batches,
+            commits = counters.commits,
+            committed_events = counters.committed_events,
+            acks = counters.acks,
+            commit_failures = counters.commit_failures,
+            last_committed_sequence = counters.last_committed_sequence,
+            "durable capture writer finished"
+        );
         result
     }
 
     /// Reader half: validate, bound and enqueue. Never touches SQLite.
-    async fn read(
+    async fn read<S>(
         &self,
-        mut stream: tonic::Streaming<v1::EventBatch>,
+        mut stream: S,
         sender: mpsc::Sender<Queued>,
         bytes: Arc<Semaphore>,
         resync: CancellationToken,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        S: Stream<Item = Result<v1::EventBatch, tonic::Status>> + Unpin,
+    {
         loop {
             let batch = tokio::select! {
                 _ = self.shutdown.cancelled() => return Ok(()),
                 // A required resync invalidates this stream's position.
                 _ = resync.cancelled() => return Ok(()),
-                next = stream.message() => match next? {
-                    Some(batch) => batch,
+                next = stream.next() => match next {
+                    Some(batch) => batch?,
                     None => return Ok(()),
                 },
             };
@@ -248,25 +299,80 @@ impl CaptureConsumer {
                 batch.events.len() <= self.config.max_batch_events,
                 "capture batch exceeds the configured event cap"
             );
+            // Network receive: recorded on the trace clock the instant the
+            // stream yielded the batch, before any queue wait. A whole delivery
+            // shares this instant, so its bounds are equal here. The exact
+            // source epoch is captured now: the batch is moved into the queue
+            // below, and an absent epoch stays unknown rather than matching
+            // another absent epoch.
+            let trace = IngestTrace::global();
+            let tracing = trace.enabled();
+            let epoch = if tracing {
+                batch_epoch_id(&batch).map(str::to_owned)
+            } else {
+                None
+            };
+            let (first_seq, last_seq) = if tracing {
+                seq_range(&batch.events)
+            } else {
+                (0, 0)
+            };
+            if first_seq > 0
+                && let (Some(epoch), Some(us)) = (epoch.as_deref(), trace.now_us())
+            {
+                trace.note_recv(epoch, first_seq, last_seq, us);
+            }
             let weight = batch.events.iter().map(weight).sum::<usize>().max(1);
             let wanted = weight.min(self.config.queue_bytes.max(1));
             // Byte-accounted backpressure: await capacity, never drop silently.
             let permit = tokio::select! {
                 _ = self.shutdown.cancelled() => return Ok(()),
+                _ = resync.cancelled() => return Ok(()),
                 permit = bytes.clone().acquire_many_owned(wanted as u32) => permit?,
             };
-            if sender
-                .send(Queued {
+            // The admission instant is recorded before the send so a fast writer
+            // cannot merge the group before its admission exists. A cancelled
+            // send never commits, so the stale group is harmless.
+            if first_seq > 0
+                && let (Some(epoch), Some(us)) = (epoch.as_deref(), trace.now_us())
+            {
+                trace.note_admit(epoch, first_seq, last_seq, us);
+            }
+            // Stop admitting on cancellation; dropping sender closes the writer
+            // queue, whose already-admitted prefix still drains through FULL
+            // commits. This batch has not been ACKed and remains replayable.
+            let sent = tokio::select! {
+                _ = self.shutdown.cancelled() => return Ok(()),
+                _ = resync.cancelled() => return Ok(()),
+                result = sender.send(Queued {
                     batch,
                     _permit: permit,
-                })
-                .await
-                .is_err()
-            {
+                }) => result,
+            };
+            if sent.is_err() {
                 return Ok(());
             }
         }
     }
+}
+
+/// First and last non-live spool sequence in a delivered batch.
+fn seq_range(events: &[v1::Event]) -> (u64, u64) {
+    let mut first = 0u64;
+    let mut last = 0u64;
+    for sequence in events
+        .iter()
+        .map(|event| event.capture_sequence)
+        .filter(|sequence| *sequence > 0)
+    {
+        first = if first == 0 {
+            sequence
+        } else {
+            first.min(sequence)
+        };
+        last = last.max(sequence);
+    }
+    (first, last)
 }
 
 /// Writer half: reorder, commit, then ACK.
@@ -281,35 +387,171 @@ struct Writer {
     counters: ConsumerCounters,
     /// Cancelled when the session must restart from the committed cursor.
     resync: CancellationToken,
+    /// The installed consumer probe, cloned so marking a phase never borrows
+    /// `traffic` mutably alongside `apply(&mut self)`.
+    probe: ConsumerProbe,
 }
 
 impl Writer {
-    async fn run(mut self, mut receiver: mpsc::Receiver<Queued>) {
-        while let Some(queued) = receiver.recv().await {
-            self.counters.batches += 1;
-            // The queue permit is released when `queued` drops: the writer holds
-            // at most one batch of decoded work at a time.
-            if let Err(error) = self.apply(queued.batch).await {
+    async fn run(mut self, mut receiver: mpsc::Receiver<Queued>) -> ConsumerCounters {
+        // A batch that belongs to a different epoch is held back so the epoch reset
+        // keeps its own durable statement.
+        let mut pending: Option<v1::EventBatch> = None;
+        let probe = self.probe.clone();
+        loop {
+            // One bounded snapshot attempt at the loop top, before `begin_cycle`,
+            // so it never runs inside a phase and costs nothing on the fast path.
+            // Consequence, stated rather than glossed: no cycle is open at this
+            // point, so `open_phase` honestly reports `none`. An in-flight phase
+            // is visible only through the cumulative totals and the final flush.
+            if let Some(line) = probe.maybe_snapshot() {
+                tracing::info!(target: TARGET, %line, "core consumer probe snapshot");
+            }
+            // The guard closes this cycle on every exit path, including the
+            // `return` arms below and any `?` inside `apply`.
+            let mut cycle = probe.begin_cycle();
+            let first = match pending.take() {
+                Some(batch) => batch,
+                None => match receiver.recv().await {
+                    Some(queued) => queued.batch,
+                    None => return self.counters,
+                },
+            };
+            cycle.phase(Phase::Merge);
+            let (batch, batches) = self.drain_ready(first, &mut receiver, &mut pending);
+            let events = batch.events.len().min(u32::MAX as usize) as u32;
+            cycle.phase(Phase::ApplyLoop);
+            self.counters.batches += batches;
+            // The queue permits were released as the batches were taken, so the
+            // writer holds decoded work for one commit at a time and the receive
+            // queue stays bounded exactly as before.
+            // Only a cycle whose work completed may report a residual. On error
+            // the guard is dropped instead, which records the cycle as unfinished
+            // and invents nothing for the time it did not account.
+            if let Err(error) = self.apply(batch).await {
+                drop(cycle);
                 if error.downcast_ref::<ResyncRequired>().is_some() {
                     // The committable prefix is already durable and ACKed; the
                     // dropped tail can only be re-requested on a new stream.
                     tracing::info!(%error, "capture stream resync requested");
                     self.resync.cancel();
-                    return;
+                    return self.counters;
                 }
                 // No ACK and no cursor move: the spool keeps the range and replay
                 // retries from the last committed cursor.
                 self.counters.commit_failures += 1;
                 tracing::warn!(%error, "durable capture commit failed; not acknowledging");
                 self.resync.cancel();
-                return;
+                return self.counters;
             }
+            cycle.finish(CycleCounts {
+                events,
+                batches: batches.min(u32::MAX as u64) as u32,
+            });
+        }
+    }
+
+    /// Merge the batches that are **already admitted** into the first one.
+    ///
+    /// A live spool hands over roughly one event per `tail` call, and
+    /// `synchronous=FULL` makes every durable commit an fsync. Committing per
+    /// delivered batch therefore caps this path at one event per fsync (team1:
+    /// ~96 fsync/s at ~2 events per batch). Draining what is already queued costs
+    /// no extra memory and adds no latency to the first batch: `try_recv` never
+    /// waits, so the first batch is committed as soon as it is delivered.
+    ///
+    /// Returns the merged batch and how many delivered batches it represents.
+    fn drain_ready(
+        &self,
+        first: v1::EventBatch,
+        receiver: &mut mpsc::Receiver<Queued>,
+        pending: &mut Option<v1::EventBatch>,
+    ) -> (v1::EventBatch, u64) {
+        let mut batch = first;
+        let mut batches = 1u64;
+        let mut events = batch.events.len();
+        let epoch = batch_epoch(&batch);
+        // The merged batch is pushed into the reorder window, which is itself bounded.
+        // Merging past the window's remaining capacity would overflow it on the first
+        // push and force a resync for a shape that is perfectly valid — a full group
+        // arriving while the next event is already buffered. Bound by whichever is
+        // smaller: the commit's event cap, or the room left in the window.
+        let budget = MAX_EVENTS_PER_COMMIT.min(self.window.free_events().max(1));
+        while batches < MAX_COALESCE_BATCHES as u64 && events < budget {
+            let next = match receiver.try_recv() {
+                Ok(queued) => queued.batch,
+                // Empty or disconnected: commit what we have, never wait.
+                Err(_) => break,
+            };
+            let next_epoch = batch_epoch(&next);
+            // An epoch change must not be coalesced: `apply` commits the reset as its
+            // own statement so the loss row cannot be interleaved with rows from the
+            // previous epoch.
+            if !epoch.is_empty() && !next_epoch.is_empty() && next_epoch != epoch {
+                *pending = Some(next);
+                break;
+            }
+            if events + next.events.len() > budget {
+                *pending = Some(next);
+                break;
+            }
+            events += next.events.len();
+            batches += 1;
+            batch.events.extend(next.events);
+        }
+        // Merge the per-delivery receive/admit bounds into one group for this
+        // writer batch, keyed by the merged batch's exact epoch. If any
+        // constituent is missing or lacks a bound, the merge clears that bound
+        // rather than presenting a partial set as exact.
+        let trace = IngestTrace::global();
+        if trace.enabled() {
+            let (first, last) = seq_range(&batch.events);
+            if first > 0
+                && let Some(epoch) = batch_epoch_id(&batch)
+            {
+                trace.merge_group(epoch, first, last);
+            }
+        }
+        (batch, batches)
+    }
+
+    /// Move every releasable event from the reorder window into `run`.
+    ///
+    /// Bounded by the commit cap, so the run never exceeds what `commit_durable`
+    /// accepts: a surplus stays in the window and is committed by the next flush, with
+    /// the cursor already advanced over what was committed.
+    fn release_contiguous(&mut self, run: &mut Vec<v1::Event>, through: &mut u64) {
+        while run.len() < MAX_EVENTS_PER_COMMIT {
+            let Some(event) = self.window.take(*through + 1) else {
+                break;
+            };
+            *through = (*through).max(event.capture_sequence);
+            run.push(event);
         }
     }
 
     /// Apply one delivered batch: epoch check, reorder, commit, ACK.
     async fn apply(&mut self, batch: v1::EventBatch) -> anyhow::Result<()> {
         let batch_epoch = batch_epoch(&batch);
+        if !batch_epoch.is_empty() {
+            // The probe's epoch label follows the data actually delivered, so a
+            // resync shows up as `epoch_changed` instead of merging two series.
+            self.traffic.consumer_probe().set_epoch(&batch_epoch);
+        }
+        // The writer has taken the merged batch off the channel. This is the
+        // dequeue instant for every event in the merged group. It is keyed by
+        // the **incoming** batch epoch, not the writer's current epoch: the
+        // epoch reset below must not relabel a dequeue from the new epoch.
+        let trace = IngestTrace::global();
+        if trace.enabled() {
+            let (first, last) = seq_range(&batch.events);
+            if first > 0
+                && !batch_epoch.is_empty()
+                && let Some(us) = trace.now_us()
+            {
+                trace.note_dequeue(&batch_epoch, first, last, us);
+            }
+        }
         if self.epoch.is_empty() && !batch_epoch.is_empty() {
             // A fresh Core has no committed epoch yet: adopt the spool's epoch
             // without inventing a loss, since nothing was dropped.
@@ -318,7 +560,11 @@ impl Writer {
             // Epoch change resets the cursor with an explicit loss row, never a
             // silent renumber (design §9.10).
             let dropped = self.window.reset(0);
-            self.traffic
+            // This commit is a real transaction with its own failure class: a `?`
+            // here would lose it before `commit_chunk` ever runs, so it is recorded
+            // explicitly and the error is still propagated unchanged.
+            let reset = self
+                .traffic
                 .commit_durable(DurableBatch {
                     epoch: batch_epoch.clone(),
                     through_sequence: 0,
@@ -333,7 +579,17 @@ impl Writer {
                         bytes_rejected: 0,
                     }],
                 })
-                .await?;
+                .await;
+            match reset {
+                Ok(_) => self
+                    .traffic
+                    .consumer_probe()
+                    .note_commit(CommitSource::EpochReset, 0, 0),
+                Err(error) => {
+                    self.traffic.consumer_probe().note_commit_failure();
+                    return Err(error);
+                }
+            }
             self.counters.epoch_resets += 1;
             self.epoch = batch_epoch;
             self.next_expected = 1;
@@ -351,13 +607,17 @@ impl Writer {
             if sequence == 0 {
                 // Live-only: ingest for visibility, but it cannot advance ACK.
                 self.counters.live_only += 1;
-                let _ = self
+                self.traffic.consumer_probe().phase(Phase::Live);
+                let ingested = self
                     .traffic
                     .ingest(v1::EventBatch {
                         events: vec![event],
                         ..Default::default()
                     })
-                    .await;
+                    .await
+                    .is_ok();
+                self.traffic.consumer_probe().note_live(ingested);
+                self.traffic.consumer_probe().phase(Phase::ApplyLoop);
                 continue;
             }
             if let Some((first, last)) = loss_range(&event) {
@@ -367,6 +627,16 @@ impl Writer {
                     self.proofs.remove(0);
                 }
                 continue;
+            }
+            // Make room before inserting when the window is at capacity.
+            //
+            // `apply` pushes the whole batch before it drains, so occupancy peaks at
+            // `held + batch`. A batch that supplies the *expected head* is processable
+            // and must not overflow: each such event becomes contiguous the moment it
+            // lands, so releasing the head first keeps occupancy bounded without
+            // widening the window. Genuinely out-of-order events still overflow.
+            if self.window.free_events() == 0 {
+                self.release_contiguous(&mut run, &mut through);
             }
             match self.window.push(sequence, event) {
                 ReorderOutcome::Duplicate => self.counters.duplicates += 1,
@@ -398,14 +668,14 @@ impl Writer {
             }
         }
 
-        // Release the rest of the contiguous run, then apply any proof the new
-        // position reaches, and drain again: a proven gap can uncover buffered
-        // events that become contiguous.
+        // Release the contiguous run, apply any proof the new position reaches, and
+        // commit in **bounded chunks**. A drain is capped at `MAX_EVENTS_PER_COMMIT`
+        // because `commit_durable` rejects more, so a batch that fills a large expected
+        // gap needs several commits. Each chunk is committed (and only then ACKed) at
+        // its own cursor, so a later failure can never acknowledge beyond the last
+        // durable chunk: replay resumes there and duplicates are rejected by sequence.
         loop {
-            while let Some(event) = self.window.take(through + 1) {
-                through = through.max(event.capture_sequence);
-                run.push(event);
-            }
+            self.release_contiguous(&mut run, &mut through);
             let mut progressed = false;
             let mut remaining = Vec::new();
             for (first, last, reason) in std::mem::take(&mut self.proofs) {
@@ -432,22 +702,51 @@ impl Writer {
                 }
             }
             self.proofs = remaining;
-            if !progressed {
+
+            if run.is_empty() && losses.is_empty() {
+                if progressed {
+                    // A proven gap uncovered buffered events: drain again.
+                    continue;
+                }
                 break;
             }
+            self.commit_chunk(
+                std::mem::take(&mut run),
+                std::mem::take(&mut losses),
+                through,
+            )
+            .await?;
         }
 
-        if run.is_empty() && losses.is_empty() {
-            if let Some(dropped) = resync {
-                return Err(ResyncRequired {
-                    committed: self.next_expected.saturating_sub(1),
-                    dropped,
-                }
-                .into());
+        if let Some(dropped) = resync {
+            // Everything committable is durable (and ACKed chunk by chunk). The dropped
+            // tail is only recoverable from a fresh stream at the committed cursor, so
+            // end this session explicitly. This must be evaluated even after an ACK
+            // failure: the reader would otherwise keep consuming a stream that has
+            // already passed the discarded sequences, stalling until the window fills
+            // again. On reconnect the cursor is committed and the ACK is retried.
+            return Err(ResyncRequired {
+                committed: self.next_expected.saturating_sub(1),
+                dropped,
             }
-            return Ok(());
+            .into());
         }
-        let outcome = self
+        Ok(())
+    }
+
+    /// Durably commit one bounded chunk, then ACK at its cursor.
+    ///
+    /// The ACK follows the commit unconditionally: a chunk that did not commit never
+    /// advances the watermark, so replay resumes from the last durable prefix and the
+    /// spool resends only what is missing.
+    async fn commit_chunk(
+        &mut self,
+        run: Vec<v1::Event>,
+        losses: Vec<LossRow>,
+        through: u64,
+    ) -> anyhow::Result<()> {
+        let delivered = run.len().min(u32::MAX as usize) as u32;
+        let outcome = match self
             .traffic
             .commit_durable(DurableBatch {
                 epoch: self.epoch.clone(),
@@ -455,7 +754,27 @@ impl Writer {
                 events: run,
                 losses,
             })
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A rolled-back transaction is not a commit and accepted no rows.
+                self.traffic.consumer_probe().note_commit_failure();
+                return Err(error);
+            }
+        };
+        self.traffic.consumer_probe().note_commit(
+            CommitSource::Chunk,
+            delivered,
+            outcome.accepted.min(u32::MAX as usize) as u32,
+        );
+        // Local ACK bookkeeping opens here, right after the commit returned and
+        // before the counters/window/cursor block, so that block is attributed to
+        // `ack_local` instead of inflating `index` (which closes inside
+        // `commit_durable`).
+        let probe = self.traffic.consumer_probe();
+        probe.phase(Phase::AckLocal);
+        self.counters.commits += 1;
         // Keep the window's duplicate floor in step with the committed cursor.
         self.window.drain_contiguous(through + 1);
         self.counters.committed_events += outcome.accepted as u64;
@@ -465,7 +784,10 @@ impl Writer {
         self.next_expected = through + 1;
         self.counters.last_committed_sequence = through;
         // Only now, after the commit returned, may the watermark advance.
-        match self.ack.ack(self.epoch.clone(), through).await {
+        probe.phase(Phase::AckRpc);
+        let acked = self.ack.ack(self.epoch.clone(), through).await;
+        probe.note_ack(acked.is_ok());
+        match acked {
             Ok(()) => self.counters.acks += 1,
             Err(error) => {
                 // A failed ACK costs a replay, never correctness: the cursor is
@@ -474,31 +796,27 @@ impl Writer {
                 tracing::debug!(%error, through, "capture ACK failed; replay will resend");
             }
         }
-        if let Some(dropped) = resync {
-            // Everything committable is durable (and ACKed when the transport
-            // allowed it). The dropped tail is only recoverable from a fresh
-            // stream at the committed cursor, so end this session explicitly.
-            // This must be evaluated even after an ACK failure: the reader would
-            // otherwise keep consuming a stream that has already passed the
-            // discarded sequences, stalling until the window fills again. On
-            // reconnect the cursor is committed and the ACK is retried.
-            return Err(ResyncRequired {
-                committed: self.next_expected.saturating_sub(1),
-                dropped,
-            }
-            .into());
-        }
+        probe.phase(Phase::ApplyLoop);
         Ok(())
     }
 }
 
 /// Spool epoch of a batch: the events own it, the batch id is the fallback.
 fn batch_epoch(batch: &v1::EventBatch) -> String {
+    batch_epoch_id(batch).unwrap_or_default().to_owned()
+}
+
+/// The exact source epoch, or `None` when both the events and the batch id are
+/// empty. Tracing uses this form so two absent epochs are never treated as the
+/// same epoch; the data path keeps the existing empty-string semantics.
+fn batch_epoch_id(batch: &v1::EventBatch) -> Option<&str> {
     batch
         .events
         .iter()
-        .find_map(|event| (!event.spool_epoch_id.is_empty()).then(|| event.spool_epoch_id.clone()))
-        .unwrap_or_else(|| batch.proxy_epoch_id.clone())
+        .find_map(|event| {
+            (!event.spool_epoch_id.is_empty()).then_some(event.spool_epoch_id.as_str())
+        })
+        .or_else(|| (!batch.proxy_epoch_id.is_empty()).then_some(batch.proxy_epoch_id.as_str()))
 }
 
 /// A spool `EventLoss` that names a sequence range is definitive proof.

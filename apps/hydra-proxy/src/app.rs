@@ -207,6 +207,61 @@ pub async fn run(mut config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compose the spool observer with the probe tracer.
+///
+/// The spool owns only primitives; this adapter is the single place where the
+/// durable path learns about `ProbeTrace`. It is installed only when the tracer
+/// is enabled, so the default path has no observer, no allocation and no call.
+struct ProbeSpoolObserver;
+
+impl crate::telemetry::capture_spool::SpoolObserver for ProbeSpoolObserver {
+    fn wants(&self, flow_id: &str) -> bool {
+        use crate::inspection::capture::probe_trace::ProbeTrace;
+        let trace = ProbeTrace::global();
+        trace.enabled() && trace.pinned(flow_id)
+    }
+
+    fn observe(&self, observation: crate::telemetry::capture_spool::SpoolObservation<'_>) {
+        use crate::inspection::capture::probe_trace::{MessageKey, Pass, ProbeTrace, Stage};
+        use crate::telemetry::capture_spool::SpoolStage;
+        let trace = ProbeTrace::global();
+        if !trace.enabled() || !trace.pinned(observation.flow_id) {
+            return;
+        }
+        let stage = match observation.stage {
+            SpoolStage::AdmitAttempt => Stage::SpoolAdmitAttempt,
+            SpoolStage::Admitted => Stage::SpoolAdmitOk,
+            SpoolStage::Dropped => Stage::SpoolAdmitDrop,
+            SpoolStage::Assigned => Stage::SpoolAssigned,
+            SpoolStage::Durable => Stage::SpoolDurable,
+        };
+        // CaptureState codes: final/aborted/opaque/incomplete are terminal.
+        let pass = if matches!(observation.state, 4..=7) {
+            Pass::Final
+        } else {
+            Pass::Milestone
+        };
+        let key = MessageKey {
+            flow_id: observation.flow_id.to_owned(),
+            direction: observation.direction,
+            ordinal: observation.ordinal,
+        };
+        // The spool emits `AdmitAttempt` before its checks and `Admitted` only
+        // after a successful `try_send`. `Assigned` may be observed before the
+        // post-send `Admitted` callback because the writer races this thread;
+        // the queue wait is therefore bracketed by `AdmitAttempt` and
+        // `Admitted`, never computed as `Assigned - Admitted`.
+        let _ = trace.mark_revision(
+            stage,
+            &key,
+            pass,
+            observation.generation,
+            observation.sequence,
+            Some(observation.revision),
+        );
+    }
+}
+
 /// Open the capture store, its reparse workers and the durable event spool.
 ///
 /// Path resolution: the configured root wins, else the installed default
@@ -236,11 +291,23 @@ fn open_capture(
     tracing::info!(path = %store.0.display(), "capture store opened");
     let store = store.1;
 
+    let observer: Option<std::sync::Arc<dyn crate::telemetry::capture_spool::SpoolObserver>> =
+        if crate::inspection::capture::probe_trace::ProbeTrace::global().enabled() {
+            Some(std::sync::Arc::new(ProbeSpoolObserver))
+        } else {
+            None
+        };
     let spool = with_fallback(
         &config.capture.spool_path(),
         state_directory.join("capture-spool"),
         "capture-spool",
-        |path| CaptureSpool::open(&config.capture.spool_config_at(path.to_path_buf())),
+        |path| {
+            let config = config.capture.spool_config_at(path.to_path_buf());
+            match &observer {
+                Some(observer) => CaptureSpool::open_with_observer(&config, observer.clone()),
+                None => CaptureSpool::open(&config),
+            }
+        },
     )?;
     tracing::info!(
         path = %spool.0.display(),

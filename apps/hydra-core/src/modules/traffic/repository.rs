@@ -21,6 +21,9 @@ pub struct Traffic {
     pub(crate) searches: Arc<Semaphore>,
     pub(crate) live: Arc<LiveSockets>,
     runtime: Arc<Runtime>,
+    /// Bounded capture-consumer wall-clock probe. Default OFF; owned per instance
+    /// (never a process-wide static) so two instances cannot share counters.
+    consumer_probe: crate::modules::traffic::ingest::consumer_probe::ConsumerProbe,
 }
 /// Process-local, traffic-owned (never a static) socket accounting.
 #[derive(Default)]
@@ -197,6 +200,8 @@ impl Traffic {
             searches: Arc::new(Semaphore::new(2)),
             live: Arc::new(LiveSockets::default()),
             runtime: Arc::new(Runtime::default()),
+            consumer_probe:
+                crate::modules::traffic::ingest::consumer_probe::ConsumerProbe::disabled(),
         })
     }
     /// Attach process wiring used by Streams (Proxy socket and highlight pattern).
@@ -1018,6 +1023,28 @@ fn capture_frame(row: &Value, outcome: UpsertOutcome) -> anyhow::Result<Value> {
     Ok(Value::Object(frame))
 }
 
+#[cfg(test)]
+mod probe_frame_tests {
+    use super::*;
+    use crate::modules::traffic::ingest::probe_trace::{IngestTrace, Stage};
+
+    #[test]
+    fn actual_published_capture_frame_retains_probe_identity_and_terminal_fact() {
+        let trace = IngestTrace::with_path("/p/zzprobe");
+        let row = json!({
+            "flow_id": "probe-flow", "message_id": "probe-flow:1:0",
+            "direction": 1, "ordinal": 0, "generation": 128,
+            "revision": 3, "terminal": true, "parse_state": "final",
+            "fields": {"http.path": {"type": "string", "value": "/p/zzprobe123/fixed"}}
+        });
+        let published = capture_frame(&row, UpsertOutcome::Inserted).unwrap();
+        assert!(trace.mark_rows_at(&[published], Stage::CommitEnd, 1, Some(0)));
+        let summary = trace.flush().unwrap();
+        assert!(summary.contains("flow=probe-flow dir=1 ord=0"));
+        assert!(summary.contains("gen128rev3t1"));
+    }
+}
+
 /// True when a bounded maintenance pass could not free this service's budget.
 ///
 /// The flag is cleared by the next pass that fits, so a service resumes as soon
@@ -1552,6 +1579,28 @@ impl Traffic {
     /// The caller may ACK `through_sequence` only after this returns `Ok`: the
     /// rows, the poison/gap aggregates and `capture_ack` all become durable in
     /// the same `COMMIT`, so an ACK can never outrun the data it covers.
+    /// The capture-consumer probe owned by this `Traffic`.
+    pub(crate) fn consumer_probe(
+        &self,
+    ) -> &crate::modules::traffic::ingest::consumer_probe::ConsumerProbe {
+        &self.consumer_probe
+    }
+
+    /// Install the probe once. A second install is refused (returns `false`) rather
+    /// than replacing a live probe or panicking: `spawn_capture_consumer` builds a
+    /// fresh consumer after every session ends, and a debug assertion there would
+    /// turn a normal reconnect into a crash.
+    pub(crate) fn install_consumer_probe(
+        &mut self,
+        probe: crate::modules::traffic::ingest::consumer_probe::ConsumerProbe,
+    ) -> bool {
+        if self.consumer_probe.enabled() {
+            return false;
+        }
+        self.consumer_probe = probe;
+        true
+    }
+
     pub async fn commit_durable(&self, batch: DurableBatch) -> anyhow::Result<DurableOutcome> {
         anyhow::ensure!(!batch.epoch.is_empty(), "durable batch needs an epoch");
         anyhow::ensure!(batch.epoch.len() <= 128, "invalid epoch");
@@ -1562,6 +1611,50 @@ impl Traffic {
             events,
             losses,
         } = batch;
+        // Tracing keeps its own copy of the exact epoch: `epoch` moves into the
+        // transaction closure below, and a row's group must be selected by the
+        // epoch this commit actually wrote, never by a later writer state.
+        let probe_epoch = epoch.clone();
+        // Opt-in probe trace: a process-wide singleton, so the epoch spans the whole
+        // run and nothing is constructed, read from the environment or allocated here
+        // unless tracing is on. `mark_rows` selects the probe row out of the batch by
+        // its request path, never "the first flow id".
+        let probe = super::ingest::probe_trace::IngestTrace::global();
+        let tracing = probe.enabled();
+        // The receive/queue group is keyed by the spool sequence range. Capture
+        // the range before `events` is consumed; the prepare-begin instant is a
+        // real timestamp attached to the published row afterwards.
+        let batch_first = if tracing {
+            events
+                .iter()
+                .map(|event| event.capture_sequence)
+                .filter(|sequence| *sequence > 0)
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let batch_last = if tracing {
+            events
+                .iter()
+                .map(|event| event.capture_sequence)
+                .filter(|sequence| *sequence > 0)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if batch_first > 0
+            && let Some(us) = probe.now_us()
+        {
+            probe.note_prepare_begin(&probe_epoch, batch_first, batch_last, us);
+        }
+        // r12 wall-clock accounting. Production `commit_durable` callers are only
+        // the capture consumer (`capture.rs` epoch reset and chunk commit); every
+        // other caller is a test, and `Traffic::ingest` uses its own transaction,
+        // so these marks describe the consumer and nothing else.
+        self.consumer_probe()
+            .phase(crate::modules::traffic::ingest::consumer_probe::Phase::Prepare);
         // Validate and project before the transaction: one poison event is
         // counted and dropped, never a whole batch.
         let mut prepared = Vec::with_capacity(events.len());
@@ -1585,7 +1678,43 @@ impl Traffic {
                 }
             }
         }
+        // Batch start, taken before the transaction. No identity is needed yet: it is a
+        // real timestamp that is later attached to whichever row actually published,
+        // which is what keeps Begin valid when the accepted revision differs from the
+        // prepared one. Off when tracing is disabled.
+        let batch_start_us = if tracing {
+            probe.batch_start_us()
+        } else {
+            None
+        };
+        // The committed chunk's spool range. It can be narrower than the
+        // delivered range because live-only/poison events were rejected, so use
+        // the prepared sequences, not the input ones. The same range selects the
+        // receive/queue/prepare group for the rows this transaction publishes.
+        let prepared_range = if tracing {
+            let first = prepared
+                .iter()
+                .map(|item| item.sequence())
+                .filter(|sequence| *sequence > 0)
+                .min()
+                .unwrap_or(0);
+            let last = prepared
+                .iter()
+                .map(|item| item.sequence())
+                .filter(|sequence| *sequence > 0)
+                .max()
+                .unwrap_or(0);
+            (first > 0).then_some((first, last))
+        } else {
+            None
+        };
+        // Projection finished: close the chunk group opened above.
+        if tracing && let (Some(us), Some((first, last))) = (batch_start_us, prepared_range) {
+            probe.note_prepare_done(&probe_epoch, first, last, us);
+        }
         let losses_for_write = losses.clone();
+        self.consumer_probe()
+            .phase(crate::modules::traffic::ingest::consumer_probe::Phase::Tx);
         let (outcome, published) = self
             .auth
             .db
@@ -1649,9 +1778,43 @@ impl Traffic {
                 ))
             })
             .await?;
+        self.consumer_probe()
+            .phase(crate::modules::traffic::ingest::consumer_probe::Phase::Index);
+        if tracing {
+            let accepted = outcome.accepted.min(u32::MAX as usize) as u32;
+            // `published` holds exactly the rows this transaction accepted, so Begin is
+            // seeded for the applied row rather than a prepared candidate.
+            probe.mark_rows_at_range(
+                &published,
+                super::ingest::probe_trace::Stage::CommitEnd,
+                accepted,
+                batch_start_us,
+                prepared_range,
+                Some(probe_epoch.as_str()),
+            );
+        }
+        // Keep the accepted rows when tracing, so `IndexReady` is attributed to the rows
+        // that were actually handed to the fan-out — never to a rejected or duplicate
+        // candidate that never reached it.
+        let accepted_rows: Vec<serde_json::Value> = if tracing {
+            published.clone()
+        } else {
+            Vec::new()
+        };
         for event in published {
             let _ = self.events.send(event);
         }
+        if tracing {
+            probe.mark_rows_at_range(
+                &accepted_rows,
+                super::ingest::probe_trace::Stage::IndexReady,
+                outcome.accepted.min(u32::MAX as usize) as u32,
+                batch_start_us,
+                prepared_range,
+                Some(probe_epoch.as_str()),
+            );
+        }
+        // No per-commit log line: the single flush happens once, at shutdown.
         Ok(outcome)
     }
 }

@@ -29,6 +29,105 @@ pub fn set_level(value: i32) -> Result<()> {
     Ok(())
 }
 
+/// Window declared by stored decoded records.
+///
+/// Kept at the history window so a record frame stays parameter-identical to what the
+/// generic encoder produced: no decoder change and no compatibility question. The
+/// allocation win below does not come from shrinking this — zstd adapts the effective
+/// window to the data regardless.
+pub const RECORD_WINDOW_LOG: u32 = WINDOW_LOG;
+
+/// Largest decoded record Core stores in one row (`hydra_zstd` input cap).
+pub const RECORD_MAX_BYTES: usize = 65_536;
+
+/// Compression level for stored decoded records.
+const RECORD_LEVEL: i32 = 3;
+
+/// Reusable encoder for stored decoded records.
+///
+/// Core calls its `hydra_zstd` SQL function once per stored row. Building a fresh
+/// `zstd::stream::write::Encoder` per record allocated **262 144 B per record** for
+/// high-entropy content, in four allocations, the largest 131 072 B — twice musl's 128 KiB
+/// `mmap` threshold. Each record therefore paid an `mmap`, a first-touch page fault per
+/// page (kernel zeroing + memcg charge) and a `munmap` on drop. That is the `memset`
+/// (`rep stos`) plus `do_user_addr_fault`/`clear_page_orig`/`munmap` signature measured in
+/// the Core profile.
+///
+/// Holding one context per SQLite connection removes that churn: the reusable low-level
+/// context allocated **nothing** per record in a 200-record measurement (0 allocations,
+/// 0 B, versus 800 allocations and 52 428 800 B before), because the encoder state and the
+/// output buffer are allocated once and reused.
+///
+/// The emitted frames are **byte-identical** to the previous per-call encoder at every size
+/// tested (100 B, 4 KiB, 32 KiB, 64 KiB), so stored data, decoding and the existing
+/// "compressed at level 3" contract are unchanged.
+///
+/// The context is deliberately *not* shared globally: it holds an 8 MiB-class window, so a
+/// bounded per-connection instance is the only safe scope.
+pub struct RecordEncoder {
+    encoder: zstd::stream::raw::Encoder<'static>,
+    /// Reused output buffer, sized once to the worst case for a capped record.
+    scratch: Vec<u8>,
+}
+
+impl Default for RecordEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecordEncoder {
+    /// A context configured exactly like the frames already in the database: record
+    /// level, the history window and the content checksum.
+    pub fn new() -> Self {
+        use zstd::zstd_safe::CParameter;
+        let mut encoder =
+            zstd::stream::raw::Encoder::new(RECORD_LEVEL).expect("zstd context for stored records");
+        encoder
+            .set_parameter(CParameter::WindowLog(RECORD_WINDOW_LOG))
+            .expect("window log");
+        encoder
+            .set_parameter(CParameter::ChecksumFlag(true))
+            .expect("checksum flag");
+        Self {
+            encoder,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Encode one decoded record. Input above [`RECORD_MAX_BYTES`] is refused rather than
+    /// truncated, matching the SQL function's documented cap.
+    pub fn encode(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        ensure!(
+            bytes.len() <= RECORD_MAX_BYTES,
+            "decoded record exceeds {RECORD_MAX_BYTES} bytes"
+        );
+        // The worst case for a capped record stays below the mmap threshold, so the buffer
+        // is never re-faulted once it exists.
+        let bound = zstd::zstd_safe::compress_bound(bytes.len()) + 16;
+        if self.scratch.len() < bound {
+            self.scratch.resize(bound, 0);
+        }
+        let Self { encoder, scratch } = self;
+        let written = (|| -> std::io::Result<usize> {
+            let mut input = InBuffer::around(bytes);
+            let mut output = OutBuffer::around(scratch.as_mut_slice());
+            while input.pos < input.src.len() {
+                encoder.run(&mut input, &mut output)?;
+            }
+            encoder.finish(&mut output, true)?;
+            Ok(output.pos())
+        })();
+        // A failed record must never leave the context mid-frame for the next one.
+        encoder
+            .reinit()
+            .context("reset zstd record context after an error")?;
+        let written = written.context("compress decoded record")?;
+        Ok(scratch[..written].to_vec())
+    }
+}
+
 /// Write one checksummed zstd frame using the current level and one thread.
 /// Callers own bounds on input and compressed storage size.
 pub fn encode(bytes: &[u8]) -> Result<Vec<u8>> {

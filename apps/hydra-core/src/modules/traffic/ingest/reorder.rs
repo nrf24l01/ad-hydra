@@ -127,6 +127,14 @@ impl ReorderWindow {
         self.held.len()
     }
 
+    /// Events this window can still buffer before it would report `Overflow`.
+    ///
+    /// Callers that merge several ready batches into one commit use this so the
+    /// merged batch fits the window instead of overflowing it on the first push.
+    pub fn free_events(&self) -> usize {
+        self.max_events.saturating_sub(self.held.len())
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
     }

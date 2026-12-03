@@ -300,7 +300,9 @@ pub struct CaptureStoreCounters {
 }
 
 impl CaptureStoreCounters {
-    /// Refusals recorded for one reason.
+    /// Refusals recorded for one reason. Only tests read individual reasons today; the status
+    /// path reports the array, so this accessor stays test-only instead of being dead in release.
+    #[cfg(test)]
     pub fn refused_for(&self, reason: RefusalReason) -> u64 {
         self.refused[reason.index()]
     }
@@ -902,7 +904,7 @@ impl CaptureStore {
             }
         }
         if first_len < first.len() as u64 {
-            message.mark_broken("message_cap");
+            message.mark_broken(RefusalReason::MessageCap.as_str());
             self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
         }
@@ -955,7 +957,7 @@ impl CaptureStore {
         {
             let core = message.core.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = core.broken {
-                if reason == "message_cap" {
+                if reason == RefusalReason::MessageCap.as_str() {
                     return Ok(AppendOutcome::OverCap {
                         prefix_len: message.admitted_len.load(Ordering::Relaxed),
                     });
@@ -972,7 +974,7 @@ impl CaptureStore {
         let admitted = message.admitted_len.load(Ordering::Relaxed);
         let allowed = (chunk.len() as u64).min(MAX_MESSAGE_BYTES.saturating_sub(admitted));
         if allowed == 0 {
-            message.mark_broken("message_cap");
+            message.mark_broken(RefusalReason::MessageCap.as_str());
             self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap {
@@ -1000,7 +1002,7 @@ impl CaptureStore {
         }
         let prefix_len = message.admitted_len.load(Ordering::Acquire);
         if over_cap {
-            message.mark_broken("message_cap");
+            message.mark_broken(RefusalReason::MessageCap.as_str());
             self.inner.refuse(RefusalReason::MessageCap);
             release_active_slot(&self.inner, &message);
             return Ok(AppendOutcome::OverCap { prefix_len });

@@ -197,9 +197,27 @@ pub async fn run() -> anyhow::Result<()> {
             )
             .await?;
             let control = Control::open(auth.clone()).await?;
-            let traffic = crate::modules::traffic::Traffic::open(auth.clone())
+            let mut traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
                 .with_runtime(args.socket.clone(), settings.flag_pattern.clone());
+            // r12: one bounded capture-consumer probe for the whole process, read
+            // from `HYDRA_CONSUMER_PROBE` exactly once. Deliberately NOT the r11
+            // `HYDRA_CAPTURE_PROBE_PATH` switch, which also enables `IngestTrace`
+            // and would measure its own mutex and per-row scan as capture cost.
+            let _ = traffic.install_consumer_probe(
+                crate::modules::traffic::ingest::consumer_probe::ConsumerProbe::from_env(),
+            );
+            // Hold a handle: `traffic` itself is moved into the router below, but
+            // the probe is a shared `Arc`, so the final flush still sees the same
+            // state.
+            let consumer_probe = traffic.consumer_probe().clone();
+            if consumer_probe.enabled() {
+                tracing::info!(
+                    target: crate::modules::traffic::ingest::consumer_probe::TARGET,
+                    probe = "core_consumer",
+                    "core consumer probe enabled"
+                );
+            }
             // Attach live traffic after both modules have migrated so the
             // settings save path can refresh the highlight pattern in place.
             let settings_state = settings_state.with_traffic(traffic.clone());
@@ -318,10 +336,51 @@ pub async fn run() -> anyhow::Result<()> {
                     .await
             };
             shutdown.cancel();
-            task.await?;
-            capture_task.await?;
-            submitter_task.await??;
-            farm_task.await?;
+            if crate::modules::traffic::ingest::probe_trace::IngestTrace::global().enabled() {
+                tracing::info!(
+                    "core shutdown started; joining reconciliation then capture then submitter then farm"
+                );
+            }
+            // Preserve all join/error outcomes until the diagnostic flush. A failed
+            // join/server must not silently skip the one enabled trace summary.
+            let reconcile_result = task.await;
+            let capture_result = capture_task.await;
+            let submitter_result = submitter_task.await;
+            let farm_result = farm_task.await;
+            // r12: the consumer probe's single final flush, after every capture
+            // session has ended (`capture_task.await` above), so a reconnect can
+            // never consume the summary early. `flush()` finishes the probe first,
+            // so a capture task that panicked or was aborted before its own
+            // `finish()` still produces the one final line.
+            if let Some(summary) = consumer_probe.flush() {
+                tracing::info!(
+                    target: crate::modules::traffic::ingest::consumer_probe::TARGET,
+                    %summary,
+                    shutdown_joins_complete = true,
+                    "core consumer probe summary"
+                );
+            }
+            // One bounded probe-trace flush for the whole run. Idempotent, and a no-op
+            // when tracing is off. SIGTERM reaches here through the normal shutdown path;
+            // SIGKILL cannot, which is documented rather than worked around.
+            if let Some(summary) =
+                crate::modules::traffic::ingest::probe_trace::IngestTrace::global().flush()
+            {
+                tracing::info!(
+                    %summary,
+                    shutdown_joins_complete = true,
+                    reconcile_ok = reconcile_result.is_ok(),
+                    capture_ok = capture_result.is_ok(),
+                    submitter_ok = matches!(&submitter_result, Ok(Ok(()))),
+                    farm_ok = farm_result.is_ok(),
+                    server_ok = result.is_ok(),
+                    "core ingest probe trace"
+                );
+            }
+            reconcile_result?;
+            capture_result?;
+            submitter_result??;
+            farm_result?;
             result?;
         }
     }

@@ -6,6 +6,8 @@
 //! latest-revision message row ([`projection`]) and are upserted with a producer
 //! revision guard ([`super::repository::upsert_capture`]).
 
+pub(crate) mod consumer_probe;
+pub(crate) mod probe_trace;
 pub mod projection;
 pub mod reorder;
 

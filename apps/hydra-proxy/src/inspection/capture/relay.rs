@@ -947,6 +947,11 @@ fn milestone_framing(start: Option<&StartLine>) -> BodyFraming {
 
 impl BoundarySink for CapturePipeline {
     fn message_started(&mut self, ordinal: u32, start: &StartLine, header_block: &[u8]) {
+        // Pin the flow to a probe slot here, at request header completion: this is the
+        // earliest point the probe path is known and the latest point before the final
+        // job can be enqueued. Off by default, and a no-op for every non-probe flow.
+        crate::inspection::capture::probe_trace::ProbeTrace::global()
+            .pin(&self.flow_id, start.target.as_deref());
         self.begin_message(ordinal, Some(start.clone()), header_block);
         if self.direction == CaptureDirection::ClientToServer
             && let Some(link) = &self.link
