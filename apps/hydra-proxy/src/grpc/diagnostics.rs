@@ -294,11 +294,12 @@ mod history_tests {
                 .unwrap(),
         };
         let service = Service {
+            backend: hydra_domain::Backend::default(),
             forwarding: None,
             id: "udp".into(),
             transport: Transport::Udp,
-            listen_address: "127.0.0.1:23001".parse().unwrap(),
-            upstream_address: "127.0.0.1:23002".parse().unwrap(),
+            listen_address: Some("127.0.0.1:23001".parse().unwrap()),
+            upstream_address: Some("127.0.0.1:23002".parse().unwrap()),
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: true,
@@ -800,8 +801,11 @@ impl ProxyDiagnostics for Rpc {
                 "service disabled or transport mismatch",
             ));
         }
+        let upstream = service
+            .upstream_address
+            .ok_or_else(|| Status::failed_precondition("service has no proxy upstream to probe"))?;
         let started = Instant::now();
-        let operation = probe(service.upstream_address, transport, &r.payload);
+        let operation = probe(upstream, transport, &r.payload);
         let (response, truncated, error_code) = tokio::select! {
             _=self.shutdown.cancelled()=>(Vec::new(),false,"shutdown".into()),
             result=tokio::time::timeout(Duration::from_millis(r.timeout_ms.into()),operation)=>match result {Ok(Ok((bytes,truncated)))=>(bytes,truncated,String::new()),Ok(Err(_))=>(Vec::new(),false,"network_error".into()),Err(_)=>(Vec::new(),false,"timeout".into())}

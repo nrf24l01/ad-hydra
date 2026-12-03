@@ -2,7 +2,8 @@
 import { computed } from 'vue'
 import ServiceMetricChart from './ServiceMetricChart.vue'
 import { useServiceMetrics } from './useServiceMetrics'
-const props=defineProps<{services:{id:string;name?:string;transport:string;listen_address:string}[];colors:Record<string,string>}>()
+import { listenerLabel, type ServiceLike } from './backend'
+const props=defineProps<{services:(ServiceLike&{name?:string})[];colors:Record<string,string>}>()
 const ids=computed(()=>props.services.map(service=>service.id))
 const {points,status,error,available,forwardingStats}=useServiceMetrics(ids)
 </script>
@@ -12,7 +13,7 @@ const {points,status,error,available,forwardingStats}=useServiceMetrics(ids)
     <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
     <p v-if="forwardingStats && (forwardingStats.mappings || forwardingStats.errors)" class="rounded-md border p-3 text-sm">Flag forwarding · {{forwardingStats.mappings}} durable mappings · {{forwardingStats.reused}} reused · {{forwardingStats.restored}} restored · {{forwardingStats.errors}} failures (all services).</p>
     <article v-for="service in services" :key="service.id" class="space-y-3 rounded-md border border-l-4 p-4" :style="{borderLeftColor:colors[service.id]}">
-      <h3 class="font-medium">{{service.name||service.id}} · {{ service.transport.toUpperCase() }} · {{ service.listen_address }}</h3>
+      <h3 class="font-medium">{{service.name||service.id}} · {{ service.transport.toUpperCase() }} · {{ listenerLabel(service) }}</h3>
       <p v-if="available[service.id] === false" class="text-sm text-muted-foreground">Proxy has no current metrics for this service. Previous samples below are stale.</p>
       <p v-if="!points[service.id]?.length" class="text-sm text-muted-foreground">Waiting for Proxy service metrics.</p>
       <template v-else>

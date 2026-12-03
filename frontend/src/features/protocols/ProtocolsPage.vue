@@ -14,7 +14,7 @@ import DataTable from '@/components/DataTable.vue'
 type Protocol = { id: string; version: string; error: string | null; state: string; created_by: string; created_at: string; profile: unknown; metadata: unknown }
 type Activation = { service_id: string; id: string; version: string; applied: boolean; error: string | null }
 type Protocols = { items: Protocol[]; activations: Activation[]; native_schemas?: unknown }
-type Service = { id: string; listen_address: string; transport: string; upstream_address: string; protocol_id: string; enabled: boolean }
+type Service = { id: string; listen_address?: string | null; transport: string; upstream_address?: string | null; protocol_id: string; enabled: boolean }
 type Services = Omit<ListResponse, 'items'> & { items: Service[] }
 type ApplyResult = { applied?: boolean; error?: string | null }
 const data = ref<Protocols | null>(null)
@@ -149,7 +149,7 @@ onMounted(load)
     <div class="flex flex-wrap gap-3"><Button v-if="data?.native_schemas" variant="outline" @click="showDetail('Native parser schemas', data.native_schemas)">Native parser schemas</Button><Button variant="outline" :disabled="busy" @click="framing">Create framing profile</Button><Button variant="outline" :disabled="busy" @click="load">Refresh</Button></div>
     <div class="flex flex-wrap items-end gap-3 rounded-md border p-4">
       <div class="space-y-2"><Label for="decoder-choice">Capture decoder</Label><Input id="decoder-choice" v-model="decoderChoice" list="decoder-options" placeholder="Search decoders" /><datalist id="decoder-options"><option v-for="option in decoderChoices()" :key="option.value" :value="option.value">{{ option.label }}</option></datalist></div>
-      <div class="space-y-2"><Label for="decoder-service">Service</Label><Select v-model="decoderService"><SelectTrigger id="decoder-service" class="w-56"><SelectValue placeholder="Select a service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.id }} · {{ service.listen_address }}</SelectItem></SelectContent></Select></div>
+      <div class="space-y-2"><Label for="decoder-service">Service</Label><Select v-model="decoderService"><SelectTrigger id="decoder-service" class="w-56"><SelectValue placeholder="Select a service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.id }} · {{ service.listen_address || '—' }}</SelectItem></SelectContent></Select></div>
       <Button :disabled="busy || !decoderService" @click="applyDecoder">Apply decoder</Button>
       <p class="basis-full text-xs text-muted-foreground">Search built-ins (raw, UTF-8, HTTP) or installed WASM versions. This changes parsing for new flows; existing sessions keep their decoder.</p>
     </div>
@@ -166,7 +166,7 @@ onMounted(load)
       <template #cell-state="{ row }">{{ row.error || row.state }}</template>
       <template #cell-created_at="{ row }">{{ date(row.created_at) }}</template>
       <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2">
-        <Select v-model="targets[key(row)]"><SelectTrigger class="w-52" :aria-label="'Service for ' + row.id + ' ' + row.version"><SelectValue placeholder="Select a service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.listen_address }}</SelectItem></SelectContent></Select>
+        <Select v-model="targets[key(row)]"><SelectTrigger class="w-52" :aria-label="'Service for ' + row.id + ' ' + row.version"><SelectValue placeholder="Select a service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.listen_address || '—' }}</SelectItem></SelectContent></Select>
         <Button variant="outline" size="sm" :disabled="busy || !targets[key(row)]" @click="activate(row)">Activate</Button>
         <Button variant="outline" size="sm" @click="showDetail('Schema / profile', { profile: row.profile, schema: row.metadata || { note: 'Legacy WASM parser has no declared schema' } })">Schema / profile</Button>
         <Button variant="outline" size="sm" :disabled="busy" @click="test(row)">Test saved sample</Button>

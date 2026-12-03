@@ -10,7 +10,7 @@ pub fn network_fields(
     client: SocketAddr,
     direction: &str,
 ) -> BTreeMap<String, FieldValue> {
-    BTreeMap::from([
+    let mut fields = BTreeMap::from([
         (
             "network.src_ip".into(),
             FieldValue::String(client.ip().to_string()),
@@ -18,14 +18,6 @@ pub fn network_fields(
         (
             "network.src_port".into(),
             FieldValue::Uint(client.port().into()),
-        ),
-        (
-            "network.dst_ip".into(),
-            FieldValue::String(service.effective_upstream().ip().to_string()),
-        ),
-        (
-            "network.dst_port".into(),
-            FieldValue::Uint(service.effective_upstream().port().into()),
         ),
         (
             "transport.kind".into(),
@@ -38,7 +30,20 @@ pub fn network_fields(
             ),
         ),
         ("direction".into(), FieldValue::String(direction.into())),
-    ])
+    ]);
+    // A guard-backed service has no proxy upstream, so the destination is genuinely unknown here
+    // rather than guessed. An absent field evaluates as Unknown, which never matches a rule.
+    if let Some(upstream) = service.effective_upstream() {
+        fields.insert(
+            "network.dst_ip".into(),
+            FieldValue::String(upstream.ip().to_string()),
+        );
+        fields.insert(
+            "network.dst_port".into(),
+            FieldValue::Uint(upstream.port().into()),
+        );
+    }
+    fields
 }
 pub fn domain_value(value: &hydra_protocol_sdk::Value) -> FieldValue {
     use hydra_protocol_sdk::Value as V;

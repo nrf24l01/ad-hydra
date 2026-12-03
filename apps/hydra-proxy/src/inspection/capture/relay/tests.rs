@@ -103,11 +103,12 @@ fn store_config(directory: &Path) -> CaptureStoreConfig {
 
 fn service(protocol_id: &str) -> hydra_domain::Service {
     hydra_domain::Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "svc".into(),
         transport: Transport::Tcp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:19000".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
         protocol_id: protocol_id.into(),
         enabled: true,
         retain_history: false,

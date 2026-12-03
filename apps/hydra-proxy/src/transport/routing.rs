@@ -24,16 +24,26 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 fn validate(snapshot: &ServiceSnapshot, local: &HashSet<IpAddr>) -> anyhow::Result<()> {
-    for service in snapshot.services.iter().filter(|s| s.enabled) {
-        let target = service.effective_upstream();
+    for service in snapshot
+        .services
+        .iter()
+        .filter(|s| s.enabled && s.backend_kind() == hydra_domain::BackendKind::Proxy)
+    {
+        // A proxy service always has an upstream (validated before it reaches this point).
+        let Some(target) = service.effective_upstream() else {
+            continue;
+        };
         let target_ip = canonical(target.ip());
         anyhow::ensure!(
             !snapshot.services.iter().any(|listener| listener.enabled
+                && listener.backend_kind() == hydra_domain::BackendKind::Proxy
                 && listener.transport == service.transport
-                && listener.listen_address.port() == target.port()
-                && (canonical(listener.listen_address.ip()) == target_ip
-                    || listener.listen_address.ip().is_unspecified()
-                        && local.iter().any(|ip| canonical(*ip) == target_ip))),
+                && listener
+                    .proxy_listen()
+                    .is_some_and(|listen| listen.port() == target.port()
+                        && (canonical(listen.ip()) == target_ip
+                            || listen.ip().is_unspecified()
+                                && local.iter().any(|ip| canonical(*ip) == target_ip)))),
             "service upstream/forwarding target points to a local Hydra listener"
         );
     }

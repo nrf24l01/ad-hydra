@@ -49,11 +49,12 @@ use std::net::SocketAddr;
 
 fn service() -> Service {
     Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "svc".into(),
         transport: Transport::Tcp,
-        listen_address: "127.0.0.1:23001".parse::<SocketAddr>().unwrap(),
-        upstream_address: "127.0.0.1:23002".parse().unwrap(),
+        listen_address: Some("127.0.0.1:23001".parse::<SocketAddr>().unwrap()),
+        upstream_address: Some("127.0.0.1:23002".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,

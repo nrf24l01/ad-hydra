@@ -98,11 +98,12 @@ async fn failed_persistence_preserves_revision_and_replay_checks_content() {
     );
     let mut conflicting = snapshot(1);
     conflicting.services.push(hydra_domain::Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "disabled".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:23001".parse().unwrap(),
-        upstream_address: "127.0.0.1:23002".parse().unwrap(),
+        listen_address: Some("127.0.0.1:23001".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:23002".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: false,
         retain_history: true,
@@ -184,11 +185,12 @@ async fn combined_snapshot_moves_dependent_rules_and_service_together() {
     let directory = Directory::new();
     let state = start(directory.0.join("saved.json")).await;
     let service = hydra_domain::Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "service".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:24001".parse().unwrap(),
-        upstream_address: "127.0.0.1:24002".parse().unwrap(),
+        listen_address: Some("127.0.0.1:24001".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:24002".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: false,
         retain_history: true,

@@ -3,11 +3,12 @@ use hydra_filter_engine::*;
 use std::collections::BTreeMap;
 fn service() -> Service {
     Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "s".into(),
         transport: Transport::Tcp,
-        listen_address: "127.0.0.1:1".parse().unwrap(),
-        upstream_address: "127.0.0.1:2".parse().unwrap(),
+        listen_address: Some("127.0.0.1:1".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:2".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,

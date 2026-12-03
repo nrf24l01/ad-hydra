@@ -105,7 +105,9 @@ impl AsyncWrite for Upstream {
     }
 }
 pub async fn connect(service: &Service, store: Option<Arc<Store>>) -> std::io::Result<Upstream> {
-    let address = service.effective_upstream();
+    let address = service
+        .effective_upstream()
+        .ok_or_else(|| std::io::Error::other("service has no proxy upstream"))?;
     let stream = TcpStream::connect(address).await?;
     let tls = service.tls.as_ref().filter(|tls| tls.upstream);
     let Some(policy) = &service.forwarding else {

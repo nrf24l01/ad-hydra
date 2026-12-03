@@ -7,11 +7,12 @@ use std::time::Duration;
 #[tokio::test]
 async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-pattern".into(),
         transport: Transport::Udp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:19000".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -82,11 +83,12 @@ async fn raw_stream_text_rules_match_udp_datagrams_in_both_directions() {
 async fn byte_limits_work_before_udp_decoding_and_keep_directions_separate() {
     for field in ["body.size", "transfer.bytes", "mixed"] {
         let service = Service {
+            backend: hydra_domain::Backend::default(),
             forwarding: None,
             id: "udp".into(),
             transport: Transport::Udp,
-            listen_address: "127.0.0.1:9000".parse().unwrap(),
-            upstream_address: "127.0.0.1:19000".parse().unwrap(),
+            listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+            upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: false,
@@ -182,11 +184,12 @@ async fn saved_udp_sessions_keep_clients_binary_empty_datagrams_and_idle_closure
     let listener = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = listener.local_addr().unwrap();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp".into(),
         transport: Transport::Udp,
-        listen_address: address,
-        upstream_address: backend.local_addr().unwrap(),
+        listen_address: Some(address),
+        upstream_address: Some(backend.local_addr().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
@@ -377,11 +380,12 @@ async fn capture_records_the_upstream_datagram_before_any_rewrite() {
     }));
 
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-capture".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: "127.0.0.1:9002".parse().unwrap(),
-        upstream_address: "127.0.0.1:9003".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9002".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:9003".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -520,11 +524,12 @@ async fn no_udp_datagram_is_discarded_without_a_counted_reason() {
     }));
 
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-accounting".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: listen_addr,
-        upstream_address: upstream,
+        listen_address: Some(listen_addr),
+        upstream_address: Some(upstream),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -629,11 +634,12 @@ async fn no_udp_datagram_is_discarded_without_a_counted_reason() {
 async fn every_udp_drop_reason_moves_the_status_total() {
     let telemetry = Telemetry::new(4);
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-drops".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:9001".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:9001".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -697,11 +703,12 @@ async fn listener_with_deadline(
     let listener = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let listen_addr = listener.local_addr().unwrap();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-reply-deadline".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: listen_addr,
-        upstream_address: upstream,
+        listen_address: Some(listen_addr),
+        upstream_address: Some(upstream),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -859,11 +866,12 @@ async fn an_active_exchange_is_never_retired_by_the_reply_deadline() {
     let listener = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let listen_addr = listener.local_addr().unwrap();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-slow-reply".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: listen_addr,
-        upstream_address: upstream,
+        listen_address: Some(listen_addr),
+        upstream_address: Some(upstream),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -941,11 +949,12 @@ async fn an_active_exchange_is_never_retired_by_the_reply_deadline() {
 fn an_outstanding_request_stamped_at_elapsed_zero_still_has_an_age() {
     let telemetry = Telemetry::new(4);
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-n5".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:9001".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:9001".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -1164,11 +1173,12 @@ async fn forwarding_refuses_after_retirement_and_counts_once() {
     let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "udp-retired-forward".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: listener_addr,
-        upstream_address: "127.0.0.1:9".parse().unwrap(),
+        listen_address: Some(listener_addr),
+        upstream_address: Some("127.0.0.1:9".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,

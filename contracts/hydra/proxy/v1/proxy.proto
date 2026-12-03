@@ -201,6 +201,41 @@ message ServiceConfig {
   ServiceProtection protection = 8;
   ForwardingConfig forwarding = 9;
   ServiceTls tls = 10;
+  // Additive (M1). Absent means the legacy proxy backend, so an older Core keeps working.
+  // A guard service leaves listen_address/upstream_address empty and carries GuardScope.
+  optional ServiceBackend backend = 11;
+}
+// Where a service's traffic is handled. Separate from the inspection mode.
+enum BackendKind {
+  BACKEND_KIND_UNSPECIFIED = 0;  // absent: the legacy proxy backend
+  BACKEND_KIND_PROXY = 1;
+  BACKEND_KIND_GUARD = 2;
+}
+enum InspectionMode {
+  INSPECTION_MODE_UNSPECIFIED = 0;  // proxy, or an explicit validation error for guard
+  INSPECTION_MODE_OBSERVE = 1;
+  INSPECTION_MODE_SHADOW = 2;
+  INSPECTION_MODE_FAST = 3;
+  // Carried so an operator intent can be rejected explicitly; not implemented.
+  INSPECTION_MODE_STRICT_RESPONSE = 4;
+}
+enum UnavailablePolicy {
+  UNAVAILABLE_POLICY_UNSPECIFIED = 0;
+  UNAVAILABLE_POLICY_ALLOW = 1;
+  UNAVAILABLE_POLICY_DENY = 2;
+}
+message ServiceBackend {
+  BackendKind kind = 1;
+  InspectionMode inspection_mode = 2;
+  // Present only for a guard backend.
+  GuardScope guard = 3;
+}
+// In-place observation scope on a configured interface. Never a wildcard.
+message GuardScope {
+  repeated string interfaces = 1;
+  repeated string local_addresses = 2;
+  repeated uint32 service_ports = 3;
+  UnavailablePolicy on_unavailable = 4;
 }
 // TLS termination and/or upstream TLS for one service. PEM material stays on this
 // local socket and is never returned by the HTTP API.

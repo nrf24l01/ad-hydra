@@ -14,7 +14,8 @@ export function validateForwarding(value:ForwardingDraft|null):string {
  return ''
 }
 
-export function forwardingDestination(service:{upstream_address:string;forwarding?:unknown}):string {
+export function forwardingDestination(service:{upstream_address?:string|null;forwarding?:unknown}):string {
  const config=service.forwarding as Record<string,unknown>|null|undefined
- return typeof config?.target_address==='string'?config.target_address:service.upstream_address
+ if (typeof config?.target_address==='string') return config.target_address
+ return service.upstream_address?.trim() ? service.upstream_address : '—'
 }

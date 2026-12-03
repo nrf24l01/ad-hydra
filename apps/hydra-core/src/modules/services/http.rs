@@ -7,10 +7,100 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use hydra_domain::{Service, Transport};
+use hydra_domain::{Backend, GuardBackend, InspectionMode, Service, Transport, UnavailablePolicy};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use utoipa::ToSchema;
+
+/// Requested inspection mode. `strict_response` is accepted by the schema so an operator's
+/// intent can be refused with a clear reason instead of a generic parse failure.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectionModeInput {
+    Observe,
+    Shadow,
+    Fast,
+    StrictResponse,
+}
+
+impl From<InspectionModeInput> for InspectionMode {
+    fn from(value: InspectionModeInput) -> Self {
+        match value {
+            InspectionModeInput::Observe => Self::Observe,
+            InspectionModeInput::Shadow => Self::Shadow,
+            InspectionModeInput::Fast => Self::Fast,
+            InspectionModeInput::StrictResponse => Self::StrictResponse,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailablePolicyInput {
+    #[default]
+    Allow,
+    Deny,
+}
+
+impl From<UnavailablePolicyInput> for UnavailablePolicy {
+    fn from(value: UnavailablePolicyInput) -> Self {
+        match value {
+            UnavailablePolicyInput::Allow => Self::Allow,
+            UnavailablePolicyInput::Deny => Self::Deny,
+        }
+    }
+}
+
+/// Backend selector for a service.
+///
+/// A request that omits this field is a legacy proxy service, exactly as before. The tagged shape
+/// keeps `backend_kind` separate from `inspection_mode`; capability validation happens on the
+/// domain model, not here.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackendInput {
+    /// Existing buffered relay. It has no inspection mode.
+    Proxy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspection_mode: Option<InspectionModeInput>,
+    },
+    /// In-place observation/enforcement on a configured interface.
+    Guard {
+        #[schema(value_type = Vec<String>)]
+        interfaces: Vec<String>,
+        #[schema(value_type = Vec<String>)]
+        local_addresses: Vec<IpAddr>,
+        #[schema(value_type = Vec<u32>, minimum = 1, maximum = 65535)]
+        service_ports: Vec<u16>,
+        /// Required: there is no implicit guard mode.
+        inspection_mode: InspectionModeInput,
+        #[serde(default)]
+        on_unavailable: UnavailablePolicyInput,
+    },
+}
+
+impl From<BackendInput> for Backend {
+    fn from(value: BackendInput) -> Self {
+        match value {
+            BackendInput::Proxy { inspection_mode } => Self::Proxy {
+                inspection_mode: inspection_mode.map(Into::into),
+            },
+            BackendInput::Guard {
+                interfaces,
+                local_addresses,
+                service_ports,
+                inspection_mode,
+                on_unavailable,
+            } => Self::Guard(GuardBackend {
+                interfaces,
+                local_addresses,
+                service_ports,
+                inspection_mode: Some(inspection_mode.into()),
+                on_unavailable: on_unavailable.into(),
+            }),
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Error {
     Auth(AuthFailure),
@@ -74,14 +164,18 @@ pub(crate) fn request() -> String {
 pub struct ServiceInput {
     /// Optional display name; omitted on update preserves the current name.
     pub name: Option<String>,
+    /// Backend selector. Omitted means the legacy proxy backend.
+    pub backend: Option<BackendInput>,
     pub forwarding: Option<super::forwarding::ForwardingInput>,
     pub expected_revision: u64,
     #[schema(value_type=String)]
     pub transport: Transport,
-    #[schema(value_type=String)]
-    pub listen_address: SocketAddr,
-    #[schema(value_type=String)]
-    pub upstream_address: SocketAddr,
+    /// Proxy listener. Required for a proxy backend; a guard backend omits it.
+    #[schema(value_type=Option<String>)]
+    pub listen_address: Option<SocketAddr>,
+    /// Proxy upstream. Required for a proxy backend; a guard backend omits it.
+    #[schema(value_type=Option<String>)]
+    pub upstream_address: Option<SocketAddr>,
     pub protocol_id: String,
     pub enabled: bool,
     #[serde(default = "history_enabled")]
@@ -240,6 +334,14 @@ impl ServiceInput {
             validate_termination(tls).map_err(|error| Error::Invalid(anyhow::anyhow!(error)))?;
         }
         Ok(Service {
+            // An update that omits `backend` keeps the stored backend: a pre-M1 client (including
+            // the current Services form) must not silently rewrite a Guard service into an invalid
+            // Proxy service. An explicit backend in the request still wins.
+            backend: self
+                .backend
+                .map(Into::into)
+                .or_else(|| previous.map(|p| p.backend.clone()))
+                .unwrap_or_default(),
             forwarding,
             tls,
             id,
@@ -306,6 +408,27 @@ pub(crate) async fn list(
     } else {
         desired.rules_applied_revision
     };
+    // Applied state is per backend: the Proxy acknowledges its own services, and a Guard-backed
+    // service is not applied until a Guard data plane acknowledges it (never in this build).
+    let backends = crate::infrastructure::backends::Registry::attach(control.db.clone())
+        .status()
+        .await?;
+    let applied_for = |backend: hydra_domain::BackendKind| {
+        backends
+            .iter()
+            .find(|status| status.kind == backend)
+            .map_or(0, |status| status.applied_revision)
+    };
+    let every_service_applied = desired
+        .services
+        .services
+        .iter()
+        .all(|service| applied_for(service.backend_kind()) >= revision);
+    let every_rule_proxy_scoped = !crate::infrastructure::backends::has_non_proxy_rule_scope(
+        &desired.rules,
+        &desired.services,
+    );
+    let fully_applied = applied >= revision && every_service_applied && every_rule_proxy_scoped;
     let q = query.q.unwrap_or_default();
     anyhow::ensure!(q.len() <= 256 && query.after.len() <= 128, "query too long");
     let values: Vec<serde_json::Value> = if kind == "service" {
@@ -328,6 +451,22 @@ pub(crate) async fn list(
         if kind == "service" {
             value["color"] = colors.get(&id).cloned().into();
             value["name"] = names.get(&id).cloned().unwrap_or_else(|| id.clone()).into();
+            // Additive response view: a plain proxy service omits the `backend` object on purpose
+            // (so the stored document and wire form stay legacy-shaped), so the list states the
+            // kind explicitly instead of making a client infer it from an absent field.
+            let backend_kind = value
+                .get("backend")
+                .and_then(|backend| backend.get("kind"))
+                .and_then(|kind| kind.as_str())
+                .unwrap_or("proxy")
+                .to_owned();
+            value["backend_kind"] = backend_kind.clone().into();
+            value["inspection_mode"] = value
+                .get("backend")
+                .and_then(|backend| backend.get("inspection_mode"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            debug_assert!(matches!(backend_kind.as_str(), "proxy" | "guard"));
             redact_tls_secrets(&mut value);
         }
         if id <= query.after || (!q.is_empty() && !value.to_string().contains(&q)) {
@@ -347,12 +486,29 @@ pub(crate) async fn list(
             ] {
                 object.insert(field.into(), attribution[field].clone());
             }
+            // A service's applied state comes from the backend that owns it, not from one
+            // shared number: a mixed snapshot must not make a Guard service look applied.
+            let item_applied = if kind == "service" {
+                object
+                    .get("backend")
+                    .and_then(|backend| backend.get("kind"))
+                    .and_then(|value| value.as_str())
+                    .map_or(applied, |kind| {
+                        applied_for(if kind == "guard" {
+                            hydra_domain::BackendKind::Guard
+                        } else {
+                            hydra_domain::BackendKind::Proxy
+                        })
+                    })
+            } else {
+                applied
+            };
             object.insert("desired_revision".into(), revision.into());
-            object.insert("applied_revision".into(), applied.into());
+            object.insert("applied_revision".into(), item_applied.into());
             object.insert("desired_enabled".into(), object["enabled"].clone());
             object.insert(
                 "applied_enabled".into(),
-                if applied == revision {
+                if item_applied >= revision {
                     object["enabled"].clone()
                 } else {
                     serde_json::Value::Null
@@ -391,7 +547,7 @@ pub(crate) async fn list(
         applied_revision: applied,
         apply_status: if desired.apply_error.is_some() {
             "error"
-        } else if applied == revision {
+        } else if fully_applied {
             "applied"
         } else {
             "pending"
@@ -553,7 +709,14 @@ async fn export_configuration(
         delete_service,
         export_configuration
     ),
-    components(schemas(ServiceInput, ServiceColorInput, ListResponse))
+    components(schemas(
+        ServiceInput,
+        BackendInput,
+        InspectionModeInput,
+        UnavailablePolicyInput,
+        ServiceColorInput,
+        ListResponse
+    ))
 )]
 struct ServiceApi;
 pub struct ControlApi;
@@ -629,6 +792,7 @@ mod history_input_tests {
             services: hydra_domain::ServiceSnapshot {
                 revision: 3,
                 services: vec![Service {
+                    backend: hydra_domain::Backend::default(),
                     forwarding: None,
                     tls: Some(hydra_domain::ServiceTls {
                         terminate: true,
@@ -640,8 +804,8 @@ mod history_input_tests {
                     }),
                     id: "svc".into(),
                     transport: Transport::Tcp,
-                    listen_address: "127.0.0.1:24001".parse().unwrap(),
-                    upstream_address: "127.0.0.1:24002".parse().unwrap(),
+                    listen_address: Some("127.0.0.1:24001".parse().unwrap()),
+                    upstream_address: Some("127.0.0.1:24002".parse().unwrap()),
                     protocol_id: "raw".into(),
                     enabled: true,
                     retain_history: true,
@@ -678,6 +842,256 @@ mod history_input_tests {
         assert_eq!(
             validate_termination(&malformed).unwrap_err(),
             "invalid TLS certificate PEM"
+        );
+    }
+}
+
+#[cfg(test)]
+mod backend_input_tests {
+    use super::*;
+    use hydra_domain::{BackendKind, ServiceSnapshot};
+
+    fn legacy_body() -> serde_json::Value {
+        serde_json::json!({
+            "expected_revision": 0,
+            "transport": "tcp",
+            "listen_address": "127.0.0.1:21001",
+            "upstream_address": "127.0.0.1:21002",
+            "protocol_id": "raw",
+            "enabled": true
+        })
+    }
+
+    fn guard_body() -> serde_json::Value {
+        serde_json::json!({
+            "expected_revision": 0,
+            "transport": "tcp",
+            "protocol_id": "raw",
+            "enabled": true,
+            "backend": {
+                "kind": "guard",
+                "interfaces": ["lab0"],
+                "local_addresses": ["192.0.2.10"],
+                "service_ports": [8080],
+                "inspection_mode": "observe",
+                "on_unavailable": "allow"
+            }
+        })
+    }
+
+    async fn build(control: &Control, body: serde_json::Value) -> Result<Service, String> {
+        let input: ServiceInput =
+            serde_json::from_value(body).map_err(|error| error.to_string())?;
+        input
+            .into_service("svc".into(), control)
+            .await
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    #[tokio::test]
+    async fn legacy_request_body_still_creates_a_proxy_service() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let service = build(&control, legacy_body()).await.unwrap();
+        assert_eq!(service.backend_kind(), BackendKind::Proxy);
+        assert_eq!(
+            service.proxy_listen().unwrap().to_string(),
+            "127.0.0.1:21001"
+        );
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![service]
+            }
+            .validate()
+            .is_ok()
+        );
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guard_request_body_needs_no_endpoints_and_validates() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let service = build(&control, guard_body()).await.unwrap();
+        assert_eq!(service.backend_kind(), BackendKind::Guard);
+        assert!(service.proxy_listen().is_none());
+        assert_eq!(
+            service.guard().unwrap().service_ports,
+            vec![8080],
+            "the guard scope must survive the DTO boundary"
+        );
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![service]
+            }
+            .validate()
+            .is_ok()
+        );
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guard_request_body_with_proxy_endpoints_is_refused() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let mut body = guard_body();
+        body["listen_address"] = "127.0.0.1:21001".into();
+        let service = build(&control, body).await.unwrap();
+        let error = ServiceSnapshot {
+            revision: 1,
+            services: vec![service],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.contains("guard"), "{error}");
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn strict_response_request_body_is_refused_with_a_clear_reason() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let mut body = guard_body();
+        body["backend"]["inspection_mode"] = "strict_response".into();
+        let service = build(&control, body).await.unwrap();
+        let error = ServiceSnapshot {
+            revision: 1,
+            services: vec![service],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            error.contains("strict_response") && error.contains("unavailable"),
+            "{error}"
+        );
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_proxy_body_missing_an_endpoint_is_a_structured_error() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let mut body = legacy_body();
+        body.as_object_mut().unwrap().remove("upstream_address");
+        let service = build(&control, body).await.unwrap();
+        let error = ServiceSnapshot {
+            revision: 1,
+            services: vec![service],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.contains("upstream"), "{error}");
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_that_omits_the_backend_preserves_a_guard_service() {
+        // The Services form (and every pre-M1 client) does not send `backend`. An update must keep
+        // the stored backend instead of silently rewriting a Guard service into an invalid Proxy
+        // service that then fails validation with "requires a listen_address".
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let stored = build(&control, guard_body()).await.unwrap();
+        assert_eq!(stored.backend_kind(), BackendKind::Guard);
+
+        let mut update = guard_body();
+        update.as_object_mut().unwrap().remove("backend");
+        update["expected_revision"] = 1.into();
+        let input: ServiceInput = serde_json::from_value(update).unwrap();
+        let updated = input
+            .into_service_with_previous("svc".into(), &control, Some(&stored))
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.backend_kind(),
+            BackendKind::Guard,
+            "an omitted backend must not reset to proxy"
+        );
+        assert_eq!(updated.guard().unwrap().service_ports, vec![8080]);
+        assert!(updated.proxy_listen().is_none());
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_that_omits_the_backend_keeps_a_legacy_proxy_service() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let stored = build(&control, legacy_body()).await.unwrap();
+        let mut update = legacy_body();
+        update["expected_revision"] = 1.into();
+        let input: ServiceInput = serde_json::from_value(update).unwrap();
+        let updated = input
+            .into_service_with_previous("svc".into(), &control, Some(&stored))
+            .await
+            .unwrap();
+        assert_eq!(updated.backend_kind(), BackendKind::Proxy);
+        assert_eq!(updated, stored);
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_backend_change_on_update_is_honoured() {
+        let (control, path) = crate::modules::services::tests::setup().await;
+        let stored = build(&control, guard_body()).await.unwrap();
+        let mut update = legacy_body();
+        update["expected_revision"] = 1.into();
+        update["backend"] = serde_json::json!({"kind": "proxy"});
+        let input: ServiceInput = serde_json::from_value(update).unwrap();
+        let updated = input
+            .into_service_with_previous("svc".into(), &control, Some(&stored))
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.backend_kind(),
+            BackendKind::Proxy,
+            "an explicit request must win over the stored backend"
+        );
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![updated]
+            }
+            .validate()
+            .is_ok()
+        );
+        drop(control);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn the_openapi_schema_documents_the_backend_discriminator() {
+        let document = serde_json::to_value(crate::api::openapi_document()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let input = &schemas["ServiceInput"]["properties"];
+        assert!(
+            input.get("backend").is_some(),
+            "ServiceInput must document the backend field: {input}"
+        );
+        // The `$ref` in ServiceInput is only resolvable for a client when the referenced
+        // schemas are actually registered in components.
+        for required in [
+            "BackendInput",
+            "InspectionModeInput",
+            "UnavailablePolicyInput",
+        ] {
+            assert!(
+                schemas.get(required).is_some(),
+                "{required} must be registered, not only referenced"
+            );
+        }
+        let guard = &schemas["BackendInput"];
+        let variants = guard.to_string();
+        assert!(variants.contains("guard"), "{variants}");
+        assert!(variants.contains("proxy"), "{variants}");
+        // The unavailable mode is still visible to a client so it can be shown as unavailable,
+        // and the schema must not claim it works.
+        assert!(
+            schemas["InspectionModeInput"]
+                .to_string()
+                .contains("strict_response"),
+            "strict_response must be expressible so it can be refused explicitly"
         );
     }
 }

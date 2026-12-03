@@ -561,10 +561,11 @@ mod tests {
 
     fn local_service() -> Service {
         Service {
+            backend: hydra_domain::Backend::default(),
             id: "local".into(),
             transport: Transport::Tcp,
-            listen_address: "127.0.0.1:1234".parse().unwrap(),
-            upstream_address: "127.0.0.1:2345".parse().unwrap(),
+            listen_address: Some("127.0.0.1:1234".parse().unwrap()),
+            upstream_address: Some("127.0.0.1:2345".parse().unwrap()),
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: false,

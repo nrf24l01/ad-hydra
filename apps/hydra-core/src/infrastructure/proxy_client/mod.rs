@@ -40,13 +40,37 @@ pub async fn status(channel: Channel) -> anyhow::Result<v1::ProxyStatus> {
         .await?
         .into_inner())
 }
+/// The request Core actually sends to `hydra-proxy`.
+///
+/// Only proxy-backed services and proxy-scoped rules are converted. A Guard service has no proxy
+/// listener/upstream, so sending it would make a pre-M1 Proxy reject the whole snapshot with
+/// `invalid numeric listen endpoint`, and it would persist Guard configuration into the Proxy's
+/// last-known-good file that an older Proxy cannot parse on rollback. The revision is preserved so
+/// the acknowledgement still names the snapshot it applied.
+pub(crate) fn proxy_request(
+    services: &ServiceSnapshot,
+    rules: &hydra_domain::RuleSnapshot,
+) -> (
+    v1::ApplyServiceSnapshotRequest,
+    v1::ApplyRuleSnapshotRequest,
+) {
+    use crate::infrastructure::backends;
+    let owned = backends::snapshot_for(services, hydra_domain::BackendKind::Proxy);
+    let scoped = backends::rules_for(rules, services, hydra_domain::BackendKind::Proxy);
+    (
+        v1::ApplyServiceSnapshotRequest::from(&owned),
+        v1::ApplyRuleSnapshotRequest::from(&scoped),
+    )
+}
+
 pub async fn apply(
     channel: Channel,
     snapshot: &ServiceSnapshot,
     actor: v1::Actor,
     request_id: String,
 ) -> anyhow::Result<v1::ApplyResult> {
-    let mut r = v1::ApplyServiceSnapshotRequest::from(snapshot);
+    // The CLI path has no rule set, so only the service half needs scoping.
+    let (mut r, _) = proxy_request(snapshot, &hydra_domain::RuleSnapshot::default());
     r.request_id = request_id;
     r.actor = Some(actor);
     Ok(ProxyControlClient::new(channel)
@@ -278,8 +302,9 @@ pub async fn apply_config(
     rules: &hydra_domain::RuleSnapshot,
 ) -> anyhow::Result<v1::ApplyResult> {
     let id = uuid::Uuid::new_v4().to_string();
-    let mut services = v1::ApplyServiceSnapshotRequest::from(services);
-    let mut rules = v1::ApplyRuleSnapshotRequest::from(rules);
+    // One choke point: every Proxy request is built here, so Guard configuration can never leak
+    // into a Proxy snapshot or a Proxy last-known-good file.
+    let (mut services, mut rules) = proxy_request(services, rules);
     services.request_id = id.clone();
     services.actor = Some(system_actor());
     rules.request_id = id;
@@ -317,3 +342,6 @@ async fn configure_history(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod proxy_request_tests;

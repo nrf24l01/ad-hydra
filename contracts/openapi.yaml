@@ -2410,6 +2410,60 @@ components:
           type: boolean
         target:
           type: string
+    BackendInput:
+      oneOf:
+      - type: object
+        description: Existing buffered relay. It has no inspection mode.
+        required:
+        - kind
+        properties:
+          inspection_mode:
+            oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/InspectionModeInput'
+          kind:
+            type: string
+            enum:
+            - proxy
+      - type: object
+        description: In-place observation/enforcement on a configured interface.
+        required:
+        - interfaces
+        - local_addresses
+        - service_ports
+        - inspection_mode
+        - kind
+        properties:
+          inspection_mode:
+            $ref: '#/components/schemas/InspectionModeInput'
+            description: 'Required: there is no implicit guard mode.'
+          interfaces:
+            type: array
+            items:
+              type: string
+          kind:
+            type: string
+            enum:
+            - guard
+          local_addresses:
+            type: array
+            items:
+              type: string
+          on_unavailable:
+            $ref: '#/components/schemas/UnavailablePolicyInput'
+          service_ports:
+            type: array
+            items:
+              type: integer
+              format: int32
+              maximum: 65535
+              minimum: 1
+      description: |-
+        Backend selector for a service.
+
+        A request that omits this field is a legacy proxy service, exactly as before. The tagged shape
+        keeps `backend_kind` separate from `inspection_mode`; capability validation happens on the
+        domain model, not here.
     BulkStateInput:
       type: object
       required:
@@ -3432,6 +3486,16 @@ components:
           type: integer
           format: int32
           minimum: 0
+    InspectionModeInput:
+      type: string
+      description: |-
+        Requested inspection mode. `strict_response` is accepted by the schema so an operator's
+        intent can be refused with a clear reason instead of a generic parse failure.
+      enum:
+      - observe
+      - shadow
+      - fast
+      - strict_response
     ListResponse:
       type: object
       required:
@@ -3930,11 +3994,14 @@ components:
       required:
       - expected_revision
       - transport
-      - listen_address
-      - upstream_address
       - protocol_id
       - enabled
       properties:
+        backend:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BackendInput'
+            description: Backend selector. Omitted means the legacy proxy backend.
         enabled:
           type: boolean
         expected_revision:
@@ -3946,7 +4013,10 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/ForwardingInput'
         listen_address:
-          type: string
+          type:
+          - string
+          - 'null'
+          description: Proxy listener. Required for a proxy backend; a guard backend omits it.
         name:
           type:
           - string
@@ -3968,7 +4038,10 @@ components:
         transport:
           type: string
         upstream_address:
-          type: string
+          type:
+          - string
+          - 'null'
+          description: Proxy upstream. Required for a proxy backend; a guard backend omits it.
       additionalProperties: false
     ServiceMetrics:
       type: object
@@ -4442,6 +4515,11 @@ components:
           - string
           - 'null'
       additionalProperties: false
+    UnavailablePolicyInput:
+      type: string
+      enum:
+      - allow
+      - deny
     UpdateSettingsRequest:
       type: object
       required:

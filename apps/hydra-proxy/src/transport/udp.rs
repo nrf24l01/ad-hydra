@@ -746,12 +746,15 @@ async fn process(
                   telemetry.rejected.fetch_add(1,Ordering::Relaxed);
                   telemetry.drop_udp_reason(&budget,UdpDrop::Rejected,1);continue
               };
-              let bind=if config.effective_upstream().is_ipv4(){"0.0.0.0:0"}else{"[::]:0"};
+              let Some(upstream)=config.effective_upstream() else{
+                  telemetry.drop_udp_reason(&budget,UdpDrop::Io,1);continue
+              };
+              let bind=if upstream.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"};
               let socket=match UdpSocket::bind(bind).await{
                   Ok(s)=>Arc::new(s),
                   Err(_)=>{telemetry.drop_udp_reason(&budget,UdpDrop::Io,1);continue}
               };
-              if socket.connect(config.effective_upstream()).await.is_err()||socket.writable().await.is_err(){
+              if socket.connect(upstream).await.is_err()||socket.writable().await.is_err(){
                   telemetry.drop_udp_reason(&budget,UdpDrop::Io,1);continue
               }
               let mut flow=telemetry.open(&config,item.client,permit);

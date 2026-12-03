@@ -1,7 +1,12 @@
 //! Pure, framework-independent service configuration shared by both applications.
+pub mod backend;
 pub mod capture;
 mod forwarding;
 pub mod history;
+pub use backend::{
+    Backend, BackendKind, Capability, GuardBackend, InspectionMode, ProxyEndpoints,
+    UnavailablePolicy,
+};
 pub use forwarding::{ForwardFraming, Forwarding};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::SocketAddr};
@@ -16,14 +21,22 @@ pub enum Transport {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
+    /// Backend configuration. Absent means the legacy proxy service, so every pre-existing
+    /// document keeps its meaning. Serialized only when it is not a plain proxy.
+    #[serde(default, skip_serializing_if = "Backend::is_plain_proxy")]
+    pub backend: Backend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarding: Option<Forwarding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ServiceTls>,
     pub id: String,
     pub transport: Transport,
-    pub listen_address: SocketAddr,
-    pub upstream_address: SocketAddr,
+    /// Proxy listener. Required for `Backend::Proxy`, absent for `Backend::Guard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_address: Option<SocketAddr>,
+    /// Proxy upstream. Required for `Backend::Proxy`, absent for `Backend::Guard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_address: Option<SocketAddr>,
     #[serde(default = "raw")]
     pub protocol_id: String,
     pub enabled: bool,
@@ -116,10 +129,51 @@ pub struct ServiceSnapshot {
 }
 
 impl Service {
-    pub fn effective_upstream(&self) -> SocketAddr {
-        self.forwarding
-            .as_ref()
-            .map_or(self.upstream_address, |f| f.target_address)
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend.kind()
+    }
+
+    pub fn guard(&self) -> Option<&GuardBackend> {
+        self.backend.guard()
+    }
+
+    pub fn inspection_mode(&self) -> Option<InspectionMode> {
+        self.backend.inspection_mode()
+    }
+
+    /// Proxy listener, present only for a proxy-backed service.
+    pub fn proxy_listen(&self) -> Option<SocketAddr> {
+        self.listen_address
+    }
+
+    /// Proxy upstream, present only for a proxy-backed service.
+    pub fn proxy_upstream(&self) -> Option<SocketAddr> {
+        self.upstream_address
+    }
+
+    /// Both proxy endpoints, or `None` for a guard service.
+    pub fn proxy_endpoints(&self) -> Option<ProxyEndpoints> {
+        ProxyEndpoints::from_optional(self.listen_address, self.upstream_address)
+    }
+
+    /// The address the proxy connects to, honouring framed forwarding.
+    ///
+    /// `None` means this service has no proxy upstream, which is only valid for a guard backend.
+    pub fn effective_upstream(&self) -> Option<SocketAddr> {
+        match (&self.forwarding, self.upstream_address) {
+            (Some(f), _) => Some(f.target_address),
+            (None, upstream) => upstream,
+        }
+    }
+
+    /// The upstream the proxy must use, with a structured reason when there is none.
+    pub fn require_upstream(&self) -> Result<SocketAddr, String> {
+        self.effective_upstream().ok_or_else(|| {
+            format!(
+                "service {} has no proxy upstream; only a proxy-backed service can be relayed",
+                self.id
+            )
+        })
     }
 }
 
@@ -131,24 +185,11 @@ impl ServiceSnapshot {
         let mut ids = HashSet::new();
         let mut endpoints = HashSet::new();
         for s in &self.services {
-            if let Some(f) = &s.forwarding {
-                if f.team_id.is_empty()
-                    || f.team_id.len() > 128
-                    || f.flag_pattern.is_empty()
-                    || f.flag_pattern.len() > 4096
-                    || f.target_address.port() == 0
-                    || f.target_address.ip().is_unspecified()
-                    || f.target_address.ip().is_multicast()
-                    || f.target_address == s.listen_address
-                {
-                    return Err("invalid forwarding configuration".into());
-                }
-                if (s.transport == Transport::Udp) != matches!(f.framing, ForwardFraming::Datagram)
-                {
-                    return Err(
-                        "UDP requires datagram forwarding; TCP requires message framing".into(),
-                    );
-                }
+            s.backend.validate()?;
+            if s.backend_kind() == BackendKind::Guard {
+                validate_guard_service(s)?;
+            } else {
+                validate_proxy_service(s)?;
             }
             if let Some(p) = &s.protection
                 && (p.max_active_flows == 0 || p.idle_timeout_ms == 0)
@@ -172,27 +213,48 @@ impl ServiceSnapshot {
             if s.protocol_id == "http" && s.transport != Transport::Tcp {
                 return Err("HTTP profile requires TCP".into());
             }
-            if s.listen_address.port() == 0
-                || s.upstream_address.port() == 0
-                || s.upstream_address.ip().is_unspecified()
-                || s.upstream_address.ip().is_multicast()
-                || s.listen_address == s.upstream_address
+            if s.enabled
+                && let Some(endpoints_key) = s.proxy_listen()
+                && !endpoints.insert((s.transport, endpoints_key))
             {
-                return Err("invalid or self-referential service endpoint".into());
-            }
-            if s.enabled && !endpoints.insert((s.transport, s.listen_address)) {
                 return Err("duplicate listener".into());
+            }
+        }
+        // A Guard scope may not be claimed twice: two services on the same interface+port would
+        // observe or enforce the same packets twice. Source labelling/deduplication is not
+        // implemented yet, so this is a deterministic rejection rather than a silent overlap.
+        let mut guard_scopes: HashSet<(String, u16)> = HashSet::new();
+        for s in self
+            .services
+            .iter()
+            .filter(|s| s.backend_kind() == BackendKind::Guard)
+        {
+            let Some(guard) = s.guard() else { continue };
+            for interface in &guard.interfaces {
+                for port in &guard.service_ports {
+                    if !guard_scopes.insert((interface.clone(), *port)) {
+                        return Err(format!(
+                            "duplicate guard scope: interface {} port {} is claimed by more than \
+                             one service, and duplicate observation is not deduplicated yet",
+                            interface, port
+                        ));
+                    }
+                }
             }
         }
         // Reject known direct relay loops. A wildcard listener is local, not every remote host.
         for s in self.services.iter().filter(|s| s.enabled) {
             if self.services.iter().any(|other| {
+                let (Some(listen), Some(target)) = (other.listen_address, s.effective_upstream())
+                else {
+                    return false;
+                };
                 other.enabled
+                    && other.backend_kind() == BackendKind::Proxy
                     && other.transport == s.transport
-                    && other.listen_address.port() == s.effective_upstream().port()
-                    && (other.listen_address.ip() == s.effective_upstream().ip()
-                        || (other.listen_address.ip().is_unspecified()
-                            && s.effective_upstream().ip().is_loopback()))
+                    && listen.port() == target.port()
+                    && (listen.ip() == target.ip()
+                        || (listen.ip().is_unspecified() && target.ip().is_loopback()))
             }) {
                 return Err("upstream points to a Hydra listener".into());
             }
@@ -201,16 +263,97 @@ impl ServiceSnapshot {
     }
 }
 
+/// A proxy-backed service keeps every pre-existing rejection and additionally must not carry guard
+/// settings that the relay cannot honour.
+fn validate_proxy_service(s: &Service) -> Result<(), String> {
+    let listen = s.listen_address.ok_or_else(|| {
+        format!(
+            "proxy service {} requires a listen_address; only a guard backend omits it",
+            s.id
+        )
+    })?;
+    let upstream = s.upstream_address.ok_or_else(|| {
+        format!(
+            "proxy service {} requires an upstream_address; only a guard backend omits it",
+            s.id
+        )
+    })?;
+    if let Some(f) = &s.forwarding {
+        if f.team_id.is_empty()
+            || f.team_id.len() > 128
+            || f.flag_pattern.is_empty()
+            || f.flag_pattern.len() > 4096
+            || f.target_address.port() == 0
+            || f.target_address.ip().is_unspecified()
+            || f.target_address.ip().is_multicast()
+            || f.target_address == listen
+        {
+            return Err("invalid forwarding configuration".into());
+        }
+        if (s.transport == Transport::Udp) != matches!(f.framing, ForwardFraming::Datagram) {
+            return Err("UDP requires datagram forwarding; TCP requires message framing".into());
+        }
+    }
+    if listen.port() == 0
+        || upstream.port() == 0
+        || upstream.ip().is_unspecified()
+        || upstream.ip().is_multicast()
+        || listen == upstream
+    {
+        return Err("invalid or self-referential service endpoint".into());
+    }
+    Ok(())
+}
+
+/// A guard-backed service declares in-place scope instead of a listener, so the proxy-only
+/// features are rejected rather than ignored.
+fn validate_guard_service(s: &Service) -> Result<(), String> {
+    let guard = s.guard().ok_or("guard backend configuration is missing")?;
+    if !guard.transport_ok(s.transport) {
+        return Err(format!(
+            "guard backend does not support transport {:?}",
+            s.transport
+        ));
+    }
+    if s.listen_address.is_some() || s.upstream_address.is_some() {
+        return Err(format!(
+            "guard service {} must not declare a proxy listener or upstream: guard observes the \
+             service in place",
+            s.id
+        ));
+    }
+    if s.forwarding.is_some() {
+        return Err(format!(
+            "guard service {} cannot use proxy flag forwarding; that is a proxy-only feature",
+            s.id
+        ));
+    }
+    if s.tls.is_some() {
+        return Err(format!(
+            "guard service {} cannot terminate or originate TLS; guard observes packets",
+            s.id
+        ));
+    }
+    if s.protection.is_some() {
+        return Err(format!(
+            "guard service {} cannot use proxy relay protection budgets",
+            s.id
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn service() -> Service {
         Service {
+            backend: Backend::default(),
             forwarding: None,
             id: "one".into(),
             transport: Transport::Tcp,
-            listen_address: "127.0.0.1:2001".parse().unwrap(),
-            upstream_address: "127.0.0.1:2002".parse().unwrap(),
+            listen_address: Some("127.0.0.1:2001".parse().unwrap()),
+            upstream_address: Some("127.0.0.1:2002".parse().unwrap()),
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: true,
@@ -230,14 +373,14 @@ mod tests {
         assert!(snapshot.validate().is_err());
         snapshot.services[1].id = "two".into();
         assert!(snapshot.validate().is_err());
-        snapshot.services[1].listen_address = "127.0.0.1:2002".parse().unwrap();
+        snapshot.services[1].listen_address = Some("127.0.0.1:2002".parse().unwrap());
         assert!(snapshot.validate().is_err());
     }
     #[test]
     fn wildcard_listener_can_use_remote_same_port_upstream() {
         let mut s = service();
-        s.listen_address = "0.0.0.0:2001".parse().unwrap();
-        s.upstream_address = "203.0.113.10:2001".parse().unwrap();
+        s.listen_address = Some("0.0.0.0:2001".parse().unwrap());
+        s.upstream_address = Some("203.0.113.10:2001".parse().unwrap());
         assert!(
             ServiceSnapshot {
                 revision: 1,

@@ -1,11 +1,12 @@
 //! Pure bounded rule evaluation. Compile before publishing an immutable `Arc<CompiledSnapshot>`.
 mod budget;
+pub mod capability;
 mod expression;
 mod rate;
 use expression::CompiledExpression;
 pub use hydra_domain::{
-    Action, Comparison, Evaluation, EvaluationContext, Expression, FieldValue, Mode, Rule, RuleHit,
-    RuleSnapshot,
+    Action, BackendKind, Capability, Comparison, Evaluation, EvaluationContext, Expression,
+    FieldValue, InspectionMode, Mode, Rule, RuleHit, RuleSnapshot,
 };
 use hydra_domain::{Service, Transport};
 use std::{collections::HashSet, fmt};
@@ -90,14 +91,33 @@ impl CompiledSnapshot {
                 return Err(invalid("filter service count exceeds 128"));
             }
             let mut scope = std::collections::HashMap::new();
+            // One rule is applied by one data plane. A rule naming services of two different
+            // backends could never be applied whole by either, so it would sit pending forever and
+            // enforce nowhere. SPEC requires the unsupported combination to be rejected with a
+            // structured error instead of being silently dropped by each plane.
+            let mut rule_backend: Option<hydra_domain::BackendKind> = None;
             for id in rule.service_ids() {
                 let service = services
                     .iter()
                     .find(|service| service.id == id)
                     .ok_or_else(|| invalid("unknown service"))?;
+                match rule_backend {
+                    None => rule_backend = Some(service.backend_kind()),
+                    Some(kind) if kind != service.backend_kind() => {
+                        return Err(invalid(&format!(
+                            "filter {} spans services of two backends ({} and {}); one filter can \
+                             only be applied by one data plane",
+                            rule.id,
+                            kind.as_str(),
+                            service.backend_kind().as_str()
+                        )));
+                    }
+                    Some(_) => {}
+                }
                 if scope.insert(id.to_owned(), service.transport).is_some() {
                     return Err(invalid("duplicate filter service"));
                 }
+                capability::validate(&rule, service)?;
                 match enforcement {
                     Action::DropConnection if service.transport != Transport::Tcp => {
                         return Err(invalid("drop_connection requires TCP"));

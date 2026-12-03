@@ -7,11 +7,12 @@ async fn raw_flow_closure_emits_testable_size_metadata_without_payloads() {
     let telemetry = Telemetry::new(1);
     let mut events = telemetry.events.subscribe();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "raw".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:19000".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -58,11 +59,12 @@ async fn raw_byte_filter_matches_across_reads_without_emitting_payload_telemetry
     let telemetry = Telemetry::new(1);
     let mut events = telemetry.events.subscribe();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "raw-match".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9001".parse().unwrap(),
-        upstream_address: "127.0.0.1:19001".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9001".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19001".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -153,11 +155,12 @@ async fn byte_limit_stops_incomplete_uploads_before_forwarding_the_excess() {
             .await
             .unwrap();
         let service = Service {
+            backend: hydra_domain::Backend::default(),
             forwarding: None,
             id: "upload".into(),
             transport: hydra_domain::Transport::Tcp,
-            listen_address: "127.0.0.1:9000".parse().unwrap(),
-            upstream_address: "127.0.0.1:19000".parse().unwrap(),
+            listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+            upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
             protocol_id: protocol.into(),
             enabled: true,
             retain_history: false,
@@ -287,11 +290,12 @@ async fn utf8_tcp_inspection_emits_text_events_in_both_directions() {
         .await
         .unwrap();
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "text".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9000".parse().unwrap(),
-        upstream_address: "127.0.0.1:19000".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9000".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19000".parse().unwrap()),
         protocol_id: "utf8".into(),
         enabled: true,
         retain_history: false,
@@ -400,11 +404,12 @@ async fn service_caps_isolate_same_ip_clients_and_global_cap_counts_rejections()
     for id in ["a", "b"] {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let service = Service {
+            backend: hydra_domain::Backend::default(),
             forwarding: None,
             id: id.into(),
             transport: hydra_domain::Transport::Tcp,
-            listen_address: listener.local_addr().unwrap(),
-            upstream_address: upstream,
+            listen_address: Some(listener.local_addr().unwrap()),
+            upstream_address: Some(upstream),
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: false,
@@ -448,10 +453,10 @@ async fn service_caps_isolate_same_ip_clients_and_global_cap_counts_rejections()
             .unwrap();
         assert!(matches!(outcome, Ok(0) | Err(_)));
     }
-    let mut a = binary_roundtrip(configs[0].listen_address).await;
-    rejected(configs[0].listen_address).await; // service cap with global slot still free
-    let b = binary_roundtrip(configs[1].listen_address).await;
-    rejected(configs[1].listen_address).await; // shared global cap
+    let mut a = binary_roundtrip(configs[0].listen_address.unwrap()).await;
+    rejected(configs[0].listen_address.unwrap()).await; // service cap with global slot still free
+    let b = binary_roundtrip(configs[1].listen_address.unwrap()).await;
+    rejected(configs[1].listen_address.unwrap()).await; // shared global cap
     assert_eq!(telemetry.rejected.load(Ordering::Relaxed), 2);
     assert_eq!(telemetry.budget(&configs[0]).metrics().active_flows, 1);
     assert_eq!(telemetry.budget(&configs[1]).metrics().accepted_flows, 1);
@@ -488,11 +493,12 @@ async fn one_way_upload_keeps_connection_alive_and_true_idle_releases_slot() {
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
     let address = listener.local_addr().unwrap();
     let config = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "one-way".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: address,
-        upstream_address: backend.local_addr().unwrap(),
+        listen_address: Some(address),
+        upstream_address: Some(backend.local_addr().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -575,11 +581,12 @@ async fn decoder_fields_cannot_shadow_host_network_metadata() {
 
     let telemetry = Telemetry::new(1);
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "shadow".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9010".parse().unwrap(),
-        upstream_address: "127.0.0.1:19010".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9010".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19010".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -639,11 +646,12 @@ async fn decoder_cannot_shadow_stream_text() {
 
     let telemetry = Telemetry::new(1);
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "stream".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9011".parse().unwrap(),
-        upstream_address: "127.0.0.1:19011".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9011".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19011".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -684,11 +692,12 @@ async fn stream_text_survives_invalid_utf8() {
 
     let telemetry = Telemetry::new(1);
     let service = Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "bytes".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: "127.0.0.1:9012".parse().unwrap(),
-        upstream_address: "127.0.0.1:19012".parse().unwrap(),
+        listen_address: Some("127.0.0.1:9012".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:19012".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: false,
@@ -825,11 +834,12 @@ async fn capture_terminals(
 
 fn http_service(listen: std::net::SocketAddr, upstream: std::net::SocketAddr) -> Service {
     Service {
+        backend: hydra_domain::Backend::default(),
         forwarding: None,
         id: "capture-http".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: listen,
-        upstream_address: upstream,
+        listen_address: Some(listen),
+        upstream_address: Some(upstream),
         protocol_id: "http".into(),
         enabled: true,
         retain_history: false,

@@ -5,7 +5,111 @@ pub mod v1 {
     tonic::include_proto!("hydra.proxy.v1");
 }
 pub mod capture;
-use hydra_domain::{Service, ServiceSnapshot, Transport};
+use hydra_domain::{
+    Backend, BackendKind, GuardBackend, InspectionMode, Service, ServiceSnapshot, Transport,
+    UnavailablePolicy,
+};
+
+impl From<&Backend> for v1::ServiceBackend {
+    fn from(backend: &Backend) -> Self {
+        let mode = |mode: Option<InspectionMode>| match mode {
+            None => v1::InspectionMode::Unspecified as i32,
+            Some(InspectionMode::Observe) => v1::InspectionMode::Observe as i32,
+            Some(InspectionMode::Shadow) => v1::InspectionMode::Shadow as i32,
+            Some(InspectionMode::Fast) => v1::InspectionMode::Fast as i32,
+            Some(InspectionMode::StrictResponse) => v1::InspectionMode::StrictResponse as i32,
+        };
+        Self {
+            kind: match backend.kind() {
+                BackendKind::Proxy => v1::BackendKind::Proxy as i32,
+                BackendKind::Guard => v1::BackendKind::Guard as i32,
+            },
+            inspection_mode: mode(backend.inspection_mode()),
+            guard: backend.guard().map(|guard| v1::GuardScope {
+                interfaces: guard.interfaces.clone(),
+                local_addresses: guard
+                    .local_addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                service_ports: guard.service_ports.iter().map(|p| u32::from(*p)).collect(),
+                on_unavailable: match guard.on_unavailable {
+                    UnavailablePolicy::Allow => v1::UnavailablePolicy::Allow as i32,
+                    UnavailablePolicy::Deny => v1::UnavailablePolicy::Deny as i32,
+                },
+            }),
+        }
+    }
+}
+
+impl TryFrom<&v1::ServiceBackend> for Backend {
+    type Error = String;
+    fn try_from(backend: &v1::ServiceBackend) -> Result<Self, String> {
+        let mode = match v1::InspectionMode::try_from(backend.inspection_mode) {
+            Ok(v1::InspectionMode::Unspecified) => None,
+            Ok(v1::InspectionMode::Observe) => Some(InspectionMode::Observe),
+            Ok(v1::InspectionMode::Shadow) => Some(InspectionMode::Shadow),
+            Ok(v1::InspectionMode::Fast) => Some(InspectionMode::Fast),
+            Ok(v1::InspectionMode::StrictResponse) => Some(InspectionMode::StrictResponse),
+            Err(_) => return Err("invalid inspection mode".into()),
+        };
+        match v1::BackendKind::try_from(backend.kind) {
+            // An absent kind is the legacy proxy backend; a guard scope in that shape is
+            // contradictory and refused rather than guessed.
+            Ok(v1::BackendKind::Unspecified) => {
+                if backend.guard.is_some() {
+                    return Err("guard scope without an explicit guard backend kind".into());
+                }
+                Ok(Backend::Proxy {
+                    inspection_mode: mode,
+                })
+            }
+            Ok(v1::BackendKind::Proxy) => {
+                if backend.guard.is_some() {
+                    return Err("a proxy backend must not carry a guard scope".into());
+                }
+                Ok(Backend::Proxy {
+                    inspection_mode: mode,
+                })
+            }
+            Ok(v1::BackendKind::Guard) => {
+                let scope = backend
+                    .guard
+                    .as_ref()
+                    .ok_or("guard backend requires a guard scope")?;
+                let mut local_addresses = Vec::with_capacity(scope.local_addresses.len());
+                for address in &scope.local_addresses {
+                    local_addresses.push(
+                        address
+                            .parse()
+                            .map_err(|_| "invalid guard local address".to_string())?,
+                    );
+                }
+                let mut service_ports = Vec::with_capacity(scope.service_ports.len());
+                for port in &scope.service_ports {
+                    service_ports.push(
+                        u16::try_from(*port)
+                            .map_err(|_| "invalid guard service port".to_string())?,
+                    );
+                }
+                Ok(Backend::Guard(GuardBackend {
+                    interfaces: scope.interfaces.clone(),
+                    local_addresses,
+                    service_ports,
+                    inspection_mode: mode,
+                    on_unavailable: match v1::UnavailablePolicy::try_from(scope.on_unavailable) {
+                        Ok(v1::UnavailablePolicy::Unspecified | v1::UnavailablePolicy::Allow) => {
+                            UnavailablePolicy::Allow
+                        }
+                        Ok(v1::UnavailablePolicy::Deny) => UnavailablePolicy::Deny,
+                        Err(_) => return Err("invalid guard unavailable policy".into()),
+                    },
+                }))
+            }
+            Err(_) => Err("invalid backend kind".into()),
+        }
+    }
+}
 
 impl From<&ServiceSnapshot> for v1::ApplyServiceSnapshotRequest {
     fn from(s: &ServiceSnapshot) -> Self {
@@ -29,8 +133,11 @@ impl From<&ServiceSnapshot> for v1::ApplyServiceSnapshotRequest {
                         Transport::Tcp => 1,
                         Transport::Udp => 2,
                     },
-                    listen_address: s.listen_address.to_string(),
-                    upstream_address: s.upstream_address.to_string(),
+                    listen_address: s.listen_address.map(|a| a.to_string()).unwrap_or_default(),
+                    upstream_address: s
+                        .upstream_address
+                        .map(|a| a.to_string())
+                        .unwrap_or_default(),
                     protocol_id: s.protocol_id.clone(),
                     enabled: s.enabled,
                     retain_history: s.retain_history,
@@ -41,6 +148,13 @@ impl From<&ServiceSnapshot> for v1::ApplyServiceSnapshotRequest {
                         bytes_per_second: p.bytes_per_second,
                         idle_timeout_ms: p.idle_timeout_ms,
                     }),
+                    // A plain proxy service keeps the field absent so the wire form is
+                    // byte-identical to what an older Core produced.
+                    backend: if s.backend.is_plain_proxy() {
+                        None
+                    } else {
+                        Some((&s.backend).into())
+                    },
                 })
                 .collect(),
             ..Default::default()
@@ -55,6 +169,10 @@ impl TryFrom<&v1::ApplyServiceSnapshotRequest> for ServiceSnapshot {
             .iter()
             .map(|s| {
                 Ok(Service {
+                    backend: match s.backend.as_ref() {
+                        Some(backend) => Backend::try_from(backend)?,
+                        None => Backend::default(),
+                    },
                     forwarding: s.forwarding.as_ref().map(TryInto::try_into).transpose()?,
                     tls: s.tls.as_ref().map(|t| hydra_domain::ServiceTls {
                         terminate: t.terminate,
@@ -70,14 +188,21 @@ impl TryFrom<&v1::ApplyServiceSnapshotRequest> for ServiceSnapshot {
                         2 => Transport::Udp,
                         _ => return Err("invalid transport".into()),
                     },
-                    listen_address: s
-                        .listen_address
-                        .parse()
-                        .map_err(|_| "invalid numeric listen endpoint")?,
-                    upstream_address: s
-                        .upstream_address
-                        .parse()
-                        .map_err(|_| "invalid numeric upstream endpoint")?,
+                    // An empty endpoint is how a guard service says "no proxy listener".
+                    listen_address: Some(s.listen_address.clone())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| {
+                            v.parse()
+                                .map_err(|_| "invalid numeric listen endpoint".to_string())
+                        })
+                        .transpose()?,
+                    upstream_address: Some(s.upstream_address.clone())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| {
+                            v.parse()
+                                .map_err(|_| "invalid numeric upstream endpoint".to_string())
+                        })
+                        .transpose()?,
                     protocol_id: s.protocol_id.clone(),
                     enabled: s.enabled,
                     retain_history: s.retain_history,
@@ -138,6 +263,7 @@ mod tests {
                     idle_timeout_ms: 30000,
                 }),
                 tls: None,
+                backend: None,
             }],
             ..Default::default()
         };
@@ -188,6 +314,158 @@ mod tests {
         let wire = v1::ApplyServiceSnapshotRequest::from(&snapshot);
         let decoded = ServiceSnapshot::try_from(&wire).unwrap();
         assert_eq!(decoded, snapshot);
+    }
+
+    /// An older Core that omits the new field must still produce a working proxy service, and a
+    /// new Core must not grow the field for a plain proxy service.
+    #[test]
+    fn absent_backend_field_means_proxy_and_stays_absent() {
+        let wire = v1::ApplyServiceSnapshotRequest {
+            revision: 1,
+            services: vec![v1::ServiceConfig {
+                id: "svc".into(),
+                transport: 1,
+                listen_address: "127.0.0.1:2001".into(),
+                upstream_address: "127.0.0.1:2002".into(),
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            wire.services[0].backend.is_none(),
+            "proto default is absent"
+        );
+        let decoded = ServiceSnapshot::try_from(&wire).unwrap();
+        assert_eq!(
+            decoded.services[0].backend_kind(),
+            hydra_domain::BackendKind::Proxy
+        );
+        assert_eq!(
+            v1::ApplyServiceSnapshotRequest::from(&decoded),
+            wire,
+            "a plain proxy service must round-trip without a backend message"
+        );
+    }
+
+    #[test]
+    fn guard_backend_round_trips_without_proxy_endpoints() {
+        let wire = v1::ApplyServiceSnapshotRequest {
+            revision: 1,
+            services: vec![v1::ServiceConfig {
+                id: "game".into(),
+                transport: 1,
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                backend: Some(v1::ServiceBackend {
+                    kind: v1::BackendKind::Guard as i32,
+                    inspection_mode: v1::InspectionMode::Observe as i32,
+                    guard: Some(v1::GuardScope {
+                        interfaces: vec!["lab0".into()],
+                        local_addresses: vec!["192.0.2.10".into()],
+                        service_ports: vec![8080],
+                        on_unavailable: v1::UnavailablePolicy::Allow as i32,
+                    }),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decoded = ServiceSnapshot::try_from(&wire).unwrap();
+        assert_eq!(
+            decoded.services[0].backend_kind(),
+            hydra_domain::BackendKind::Guard
+        );
+        assert!(decoded.services[0].proxy_listen().is_none());
+        assert_eq!(
+            v1::ApplyServiceSnapshotRequest::from(&decoded),
+            wire,
+            "guard scope must survive the wire round trip"
+        );
+    }
+
+    #[test]
+    fn strict_response_is_refused_on_the_wire() {
+        let wire = v1::ApplyServiceSnapshotRequest {
+            revision: 1,
+            services: vec![v1::ServiceConfig {
+                id: "game".into(),
+                transport: 1,
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                backend: Some(v1::ServiceBackend {
+                    kind: v1::BackendKind::Guard as i32,
+                    inspection_mode: v1::InspectionMode::StrictResponse as i32,
+                    guard: Some(v1::GuardScope {
+                        interfaces: vec!["lab0".into()],
+                        local_addresses: vec!["192.0.2.10".into()],
+                        service_ports: vec![8080],
+                        on_unavailable: v1::UnavailablePolicy::Allow as i32,
+                    }),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let error = ServiceSnapshot::try_from(&wire).unwrap_err();
+        assert!(error.contains("unavailable"), "unhelpful error: {error}");
+    }
+
+    #[test]
+    fn guard_with_a_proxy_listener_is_refused_on_the_wire() {
+        let wire = v1::ApplyServiceSnapshotRequest {
+            revision: 1,
+            services: vec![v1::ServiceConfig {
+                id: "game".into(),
+                transport: 1,
+                listen_address: "127.0.0.1:2001".into(),
+                upstream_address: "127.0.0.1:2002".into(),
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                backend: Some(v1::ServiceBackend {
+                    kind: v1::BackendKind::Guard as i32,
+                    inspection_mode: v1::InspectionMode::Observe as i32,
+                    guard: Some(v1::GuardScope {
+                        interfaces: vec!["lab0".into()],
+                        local_addresses: vec!["192.0.2.10".into()],
+                        service_ports: vec![8080],
+                        on_unavailable: v1::UnavailablePolicy::Allow as i32,
+                    }),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ServiceSnapshot::try_from(&wire).is_err());
+    }
+
+    #[test]
+    fn proxy_backend_with_a_guard_mode_is_refused_on_the_wire() {
+        let wire = v1::ApplyServiceSnapshotRequest {
+            revision: 1,
+            services: vec![v1::ServiceConfig {
+                id: "svc".into(),
+                transport: 1,
+                listen_address: "127.0.0.1:2001".into(),
+                upstream_address: "127.0.0.1:2002".into(),
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                backend: Some(v1::ServiceBackend {
+                    kind: v1::BackendKind::Proxy as i32,
+                    inspection_mode: v1::InspectionMode::Fast as i32,
+                    guard: None,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ServiceSnapshot::try_from(&wire).is_err());
     }
 }
 

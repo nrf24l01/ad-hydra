@@ -754,7 +754,7 @@ impl Telemetry {
                     Transport::Udp => 2,
                 },
                 client: Some(endpoint(client)),
-                upstream: Some(endpoint(service.effective_upstream())),
+                upstream: service.effective_upstream().map(endpoint),
             }),
         );
         flow

@@ -5,7 +5,7 @@ mod tcp;
 pub(crate) mod tls;
 mod udp;
 use crate::{config::Limits, telemetry::Telemetry};
-use hydra_domain::{Service, ServiceSnapshot, Transport};
+use hydra_domain::{BackendKind, Service, ServiceSnapshot, Transport};
 pub use session::{RelayBase, RelayTransport};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
@@ -43,7 +43,11 @@ impl Manager {
     }
     pub async fn prepare(&self, snapshot: &ServiceSnapshot) -> anyhow::Result<Prepared> {
         routing::reject_local_loops(snapshot)?;
-        for service in &snapshot.services {
+        for service in snapshot
+            .services
+            .iter()
+            .filter(|s| s.backend_kind() == BackendKind::Proxy)
+        {
             if let Some(tls) = service.tls.as_ref() {
                 if service.enabled && tls.terminate {
                     crate::transport::tls::server_config(tls).map_err(|error| {
@@ -54,14 +58,15 @@ impl Manager {
                     })?;
                 }
                 if service.enabled && tls.upstream {
-                    crate::transport::tls::server_name(tls, service.effective_upstream()).map_err(
-                        |error| {
-                            anyhow::anyhow!(
-                                "invalid TLS upstream name for service {}: {error}",
-                                service.id
-                            )
-                        },
-                    )?;
+                    let upstream = service
+                        .require_upstream()
+                        .map_err(|error| anyhow::anyhow!("service {}: {error}", service.id))?;
+                    crate::transport::tls::server_name(tls, upstream).map_err(|error| {
+                        anyhow::anyhow!(
+                            "invalid TLS upstream name for service {}: {error}",
+                            service.id
+                        )
+                    })?;
                 }
             }
             if let Some(f) = &service.forwarding {
@@ -69,21 +74,38 @@ impl Manager {
             }
         }
         let mut prepared = Vec::new();
-        for s in snapshot.services.iter().filter(|s| s.enabled) {
-            let key = (s.transport, s.listen_address);
+        // Guard-backed services belong to the Guard plane; they are inert here rather than an
+        // error, so one backend's configuration can never fail the other's relay.
+        for s in snapshot
+            .services
+            .iter()
+            .filter(|s| s.enabled && s.backend_kind() == BackendKind::Proxy)
+        {
+            s.require_upstream()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let listen = s
+                .proxy_listen()
+                .ok_or_else(|| anyhow::anyhow!("service {} has no proxy listener", s.id))?;
+            let key = (s.transport, listen);
             if self.listeners.contains_key(&key) {
                 continue;
             }
             let socket = match s.transport {
-                Transport::Tcp => Socket::Tcp(Arc::new(TcpListener::bind(s.listen_address).await?)),
-                Transport::Udp => Socket::Udp(Arc::new(UdpSocket::bind(s.listen_address).await?)),
+                Transport::Tcp => Socket::Tcp(Arc::new(TcpListener::bind(listen).await?)),
+                Transport::Udp => Socket::Udp(Arc::new(UdpSocket::bind(listen).await?)),
             };
             prepared.push((key, socket));
         }
         Ok(Prepared(prepared))
     }
     pub async fn activate(&mut self, snapshot: &ServiceSnapshot, prepared: Prepared) {
-        self.telemetry.configure_protection(&snapshot.services);
+        let proxy_services: Vec<Service> = snapshot
+            .services
+            .iter()
+            .filter(|s| s.backend_kind() == BackendKind::Proxy)
+            .cloned()
+            .collect();
+        self.telemetry.configure_protection(&proxy_services);
         if let Some(store) = self
             .telemetry
             .forwarding
@@ -92,14 +114,14 @@ impl Manager {
             .as_ref()
         {
             store
-                .configure(&snapshot.services)
+                .configure(&proxy_services)
                 .expect("validated forwarding formats");
         }
         let desired: HashMap<_, _> = snapshot
             .services
             .iter()
-            .filter(|s| s.enabled)
-            .map(|s| ((s.transport, s.listen_address), s))
+            .filter(|s| s.enabled && s.backend_kind() == BackendKind::Proxy)
+            .filter_map(|s| s.proxy_listen().map(|listen| ((s.transport, listen), s)))
             .collect();
         let removed: Vec<_> = self
             .listeners

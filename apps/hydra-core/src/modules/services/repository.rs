@@ -17,6 +17,11 @@ fn fingerprint(rule: &Rule) -> anyhow::Result<String> {
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::Notify;
+
+/// The honest reason a Guard-backed service is not applied: the data plane does not exist in this
+/// build. It is a structured state, not a fabricated success.
+pub(crate) const GUARD_UNAVAILABLE: &str =
+    "guard data plane is not available in this build; the service is configured but not applied";
 #[derive(Debug)]
 pub struct Conflict;
 impl std::fmt::Display for Conflict {
@@ -132,10 +137,51 @@ impl Control {
             let success = error.is_none();
             if let Some(error) = error {
                 tx.execute("UPDATE control_state SET apply_error=?1 WHERE id=1", params![error])?;
+                if kind == "services" {
+                    // The Proxy failed this revision. Its desired revision still advances (the
+                    // operator asked for it) while the applied revision keeps the last success.
+                    crate::infrastructure::backends::record_error(
+                        &tx,
+                        hydra_domain::BackendKind::Proxy,
+                        revision as i64,
+                        &error,
+                        crate::modules::auth::now(),
+                    )?;
+                }
             } else {
                 let column = if kind == "services" { "services_applied_revision" } else { "rules_applied_revision" };
                 tx.execute(&format!("UPDATE control_state SET {column}=MAX({column},?1),apply_error=NULL WHERE id=1"), [revision as i64])?;
                 tx.execute("UPDATE control_state SET applied_revision=MIN(services_applied_revision,rules_applied_revision) WHERE id=1", [])?;
+                if kind == "services" {
+                    // Per-backend view of the same acknowledgement, through the one shared
+                    // writer. Only the Proxy acknowledged this snapshot: the global services
+                    // revision is the Proxy's, and a Guard-backed service stays unapplied in its
+                    // own row (see `backends::Registry`).
+                    crate::infrastructure::backends::record_applied(
+                        &tx,
+                        hydra_domain::BackendKind::Proxy,
+                        revision as i64,
+                        crate::modules::auth::now(),
+                    )?;
+                }
+            }
+            // Guard bookkeeping is independent of the Proxy outcome: a Guard-backed service has no
+            // applied state in this build regardless of whether the Proxy ACK succeeded, so a
+            // failed or missing Proxy ACK must never leave a stale Guard row. It is recorded as
+            // unavailable with the desired revision — never as applied — and removed when no
+            // service is guard-backed any more.
+            if kind == "services" {
+                if crate::infrastructure::backends::is_fully_proxy(&desired.services) {
+                    tx.execute("DELETE FROM backend_instances WHERE kind='guard'", [])?;
+                } else {
+                    crate::infrastructure::backends::record_unavailable(
+                        &tx,
+                        hydra_domain::BackendKind::Guard,
+                        revision as i64,
+                        GUARD_UNAVAILABLE,
+                        crate::modules::auth::now(),
+                    )?;
+                }
             }
             audit::append(&tx, &Actor { kind: "service".into(), id: "proxy_sync".into() }, "control.apply", kind, "proxy-sync", success, crate::modules::auth::now())?;
             tx.commit()?;
@@ -190,6 +236,8 @@ impl Control {
             include_str!("../../../../../migrations/0026_service_names.sql"),
         )
         .await?;
+        // Adds the per-backend table and backfills the proxy row on an existing installation.
+        crate::infrastructure::backends::Registry::new(db.clone()).await?;
         Ok(Self {
             db,
             auth,
