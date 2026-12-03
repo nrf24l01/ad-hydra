@@ -1,4 +1,4 @@
-use super::ingest::{Prepared, projection::ProjectedCapture};
+use super::ingest::{CommittedLiveIds, Prepared, projection::ProjectedCapture};
 use crate::modules::auth::AuthState;
 use hydra_wire::v1::{self as proto, event::Payload};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -100,6 +100,27 @@ struct Runtime {
     /// Compiled highlight regex. Refreshed by the settings save path so a
     /// runtime `flag_pattern` change applies without a Core restart.
     highlight: RwLock<Option<regex::Regex>>,
+    /// Bounded FIFO of live Legacy IDs this instance already committed.
+    ///
+    /// A performance filter only: the DB `UNIQUE(event_id)` is still the
+    /// authority. Held behind a plain `Mutex` and never across `prepare`, SQL,
+    /// projection or `.await`; a poisoned lock is recovered.
+    committed_live_ids: Arc<Mutex<CommittedLiveIds>>,
+    /// Test-only: opens the single observed `ingest` transaction. Incremented
+    /// at the `db.transaction()` site, never by `Database::run` or
+    /// `commit_durable`.
+    #[cfg(test)]
+    tx_attempts: Arc<AtomicU64>,
+    /// Test-only: one-shot barrier both concurrent copies wait on after the
+    /// front filter, so the test can force the both-miss race deterministically.
+    #[cfg(test)]
+    ingest_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    /// Test-only: number of copies still to pass the current one-shot barrier.
+    #[cfg(test)]
+    barrier_waiters: Arc<AtomicU64>,
+    /// Test-only: inject exactly one commit failure; `swap(false)` consumes it.
+    #[cfg(test)]
+    fail_next_commit: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in=Query)]
@@ -211,9 +232,30 @@ impl Traffic {
         flag_pattern: Option<String>,
     ) -> Self {
         let highlight = super::text::compile_pattern(flag_pattern.as_deref());
+        // Preserve the committed-ID cache: it is per-instance performance state,
+        // and `with_runtime` runs before ingest today. Resetting it here would be
+        // a silent footgun if the order ever changed.
+        let committed_live_ids = self.runtime.committed_live_ids.clone();
+        #[cfg(test)]
+        let tx_attempts = self.runtime.tx_attempts.clone();
+        #[cfg(test)]
+        let ingest_barrier = self.runtime.ingest_barrier.clone();
+        #[cfg(test)]
+        let barrier_waiters = self.runtime.barrier_waiters.clone();
+        #[cfg(test)]
+        let fail_next_commit = self.runtime.fail_next_commit.clone();
         self.runtime = Arc::new(Runtime {
             socket: Some(socket.into()),
             highlight: RwLock::new(highlight),
+            committed_live_ids,
+            #[cfg(test)]
+            tx_attempts,
+            #[cfg(test)]
+            ingest_barrier,
+            #[cfg(test)]
+            barrier_waiters,
+            #[cfg(test)]
+            fail_next_commit,
         });
         self
     }
@@ -253,9 +295,13 @@ impl Traffic {
         }
     }
     pub async fn ingest(&self, batch: proto::EventBatch) -> anyhow::Result<IngestResult> {
+        // The input cap is checked before any cache work: cached spam can never
+        // bypass the 256-event bound.
         anyhow::ensure!(batch.events.len() <= 256, "batch exceeds 256 events");
-        // Validate and project each event independently before the transaction:
-        // one poison event is counted and dropped, never a whole batch.
+        // D1: validate and project every capped input event first. A malformed
+        // reuse of a committed ID is therefore still `rejected` and keeps the
+        // existing poison warning/`indexing_dropped` signal. The cache filter runs
+        // on prepared rows only, so projection is not eliminated on a hit.
         let mut prepared = Vec::with_capacity(batch.events.len());
         let mut rejected = 0usize;
         for event in batch.events {
@@ -270,23 +316,96 @@ impl Traffic {
         if rejected > 0 {
             tracing::warn!(rejected, "traffic events rejected as poison");
         }
+        // Cheap front filter on already-validated Legacy rows. The lock is held
+        // only for membership lookups and is released before `db.run`.
+        let mut front_duplicates = 0usize;
+        {
+            let cache = self
+                .runtime
+                .committed_live_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            prepared.retain(|item| match prepared_live_id(item) {
+                Some(id) if cache.contains(id) => {
+                    front_duplicates += 1;
+                    false
+                }
+                _ => true,
+            });
+        }
+        // All-cached, empty or all-rejected: no new row is proposed, so no
+        // transaction, retention or hydration runs (C6). The next non-cached
+        // ingest performs maintenance.
+        if prepared.is_empty() {
+            return Ok(IngestResult {
+                duplicates: front_duplicates,
+                rejected,
+                ..IngestResult::default()
+            });
+        }
+        #[cfg(test)]
+        self.wait_ingest_barrier().await;
+        let committed = self.runtime.committed_live_ids.clone();
+        #[cfg(test)]
+        let tx_attempts = self.runtime.tx_attempts.clone();
+        #[cfg(test)]
+        let fail_next_commit = self.runtime.fail_next_commit.clone();
         let (result, published) = self
             .auth
             .db
             .run(move |db| {
-                let tx = db.transaction()?;
+                // Authoritative re-check inside the single serialized connection
+                // critical section: a concurrent copy that committed while this
+                // one waited is visible here, before any SQL transaction opens.
+                let mut duplicates = front_duplicates;
+                {
+                    let cache = committed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    prepared.retain(|item| match prepared_live_id(item) {
+                        Some(id) if cache.contains(id) => {
+                            duplicates += 1;
+                            false
+                        }
+                        _ => true,
+                    });
+                }
                 let mut result = IngestResult {
                     rejected,
+                    duplicates,
                     ..IngestResult::default()
                 };
+                if prepared.is_empty() {
+                    return Ok((result, Vec::new()));
+                }
+                #[cfg(test)]
+                tx_attempts.fetch_add(1, Ordering::Relaxed);
+                let tx = db.transaction()?;
                 let mut published = Vec::new();
+                let mut persisted: Vec<String> = Vec::new();
                 for item in prepared {
-                    let event = match item {
-                        Prepared::Legacy(row) => ingest_legacy(&tx, row, &mut result)?,
-                        Prepared::Capture(capture) => ingest_capture(&tx, &capture, &mut result)?,
-                    };
-                    if let Some(data) = event {
-                        published.push(data);
+                    match item {
+                        Prepared::Legacy(row) => {
+                            // A row persists only if the event insert was accepted
+                            // or reported as a duplicate; rejected, refused and the
+                            // pinned path increment neither and are never cached.
+                            let event_id = row.event_id.clone();
+                            let before = result.accepted + result.duplicates;
+                            let event = ingest_legacy(&tx, row, &mut result)?;
+                            if result.accepted + result.duplicates > before {
+                                persisted.push(event_id);
+                            }
+                            if let Some(data) = event {
+                                published.push(data);
+                            }
+                        }
+                        Prepared::Capture(capture) => {
+                            // Capture/reparse events are never cached: their stable
+                            // revision semantics and the durable ACK stay outside.
+                            if let Some(data) = ingest_capture(&tx, &capture, &mut result)? {
+                                published.push(data);
+                            }
+                        }
                     }
                 }
                 // Bounded maintenance, not an unbounded per-batch rotation: only a
@@ -318,7 +437,23 @@ impl Traffic {
                         data["has_flag"] = flagged.into();
                     }
                 }
+                #[cfg(test)]
+                if fail_next_commit.swap(false, Ordering::AcqRel) {
+                    anyhow::bail!("injected commit failure");
+                }
                 tx.commit()?;
+                // Publish while the connection lock is still held: a concurrent
+                // copy waiting on this connection then sees the IDs in its
+                // authoritative re-check and opens no second transaction. A failed
+                // or rolled-back commit never reaches here.
+                if !persisted.is_empty() {
+                    let mut cache = committed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for id in &persisted {
+                        cache.insert(id);
+                    }
+                }
                 Ok((result, published))
             })
             .await?;
@@ -326,6 +461,93 @@ impl Traffic {
             let _ = self.events.send(event);
         }
         Ok(result)
+    }
+
+    /// Test-only: report how many `ingest` transactions have been attempted.
+    #[cfg(test)]
+    pub(crate) fn tx_attempts_for_test(&self) -> u64 {
+        self.runtime.tx_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: replace the cache with a smaller-capacity one (before ingest).
+    #[cfg(test)]
+    pub(crate) fn with_live_cache_capacity(self, capacity: usize) -> Self {
+        *self
+            .runtime
+            .committed_live_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = CommittedLiveIds::new(capacity);
+        self
+    }
+
+    /// Test-only: number of committed live IDs currently cached.
+    #[cfg(test)]
+    pub(crate) fn committed_ids_len_for_test(&self) -> usize {
+        self.runtime
+            .committed_live_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Test-only: membership check on the committed live-ID cache.
+    #[cfg(test)]
+    pub(crate) fn committed_ids_contains_for_test(&self, id: &str) -> bool {
+        self.runtime
+            .committed_live_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(id)
+    }
+
+    /// Test-only: arm a one-shot barrier that both concurrent copies wait on
+    /// after the front filter. The slot clears itself once every waiter passed.
+    #[cfg(test)]
+    pub(crate) fn set_ingest_barrier_for_test(
+        &self,
+        barrier: Arc<tokio::sync::Barrier>,
+        waiters: u64,
+    ) {
+        self.runtime
+            .barrier_waiters
+            .store(waiters, Ordering::Relaxed);
+        *self
+            .runtime
+            .ingest_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only: await the armed barrier exactly once per ingesting copy.
+    ///
+    /// The slot is cleared by the copy that observes the waiter count reaching
+    /// zero, so a later ingest on the same instance never blocks.
+    #[cfg(test)]
+    async fn wait_ingest_barrier(&self) {
+        let barrier = self
+            .runtime
+            .ingest_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(barrier) = barrier else {
+            return;
+        };
+        barrier.wait().await;
+        let remaining = self.runtime.barrier_waiters.fetch_sub(1, Ordering::AcqRel);
+        if remaining <= 1 {
+            *self
+                .runtime
+                .ingest_barrier
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    /// Test-only: arm exactly one commit failure for the next `ingest`.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit_for_test(&self) {
+        self.runtime.fail_next_commit.store(true, Ordering::Release);
     }
     pub async fn flows(&self, q: Query) -> anyhow::Result<Page> {
         self.list(q, None).await
@@ -660,6 +882,18 @@ impl Row {
         &self.service_id
     }
 }
+/// The committed-ID cache key for one prepared item, if it is eligible.
+///
+/// Only a live (`sequence` absent) `Prepared::Legacy` row participates. Capture,
+/// reparse and durable rows keep their own revision/ACK semantics and bypass the
+/// cache entirely.
+fn prepared_live_id(item: &Prepared) -> Option<&str> {
+    match item {
+        Prepared::Legacy(row) if row.sequence.is_none() => Some(&row.event_id),
+        _ => None,
+    }
+}
+
 pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     anyhow::ensure!(
         !event.event_id.is_empty()

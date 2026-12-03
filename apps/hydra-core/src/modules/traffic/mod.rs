@@ -28,6 +28,8 @@ pub fn router(t: Traffic) -> axum::Router {
     http::router(t).merge(socket)
 }
 #[cfg(test)]
+mod live_cache_tests;
+#[cfg(test)]
 mod tests;
 
 pub use repository::saved_context;
