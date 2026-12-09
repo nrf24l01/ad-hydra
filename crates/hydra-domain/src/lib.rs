@@ -3,6 +3,7 @@ pub mod backend;
 pub mod capture;
 mod forwarding;
 pub mod history;
+pub mod mirroring;
 pub use backend::{
     Backend, BackendKind, Capability, GuardBackend, InspectionMode, ProxyEndpoints,
     UnavailablePolicy,

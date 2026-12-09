@@ -247,6 +247,103 @@ pub struct CaptureMessage {
     pub counters: CaptureCounters,
     pub placement: CapturePlacement,
     pub body_ref: Option<CaptureBodyRef>,
+    /// How much of the declared capture scope was actually observed.
+    ///
+    /// `None` means "unspecified": a producer that never measured coverage must not be read as
+    /// complete. This is independent of [`CaptureState`] and of any verdict or enforcement
+    /// outcome; partial data never supports a definitive negative inspection result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CaptureCoverage>,
+}
+
+/// How much of the declared capture scope one observation actually covers.
+///
+/// The five states are the product contract's; they are deliberately separate from
+/// [`CaptureState`] (which describes parser progress) and from any verdict.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureCoverageState {
+    /// Every byte in the declared scope was observed, with no gap and no truncation.
+    CompleteForScope,
+    /// A bounded prefix was captured; bytes beyond it were not observed.
+    Partial,
+    /// A known gap exists in the captured stream.
+    Gap,
+    /// The observation could not be decoded or attributed.
+    Opaque,
+    /// Coverage was not determined; never treated as complete.
+    Unknown,
+}
+
+impl CaptureCoverageState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CompleteForScope => "complete_for_scope",
+            Self::Partial => "partial",
+            Self::Gap => "gap",
+            Self::Opaque => "opaque",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn code(self) -> i32 {
+        match self {
+            Self::CompleteForScope => 1,
+            Self::Partial => 2,
+            Self::Gap => 3,
+            Self::Opaque => 4,
+            Self::Unknown => 5,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(Self::CompleteForScope),
+            2 => Some(Self::Partial),
+            3 => Some(Self::Gap),
+            4 => Some(Self::Opaque),
+            5 => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    /// Only a complete observation may support a definitive negative result.
+    pub fn is_definitive(self) -> bool {
+        matches!(self, Self::CompleteForScope)
+    }
+}
+
+/// Bounded coverage detail carried beside one capture message.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CaptureCoverage {
+    pub state: Option<CaptureCoverageState>,
+    /// Bytes known to be missing from this observation (truncation or gap).
+    pub truncated_bytes: u64,
+    /// Records in this observation that the capture bound truncated.
+    pub records_truncated: u64,
+    /// Bounded machine-readable reason; empty when complete and healthy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl CaptureCoverage {
+    /// A complete observation of the declared scope.
+    pub fn complete() -> Self {
+        Self {
+            state: Some(CaptureCoverageState::CompleteForScope),
+            ..Default::default()
+        }
+    }
+
+    /// A record truncated at the capture bound, with the missing byte count.
+    pub fn truncated(missing_bytes: u64) -> Self {
+        Self {
+            state: Some(CaptureCoverageState::Partial),
+            truncated_bytes: missing_bytes,
+            records_truncated: 1,
+            reason: "capture truncated at preview bound".into(),
+        }
+    }
 }
 
 /// Stable identity of one captured message: flow, direction, ordinal.
@@ -374,5 +471,42 @@ mod tests {
         }
         assert_eq!(PreviewMode::from_code(3), None);
         assert_eq!(PreviewMode::from_code(-1), None);
+    }
+
+    #[test]
+    fn coverage_codes_round_trip_and_only_complete_is_definitive() {
+        for (state, code, text) in [
+            (
+                CaptureCoverageState::CompleteForScope,
+                1,
+                "complete_for_scope",
+            ),
+            (CaptureCoverageState::Partial, 2, "partial"),
+            (CaptureCoverageState::Gap, 3, "gap"),
+            (CaptureCoverageState::Opaque, 4, "opaque"),
+            (CaptureCoverageState::Unknown, 5, "unknown"),
+        ] {
+            assert_eq!(state.code(), code);
+            assert_eq!(state.as_str(), text);
+            assert_eq!(CaptureCoverageState::from_code(code), Some(state));
+            assert_eq!(
+                state.is_definitive(),
+                state == CaptureCoverageState::CompleteForScope
+            );
+        }
+        assert_eq!(CaptureCoverageState::from_code(0), None);
+        assert_eq!(CaptureCoverageState::from_code(6), None);
+    }
+
+    #[test]
+    fn coverage_is_independent_of_parse_state() {
+        // A complete payload may still be an opaque parse, and a truncated payload may be a
+        // final parse. Coverage must never be inferred from parser progress.
+        let partial = CaptureCoverage::truncated(4096);
+        assert_eq!(partial.state, Some(CaptureCoverageState::Partial));
+        assert_eq!(partial.truncated_bytes, 4096);
+        assert_eq!(partial.records_truncated, 1);
+        assert!(!partial.state.unwrap().is_definitive());
+        assert_eq!(CaptureCoverage::complete().truncated_bytes, 0);
     }
 }

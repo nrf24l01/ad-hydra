@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "guard-status-probe/1/error",
+  "title": "Hydra Guard read-only GetStatus sanitized failure",
+  "description": "The only failure object the probe emits. It contains no server message, socket byte, peer credential or source path.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["success", "probe_protocol_version", "error"],
+  "properties": {
+    "success": { "const": false },
+    "probe_protocol_version": { "const": "guard-status-probe/1" },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "code"],
+      "properties": {
+        "category": {
+          "enum": [
+            "usage",
+            "socket_path",
+            "output_path",
+            "socket_filesystem",
+            "connect",
+            "rpc",
+            "status",
+            "expectation",
+            "output",
+            "internal"
+          ]
+        },
+        "code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
+      }
+    }
+  }
+}

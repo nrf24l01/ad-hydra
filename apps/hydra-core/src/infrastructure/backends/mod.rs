@@ -10,6 +10,7 @@
 
 use crate::infrastructure::db::Database;
 use hydra_domain::{BackendKind, RuleSnapshot, Service, ServiceSnapshot};
+use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 
 #[cfg(test)]
@@ -120,7 +121,7 @@ pub fn has_non_proxy_rule_scope(rules: &RuleSnapshot, snapshot: &ServiceSnapshot
 /// The one writer for a successful acknowledgement.
 ///
 /// `applied_revision` only ever moves forward and a success clears the last error.
-pub(crate) fn record_applied(
+pub(crate) fn record_applied_tx(
     connection: &rusqlite::Connection,
     kind: BackendKind,
     revision: i64,
@@ -162,7 +163,9 @@ pub(crate) fn record_error(
 }
 
 /// The one writer for "this backend cannot serve this revision in this build". The desired revision
-/// moves forward; the applied revision is never invented.
+/// moves forward; the applied revision is never invented. Used on the synchronous SQL path; the
+/// async Guard reconcile uses [`record_desired_failure`] instead.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_unavailable(
     connection: &rusqlite::Connection,
     kind: BackendKind,
@@ -181,6 +184,120 @@ pub(crate) fn record_unavailable(
     Ok(())
 }
 
+/// One durable write outcome, carried back to the caller so a status view reports the value that
+/// actually committed rather than the value it hoped to write.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecordedOutcome {
+    pub applied_revision: u64,
+}
+
+/// Record a successful Guard acknowledgement: desired and applied advance together, the backend is
+/// connected, and the last error clears. Only a Guard's own accepted apply produces this — an
+/// absent Guard never does.
+pub async fn record_applied(
+    db: &Database,
+    kind: BackendKind,
+    revision: u64,
+    instance_id: &str,
+) -> RecordedOutcome {
+    let instance = instance_id.chars().take(128).collect::<String>();
+    let revision_i64 = revision.min(i64::MAX as u64) as i64;
+    let result = db
+        .run(move |db| {
+            let tx = db.transaction()?;
+            record_applied_tx(&tx, kind, revision_i64, crate::modules::auth::now())?;
+            // Instance identity is a separate annotation; keep it only for Guard and only when the
+            // Guard actually reported one, so an old build never gains a fabricated id.
+            if matches!(kind, BackendKind::Guard) && !instance.is_empty() {
+                tx.execute(
+                    "UPDATE backend_instances SET last_instance_id=?2 WHERE kind=?1",
+                    rusqlite::params![kind.as_str(), instance],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    match result {
+        Ok(()) => RecordedOutcome {
+            applied_revision: revision,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to record backend apply");
+            RecordedOutcome::default()
+        }
+    }
+}
+
+/// Record a live-but-connected backend at an already-known applied revision (for example a Guard
+/// that reports it already applied the desired revision). Never advances applied past what the
+/// backend reported.
+pub async fn record_connected(
+    db: &Database,
+    kind: BackendKind,
+    desired_revision: u64,
+    applied_revision: u64,
+) -> RecordedOutcome {
+    let desired = desired_revision.min(i64::MAX as u64) as i64;
+    let applied = applied_revision.min(i64::MAX as u64) as i64;
+    let result = db
+        .run(move |db| {
+            db.execute(
+                "INSERT INTO backend_instances (kind, desired_revision, applied_revision, connected, last_error, updated_ms) \
+                 VALUES (?1, ?2, ?3, 1, NULL, ?4) \
+                 ON CONFLICT(kind) DO UPDATE SET \
+                   desired_revision=MAX(desired_revision, excluded.desired_revision), \
+                   applied_revision=MAX(applied_revision, excluded.applied_revision), \
+                   connected=1, last_error=NULL, updated_ms=excluded.updated_ms",
+                rusqlite::params![kind.as_str(), desired, applied, crate::modules::auth::now()],
+            )?;
+            Ok(())
+        })
+        .await;
+    match result {
+        Ok(()) => RecordedOutcome { applied_revision },
+        Err(error) => {
+            tracing::warn!(%error, "failed to record backend connection");
+            RecordedOutcome::default()
+        }
+    }
+}
+
+/// Record that a configured backend could not serve the desired revision. The desired revision
+/// advances (the operator asked for it); the applied revision keeps the last real success and is
+/// never invented.
+pub async fn record_desired_failure(
+    db: &Database,
+    kind: BackendKind,
+    desired_revision: u64,
+    error: &str,
+) -> RecordedOutcome {
+    let desired = desired_revision.min(i64::MAX as u64) as i64;
+    let error = error.chars().take(2048).collect::<String>();
+    let result = db
+        .run(move |db| {
+            record_error(db, kind, desired, &error, crate::modules::auth::now())?;
+            let applied: Option<i64> = db
+                .query_row(
+                    "SELECT applied_revision FROM backend_instances WHERE kind=?1",
+                    [kind.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(applied.unwrap_or(0))
+        })
+        .await;
+    match result {
+        Ok(applied) => RecordedOutcome {
+            applied_revision: u64::try_from(applied).unwrap_or(0),
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to record backend failure");
+            RecordedOutcome::default()
+        }
+    }
+}
+
 pub struct Registry {
     db: Database,
 }
@@ -191,6 +308,11 @@ impl Registry {
         db.migrate(
             30,
             include_str!("../../../../../migrations/0030_backend_instances.sql"),
+        )
+        .await?;
+        db.migrate(
+            33,
+            include_str!("../../../../../migrations/0033_backend_instance_identity.sql"),
         )
         .await?;
         Ok(Self { db })

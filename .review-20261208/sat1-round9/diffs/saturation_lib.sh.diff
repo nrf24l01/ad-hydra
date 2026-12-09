@@ -1,0 +1,216 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/saturation_lib.sh	2026-12-06 13:25:50.474677293 +0300
++++ tests/operator/guard-resilience/saturation_lib.sh	2026-12-08 23:26:58.241643955 +0300
+@@ -61,6 +61,7 @@
+ SAT_TOKEN=""
+ SAT_TRANSPORT="udp"
+ SAT_DIAG_FILE=""
++SAT_PROBE_STAGED=0
+ 
+ # ---------------------------------------------------------------------------
+ # Diagnostics go to their own file, never to the contract status.
+@@ -180,21 +181,42 @@
+ }
+ 
+ # Pure: the executed binary must be a regular file, not a symlink, and (when the
+-# run is root) root-owned and not group/world writable. Output: ok|symlink|missing|
+-# not-root-owned|group-writable|world-writable.
++# run is root) root-owned and not group/world writable. When `require_exec` is 1
++# (the default, used for the file that is actually executed) it must also have an
++# execute bit. A 0400 staged file is refused as `not-executable`. Output:
++# ok|symlink|missing|bad-mode|not-executable|not-root-owned|group-writable|world-writable.
+ sat_staged_file_decision() {
+-  local regular="$1" symlink="$2" owner_uid="$3" mode="$4" current_uid="$5"
++  local regular="$1" symlink="$2" owner_uid="$3" mode="$4" current_uid="$5" require_exec="${6:-1}"
+   [ "$symlink" = "1" ] && { printf 'symlink\n'; return 0; }
+   [ "$regular" = "1" ] || { printf 'missing\n'; return 0; }
++  case "$mode" in ''|*[!0-7]*) printf 'bad-mode\n'; return 0 ;; esac
++  if [ "$require_exec" = "1" ]; then
++    [ $(( 0$mode & 0111 )) -ne 0 ] || { printf 'not-executable\n'; return 0; }
++  fi
+   if [ "$current_uid" = "0" ]; then
+     [ "$owner_uid" = "0" ] || { printf 'not-root-owned\n'; return 0; }
+-    case "$mode" in ''|*[!0-7]*) printf 'bad-mode\n'; return 0 ;; esac
+     [ $(( 0$mode & 020 )) -eq 0 ] || { printf 'group-writable\n'; return 0; }
+     [ $(( 0$mode & 002 )) -eq 0 ] || { printf 'world-writable\n'; return 0; }
+   fi
+   printf 'ok\n'
+ }
+ 
++# Pure: the `artifacts_unchanged_after` verdict and reason. A missing
++# executed-identity.json is a distinct, honest reason (the specific artifact is
++# named), not the generic "an artifact changed". Output: "<RESULT> <reason>".
++#   sat_artifacts_verdict <artifacts_changed:0|1> <identity_path> <present:0|1> <ok:0|1>
++sat_artifacts_verdict() {
++  local changed="$1" identity_path="$2" present="$3" ok="$4"
++  if [ "$changed" = "1" ]; then printf 'FAIL an artifact changed\n'; return 0; fi
++  if [ "$present" != "1" ]; then
++    printf 'FAIL executed identity artifact is missing: %s\n' "$identity_path"; return 0
++  fi
++  if [ "$ok" != "1" ]; then
++    printf 'FAIL executed identity does not match the executed binary\n'; return 0
++  fi
++  printf 'PASS executed binaries re-hashed and /proc identity matched\n'
++}
++
+ # ---------------------------------------------------------------------------
+ # Confirm, root, scope, bounds.
+ # ---------------------------------------------------------------------------
+@@ -582,9 +604,8 @@
+   [ "$decision" = "ok" ] || die "lab root must be a strict direct child of $SAT_LAB_PATTERN_PREFIX (got $decision)"
+   [ ! -L "$SAT_LAB_ROOT" ] || die "lab root must not be a symlink"
+   [ ! -e "$SAT_LAB_ROOT" ] || die "lab root already exists: $SAT_LAB_ROOT"
+-  mkdir -p -- "$SAT_LAB_ROOT"/{run,guard,core,logs,fixture,artifacts,preflight/baseline,preflight/postflight} || \
+-    die "cannot create the lab root"
+-  chmod 0700 -- "$SAT_LAB_ROOT" || die "cannot chmod the lab root"
++  sat_apply_lab_layout "$SAT_LAB_ROOT" || \
++    die "cannot create the lab layout (Core needs an owned private 0700 core/)"
+   printf '%s %s pid=%s\n' "$SAT_MARKER_VALUE" "$(now_utc)" "$$" > "$SAT_LAB_ROOT/$SAT_MARKER_NAME"
+   OWNED_LAB_CREATED=1
+   LAB_ROOT="$SAT_LAB_ROOT"
+@@ -593,6 +614,26 @@
+   say "lab:       $SAT_LAB_ROOT"
+ }
+ 
++# Create the lab subdirectories and set the private modes their children require.
++# Core refuses a database parent that it does not own or that has any group/world
++# bit (apps/hydra-core/src/infrastructure/db/mod.rs protect_storage: uid == euid
++# and mode & 0o077 == 0). The Guard socket parent (`run/`) and `artifacts/` are
++# 0700 for the probe. `mkdir` creates each directory owned by the running uid;
++# the explicit chmod makes the mode independent of the ambient umask, so a
++# too-permissive default umask can never leave `core/` at 0755.
++sat_apply_lab_layout() {
++  local root="$1" uid
++  [ -n "$root" ] || return 1
++  mkdir -p -- "$root"/{run,guard,core,logs,fixture,artifacts,preflight/baseline,preflight/postflight} || \
++    return 1
++  chmod 0700 -- "$root" "$root/run" "$root/guard" "$root/core" "$root/artifacts" || return 1
++  uid="$(id -u)"
++  # Core's exact predicate: owned by the running uid and no group/world bits.
++  [ "$(stat -c '%u' -- "$root/core" 2>/dev/null)" = "$uid" ] || return 1
++  [ "$(stat -c '%a' -- "$root/core" 2>/dev/null)" = "700" ] || return 1
++  return 0
++}
++
+ sat_create_netns() {
+   local gate="$1"
+   capture_netns_baseline
+@@ -601,6 +642,14 @@
+     return 1
+   fi
+   track_netns "$NS_SRV"
++  # `ip netns add` mounts a tmpfs at /run/netns when no mount existed. Record
++  # exactly what this run created (including the absent-baseline case) so
++  # cleanup_netns_mount can prove ownership and remove only our mount.
++  if ! record_netns_ownership; then
++    record preflight "$gate" FAIL \
++      "cannot attribute the $NETNS_DIR mount created by ip netns add"
++    return 1
++  fi
+   if ! ip netns add "$NS_CLI" 2>/dev/null; then
+     record preflight "$gate" FAIL "client netns add failed"
+     return 1
+@@ -795,9 +844,14 @@
+     sat_diag sat_probe_tool FAIL "probe tool is missing or not a regular file"
+     return 1
+   fi
++  # The operator-supplied source need not be executable: the harness stages a
++  # 0700 copy into the private lab and executes that copy (sat_probe_stage_tool).
++  # The staged copy is what must be executable (sat_probe_tool_reverify). The
++  # source is still refused if it is a symlink, foreign-owned or group/world
++  # writable.
+   verdict="$(sat_staged_file_decision 1 0 \
+     "$(stat -c '%u' -- "$tool" 2>/dev/null || echo unknown)" \
+-    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)")"
++    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)" 0)"
+   if [ "$verdict" != "ok" ]; then
+     sat_diag sat_probe_tool FAIL "probe tool is not a safe staged file ($verdict)"
+     return 1
+@@ -832,29 +886,62 @@
+ }
+ 
+ # The probe requires the immediate socket parent to be 0700 and the lab root to
+-# be private; the driver owns that layout.
++# be private; the driver owns that layout. It also stages the verified probe into
++# the private lab at 0700 so the executed file's mode never depends on how the
++# operator staged the source.
+ sat_probe_prepare_layout() {
+   mkdir -p -- "$SAT_LAB_ROOT/artifacts" "$SAT_LAB_ROOT/run" "$SAT_LAB_ROOT/guard" || return 1
+   # The probe requires the immediate socket parent (run/) and artifacts/ to be
+   # root-owned 0700. mkdir -p uses the ambient umask, so set it explicitly.
+   chmod 0700 -- "$SAT_LAB_ROOT" "$SAT_LAB_ROOT/run" "$SAT_LAB_ROOT/artifacts" \
+     "$SAT_LAB_ROOT/guard" || return 1
++  sat_probe_stage_tool || return 1
++  return 0
++}
++
++# Copy a source file to <dest> and force mode 0700, independent of the ambient
++# umask and of the source mode. This is the harness staging step: a 0400 source
++# still yields a 0700 executable. Returns 0 only when the copy exists at 0700.
++sat_stage_probe() {
++  local src="$1" dest="$2"
++  [ -n "$src" ] && [ -n "$dest" ] || return 1
++  [ -f "$src" ] && [ ! -L "$src" ] || return 1
++  cp -f -- "$src" "$dest" || return 1
++  chmod 0700 -- "$dest" || return 1
++  [ "$(stat -c '%a' -- "$dest" 2>/dev/null)" = "700" ] || return 1
++  return 0
++}
++
++# Stage the verified probe into the private lab (run/) at 0700 and switch
++# PROBE_TOOL to that copy. Staged once per run. A no-op when no verified probe is
++# configured, so the layout step still works for runs without a probe.
++sat_probe_stage_tool() {
++  [ "${SAT_PROBE_TOOL_OK:-0}" -eq 1 ] || return 0
++  [ -n "${PROBE_TOOL:-}" ] || return 0
++  [ "${SAT_PROBE_STAGED:-0}" -eq 1 ] && return 0
++  local dest="$SAT_LAB_ROOT/run/guard-status-probe"
++  sat_stage_probe "$PROBE_TOOL" "$dest" || return 1
++  # The staged copy must still be the pinned, executable probe bytes.
++  sat_probe_tool_reverify "$dest" || return 1
++  PROBE_TOOL="$dest"
++  SAT_PROBE_STAGED=1
+   return 0
+ }
+ 
+ # Re-verify the staged probe tool immediately before each execution (M-TOC):
+-# still a regular, non-symlink, root-owned, non-group/world-writable file with the
+-# pinned size and SHA-256. A mutated tool must never be executed. This is a
+-# root-controlled directory, so this narrows the race window; it is not an
+-# adversarial TOCTOU proof.
++# still a regular, non-symlink, root-owned, non-group/world-writable, executable
++# file with the pinned size and SHA-256. A mutated or non-executable tool must
++# never be executed. This is a root-controlled directory, so this narrows the
++# race window; it is not an adversarial TOCTOU proof.
++# sat_probe_tool_reverify [tool-path] -> 0 ok, 1 refuse
+ sat_probe_tool_reverify() {
+-  local tool="${PROBE_TOOL:-}" verdict sha size
++  local tool="${1:-${PROBE_TOOL:-}}" verdict sha size
+   [ -n "$tool" ] || return 1
+   [ -L "$tool" ] && return 1
+   [ -f "$tool" ] || return 1
+   verdict="$(sat_staged_file_decision 1 0 \
+     "$(stat -c '%u' -- "$tool" 2>/dev/null || echo unknown)" \
+-    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)")"
++    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)" 1)"
+   [ "$verdict" = "ok" ] || return 1
+   sha="$(sha256_of "$tool")"
+   size="$(stat -c '%s' -- "$tool" 2>/dev/null || echo 0)"
+@@ -900,9 +987,15 @@
+     sat_diag "sat_probe_$point" FAIL "refusing to overwrite an existing output file"
+     return 1
+   fi
+-  if ! timeout "$SAT_PROBE_WRAPPER_SECONDS" "$PROBE_TOOL" "${args[@]}" \
+-       > "$SAT_LAB_ROOT/logs/probe-$point.stdout" 2> "$SAT_LAB_ROOT/logs/probe-$point.stderr"; then
+-    sat_diag "sat_probe_$point" FAIL "probe invocation failed (exit $?)"
++  # Capture the real exit status before any `if`/`!` negation: `$?` after `if !`
++  # is the status of the negation (0 on failure), which previously masked a real
++  # exec failure as "exit 0".
++  local probe_rc=0
++  timeout "$SAT_PROBE_WRAPPER_SECONDS" "$PROBE_TOOL" "${args[@]}" \
++       > "$SAT_LAB_ROOT/logs/probe-$point.stdout" 2> "$SAT_LAB_ROOT/logs/probe-$point.stderr" \
++    || probe_rc=$?
++  if [ "$probe_rc" -ne 0 ]; then
++    sat_diag "sat_probe_$point" FAIL "probe invocation failed (exit $probe_rc)"
+     return 1
+   fi
+   if [ ! -s "$out" ]; then

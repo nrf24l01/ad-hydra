@@ -18,10 +18,6 @@ use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// The honest reason a Guard-backed service is not applied: the data plane does not exist in this
-/// build. It is a structured state, not a fabricated success.
-pub(crate) const GUARD_UNAVAILABLE: &str =
-    "guard data plane is not available in this build; the service is configured but not applied";
 #[derive(Debug)]
 pub struct Conflict;
 impl std::fmt::Display for Conflict {
@@ -157,7 +153,7 @@ impl Control {
                     // writer. Only the Proxy acknowledged this snapshot: the global services
                     // revision is the Proxy's, and a Guard-backed service stays unapplied in its
                     // own row (see `backends::Registry`).
-                    crate::infrastructure::backends::record_applied(
+                    crate::infrastructure::backends::record_applied_tx(
                         &tx,
                         hydra_domain::BackendKind::Proxy,
                         revision as i64,
@@ -165,23 +161,14 @@ impl Control {
                     )?;
                 }
             }
-            // Guard bookkeeping is independent of the Proxy outcome: a Guard-backed service has no
-            // applied state in this build regardless of whether the Proxy ACK succeeded, so a
-            // failed or missing Proxy ACK must never leave a stale Guard row. It is recorded as
-            // unavailable with the desired revision — never as applied — and removed when no
-            // service is guard-backed any more.
-            if kind == "services" {
-                if crate::infrastructure::backends::is_fully_proxy(&desired.services) {
-                    tx.execute("DELETE FROM backend_instances WHERE kind='guard'", [])?;
-                } else {
-                    crate::infrastructure::backends::record_unavailable(
-                        &tx,
-                        hydra_domain::BackendKind::Guard,
-                        revision as i64,
-                        GUARD_UNAVAILABLE,
-                        crate::modules::auth::now(),
-                    )?;
-                }
+            // Guard state is owned by the Guard reconcile loop, not by the Proxy ACK. The only
+            // thing this path may do is remove a stale Guard row when no service is Guard-backed
+            // any more; it must never overwrite a live Guard's real applied revision with a
+            // fabricated "unavailable" state (M2: Guard is a real default backend).
+            if kind == "services"
+                && crate::infrastructure::backends::is_fully_proxy(&desired.services)
+            {
+                tx.execute("DELETE FROM backend_instances WHERE kind='guard'", [])?;
             }
             audit::append(&tx, &Actor { kind: "service".into(), id: "proxy_sync".into() }, "control.apply", kind, "proxy-sync", success, crate::modules::auth::now())?;
             tx.commit()?;

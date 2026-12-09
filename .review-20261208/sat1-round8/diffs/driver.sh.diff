@@ -1,0 +1,31 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round8/pre/guard-resilience-snapshot/driver.sh	2026-12-06 13:25:29.819201503 +0300
++++ tests/operator/guard-resilience/driver.sh	2026-12-08 21:17:08.486754689 +0300
+@@ -54,11 +54,13 @@
+ readonly DEFAULT_OBJECT="${HOME}/.guard-build/artifact/udp-epoch-20261205/guard-ebpf.o"
+ readonly DEFAULT_PROBE="${HOME}/.guard-build/artifact/udp-epoch-20261205/bin/guard-load-only"
+ readonly DEFAULT_CONFIG="${HOME}/.guard-build/artifact/udp-epoch-20261205/config/guard.example.toml"
+-# Baseline identity record (round 5). The original pair manifest 3e1a… is
+-# MISSING and is never a fallback; this measured record replaces it as the trust
+-# input. Only the exact reviewed bytes are accepted.
+-readonly DEFAULT_MANIFEST="/tmp/opencode/guard-baseline-identity-record-20261206/identity-list.json"
+-readonly DEFAULT_IDENTITY_REVIEW="/tmp/opencode/guard-baseline-identity-review-20261206/report.md"
++# Durable pinned store (round 8). /tmp was cleared twice, so the pinned inputs
++# live in /var/tmp/hydra-pinned-20261208 and the defaults point there. The
++# original pair manifest 3e1a… is MISSING and is never a fallback.
++readonly DURABLE_STORE="/var/tmp/hydra-pinned-20261208"
++readonly DEFAULT_MANIFEST="$DURABLE_STORE/artifacts/identity-list.json"
++readonly DEFAULT_IDENTITY_REVIEW="$DURABLE_STORE/reviews/guard-baseline-identity-review.md"
++readonly DEFAULT_PROBE_APPROVAL="$DURABLE_STORE/approved-tool-handoff.json"
+ 
+ CASE=""
+ DRY_RUN=0
+@@ -98,7 +100,8 @@
+   --manifest PATH         baseline identity record (bytes pinned to the constant)
+   --identity-review PATH  external identity-review report (bytes pinned)
+   --probe-tool PATH       reviewed GuardStatus probe executable (6th artifact)
+-  --probe-approval PATH   root-owned approval handoff naming the approved sha
++  --probe-approval PATH   approval handoff naming the approved sha
++                          (durable path: /var/tmp/hydra-pinned-20261208/approved-tool-handoff.json)
+   --keep-lab / --remove-lab
+ EOF
+ }

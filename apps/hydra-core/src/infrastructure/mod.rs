@@ -1,4 +1,6 @@
 pub mod backends;
+pub mod capture_session;
+pub mod guard_client;
 pub mod proxy_client;
 
 pub mod crypto;

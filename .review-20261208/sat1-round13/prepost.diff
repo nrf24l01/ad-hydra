@@ -1,0 +1,548 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/driver.sh	2026-12-09 00:14:23.103141130 +0300
++++ tests/operator/guard-resilience/driver.sh	2026-12-09 00:28:33.390477354 +0300
+@@ -366,7 +366,11 @@
+   sat_db_evidence "$epoch" "$artifacts/db.json" || true
+   sat_api_status "$artifacts/api-t2.json" || sat_diag api_t2 "NOT RUN" \
+     "Core cached view is diagnostic only; t2 comes from the probe"
+-  sat_flows_scan || sat_diag flows_scan FAIL "out-of-scope scan unavailable"
++  # D6: bound the per-flow message pagination by the observed durable sequence,
++  # so a legitimate burst flow can be exhausted. The larger of T1/T2 is used as a
++  # conservative upper bound; the scan still fails closed on any cap.
++  sat_flows_scan "$(sat_scan_durable_bound "$t1" "$t2")" \
++    || sat_diag flows_scan FAIL "out-of-scope scan unavailable"
+ 
+   local baseline current waited=0
+   baseline="${RECOVERY_BASELINE:-0}"
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/README.md	2026-12-09 00:16:06.211770595 +0300
++++ tests/operator/guard-resilience/README.md	2026-12-09 00:30:05.321808841 +0300
+@@ -1,9 +1,10 @@
+ # Guard resilience harness — TB-04 SAT-1 `spool_cap` (SAT-2 and TB-RES UNAVAILABLE)
+ 
+-**Current status: round 12 (B1: the aborted-run postflight row is emitted as
+-`NOT RUN`, not `NOT`; plus explicit Core `RUST_LOG` and backoff-test accuracy).
+-SAT-1 runtime is NOT approved and was NOT run by this round.** No saturation,
+-loss, monotonicity or resource PASS is claimed.
++**Current status: round 13 (D6: the out-of-scope scan derives its per-flow
++message allowance from the observed durable sequence, so a legitimate burst flow
++can be exhausted and `sat_out_of_scope_untouched` is reachable, still bounded and
++fail-closed). SAT-1 runtime is NOT approved and was NOT run by this round.** No
++saturation, loss, monotonicity or resource PASS is claimed.
+ 
+ | Round | Scope | State |
+ |---|---|---|
+@@ -18,7 +19,8 @@
+ | 9 | run-1 blocker fixes: D1 Core `core/` 0700, D2 netns ownership at creation, D3 probe staging/exec, D4 missing-identity reporting | preserved |
+ | 10 | round-9 delivered-test defects: `expect_eq` silent pass, umask claim, Core-predicate wording | preserved |
+ | 11 | run-2 blocker fix D5: genuine Core readiness, bounded bootstrap retry, separate attribution, aborted-before-finalize postflight | preserved |
+-| **12** | **B1: emit `NOT RUN` as the result column (not `NOT`); explicit Core `RUST_LOG`; row-level tests; backoff-test accuracy** | **current** |
++| 12 | B1: emit `NOT RUN` as the result column (not `NOT`); explicit Core `RUST_LOG`; row-level tests; backoff-test accuracy | preserved |
++| **13** | **D6: per-flow message pagination derived from the observed durable sequence, so the out-of-scope gate can complete on a legitimate burst** | **current** |
+ 
+ **Probe.** The status probe component is independently approved **as a tool**
+ (`9178105a…`, durable handoff `fd217881…`). That is component approval only — not SAT-1
+@@ -320,6 +322,68 @@
+ 
+ ---
+ 
++## 0g. Round 13 — D6: the out-of-scope scan can complete on a legitimate burst
++
++Run 3 evaluated the whole saturation phase: **30 PASS / 0 FAIL / 2 NOT RUN**. The
++single structural defect left was the out-of-scope scan.
++
++**D6 — the per-flow message cap made the gate unreachable.** `scan_out_of_scope`
++used a fixed `MAX_MESSAGE_PAGES_PER_FLOW = 8` (800 messages at 100/page), but one
++legitimate `spool_cap` burst flow held **15,429 messages**. Run 3's
++`artifacts/flows.json` was therefore
++`{"complete": false, "pages": 11, "flows": 3, "messages": 812, "unscanned_flows": 1}`,
++so `sat_out_of_scope_untouched` was NOT RUN — honest, but structurally unreachable
++on any successful run.
++
++**The API has no size.** The Core messages endpoint returns
++`Page { items, next_cursor }` (`apps/hydra-core/src/modules/traffic/repository.rs:157-161`,
++`contracts/openapi.yaml` `Page`). There is **no** total and **no** per-flow message
++count; `next_cursor` says only "more exists". So the scan cannot ask the API how
++big a flow is.
++
++**The derived allowance.** The sound upper bound on one flow's message count is
++the observed **durable sequence** — a global, monotonically increasing row id, so
++no single flow can hold more messages than the whole database:
++
++```
++allowance = min( ceil(durable_seq / page_size) + MESSAGE_PAGE_MARGIN, MAX_TOTAL_MESSAGE_PAGES )
++```
++
++with `MESSAGE_PAGE_MARGIN = 2` pages. For run 3's `durable_seq = 15,446` this is
++`ceil(154.46) + 2 = 157` pages = 15,700 messages per flow, which covers the 15,429
++message flow. The driver passes `max(T1 durable, T2 durable)` via
++`sat_scan_durable_bound` → `verify_saturation.py flows --durable-seq`; without an
++observed sequence the fixed 8-page floor still applies, so any other caller stays
++fail-closed.
++
++**Still bounded and still fail-closed.** `MAX_TOTAL_MESSAGE_PAGES = 2048` remains
++the global bound and caps the derived allowance; `MAX_SCAN_PAGES = 64` still bounds
++flow pagination; a new `MAX_SCAN_SECONDS = 600` wall-clock budget makes the whole
++scan bounded in time as well as pages and memory (a page is counted, never
++retained). Hitting **any** of those — the per-flow allowance, the global bound, the
++flow-page bound or the time budget — yields `complete: false`, and the caller
++reports **NOT RUN**. No short scan can claim completeness.
++
++**Detection semantics unchanged.** A flow or message whose `upstream.port` equals
++the out-of-scope port, or whose `preview` contains the marker, still sets
++`captured = true`; the gate is unchanged (`PASS` requires
++`complete && captured is False && fixture echoed`).
++
++**Run-3 observation (supporting evidence, not a gate claim).** All five lab flows
++carried `upstream_port = 21090` and none carried the out-of-scope port `21999`.
++That is consistent with "out-of-scope never captured", but it is **not** a
++substitute for the complete scan: the gate still requires `complete: true`.
++
++**Tests.** `test_saturation.py` (`test_out_of_scope_production_shape`): the
++15,429-message / 155-page flow completes and the gate PASSes; a flow beyond the
++derived allowance is incomplete; the global bound still fails closed; the
++out-of-scope port and the marker are still detected; an empty scope completes; an
++exceeded wall-clock budget fails closed. `test_shell.sh` covers
++`sat_scan_durable_bound` and that `sat_flows_scan` forwards `--durable-seq` only
++when a real observed bound exists.
++
++---
++
+ ## 1. Change history — round 2
+ 
+ | Finding | Resolution |
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/saturation_lib.sh	2026-12-09 00:14:32.271118431 +0300
++++ tests/operator/guard-resilience/saturation_lib.sh	2026-12-09 00:28:37.534031234 +0300
+@@ -1391,11 +1391,39 @@
+     --api-port "$API_PORT" --user "$LAB_USER" --out "$out" > "$SAT_LAB_ROOT/logs/status.log" 2>&1
+ }
+ 
++# D6: the durable-sequence bound for the out-of-scope scan. The Core messages
++# endpoint exposes no message count, so one flow's message total is bounded by the
++# observed durable sequence. Use the larger of the supplied spool-state files so
++# the bound is conservative; an unreadable state contributes nothing and the scan
++# then keeps its conservative fixed floor (fail-closed).
++# sat_scan_durable_bound <state-file>...
++sat_scan_durable_bound() {
++  python3 - "$@" <<'PYEOF'
++import json, sys
++best = 0
++for path in sys.argv[1:]:
++    try:
++        value = json.load(open(path)).get("durable_seq", 0)
++    except Exception:
++        continue
++    if isinstance(value, int) and not isinstance(value, bool):
++        best = max(best, value)
++print(best)
++PYEOF
++}
++
++# sat_flows_scan [durable-seq]
+ sat_flows_scan() {
+-  local out="$SAT_LAB_ROOT/artifacts/flows.json"
++  local out="$SAT_LAB_ROOT/artifacts/flows.json" durable="${1:-}"
++  local -a extra=()
++  case "$durable" in
++    ''|*[!0-9]*) ;;                 # no observed sequence -> fixed floor
++    *) [ "$durable" -gt 0 ] && extra=(--durable-seq "$durable") ;;
++  esac
+   printf '%s\n' "$LAB_PASSWORD" | python3 "$SAT_LIB_DIR/verify_saturation.py" flows \
+     --base "http://127.0.0.1:$API_PORT" --origin "https://localhost:$API_PORT" \
+     --api-port "$API_PORT" --user "$LAB_USER" --out-of-scope-port "$OUT_OF_SCOPE_PORT" \
++    "${extra[@]}" \
+     --out "$out" > "$SAT_LAB_ROOT/logs/flows.log" 2>&1
+ }
+ 
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/test_saturation.py	2026-12-08 21:17:53.889402528 +0300
++++ tests/operator/guard-resilience/test_saturation.py	2026-12-09 00:28:22.862234308 +0300
+@@ -16,6 +16,7 @@
+ import hashlib
+ import json
+ import sqlite3
++import urllib.parse
+ import urllib.request
+ import sys
+ import tempfile
+@@ -726,6 +727,160 @@
+     check(summary["captured"] is None, "pagination: an incomplete scan makes no capture claim")
+ 
+ 
++
++# ---------------------------------------------------------------------------
++# Round 13 D6: the out-of-scope scan must be able to COMPLETE on a legitimate
++# spool_cap burst, without weakening the gate.
++#
++# Run 3 measured one legitimate flow with 15,429 messages (durable_seq 15,446).
++# The old fixed MAX_MESSAGE_PAGES_PER_FLOW = 8 (800 messages) made
++# complete=True structurally unreachable on any successful run, so
++# sat_out_of_scope_untouched could never be green.
++#
++# The Core messages endpoint (`Page { items, next_cursor }`, repository.rs:157-161
++# and contracts/openapi.yaml Page) exposes NO total and NO message count: only
++# `next_cursor`, which says "more exists", not "how much". So the only sound
++# upper bound on one flow's message count is the observed durable sequence (a
++# global, monotonically increasing row id). The per-flow allowance is derived
++# from it with a bounded margin and capped by the global page bound.
++# ---------------------------------------------------------------------------
++
++def _paged_scope(flows: list[tuple[str, int, int]], *, page_size: int = 100,
++                 marker_preview: dict[str, str] | None = None):
++    """A fake Core that pages flows and messages exactly like the real endpoints.
++
++    flows: (flow_id, upstream_port, message_count).
++    Returns (get, calls) where calls records every URL.
++    """
++    calls: list[str] = []
++    previews = marker_preview or {}
++
++    def get(url: str) -> dict:
++        calls.append(url)
++        after = None
++        if "after=" in url:
++            after = int(urllib.parse.unquote(url.split("after=")[1].split("&")[0]))
++        if "/messages" in url:
++            flow_id = urllib.parse.unquote(
++                url.split("/api/v1/traffic/flows/")[1].split("/messages")[0]
++            )
++            spec = next((f for f in flows if f[0] == flow_id), None)
++            total = spec[2] if spec else 0
++            # The Core cursor is the last seq of the page; the next page starts
++            # after it (repository.rs: `next_cursor = rows[limit-1].0`), so no row
++            # is ever skipped.
++            start = 0 if after is None else after + 1
++            stop = min(start + page_size, total)
++            items = [{"id": f"{flow_id}-m{i}", "upstream": {"port": 21090},
++                      "preview": previews.get(flow_id, "") if i == 0 else ""}
++                     for i in range(start, stop)]
++            nxt = (stop - 1) if stop < total else None
++            return {"items": items, "next_cursor": nxt}
++        items = [{"id": fid, "upstream": {"port": port}} for fid, port, _ in flows]
++        return {"items": items, "next_cursor": None}
++
++    return get, calls
++
++def test_out_of_scope_production_shape() -> None:
++    # The measured run-3 shape: durable_seq 15,446; one flow with 15,429 messages.
++    durable = 15446
++    flows = [("flow-big", 21090, 15429), ("flow-a", 21090, 10),
++             ("flow-b", 21090, 2), ("flow-c", 21090, 2)]
++
++    allowance = vs.message_page_allowance(durable)
++    check(allowance >= 155,
++          "D6: the derived per-flow allowance covers a 15,429-message flow",
++          f"allowance={allowance}")
++    check(allowance <= vs.MAX_TOTAL_MESSAGE_PAGES,
++          "D6: the derived allowance never exceeds the global page bound",
++          f"allowance={allowance}")
++    check(vs.message_page_allowance(None) == vs.MAX_MESSAGE_PAGES_PER_FLOW,
++          "D6: without an observed sequence the conservative floor applies (fail-closed)")
++
++    get, calls = _paged_scope(flows)
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=durable)
++    check(summary["complete"] is True,
++          "D6: the production-shaped scope completes", str(summary))
++    check(summary["messages"] == 15443,
++          "D6: every message of the production-shaped scope is scanned",
++          str(summary["messages"]))
++    check(summary["unscanned_flows"] == 0,
++          "D6: no flow is left unscanned on the production shape", str(summary))
++    check(summary["captured"] is False,
++          "D6: nothing out of scope was captured in the production shape", str(summary))
++    check(summary.get("message_page_allowance") == allowance,
++          "D6: the summary records the derived allowance it used", str(summary))
++
++    # The gate itself must now be able to PASS on this evidence.
++    evidence = _green_evidence()
++    evidence["out_of_scope_scan"] = summary
++    gate = _gates(evidence)["sat_out_of_scope_untouched"]
++    check(gate[0] == "PASS",
++          "D6: sat_out_of_scope_untouched can PASS on a complete production scan",
++          str(gate))
++
++    # A flow that exceeds the derived allowance is still INCOMPLETE (fail-closed).
++    over = [("flow-huge", 21090, 20000)]
++    get, _ = _paged_scope(over)
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=durable)
++    check(summary["complete"] is False,
++          "D6: a flow beyond the derived allowance is incomplete, not a short-scan PASS",
++          str(summary))
++    check(summary["unscanned_flows"] == 1,
++          "D6: the over-allowance flow is reported unscanned", str(summary))
++    check(summary["captured"] is None,
++          "D6: an incomplete scan makes no capture claim", str(summary))
++    evidence = _green_evidence()
++    evidence["out_of_scope_scan"] = summary
++    check(_gates(evidence)["sat_out_of_scope_untouched"][0] == "NOT RUN",
++          "D6: an incomplete scan keeps the gate NOT RUN")
++
++    # The global bound still binds: an enormous durable sequence is capped, and a
++    # flow beyond the cap stays incomplete.
++    check(vs.message_page_allowance(10 ** 9) == vs.MAX_TOTAL_MESSAGE_PAGES,
++          "D6: an enormous durable sequence is capped by MAX_TOTAL_MESSAGE_PAGES")
++    huge = [("flow-huge", 21090, vs.MAX_TOTAL_MESSAGE_PAGES * 100 + 100)]
++    get, _ = _paged_scope(huge)
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=10 ** 9)
++    check(summary["complete"] is False,
++          "D6: the global page bound still fails closed", str(summary))
++
++    # Detection semantics are unchanged: the out-of-scope port and the marker.
++    get, _ = _paged_scope([("flow-ok", 21090, 5), ("flow-bad", 21999, 5)])
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=durable)
++    check(summary["complete"] is True and summary["captured"] is True,
++          "D6: an out-of-scope flow port is still detected", str(summary))
++    evidence = _green_evidence()
++    evidence["out_of_scope_scan"] = summary
++    check(_gates(evidence)["sat_out_of_scope_untouched"][0] == "FAIL",
++          "D6: a captured out-of-scope flow still FAILs the gate")
++
++    get, _ = _paged_scope([("flow-ok", 21090, 5)],
++                          marker_preview={"flow-ok": "contains MARK here"})
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=durable)
++    check(summary["complete"] is True and summary["captured"] is True,
++          "D6: the marker in a message preview is still detected", str(summary))
++
++    # An empty scope completes and claims no capture.
++    get, _ = _paged_scope([])
++    summary = vs.scan_out_of_scope(get, "http://x", 21999, "MARK", durable_seq=durable)
++    check(summary["complete"] is True and summary["captured"] is False,
++          "D6: an empty scope completes with captured=False", str(summary))
++
++    # The scan stays bounded: a wall-clock budget is honoured and fails closed.
++    slow = {"n": 0}
++
++    def slow_get(url: str) -> dict:
++        slow["n"] += 1
++        return {"items": [{"id": "f", "upstream": {"port": 21090}}], "next_cursor": 1}
++
++    summary = vs.scan_out_of_scope(slow_get, "http://x", 21999, "MARK",
++                                   durable_seq=durable, deadline=0.0)
++    check(summary["complete"] is False,
++          "D6: an exceeded wall-clock budget fails closed", str(summary))
++    check("budget" in str(summary.get("reason", "")),
++          "D6: the budget failure names the budget", str(summary.get("reason")))
++
+ # ---------------------------------------------------------------------------
+ # Round 6: production-shaped peak binding (C2), sub-second ordering (I3) and the
+ # bounded loopback HTTP opener (I2).
+@@ -2087,6 +2242,7 @@
+     test_evaluate_faults()
+     test_pagination()
+     test_peak_binding_production()
++    test_out_of_scope_production_shape()
+     test_peak_binding_strict_coverage()
+     test_bound_gate_requires_complete_window()
+     test_event_ordering_subsecond()
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/test_shell.sh	2026-12-09 00:15:06.185891484 +0300
++++ tests/operator/guard-resilience/test_shell.sh	2026-12-09 00:29:45.174931863 +0300
+@@ -554,6 +554,63 @@
+   *) bad "D5: a live-but-unready Core was misreported ($d5_alive)" ;;
+ esac
+ 
++# ---------------------------------------------------------------------------
++# Round 13 D6: the out-of-scope scan's durable-sequence wiring.
++# ---------------------------------------------------------------------------
++d6_t1="$tmp/d6-t1.json"; d6_t2="$tmp/d6-t2.json"
++printf '{"durable_seq": 15446}\n' > "$d6_t1"
++printf '{"durable_seq": 15446}\n' > "$d6_t2"
++expect_eq "$(sat_scan_durable_bound "$d6_t1" "$d6_t2")" "15446" \
++  "D6: the scan durable bound is the observed durable sequence"
++printf '{"durable_seq": 15500}\n' > "$d6_t2"
++expect_eq "$(sat_scan_durable_bound "$d6_t1" "$d6_t2")" "15500" \
++  "D6: the scan durable bound takes the larger of T1/T2"
++expect_eq "$(sat_scan_durable_bound "$tmp/absent.json")" "0" \
++  "D6: an unreadable spool state yields no bound (scan keeps its fixed floor)"
++expect_eq "$(sat_scan_durable_bound)" "0" \
++  "D6: no spool state yields no bound"
++
++# The real scan helper must forward the bound to the CLI, and must not invent one.
++# The library is already sourced at the top of this file, so the child must not
++# re-source it (that re-declares readonly globals and floods stderr).
++d6_scan() {  # d6_scan <durable-arg> -> prints the argv the CLI receives
++  (
++    set -uo pipefail
++    say() { :; }
++    SAT_LAB_ROOT="$tmp/d6-lab"; mkdir -p "$SAT_LAB_ROOT"/{logs,artifacts}; chmod 0700 "$SAT_LAB_ROOT"
++    LAB_PASSWORD=pw; LAB_USER=u; API_PORT=31029
++    # `sat_flows_scan` redirects the CLI output into logs/flows.log, so capture
++    # the argv from there; the stub never touches the network.
++    python3() { printf '%s\n' "$*"; }
++    sat_flows_scan "$1"
++    cat "$SAT_LAB_ROOT/logs/flows.log" 2>/dev/null
++  )
++}
++d6_args="$(d6_scan 15446)"
++case "$d6_args" in
++  *"--durable-seq 15446"*) ok "D6: sat_flows_scan forwards the observed durable sequence" ;;
++  *) bad "D6: sat_flows_scan did not forward --durable-seq ($d6_args)" ;;
++esac
++# A vacuous match must not pass: require the real CLI invocation to be present.
++case "$d6_args" in
++  *"/api/v1"*|*"flows"*) ok "D6: the forwarded argv is the real flows invocation" ;;
++  *) bad "D6: the stub captured no CLI invocation ($d6_args)" ;;
++esac
++d6_args="$(d6_scan "")"
++case "$d6_args" in
++  *"flows"*) : ;;
++  *) bad "D6: the no-bound case captured no CLI invocation ($d6_args)" ;;
++esac
++case "$d6_args" in
++  *"--durable-seq"*) bad "D6: sat_flows_scan invented a durable sequence ($d6_args)" ;;
++  *) ok "D6: sat_flows_scan sends no --durable-seq when none was observed" ;;
++esac
++d6_args="$(d6_scan 0)"
++case "$d6_args" in
++  *"--durable-seq"*) bad "D6: sat_flows_scan forwarded a zero bound ($d6_args)" ;;
++  *) ok "D6: sat_flows_scan does not forward a zero bound" ;;
++esac
++
+ echo
+ if [ "$FAILS" -ne 0 ]; then
+   echo "$FAILS failure(s)"
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round13/pre/guard-resilience-snapshot/verify_saturation.py	2026-12-08 21:20:19.979664622 +0300
++++ tests/operator/guard-resilience/verify_saturation.py	2026-12-09 00:28:07.755752495 +0300
+@@ -3212,8 +3212,36 @@
+ 
+ 
+ MAX_SCAN_PAGES = 64            # flow pages (256 flows at 100/page = 3)
+-MAX_MESSAGE_PAGES_PER_FLOW = 8  # bounded per-flow message pagination
++MAX_MESSAGE_PAGES_PER_FLOW = 8  # conservative per-flow floor when no sequence is known
+ MAX_TOTAL_MESSAGE_PAGES = 2048  # global bound across the bounded scope
++# Bounded margin above ceil(durable_seq / page_size): covers a cursor off-by-one
++# and any row committed between the durable-sequence measurement and the scan.
++MESSAGE_PAGE_MARGIN = 2
++# Wall-clock budget for the whole scan. Exceeding it is an incomplete scan
++# (fail-closed), never a short-scan completeness claim.
++MAX_SCAN_SECONDS = 600
++
++def message_page_allowance(durable_seq, page_size: int = 100) -> int:
++    """Per-flow message page allowance derived from the observed durable sequence.
++
++    The Core messages endpoint returns ``Page { items, next_cursor }``
++    (repository.rs:157-161, contracts/openapi.yaml ``Page``): there is **no**
++    total and **no** per-flow message count. ``next_cursor`` only says "more
++    exists", never "how much", so the API cannot be asked for the size.
++
++    The sound upper bound on one flow's message count is the observed durable
++    sequence: it is a global, monotonically increasing row id, so no single flow
++    can hold more messages than the whole database. Allow
++    ``ceil(durable_seq / page_size)`` pages plus a bounded margin, never above the
++    global page bound. Without an observed sequence the conservative fixed floor
++    applies, which keeps the scan fail-closed for any caller that does not supply
++    one (D6).
++    """
++    if not isinstance(durable_seq, int) or isinstance(durable_seq, bool) \
++            or durable_seq <= 0:
++        return MAX_MESSAGE_PAGES_PER_FLOW
++    pages = -(-durable_seq // page_size) + MESSAGE_PAGE_MARGIN
++    return min(pages, MAX_TOTAL_MESSAGE_PAGES)
+ 
+ 
+ def _page_url(base: str, path: str, *, limit: int, after) -> str:
+@@ -3227,20 +3255,32 @@
+ 
+ 
+ def scan_out_of_scope(
+-    get, base: str, out_of_scope_port: int, marker: str, *, page_size: int = 100
++    get, base: str, out_of_scope_port: int, marker: str, *, page_size: int = 100,
++    durable_seq=None, deadline=None,
+ ) -> dict:
+     """Paginate the whole bounded scope; never claim completeness on a short scan.
+ 
+-    Flows and messages paginate with the real Core `after` cursor. If any cap or
+-    any single flow's message pages cannot be exhausted, the scan is
+-    ``complete=False`` and the caller must report NOT RUN (I-1 / §6.1).
++    Flows and messages paginate with the real Core `after` cursor. The per-flow
++    message allowance is derived from the observed durable sequence
++    (``message_page_allowance``), so a legitimate burst flow can be exhausted
++    while the scan stays bounded. If any cap — the derived per-flow allowance, the
++    global page bound, the flow-page bound or the wall-clock budget — is hit, the
++    scan is ``complete=False`` and the caller must report NOT RUN (I-1 / §6.1).
+     """
+     base = base.rstrip("/")
++    allowance = message_page_allowance(durable_seq, page_size)
+     flows: list[dict] = []
+     pages = 0
+     after = None
+     complete = False
+     while pages < MAX_SCAN_PAGES:
++        if deadline is not None and time.monotonic() >= deadline:
++            return {
++                "complete": False, "pages": pages, "flows": len(flows), "messages": 0,
++                "out_of_scope_port": out_of_scope_port, "captured": None,
++                "message_page_allowance": allowance,
++                "reason": f"scan exceeded its wall-clock budget of {MAX_SCAN_SECONDS}s",
++            }
+         page = get(_page_url(base, "/api/v1/traffic/flows", limit=page_size, after=after))
+         flows.extend(page.get("items") or [])
+         pages += 1
+@@ -3252,6 +3292,7 @@
+         return {
+             "complete": False, "pages": pages, "flows": len(flows), "messages": 0,
+             "out_of_scope_port": out_of_scope_port, "captured": None,
++            "message_page_allowance": allowance,
+             "reason": f"flow pagination exceeded {MAX_SCAN_PAGES} pages",
+         }
+ 
+@@ -3269,8 +3310,20 @@
+         msg_after = None
+         flow_complete = False
+         flow_pages = 0
+-        while flow_pages < MAX_MESSAGE_PAGES_PER_FLOW \
++        while flow_pages < allowance \
+                 and total_message_pages < MAX_TOTAL_MESSAGE_PAGES:
++            if deadline is not None and time.monotonic() >= deadline:
++                return {
++                    "complete": False,
++                    "pages": pages + message_pages,
++                    "flows": len(flows),
++                    "messages": messages,
++                    "out_of_scope_port": out_of_scope_port,
++                    "captured": None,
++                    "unscanned_flows": len(unscanned) + 1,
++                    "message_page_allowance": allowance,
++                    "reason": f"scan exceeded its wall-clock budget of {MAX_SCAN_SECONDS}s",
++                }
+             listing = get(
+                 _page_url(
+                     base,
+@@ -3307,7 +3360,11 @@
+             "out_of_scope_port": out_of_scope_port,
+             "captured": None,
+             "unscanned_flows": len(unscanned),
+-            "reason": f"message pagination cap reached; {len(unscanned)} flow(s) not fully scanned",
++            "message_page_allowance": allowance,
++            "reason": (
++                f"message pagination cap reached (allowance {allowance} pages/flow, "
++                f"global {MAX_TOTAL_MESSAGE_PAGES}); {len(unscanned)} flow(s) not fully scanned"
++            ),
+         }
+     return {
+         "complete": True,
+@@ -3317,6 +3374,7 @@
+         "out_of_scope_port": out_of_scope_port,
+         "captured": captured,
+         "unscanned_flows": 0,
++        "message_page_allowance": allowance,
+         "reason": "",
+     }
+ 
+@@ -3342,7 +3400,9 @@
+ 
+     try:
+         summary = scan_out_of_scope(
+-            get, base, args.out_of_scope_port, args.marker
++            get, base, args.out_of_scope_port, args.marker,
++            durable_seq=args.durable_seq,
++            deadline=time.monotonic() + MAX_SCAN_SECONDS,
+         )
+     except ApiError as error:
+         print(f"verify_saturation: {error}", file=sys.stderr)
+@@ -3424,6 +3484,9 @@
+     flows.add_argument("--api-port", type=int, required=True)
+     flows.add_argument("--out-of-scope-port", type=int, default=21999)
+     flows.add_argument("--marker", default="OUT-OF-SCOPE!!!")
++    # The observed durable sequence bounds one flow's message count; without it
++    # the scan keeps the conservative fixed floor (fail-closed, D6).
++    flows.add_argument("--durable-seq", type=int, default=None)
+     flows.add_argument("--out", required=True)
+     flows.set_defaults(func=cmd_flows)
+     return parser

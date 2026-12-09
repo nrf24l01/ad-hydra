@@ -1,6 +1,7 @@
 pub mod body;
 pub mod capture;
 pub mod critical;
+pub mod session;
 use anyhow::{Context, ensure};
 use hydra_domain::ServiceSnapshot;
 use hydra_wire::v1::{
@@ -174,6 +175,10 @@ pub async fn reconcile(
 /// never block, or be blocked by, control-plane reconciliation. It resumes from
 /// Core's committed cursor and only ACKs a batch after that batch's SQLite
 /// transaction committed.
+///
+/// The transport is injected (`ProxyCaptureSession`), exactly like the ACK: the
+/// shared consumer never names a data-plane gRPC client, so a Guard socket cannot
+/// be opened with the Proxy contract.
 pub fn spawn_capture_consumer(
     socket: PathBuf,
     traffic: crate::modules::traffic::Traffic,
@@ -190,7 +195,7 @@ pub fn spawn_capture_consumer(
                 Ok(channel) => {
                     let consumer = capture::CaptureConsumer::new(
                         traffic.clone(),
-                        socket.clone(),
+                        std::sync::Arc::new(session::ProxyCaptureSession::new(socket.clone())),
                         std::sync::Arc::new(ProxyCaptureAck::new(channel)),
                         shutdown.clone(),
                         capture::ConsumerConfig::default(),

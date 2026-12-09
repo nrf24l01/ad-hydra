@@ -1,0 +1,62 @@
+{
+  "probe_protocol_version": "guard-status-probe/1",
+  "observed_at": "2026-12-05T00:01:00.000Z",
+  "monotonic_elapsed_ms": 2,
+  "request_socket_path": "/root/hydra-guard-resilience-example/run/guard.sock",
+  "peer_euid": 0,
+  "point": "t1",
+  "success": true,
+  "rpc": {
+    "status": "ok",
+    "code": 0,
+    "category": "ok"
+  },
+  "provenance": {
+    "job": "guard-status-probe/1",
+    "source": "sat1-guard-status-readonly",
+    "probe_binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "guard_build_version": "hydra-guard/0.1.0"
+  },
+  "instance_id": "guard-resilience-example",
+  "expected_instance_id": "guard-resilience-example",
+  "instance_match": true,
+  "epoch_id": "11111111-1111-4111-8111-111111111111",
+  "expected_epoch_id": "11111111-1111-4111-8111-111111111111",
+  "epoch_match": true,
+  "mode": "observe",
+  "supported_inspection_modes": [
+    "observe"
+  ],
+  "capability": {
+    "kernel_available": true,
+    "kernel_object_sha256": "013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410",
+    "abi_version": 1,
+    "tcx_probe": "ok"
+  },
+  "capture": {
+    "spool_epoch_id": "11111111-1111-4111-8111-111111111111",
+    "durable": true,
+    "durable_sequence": 42,
+    "acked_floor": 0,
+    "spool_bytes": 1048576,
+    "halted": false,
+    "degraded": false,
+    "dropped_events": 12,
+    "loss": {
+      "admission_quota_full": 12,
+      "history_rejected": 3
+    },
+    "loss_truncated": false,
+    "loss_omitted_count": 0
+  },
+  "units": {
+    "monotonic_elapsed_ms": "milliseconds",
+    "capture": {
+      "durable_sequence": "records",
+      "acked_floor": "records",
+      "spool_bytes": "bytes",
+      "dropped_events": "events",
+      "loss": "events"
+    }
+  }
+}

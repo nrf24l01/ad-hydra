@@ -141,9 +141,9 @@ async fn the_shared_writers_keep_applied_revisions_monotonic_and_kind_scoped() {
     let (db, path) = database().await;
     let registry = Registry::new(db.clone()).await.unwrap();
     db.run(|db| {
-        record_applied(db, BackendKind::Proxy, 9, 1)?;
+        record_applied_tx(db, BackendKind::Proxy, 9, 1)?;
         // A stale ACK must not regress, and a failure must not either.
-        record_applied(db, BackendKind::Proxy, 4, 2)?;
+        record_applied_tx(db, BackendKind::Proxy, 4, 2)?;
         record_error(db, BackendKind::Proxy, 9, "listener bind failed", 3)?;
         Ok(())
     })
@@ -160,7 +160,7 @@ async fn the_shared_writers_keep_applied_revisions_monotonic_and_kind_scoped() {
 
     // An error for one backend never touches another backend's row.
     db.run(|db| {
-        record_applied(db, BackendKind::Proxy, 11, 4)?;
+        record_applied_tx(db, BackendKind::Proxy, 11, 4)?;
         record_unavailable(db, BackendKind::Guard, 11, "guard is not installed", 4)?;
         Ok(())
     })
@@ -261,7 +261,7 @@ async fn a_failure_advances_desired_without_touching_the_applied_revision() {
     let (db, path) = database().await;
     let registry = Registry::new(db.clone()).await.unwrap();
     db.run(|db| {
-        record_applied(db, BackendKind::Proxy, 5, 1)?;
+        record_applied_tx(db, BackendKind::Proxy, 5, 1)?;
         record_error(db, BackendKind::Proxy, 7, "listener bind failed", 2)?;
         Ok(())
     })

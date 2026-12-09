@@ -634,6 +634,7 @@ async fn a_row_that_only_overflows_after_the_spool_stamp_is_poison() {
     healthy.spool_epoch_id = epoch.clone();
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: epoch.clone(),
             through_sequence: 2,
             events: vec![oversized, healthy],
@@ -915,6 +916,7 @@ async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
 
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "e".repeat(128),
             through_sequence: 2,
             events: vec![event, healthy],
@@ -948,6 +950,7 @@ async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
     event.spool_epoch_id = "e".repeat(128);
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "e".repeat(128),
             through_sequence: 3,
             events: vec![event],
@@ -1228,6 +1231,7 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     healthy.spool_epoch_id = "e".repeat(128);
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "e".repeat(128),
             through_sequence: 2,
             events: vec![event, healthy],
@@ -1261,6 +1265,7 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     event.spool_epoch_id = "e".repeat(128);
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "e".repeat(128),
             through_sequence: 3,
             events: vec![event],

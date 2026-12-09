@@ -1,0 +1,120 @@
+ok   caps: the SAT-1 burst is within the hard caps
+ok   caps: an over-cap packet count is refused
+ok   caps: an over-cap payload is refused
+ok   caps: an over-cap rate is refused
+ok   caps: an over-cap duration is refused
+ok   caps: an over-cap byte budget is refused
+ok   caps: an unbounded zero count is refused
+ok   caps: a missing byte budget is refused
+ok   loss: quota full is classified
+ok   loss: queue full is classified
+ok   loss: no admission loss is none
+ok   loss: quota is preferred over queue
+ok   ack: ack below durable is within
+ok   ack: ack equal durable is within
+ok   ack: ack above durable is refused
+ok   ack: a missing ack is refused
+ok   pressure: quota full observes pressure
+ok   pressure: full spool observes pressure
+ok   pressure: low spool without quota is not pressure
+ok   nft: counter-only changes normalize equal
+ok   nft: a rule change is still visible
+ok   phases: spool_cap
+ok   phases: kernel_ring
+ok   phases: resource
+ok   contract: spool_cap requires sat_case_transport_udp
+ok   contract: spool_cap requires sat_config_tiny_budget
+ok   contract: spool_cap requires sat_guard_ready
+ok   contract: spool_cap requires sat_core_not_consuming_during_burst
+ok   contract: spool_cap requires sat_fixture_bounded
+ok   contract: spool_cap requires sat_service_bytes_unchanged
+ok   contract: spool_cap requires sat_guard_capturing_without_core
+ok   contract: spool_cap requires sat_spool_pressure_observed
+ok   contract: spool_cap requires sat_loss_reported
+ok   contract: spool_cap requires sat_spool_bytes_bounded
+ok   contract: spool_cap requires sat_no_oom
+ok   contract: spool_cap requires sat_core_drains_after_burst
+ok   contract: spool_cap requires sat_ack_within_durable
+ok   contract: spool_cap requires sat_no_semantic_hole
+ok   contract: spool_cap requires sat_no_duplicate_rows
+ok   contract: spool_cap requires sat_capture_source_identity
+ok   contract: spool_cap requires sat_loss_counters_monotonic
+ok   contract: spool_cap requires sat_recovery_capture
+ok   contract: spool_cap requires sat_out_of_scope_untouched
+ok   contract: spool_cap requires sat_no_forward_loss_in_observe
+ok   contract: kernel_ring requires kr_case_transport_udp
+ok   contract: kernel_ring requires kr_fixture_bounded
+ok   contract: kernel_ring requires kr_guard_ready
+ok   contract: kernel_ring requires kr_kernel_counters_available
+ok   contract: kernel_ring requires kr_reserve_failed_observed
+ok   contract: kernel_ring requires kr_counter_monotonic
+ok   contract: kernel_ring requires kr_no_semantic_hole
+ok   contract: kernel_ring requires kr_service_bytes_unchanged
+ok   contract: kernel_ring requires kr_recovery_capture
+ok   contract: kernel_ring requires kr_ack_within_durable
+ok   contract: kernel_ring requires kr_no_duplicate_rows
+ok   contract: kernel_ring requires kr_no_oom
+ok   path: a direct child of the owned prefix is removable
+ok   path: a traversal path is refused
+ok   path: a path outside the prefix is refused
+ok   path: the bare prefix is refused
+ok   staged: a root-owned non-writable regular file is ok
+ok   staged: a symlink is refused
+ok   staged: a missing file is refused
+ok   staged: a non-root-owned file is refused when root
+ok   staged: a group-writable file is refused when root
+ok   staged: a world-writable file is refused when root
+ok   caps: the spool_cap defaults are present and finite
+ok   caps: the kernel_ring defaults are present and finite
+ok   static: driver.sh has no world-writable chmod
+ok   static: driver.sh does not pin allowed_core_uid = 0
+ok   static: driver.sh does not create a global account
+ok   static: saturation_lib.sh has no world-writable chmod
+ok   static: saturation_lib.sh does not pin allowed_core_uid = 0
+ok   static: saturation_lib.sh does not create a global account
+ok   static: resource_lib.sh has no world-writable chmod
+ok   static: resource_lib.sh does not pin allowed_core_uid = 0
+ok   static: resource_lib.sh does not create a global account
+ok   static: saturate.py has no world-writable chmod
+ok   static: saturate.py does not pin allowed_core_uid = 0
+ok   static: saturate.py does not create a global account
+ok   static: kernel_counters.py has no world-writable chmod
+ok   static: kernel_counters.py does not pin allowed_core_uid = 0
+ok   static: kernel_counters.py does not create a global account
+ok   static: verify_saturation.py has no world-writable chmod
+ok   static: verify_saturation.py does not pin allowed_core_uid = 0
+ok   static: verify_saturation.py does not create a global account
+ok   static: guard_pair.py has no world-writable chmod
+ok   static: guard_pair.py does not pin allowed_core_uid = 0
+ok   static: guard_pair.py does not create a global account
+ok   static: evidence/host-snapshot.sh has no world-writable chmod
+ok   static: evidence/host-snapshot.sh does not pin allowed_core_uid = 0
+ok   static: evidence/host-snapshot.sh does not create a global account
+ok   driver: a real run without the confirm variable is refused
+ok   driver: the refusal did not create the lab root
+ok   driver: --dry-run prints a plan and exits 0
+ok   driver: --dry-run created nothing
+ok   driver: an unsupported case is refused
+ok   driver: '--stub-mode' is refused by the parser (exit 2)
+ok   driver: '--stub-dir /tmp/x' is refused by the parser (exit 2)
+ok   driver: '--stub-fault holes' is refused by the parser (exit 2)
+ok   driver: '--artifact-core /tmp/x' is refused by the parser (exit 2)
+ok   driver: '--artifact-guard /tmp/y' is refused by the parser (exit 2)
+ok   static: no environment lab-prefix override exists
+ok   driver: kernel_ring is UNAVAILABLE (exit 3)
+ok   driver: resource is UNAVAILABLE (exit 3)
+ok   cleanup: an owned, normalised, marked lab is removable
+ok   cleanup: a foreign-owned lab is refused at deletion time
+ok   cleanup: a traversal path is refused at deletion time
+ok   cleanup: a non-normalised path is refused at deletion time
+ok   cleanup: an unmarked lab is refused at deletion time
+ok   driver: a missing approved scope is refused
+ok   driver: the scope refusal did not create the lab root
+ok   driver: a lab root outside the owned prefix is refused
+ok   static: driver.sh does not use pkill/killall
+ok   static: saturation_lib.sh does not use pkill/killall
+ok   static: resource_lib.sh does not use pkill/killall
+ok   static: evidence/host-snapshot.sh does not use pkill/killall
+
+all pure shell tests passed
+EXIT=0

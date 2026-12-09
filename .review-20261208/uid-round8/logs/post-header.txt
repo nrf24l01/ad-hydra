@@ -1,0 +1,6 @@
+## round-8 POST validation (run in the repository, where tests/../../migrations exists)
+## git HEAD: 11cb3d64fa8eade6c948bd65c7c8fa823bee491a
+## harness dir: untracked (no git writes made)
+## python: Python 3.14.10
+## kernel: 7.3.6-arch1-2
+## date: 2026-12-08T22:18:16+03:00

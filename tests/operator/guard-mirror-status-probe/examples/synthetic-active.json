@@ -1,0 +1,242 @@
+{
+  "probe_protocol_version": "guard-mirror-status-probe/1",
+  "schema": "guard-mirror-status-probe/1/measurement",
+  "success": true,
+  "status": "healthy",
+  "sequence": 3,
+  "observed_at": "2026-12-05T00:00:00.000Z",
+  "caller_euid": 0,
+  "peer_euid": 0,
+  "peer_euid_source": "caller_euid_not_so_peercred",
+  "allowed_core_uid": 0,
+  "least_privilege_claim": false,
+  "request_socket_path": "/root/hydra-mirror-saturation-run-20261205/run/guard.sock",
+  "rpc": {
+    "calls": [
+      "GuardControl/GetStatus",
+      "GuardControl/GetMirrorStatus",
+      "GuardControl/GetStatus"
+    ],
+    "status": "ok",
+    "code": 0,
+    "category": "ok"
+  },
+  "timing": {
+    "status_before_ms": 1,
+    "mirror_status_ms": 2,
+    "status_after_ms": 1,
+    "total_ms": 4
+  },
+  "provenance": {
+    "job": "guard-mirror-status-probe/1",
+    "source": "guard-mirror-status-readonly",
+    "probe_binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "guard_build_version": "hydra-guard/0.1.0"
+  },
+  "expect": {
+    "instance": null,
+    "instance_match": null,
+    "applied_revision": null,
+    "applied_revision_match": null,
+    "policy_ids": [],
+    "policy_ids_match": null
+  },
+  "bracket": {
+    "consistent": true,
+    "before": {
+      "instance_id": "guard-mirror-example",
+      "epoch_id": "11111111-1111-4111-8111-111111111111",
+      "epoch_present": true,
+      "spool_epoch_id": "11111111-1111-4111-8111-111111111111",
+      "kernel_object_sha256": "e0e1ccc390de58a8b8afa05aea804c07daa6bf14945e6a22d30b4434320f7e62",
+      "kernel_available": true,
+      "mode": "observe",
+      "supported_inspection_modes": [
+        "observe"
+      ],
+      "applied_services_revision": 4,
+      "applied_mirror_revision": 9,
+      "mirror_enabled": true,
+      "capture_durable": true,
+      "build_version": "hydra-guard/0.1.0",
+      "spool_bytes": 4096,
+      "dropped_events": 0,
+      "durable_sequence": 42,
+      "capture": {
+        "halted": false,
+        "degraded": false,
+        "acked_floor": 7,
+        "ack_within_durable": true,
+        "abi_version": 1,
+        "tcx_probe": "ok",
+        "cleanup_verified": false,
+        "spool_path_hash_present": true,
+        "attachment_count": 0,
+        "loss": [],
+        "loss_count": 0,
+        "loss_truncated": false,
+        "loss_omitted_count": 0,
+        "loss_recognized_count": 0,
+        "loss_unrecognized_count": 0,
+        "completeness": "complete_for_scope"
+      }
+    },
+    "after": {
+      "instance_id": "guard-mirror-example",
+      "epoch_id": "11111111-1111-4111-8111-111111111111",
+      "epoch_present": true,
+      "spool_epoch_id": "11111111-1111-4111-8111-111111111111",
+      "kernel_object_sha256": "e0e1ccc390de58a8b8afa05aea804c07daa6bf14945e6a22d30b4434320f7e62",
+      "kernel_available": true,
+      "mode": "observe",
+      "supported_inspection_modes": [
+        "observe"
+      ],
+      "applied_services_revision": 4,
+      "applied_mirror_revision": 9,
+      "mirror_enabled": true,
+      "capture_durable": true,
+      "build_version": "hydra-guard/0.1.0",
+      "spool_bytes": 8192,
+      "dropped_events": 0,
+      "durable_sequence": 50,
+      "capture": {
+        "halted": false,
+        "degraded": false,
+        "acked_floor": 7,
+        "ack_within_durable": true,
+        "abi_version": 1,
+        "tcx_probe": "ok",
+        "cleanup_verified": false,
+        "spool_path_hash_present": true,
+        "attachment_count": 0,
+        "loss": [],
+        "loss_count": 0,
+        "loss_truncated": false,
+        "loss_omitted_count": 0,
+        "loss_recognized_count": 0,
+        "loss_unrecognized_count": 0,
+        "completeness": "complete_for_scope"
+      }
+    },
+    "capture_advanced": {
+      "spool_bytes_before": 4096,
+      "spool_bytes_after": 8192,
+      "spool_bytes_increased": true,
+      "dropped_events_before": 0,
+      "dropped_events_after": 0,
+      "dropped_events_increased": false,
+      "durable_sequence_before": 42,
+      "durable_sequence_after": 50,
+      "durable_sequence_increased": true,
+      "loss_entries_before": 0,
+      "loss_entries_after": 0,
+      "loss_entries_increased": false
+    }
+  },
+  "capture_health": {
+    "healthy": true,
+    "health": "healthy",
+    "completeness": "complete_for_scope",
+    "reasons": [],
+    "halted": false,
+    "degraded": false,
+    "loss_entries": 0,
+    "loss_truncated": false,
+    "loss_omitted_count": 0,
+    "loss_unrecognized_count": 0,
+    "ack_within_durable_before": true,
+    "ack_within_durable_after": true
+  },
+  "m3_gate": {
+    "eligible_for_baseline": true,
+    "reasons": []
+  },
+  "mirror": {
+    "applied_revision": 9,
+    "enabled": true,
+    "no_engine": false,
+    "queue_bytes": 131072,
+    "queue_records": 32,
+    "dropped_records": 3,
+    "policy_count": 2,
+    "policies": [
+      {
+        "id": "pol-a",
+        "enabled": true,
+        "applied_revision": 9,
+        "state": "applied",
+        "queue_bytes": 65536,
+        "queue_records": 16,
+        "emitted_records": 100,
+        "emitted_bytes": 12800,
+        "dropped_records": 3,
+        "filtered_records": 1,
+        "last_error_present": false,
+        "last_error_class": "none",
+        "last_error_os_error": null,
+        "last_error_sha256": null,
+        "last_error_len": 0
+      },
+      {
+        "id": "pol-b",
+        "enabled": true,
+        "applied_revision": 9,
+        "state": "applied",
+        "queue_bytes": 65536,
+        "queue_records": 16,
+        "emitted_records": 100,
+        "emitted_bytes": 12800,
+        "dropped_records": 3,
+        "filtered_records": 1,
+        "last_error_present": true,
+        "last_error_class": "collector_deadline",
+        "last_error_os_error": null,
+        "last_error_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "last_error_len": 41
+      }
+    ],
+    "destinations": [],
+    "destinations_note": "guard_exposes_no_per_destination_status",
+    "reason_counts_unavailable": true,
+    "consistency": {
+      "mirror_revision_matches_status_before": true,
+      "mirror_revision_matches_status_after": true,
+      "mirror_enabled_matches_status": true,
+      "atomic_snapshot": false
+    },
+    "last_error_present": false,
+    "last_error_class": "none",
+    "last_error_os_error": null,
+    "last_error_sha256": null,
+    "last_error_len": 0
+  },
+  "interpretation": {
+    "snapshot": "not_atomic_three_separate_rpcs",
+    "policy_counters": "reset_on_each_accepted_apply_revision",
+    "global_dropped_records": "per_guard_process_not_monotonic_across_restart",
+    "destinations": "not_exposed_by_guard",
+    "reason_counts": "not_exposed_by_mirror_status",
+    "capture_loss_aggregation": "dropped_events_is_not_sum_of_loss_map",
+    "success_semantics": "valid_readonly_sample_not_a_healthy_verdict"
+  },
+  "units": {
+    "timing": "milliseconds",
+    "mirror": {
+      "applied_revision": "guard_applied_mirror_revision",
+      "queue_bytes": "retained_queue_bytes_encoded_wire_plus_512_per_record",
+      "queue_records": "records",
+      "emitted_records": "records",
+      "emitted_bytes": "wire_bytes",
+      "dropped_records": "records",
+      "filtered_records": "records"
+    },
+    "capture": {
+      "spool_bytes": "bytes",
+      "dropped_events": "events",
+      "durable_sequence": "records",
+      "acked_floor": "records",
+      "loss": "events"
+    }
+  }
+}

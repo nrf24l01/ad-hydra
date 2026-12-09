@@ -1,0 +1,8 @@
+{
+  "success": false,
+  "probe_protocol_version": "guard-status-probe/1",
+  "error": {
+    "category": "socket_path",
+    "code": "wrong_root"
+  }
+}

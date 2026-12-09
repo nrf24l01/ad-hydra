@@ -212,6 +212,14 @@ impl Traffic {
                 include_str!("../../../../../migrations/0029_capture_tombstone_epoch.sql"),
             )
             .await?;
+        // Source-aware capture (M2). Depends on `capture_ack` above, so it runs here beside the
+        // other traffic migrations, not in the backend registry.
+        auth.db
+            .migrate(
+                31,
+                include_str!("../../../../../migrations/0031_capture_source.sql"),
+            )
+            .await?;
         let (events, _) = broadcast::channel(128);
         Ok(Self {
             auth,
@@ -1747,6 +1755,10 @@ pub struct LossRow {
 /// dispositions the reader proved for the same range.
 #[derive(Clone, Debug)]
 pub struct DurableBatch {
+    /// Source data plane that produced this batch. The default installation is
+    /// proxy-backed; a Guard batch names `guard`. This is the *source*, kept
+    /// separate from the byte stream's epoch and from any verdict.
+    pub source: CaptureSource,
     /// Spool epoch these sequences belong to. Empty is rejected.
     pub epoch: String,
     /// Every sequence in `[after_sequence + 1 ..= through_sequence]` is either
@@ -1755,6 +1767,39 @@ pub struct DurableBatch {
     /// Events in ascending sequence order; each carries `capture_sequence`.
     pub events: Vec<proto::Event>,
     pub losses: Vec<LossRow>,
+}
+
+/// Stable identity of the data plane that produced a durable batch.
+///
+/// `instance_id` and `epoch` are the producer's own identity, so two concurrent
+/// backends (a mixed Proxy+Guard installation) never cross-attribute rows or
+/// advance each other's cursor. The default is the legacy proxy-backed source so
+/// pre-existing rows and callers keep their exact meaning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSource {
+    pub kind: hydra_domain::BackendKind,
+    /// Producer process instance id, empty if the producer does not send one.
+    pub instance_id: String,
+}
+
+impl CaptureSource {
+    pub fn proxy() -> Self {
+        Self {
+            kind: hydra_domain::BackendKind::Proxy,
+            instance_id: String::new(),
+        }
+    }
+
+    pub fn guard(instance_id: impl Into<String>) -> Self {
+        Self {
+            kind: hydra_domain::BackendKind::Guard,
+            instance_id: instance_id.into(),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        self.kind.as_str()
+    }
 }
 
 /// What one durable commit actually wrote.
@@ -1776,13 +1821,29 @@ impl Traffic {
     /// The epoch Core last committed against, so a restart resumes with it
     /// instead of asking the spool for an unspecified epoch.
     pub async fn capture_epoch(&self) -> anyhow::Result<Option<String>> {
+        self.capture_epoch_for(hydra_domain::BackendKind::Proxy)
+            .await
+    }
+
+    /// The epoch Core last committed against for one source backend.
+    ///
+    /// A mixed installation keeps one durable cursor per producer, so resuming the
+    /// Guard consumer never adopts the Proxy's epoch (which would cross-attribute
+    /// rows and could skip a real Guard range).
+    pub async fn capture_epoch_for(
+        &self,
+        kind: hydra_domain::BackendKind,
+    ) -> anyhow::Result<Option<String>> {
         self.auth
             .db
-            .run(|db| {
+            .run(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT spool_epoch_id FROM capture_ack ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
-                        [],
+                        "SELECT a.spool_epoch_id FROM capture_ack a \
+                         LEFT JOIN capture_source s ON s.epoch=a.spool_epoch_id \
+                         WHERE COALESCE(s.backend_kind,'proxy')=?1 \
+                         ORDER BY a.updated_ms DESC, a.rowid DESC LIMIT 1",
+                        [kind.as_str()],
                         |row| row.get::<_, String>(0),
                     )
                     .optional()?)
@@ -1840,6 +1901,7 @@ impl Traffic {
         anyhow::ensure!(batch.epoch.len() <= 128, "invalid epoch");
         anyhow::ensure!(batch.events.len() <= 256, "batch exceeds 256 events");
         let DurableBatch {
+            source,
             epoch,
             through_sequence,
             events,
@@ -1996,6 +2058,16 @@ impl Traffic {
                 tx.execute(
                     "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) VALUES(?1,?2,?3) ON CONFLICT(spool_epoch_id) DO UPDATE SET last_committed_sequence=MAX(last_committed_sequence,excluded.last_committed_sequence),updated_ms=excluded.updated_ms",
                     params![epoch, through_sequence as i64, now_ms()],
+                )?;
+                // Source identity commits with the same epoch/cursor, so a later
+                // query can never attribute a row to a backend the commit did not
+                // name. A backfilled legacy epoch stays `proxy`.
+                tx.execute(
+                    "INSERT INTO capture_source(epoch,backend_kind,instance_id,first_seen_ms,last_seen_ms) \
+                     VALUES(?1,?2,?3,?4,?4) ON CONFLICT(epoch) DO UPDATE SET \
+                       last_seen_ms=excluded.last_seen_ms, \
+                       instance_id=CASE WHEN excluded.instance_id<>'' THEN excluded.instance_id ELSE capture_source.instance_id END",
+                    params![epoch, source.as_str(), source.instance_id, now_ms()],
                 )?;
                 tx.commit()?;
                 Ok((

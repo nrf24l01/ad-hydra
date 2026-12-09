@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "<string>", line 6, in <module>
+    t.test_durable_store_manifest()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/tmp/opencode/guard-resilience-harness-20261205/fix-round8/red-root/guard-resilience/test_saturation.py", line 1542, in test_durable_store_manifest
+    manifest_path = Path(vs.DURABLE_STORE_MANIFEST)
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'verify_saturation' has no attribute 'DURABLE_STORE_MANIFEST'
+ok   durable: a missing identity record is not trusted
+ok   durable: the missing-record reason names the requirement
+ok   durable: a missing identity review is refused
+ok   durable: a wrong review digest is refused
+ok   durable: a missing handoff is refused
+ok   durable: the superseded pair manifest is refused, not reconstructed
+ok   durable: product artifacts absent (skipped direct verify)
+---
+EXIT=1

@@ -1,0 +1,33 @@
+ok   host: a clean host with empty sets is state_complete=1
+ok   host: no item is reported unavailable on a clean host
+ok   host: an empty BPF pin set is recorded as an explicit empty measurement
+ok   host: a failing tool makes the state incomplete (nft)
+ok   host: an absent BPF filesystem is an unavailable pin measurement
+ok   host: an iptables timestamp/counter-only change keeps the same state digest
+ok   host: an iptables rule change alters the state digest
+ok   host: a container-only change does not alter the canonical state digest
+ok   host: --bind-status binds the raw status digest
+ok   host: a snapshot without --bind-status has no status binding
+ok   durable CLI: a missing identity record fails closed with a clear reason
+ok   durable CLI: a missing identity review fails closed with a clear reason
+ok   durable CLI: the durable store defaults verify end to end
+ok   durable CLI: no caller-supplied manifest hash flag exists
+ok   driver: a run without the confirm variable is refused
+ok   driver: the refusal created no lab
+ok   driver: kernel_ring is UNAVAILABLE (exit 3)
+ok   driver: resource is UNAVAILABLE (exit 3)
+ok   driver: '--stub-mode' is refused by the parser (exit 2)
+ok   driver: '--stub-dir /tmp/tmp.ucNqq7ezTu/x' is refused by the parser (exit 2)
+ok   driver: '--stub-fault holes' is refused by the parser (exit 2)
+ok   driver: '--artifact-core /tmp/tmp.ucNqq7ezTu/x' is refused by the parser (exit 2)
+ok   driver: '--artifact-guard /tmp/tmp.ucNqq7ezTu/y' is refused by the parser (exit 2)
+ok   driver: '--probe-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is refused by the parser (exit 2)
+ok   driver: --probe-tool without --probe-approval is refused
+ok   driver: --dry-run prints a plan and exits 0
+ok   driver: --dry-run created nothing
+ok   driver: driver.sh and saturation_lib.sh are syntactically valid
+ok   driver: preflight is split into read-only and recording parts
+ok   contract: every saturation gate is produced by the evaluator
+
+all host-snapshot and producer tests passed
+EXIT=0

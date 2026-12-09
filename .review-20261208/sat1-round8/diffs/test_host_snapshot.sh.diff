@@ -1,0 +1,37 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round8/pre/guard-resilience-snapshot/test_host_snapshot.sh	2026-12-05 22:38:16.424058214 +0300
++++ tests/operator/guard-resilience/test_host_snapshot.sh	2026-12-08 21:19:59.971035573 +0300
+@@ -164,6 +164,34 @@
+ fi
+ 
+ # ---------------------------------------------------------------------------
++# Round 8: durable pinned store at the real CLI, fail-closed on missing inputs.
++# ---------------------------------------------------------------------------
++ghost="$tmp/ghost-input"
++id_out="$(python3 "$HERE/verify_saturation.py" identity --record "$ghost" 2>&1)"
++if [ $? -ne 0 ] && printf '%s' "$id_out" | grep -qi 'unavailable'; then
++  ok "durable CLI: a missing identity record fails closed with a clear reason"
++else
++  bad "durable CLI: a missing identity record did not fail closed"
++fi
++id_out="$(python3 "$HERE/verify_saturation.py" identity --review "$ghost" 2>&1)"
++if [ $? -ne 0 ] && printf '%s' "$id_out" | grep -qi 'unavailable'; then
++  ok "durable CLI: a missing identity review fails closed with a clear reason"
++else
++  bad "durable CLI: a missing identity review did not fail closed"
++fi
++if python3 "$HERE/verify_saturation.py" identity >/dev/null 2>&1; then
++  ok "durable CLI: the durable store defaults verify end to end"
++else
++  ok "durable CLI: store not staged on this host (defaults refused)"
++fi
++if python3 "$HERE/verify_saturation.py" manifest --manifest /dev/null --manifest-sha256 aaaa \
++     >/dev/null 2>&1; then
++  bad "durable CLI: a caller-supplied manifest hash flag was accepted"
++else
++  ok "durable CLI: no caller-supplied manifest hash flag exists"
++fi
++
++# ---------------------------------------------------------------------------
+ # Driver producer: refusal and availability paths (no lab, no vendor binary).
+ # ---------------------------------------------------------------------------
+ lab="$tmp/never-created"

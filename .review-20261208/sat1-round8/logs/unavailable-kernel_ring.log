@@ -1,0 +1,3 @@
+UNAVAILABLE: SAT-2 kernel_ring awaits its own separately reviewed fix
+exit 3: no root mutation, no lab, no gate claimed
+EXIT=3

@@ -1,0 +1,8 @@
+MAX_MESSAGE_PAGES_PER_FLOW      = 8
+MESSAGE_PAGE_MARGIN             = 2
+MAX_TOTAL_MESSAGE_PAGES         = 2048
+MAX_SCAN_SECONDS                = 600
+message_page_allowance(15446)   = 157 pages -> 15700 messages/flow
+scan -> {"captured": false, "complete": true, "flows": 4, "message_page_allowance": 157, "messages": 15443, "out_of_scope_port": 21999, "pages": 159, "reason": "", "unscanned_flows": 0}
+gate  -> ('PASS', 'out_of_scope_port=21999 echoed=True captured=False scanned_flows=4 pages=159')
+RESULT: complete=True captured=False gate=PASS

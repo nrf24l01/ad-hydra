@@ -16,9 +16,9 @@
 //! - a poison event is committed as a counted rejection and then ACKed, so it
 //!   can never wedge the replay.
 
-use super::request;
+use crate::infrastructure::capture_session::CaptureSession;
 use crate::modules::traffic::{
-    DurableBatch, LossRow, Traffic,
+    CaptureSource, DurableBatch, LossRow, Traffic,
     ingest::{
         DEFAULT_MAX_BYTES, DEFAULT_MAX_EVENTS, ReorderOutcome, ReorderWindow,
         consumer_probe::{CommitSource, ConsumerProbe, CycleCounts, Phase, TARGET},
@@ -26,7 +26,7 @@ use crate::modules::traffic::{
     },
 };
 use hydra_wire::v1;
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
@@ -35,7 +35,10 @@ mod live_batch;
 use live_batch::LiveBatch;
 
 /// Capture protocol version Core requires for the durable path.
-pub const CAPTURE_PROTOCOL_VERSION: u32 = 1;
+///
+/// Re-exported at this historical path; the constant now lives with the backend-neutral seam
+/// because both data planes reuse the same canonical request shape.
+pub use crate::infrastructure::capture_session::CAPTURE_PROTOCOL_VERSION;
 
 /// The reorder window overflowed: the stream's own cursor has already passed the
 /// sequences that were dropped, so continuing on the same stream would freeze the
@@ -147,7 +150,10 @@ struct Queued {
 /// Durable capture consumer.
 pub struct CaptureConsumer {
     traffic: Traffic,
-    socket: PathBuf,
+    /// The injected data-plane transport. The consumer never names a generated gRPC client, so a
+    /// Guard socket can only be opened with the Guard contract and a Proxy socket with the Proxy
+    /// contract.
+    session: Arc<dyn CaptureSession>,
     ack: Arc<dyn CaptureAck>,
     shutdown: CancellationToken,
     config: ConsumerConfig,
@@ -160,7 +166,7 @@ pub struct CaptureConsumer {
 impl CaptureConsumer {
     pub fn new(
         traffic: Traffic,
-        socket: PathBuf,
+        session: Arc<dyn CaptureSession>,
         ack: Arc<dyn CaptureAck>,
         shutdown: CancellationToken,
         config: ConsumerConfig,
@@ -170,7 +176,7 @@ impl CaptureConsumer {
         let probe = traffic.consumer_probe().clone();
         Self {
             traffic,
-            socket,
+            session,
             ack,
             shutdown,
             config,
@@ -179,7 +185,7 @@ impl CaptureConsumer {
     }
 
     /// Supervise the stream until shutdown. Reconnects with a bounded backoff;
-    /// a Proxy without capture capability is waited for, never busy-looped.
+    /// a producer without durable capture capability is waited for, never busy-looped.
     ///
     /// The probe summary is finished **here**, after every session has ended, so a
     /// mid-run reconnect can never consume it early.
@@ -189,12 +195,27 @@ impl CaptureConsumer {
     }
 
     async fn run_inner(&self) {
+        // One WARN per consecutive failure streak, then debug. A silent ingest
+        // failure is what made a real Guard run look like an idle system: the
+        // first failure is now visible without turning a retry loop into log spam.
+        let mut failures = 0u64;
         loop {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            if let Err(error) = self.session().await {
-                tracing::debug!(%error, "durable capture stream ended; retrying");
+            match self.session().await {
+                Ok(()) => failures = 0,
+                Err(error) => {
+                    if warn_on_first_failure(failures) {
+                        tracing::warn!(
+                            %error,
+                            "durable capture session failed; retrying (subsequent failures at debug)"
+                        );
+                    } else {
+                        tracing::debug!(%error, "durable capture stream ended; retrying");
+                    }
+                    failures = failures.saturating_add(1);
+                }
             }
             tokio::select! {
                 _ = self.shutdown.cancelled() => return,
@@ -204,20 +225,28 @@ impl CaptureConsumer {
     }
 
     /// One connection lifetime: resume from the committed cursor and consume.
-    async fn session(&self) -> anyhow::Result<()> {
-        let channel = super::connect(&self.socket).await?;
-        let status = super::status(channel.clone()).await?;
-        if status.capture_protocol_version < CAPTURE_PROTOCOL_VERSION {
-            // The Proxy cannot serve the durable spool yet. Wait instead of
-            // duplicating the lossy live stream.
+    ///
+    /// Crate-visible so an adapter's integration test can drive exactly one session
+    /// deterministically (no polling, no reconnect race); production uses `run`.
+    pub(crate) async fn session(&self) -> anyhow::Result<()> {
+        let readiness = self.session.readiness().await?;
+        if !readiness.ready {
+            // The producer cannot serve the durable spool yet (Proxy without the
+            // capture protocol, Guard without a spool epoch or while halted). Wait
+            // instead of duplicating the lossy live stream.
             tokio::select! {
                 _ = self.shutdown.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(Duration::from_secs(30)) => return Ok(()),
             }
         }
-        // Resume from the epoch Core last committed. An empty epoch means "adopt
-        // whatever the spool is serving"; Core never guesses a sequence there.
-        let epoch = self.traffic.capture_epoch().await?;
+        // The producer identity is resolved together with readiness, so a Guard consumer resumes
+        // from the Guard's own committed epoch and never adopts the Proxy's (and vice versa). A
+        // ready result always carries a source; treating its absence as an error keeps a broken
+        // adapter from committing unattributed rows.
+        let source = readiness.source.ok_or_else(|| {
+            anyhow::anyhow!("capture session reported ready without a producer source")
+        })?;
+        let epoch = self.traffic.capture_epoch_for(source.kind).await?;
         let after = match &epoch {
             Some(epoch) => self
                 .traffic
@@ -226,15 +255,10 @@ impl CaptureConsumer {
                 .unwrap_or(0),
             None => 0,
         };
-        let stream = hydra_wire::v1::proxy_telemetry_client::ProxyTelemetryClient::new(channel)
-            .stream_telemetry(request(v1::StreamTelemetryRequest {
-                max_events_per_batch: self.config.max_batch_events as u32,
-                capture_protocol_version: CAPTURE_PROTOCOL_VERSION,
-                spool_epoch_id: epoch.clone().unwrap_or_default(),
-                after_sequence: after,
-            }))
-            .await?
-            .into_inner();
+        let stream = self
+            .session
+            .open(epoch.clone(), after, self.config.max_batch_events as u32)
+            .await?;
         let (sender, receiver) = mpsc::channel::<Queued>(self.config.queue_batches.max(1));
         let bytes = Arc::new(Semaphore::new(self.config.queue_bytes.max(1)));
         // The writer signals this when the stream must be restarted from the
@@ -256,6 +280,7 @@ impl CaptureConsumer {
                 counters: ConsumerCounters::default(),
                 resync: resync.clone(),
                 probe: self.probe.clone(),
+                source,
             }
             .run(receiver),
         );
@@ -393,6 +418,9 @@ struct Writer {
     /// The installed consumer probe, cloned so marking a phase never borrows
     /// `traffic` mutably alongside `apply(&mut self)`.
     probe: ConsumerProbe,
+    /// Source data plane, stamped onto every committed batch so a mixed
+    /// installation attributes rows and cursors to the correct producer.
+    source: CaptureSource,
 }
 
 impl Writer {
@@ -569,6 +597,7 @@ impl Writer {
             let reset = self
                 .traffic
                 .commit_durable(DurableBatch {
+                    source: self.source.clone(),
                     epoch: batch_epoch.clone(),
                     through_sequence: 0,
                     events: Vec::new(),
@@ -802,6 +831,7 @@ impl Writer {
         let outcome = match self
             .traffic
             .commit_durable(DurableBatch {
+                source: self.source.clone(),
                 epoch: self.epoch.clone(),
                 through_sequence: through,
                 events: run,
@@ -890,6 +920,14 @@ fn loss_reason(event: &v1::Event) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a session failure is the first of its consecutive streak.
+///
+/// Exactly the first failure is logged at WARN; the rest stay at debug, so a persistent outage is
+/// visible once without flooding the log, and a successful session resets the streak.
+fn warn_on_first_failure(consecutive_failures: u64) -> bool {
+    consecutive_failures == 0
+}
 
 /// Conservative event weight, mirroring the reorder window's accounting.
 fn weight(event: &v1::Event) -> usize {

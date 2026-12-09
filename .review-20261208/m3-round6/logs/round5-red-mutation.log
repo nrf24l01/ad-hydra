@@ -1,0 +1,193 @@
+test_an_unapproved_collector_toggle_is_refused (test_round5_production.C1CoreOperations.test_an_unapproved_collector_toggle_is_refused) ... ok
+test_core_argv_carries_operations (test_round5_production.C1CoreOperations.test_core_argv_carries_operations) ... FAIL
+test_operations_file_matches_the_product_shape (test_round5_production.C1CoreOperations.test_operations_file_matches_the_product_shape) ... ERROR
+test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale (test_round5_production.C2TwoPhase.test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale) ... FAIL
+test_phase1_desired_and_applied_are_from_real_state (test_round5_production.C2TwoPhase.test_phase1_desired_and_applied_are_from_real_state) ... ERROR
+test_the_client_is_in_flight_when_core_stops (test_round5_production.Case2InFlight.test_the_client_is_in_flight_when_core_stops) ... ERROR
+test_acceptance_root_prefix_requires_a_separator (test_round5_production.HostAndFixtures.test_acceptance_root_prefix_requires_a_separator) ... FAIL
+test_fixture_paths_are_labelled (test_round5_production.HostAndFixtures.test_fixture_paths_are_labelled) ... ERROR
+test_netns_flag_is_named_honestly (test_round5_production.HostAndFixtures.test_netns_flag_is_named_honestly) ... ok
+test_limits_has_no_literal_readonly_or_vacuous_conjunct (test_round5_production.I6Residue.test_limits_has_no_literal_readonly_or_vacuous_conjunct) ... ERROR
+test_burst_seconds_is_client_runtime_with_a_lower_bound (test_round5_production.I9BurstVolume.test_burst_seconds_is_client_runtime_with_a_lower_bound) ... ERROR
+test_harness_contract_violations_fail (test_round5_production.ProbeRefusalMapping.test_harness_contract_violations_fail) ... ok
+test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) ... 
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='expectation') ... FAIL
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='status') ... FAIL
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='bracket') ... FAIL
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='capture') ... FAIL
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='connect') ... FAIL
+  test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='rpc') ... FAIL
+test_no_policy_a_fallback (test_round5_production.ResidualPins.test_no_policy_a_fallback) ... FAIL
+test_overflow_proof_without_a_pin_is_not_run (test_round5_production.ResidualPins.test_overflow_proof_without_a_pin_is_not_run) ... ok
+test_empty_pins_are_not_run (test_round5_production.WaitApplied.test_empty_pins_are_not_run) ... ok
+
+======================================================================
+ERROR: test_operations_file_matches_the_product_shape (test_round5_production.C1CoreOperations.test_operations_file_matches_the_product_shape)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 56, in test_operations_file_matches_the_product_shape
+    data = json.loads(world.core_operations[0])
+                      ~~~~~~~~~~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_phase1_desired_and_applied_are_from_real_state (test_round5_production.C2TwoPhase.test_phase1_desired_and_applied_are_from_real_state)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 109, in test_phase1_desired_and_applied_are_from_real_state
+    phase1 = data["phase1"]
+             ~~~~^^^^^^^^^^
+TypeError: 'NoneType' object is not subscriptable
+
+======================================================================
+ERROR: test_the_client_is_in_flight_when_core_stops (test_round5_production.Case2InFlight.test_the_client_is_in_flight_when_core_stops)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 217, in test_the_client_is_in_flight_when_core_stops
+    gate = names["core_stopped_during_traffic"]
+           ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'core_stopped_during_traffic'
+
+======================================================================
+ERROR: test_fixture_paths_are_labelled (test_round5_production.HostAndFixtures.test_fixture_paths_are_labelled)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 236, in test_fixture_paths_are_labelled
+    fixtures = rt._last_limits["fixtures"]
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^
+TypeError: 'NoneType' object is not subscriptable
+
+======================================================================
+ERROR: test_limits_has_no_literal_readonly_or_vacuous_conjunct (test_round5_production.I6Residue.test_limits_has_no_literal_readonly_or_vacuous_conjunct)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 205, in test_limits_has_no_literal_readonly_or_vacuous_conjunct
+    self.assertNotIn("pretended_core_http_400", data)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/unittest/case.py", line 1196, in assertNotIn
+    if member in container:
+       ^^^^^^^^^^^^^^^^^^^
+TypeError: argument of type 'NoneType' is not a container or iterable
+
+======================================================================
+ERROR: test_burst_seconds_is_client_runtime_with_a_lower_bound (test_round5_production.I9BurstVolume.test_burst_seconds_is_client_runtime_with_a_lower_bound)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 124, in test_burst_seconds_is_client_runtime_with_a_lower_bound
+    gate = names["burst_plan_fixed_before_test"]
+           ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'burst_plan_fixed_before_test'
+
+======================================================================
+FAIL: test_core_argv_carries_operations (test_round5_production.C1CoreOperations.test_core_argv_carries_operations)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 44, in test_core_argv_carries_operations
+    self.assertIn("--operations", argv)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '--operations' not found in ['/frozen/core', '--socket', '/tmp/m3-r5-35al5cny/hydra-mirror-saturation-run-20261206/run/proxy.sock', '--guard-socket', '/tmp/m3-r5-35al5cny/hydra-mirror-saturation-run-20261206/run/guard.sock', '--database', '/tmp/m3-r5-35al5cny/hydra-mirror-saturation-run-20261206/core/core.sqlite3', '--key', '/tmp/m3-r5-35al5cny/hydra-mirror-saturation-run-20261206/core/jwt.pem', 'serve', '--snapshot', '/tmp/m3-r5-35al5cny/hydra-mirror-saturation-run-20261206/core/snapshot.json', '--listen', '127.0.0.1:24567', '--origin', 'https://localhost:24567']
+
+======================================================================
+FAIL: test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale (test_round5_production.C2TwoPhase.test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 95, in test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale
+    self.assertNotIn("case_exception", names, names.get("case_exception"))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'case_exception' unexpectedly found in {'host_root': {'name': 'host_root', 'status': 'PASS', 'detail': {}}, 'host_glibc': {'name': 'host_glibc', 'status': 'PASS', 'detail': {}}, 'host_cgroup_v2': {'name': 'host_cgroup_v2', 'status': 'PASS', 'detail': {}}, 'host_memory_bound': {'name': 'host_memory_bound', 'status': 'PASS', 'detail': {}}, 'host_swap_zero': {'name': 'host_swap_zero', 'status': 'PASS', 'detail': {}}, 'host_cpu_bound': {'name': 'host_cpu_bound', 'status': 'PASS', 'detail': {}}, 'host_headroom': {'name': 'host_headroom', 'status': 'PASS', 'detail': {}}, 'host_no_docker_conflict': {'name': 'host_no_docker_conflict', 'status': 'PASS', 'detail': {}}, 'host_netns_inode_readable': {'name': 'host_netns_inode_readable', 'status': 'PASS', 'detail': {}}, 'host_probe_identity': {'name': 'host_probe_identity', 'status': 'PASS', 'detail': {}}, 'host_frozen_pins': {'name': 'host_frozen_pins', 'status': 'PASS', 'detail': {}}, 'service_allowlist': {'name': 'service_allowlist', 'status': 'PASS', 'detail': {'problems': [], 'service': {'interface': 'lab0', 'address': '192.0.2.10', 'transport': 'udp', 'port': 21090, 'service_id': 'guard-udp'}}}, 'sequence_allocation': {'name': 'sequence_allocation', 'status': 'PASS', 'detail': {'expected': 0, 'actual': 0}}, 'case_exception': {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'ToggleRefused', 'reason': 'toggle A refused: HTTP 400 collector_not_approved', 'sequence_exhausted': False, 'probe_refusal': False}}, 'cleanup_verified': {'name': 'cleanup_verified', 'status': 'PASS', 'detail': {'schema': 'guard-mirror-saturation-cleanup-v1', 'ok': True, 'problems': [], 'checked_after_children_stopped': True, 'symlink_or_traversal_refused': True, 'rm_failure_preserves_private_evidence': False, 'sigkill_crash_cleanup_guarantee': False, 'independently_verified': True, 'cleanup': {'ok': True, 'cleanup_attempted': True, 'children_stopped': {'ok': True, 'results': [{'ok': True, 'reason': 'terminated', 'pid': 3001}, {'ok': True, 'reason': 'terminated', 'pid': 3002}]}, 'collector_stops': [], 'labnet': {'ok': True, 'commands': [{'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-s'], 'returncode': 0}, {'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-c'], 'returncode': 0}], 'scope_removed': True}, 'removed': {'ok': True, 'removed': ['/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/core/core.sqlite3', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/core/jwt.pem', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/core/snapshot.json', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/core/operations.json', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/guard/guard.toml', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/guard/last-good.json', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/lab-marker', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/bin/guard-mirror-status-probe', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/A.sock', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/B.sock', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/stats.json', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/release', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/echo-ready', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/traffic-progress', '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/collector/traffic-result'], 'failures': []}, 'markers_removed': True, 'evidence_preserved': True, 'verify': {'lab_root': '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206', 'marker': '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-run-20261206/lab-marker', 'owned_pids_before': [{'pid': 3001, 'starttime': '3001', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3002, 'starttime': '3002', 'exe': '/frozen/core', 'netns_inode': 7}], 'rm_result': {'ok': True}, 'evidence_root': '/tmp/m3-r5-vqr58_lr/hydra-mirror-saturation-evidence-run-20261206'}}}}, 'evidence_sanitized_before_export': {'name': 'evidence_sanitized_before_export', 'status': 'PASS', 'detail': {'ok': True, 'removed': [], 'redacted': [], 'errors': [], 'fail_closed': True, 'ran_before_export': True}}, 'host_attested_after_cleanup': {'name': 'host_attested_after_cleanup', 'status': 'PASS', 'detail': {'problems': [], 'ok': True}}, 'evidence_export_private_metadata_only': {'name': 'evidence_export_private_metadata_only', 'status': 'NOT RUN', 'detail': {'ok': False, 'error': 'RuntimeContractError'}}, 'binding_recorded': {'name': 'binding_recorded', 'status': 'NOT RUN', 'detail': {'reason': 'case produced no acceptable samples'}}} : {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'ToggleRefused', 'reason': 'toggle A refused: HTTP 400 collector_not_approved', 'sequence_exhausted': False, 'probe_refusal': False}}
+
+======================================================================
+FAIL: test_acceptance_root_prefix_requires_a_separator (test_round5_production.HostAndFixtures.test_acceptance_root_prefix_requires_a_separator)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 241, in test_acceptance_root_prefix_requires_a_separator
+    self.assertFalse(m3_acceptance._inside_root("/rootevil/x", "/root"))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='expectation')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='status')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='bracket')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='capture')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='connect')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) (category='rpc')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 189, in test_measurement_ineligibility_is_not_run
+    self.assertEqual(self._verdict(category), runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+======================================================================
+FAIL: test_no_policy_a_fallback (test_round5_production.ResidualPins.test_no_policy_a_fallback)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round5/r5-mutation-copy/test_round5_production.py", line 137, in test_no_policy_a_fallback
+    self.assertIsNone(runner._active_policy_id(_NoPins(), prepared))
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'policy-A' is not None
+
+----------------------------------------------------------------------
+Ran 16 tests in 0.196s
+
+FAILED (failures=10, errors=6)
+MUTATION_EXIT=1

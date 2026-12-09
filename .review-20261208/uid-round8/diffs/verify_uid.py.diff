@@ -1,0 +1,18 @@
+--- pre/verify_uid.py	2026-12-06 11:33:52.522547222 +0300
++++ post/verify_uid.py	2026-12-08 22:16:45.127546786 +0300
+@@ -72,6 +72,7 @@
+     "tests/operator/guard-identity/uid_config.py",
+     "tests/operator/guard-identity/uid_probe.py",
+     "tests/operator/guard-identity/uid_connect.py",
++    "tests/operator/guard-identity/uid_exec.py",
+     "tests/operator/guard-identity/uid_api.py",
+     "tests/operator/guard-identity/verify_uid.py",
+     "tests/operator/guard-identity/evidence/host-snapshot.sh",
+@@ -1136,6 +1137,7 @@
+         "bootstrap_user.py": (0, uid_config.SHARED_GID, "640"),
+         "uid_probe.py": (0, uid_config.SHARED_GID, "640"),
+         "uid_connect.py": (0, uid_config.SHARED_GID, "640"),
++        "uid_exec.py": (0, uid_config.SHARED_GID, "640"),
+         "fixture.py": (uid_config.FIXTURE_UID, uid_config.FIXTURE_GID, "700"),
+     }
+     entries = bindings.get("entries")

@@ -1,0 +1,334 @@
+{
+  "counts": {
+    "combined_manifest_entries": 49,
+    "new_or_changed_files": 41,
+    "reused_executables": 2,
+    "reused_python_helpers": 6
+  },
+  "date_utc": "2026-12-08",
+  "decision_responded": "REQUEST_CHANGES",
+  "evidence_presence": {
+    "fix-round1": "LOST (reports/patches/manifests/snapshots removed in round 5; raw green/RED logs survive under fix-round3/logs as round2-*.log)",
+    "fix-round2": "LOST (same)",
+    "fix-round3": "present",
+    "fix-round4": "present",
+    "fix-round5": "present (source + logs + snapshots + patch + manifests)",
+    "fix-round6": "present"
+  },
+  "executable_runtime_harness_ready": "partial: revision-semantics aligned to the proven M1 harness; NOT executed on a real system; Team2 runtime NOT RUN",
+  "files": [
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/README.md",
+      "sha256": "7bb8600965a570003c338b8dc374eec74f445022729dc3672f087e209df5f072",
+      "size": 32458
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_acceptance.py",
+      "sha256": "7791aeee86bb90a022f0fe8593929fbb5977398f2bb8668e7c746a7ab2663083",
+      "size": 9986
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_bindings.py",
+      "sha256": "e612e9071f18af6ca29f6f9327e75f0daaa2909bc06c7a0acf8dc96ceccd5cb4",
+      "size": 18013
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_collector.py",
+      "sha256": "a8b1fe920810a2d7b6446fa00aa40a879bfbff95f75ddff47d52d6f16e3ca266",
+      "size": 22686
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_config.py",
+      "sha256": "5a313908bad919b054fec3285dffde1173e93c17246ab80174951384b879cd0d",
+      "size": 7798
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_contract.py",
+      "sha256": "868b9c1f7d893f10141a16fb1f6d78047dd520d77b9fb028cab5f5b13a44b581",
+      "size": 21139
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_evidence.py",
+      "sha256": "06d1afbf7952fe069b4b09e83cccc5634432b3fa07817655b65d4e754283cc85",
+      "size": 15812
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_frozen.py",
+      "sha256": "5402b9ceafc08be3097e8bda738da746ba8b8105e7f1d0cf7c4a728b7f9f4d1f",
+      "size": 6214
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_host.py",
+      "sha256": "e9462b8e37aeeec24a4b52f2a2ace7ef011e8dbf2b1c32da2ec978a6194bf879",
+      "size": 6324
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_labnet.py",
+      "sha256": "0d8bbbc14a32fc26d259d97cee7a6c1a3bef152abe05d92403d15bb552dbd413",
+      "size": 8246
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_main.py",
+      "sha256": "12fd96802c252aa1cf7e27d1f1bf1f820d1eb42dc0511db9f9fbaf31da3b80b1",
+      "size": 7090
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_probe.py",
+      "sha256": "fddf8d49e45eb73f5723dada90bfa0fe318a6f88607809f9685b35541c6a4fcb",
+      "size": 7967
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_process.py",
+      "sha256": "482354997cadf0c993f457ba569e7c6ed57d73030b68be612f7f54a003fb3e65",
+      "size": 6441
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_runner.py",
+      "sha256": "45b1c8e99210feb9ffc2d9bb5339f3acc3281608d5affd8729140282c8ac2380",
+      "size": 42888
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_runtime.py",
+      "sha256": "408c98e15d5d9b620ee0aa69b32ae830cced91c510efc6e876bca630e3f45546",
+      "size": 78954
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_samples.py",
+      "sha256": "91be30d7a0d86c09727c7d68591e84097dc549c31602fe0bdee76458dd578a25",
+      "size": 41056
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_sequencer.py",
+      "sha256": "c21f24f1d80758ecd75679b74b83f6971b39d6300d34d38162af569d728e891c",
+      "size": 1922
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/m3_traffic.py",
+      "sha256": "9bdd344f9889a0f891177c48e5ec09a561c1468709b045335ba4a1cacab1904c",
+      "size": 8766
+    },
+    {
+      "mode": "0o755",
+      "path": "tests/operator/guard-mirror-saturation/run_tests.sh",
+      "sha256": "a5b9012f3a02fe7c8d05b6fa4a999b63a95940ecd69cfbf0fd66c92c36f91b98",
+      "size": 261
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_frozen_closure.py",
+      "sha256": "6eb99cf4f033762d64b6d267db5a00024c59cfc8a393f855dda0a556213ba3a4",
+      "size": 5996
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_acceptance.py",
+      "sha256": "102a4074971219ceac68c16710b242bead76e66412f0bc075a5def104e2a021f",
+      "size": 6582
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_bindings.py",
+      "sha256": "dcfc97ea13bf3a242a95f1533665e8cca6173346a50bfe6d0c0e61bcdd27eeb0",
+      "size": 9911
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_collector.py",
+      "sha256": "acd00e07db61c7fe69810f6d8aae33059741571085163a356d42a4aaea38beb6",
+      "size": 8398
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_collector_profile.py",
+      "sha256": "6f77ebe189cd511f9bfc6aaa7db392784320a58ec26c12c8b790fb2acd1943b0",
+      "size": 1624
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_config.py",
+      "sha256": "2599897dd0b67221231972d0c5074e34244941c84a2039f7c6aede0e9571da48",
+      "size": 4388
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_contract.py",
+      "sha256": "401436b20f3e5c0576da2a78595d06a3fbcd5a5339a0c4f470692074b68f620e",
+      "size": 8828
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_evidence.py",
+      "sha256": "ec959e80c8d7255330a1c76815d62e629fd6bdc619a32125f4e5e892238c5bf3",
+      "size": 11125
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_host.py",
+      "sha256": "ae1e8366b54e5958b57fa26a4efc8fcb1fe2d67c586976e48492bff2927a60ef",
+      "size": 5693
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_main.py",
+      "sha256": "2d35c95e69cdaa2e14cdffc48d32e4607affaba1f4246acb9349335672a4c70f",
+      "size": 4084
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_probe.py",
+      "sha256": "d045c681938589c27d2c82a6bb56275791ddfa16c364b337d18d08acae6dbc14",
+      "size": 8239
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_process.py",
+      "sha256": "5790e9e087a691932195a5e0c092fff4e800f451f11bfc4f5c43f75da386eb54",
+      "size": 5321
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_runner.py",
+      "sha256": "1a8123a52d0b9b1d68e72e758d7b81d7c42bda36c8095f7019a98738a3088a83",
+      "size": 20343
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_runtime.py",
+      "sha256": "b2ce705db2593355d5ce1c010aaf38241b6cd5993cb1a948c1ec1ab13ad1bce0",
+      "size": 3322
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_samples.py",
+      "sha256": "570be1e2d536574e1c998143988ac3d57ff26d2d85f6c52aa0a2e0ecd42522bf",
+      "size": 14325
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_m3_traffic.py",
+      "sha256": "57144b6d1119a61a7ee39e4605b3659a01d4354c9f7df429c4824149140b4ad8",
+      "size": 3938
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_prodpath_round1.py",
+      "sha256": "c786542342b5621fee837875c77577d17bd3581cef22b9894d772d2e0fce94f3",
+      "size": 24592
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_prodpath_round2.py",
+      "sha256": "d83010ad6a5639d7be492fae2727c2b32cb6db8687bcde58dfc3da63c46febff",
+      "size": 10850
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_round3_production.py",
+      "sha256": "5e22fd78cf65c485f401965bfa402f1f123860e2fe9d0f1e40bd021c37474118",
+      "size": 32530
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_round4_production.py",
+      "sha256": "2ed29d177b106cc15590d37bad5349bf4de4c86ae9b0390f982a37b777a0c2e9",
+      "size": 17300
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_round5_production.py",
+      "sha256": "b2129cb1975bf04ffabc486aa4c7d11d1e7fcee72af165609bce94ec01400090",
+      "size": 11389
+    },
+    {
+      "mode": "0o644",
+      "path": "tests/operator/guard-mirror-saturation/test_round6_production.py",
+      "sha256": "aea842f9b81898acd1c9d827bb7a8774fcf4089ad3495d359ed45ae78abd94e1",
+      "size": 9749
+    }
+  ],
+  "findings_addressed": [
+    "C-A",
+    "C-B",
+    "C-C",
+    "I-A",
+    "I-B",
+    "I-C",
+    "I-D",
+    "I-E",
+    "I-F"
+  ],
+  "m1_reference": {
+    "per_policy_vs_global": "tests/operator/guard-mirror/verify_mirror.py:499-527",
+    "toggle_token": "tests/operator/guard-mirror/driver.sh:656-666"
+  },
+  "non_claims": [
+    "No measurement, saturation, drop-rate or throughput PASS.",
+    "The harness is a new unreviewed candidate and does not self-approve.",
+    "Offline tests are not runtime evidence."
+  ],
+  "not_run": [
+    "any Hydra Core/Guard process",
+    "any Unix socket/listener/collector bind",
+    "any capture fixture or traffic burst",
+    "any netns/veth/cgroup/mount/BPF/container",
+    "any SSH/VM/route/VPN/Tailscale command",
+    "the four case acceptance on Team2"
+  ],
+  "patch": {
+    "path": "fix-round6.patch",
+    "prepost_diff": "prepost.diff",
+    "roundtrip_identical": true,
+    "sha256": "ba5bd2b1353f2512124c46259b1a04a94f43d6c4b5eb715847f319f098b3c098"
+  },
+  "pinned_probe": {
+    "bytes": 1851600,
+    "mode": "0755",
+    "path": "/var/tmp/hydra-pinned-20261208/bin/guard-mirror-status-probe",
+    "sha256": "b70905c33e672f63885b03d5c4bfaafbd5abefe8804d78549537be26b371ef51"
+  },
+  "reused_executables": {
+    "tests/operator/guard-identity/evidence/host-snapshot.sh": "36e77c43786c32d437d01f4c79b7154363ea759271c85fa3f3df320c21aca33e",
+    "tests/operator/guard-team1/bootstrap_user.py": "6c7ef600a0135aee00898e79e4de3c947c7d64e82f6eaa6d380467e54c3d3ff2"
+  },
+  "reused_python_helpers": {
+    "tests/operator/guard-identity/uid_probe.py": "7ccae39b8c2f8b9906870f775026c9780b6265003747aaebb7e2e611f67259c1",
+    "tests/operator/guard-mirror-collector/collector_frames.py": "4db230551e1ba86d205dc01647c982205f5ef9653f86ace41a2a2f03668608e3",
+    "tests/operator/guard-mirror-collector/collector_stats.py": "c032446d629ca21763e1a7b1d164a9b055c611bdbfa46f0fb4c8c96abaffe491",
+    "tests/operator/guard-mirror/mirror_api.py": "70cb74a2ad2b5904ded64c8b3a31966ddc0e5634a22c2c3349a0dd3e522f72ce",
+    "tests/operator/guard-mirror/mirror_archive.py": "bd8e4dc25615cf8b2bb0f559374159822e453a57d1e2c7d6fccc051fc525a564",
+    "tests/operator/guard-mirror/mirror_config.py": "2f28b458af5367cc8b5f73002e8b8c6f640f98d63551101aacc0161cfded18f2"
+  },
+  "review_responded_to": ".review-20261208/m3-round5/review.md",
+  "status": "PRODUCTION_PATHS_IMPLEMENTED_PURE_TESTED_ONLY_NOT_RUN",
+  "task": "M3 Guard mirror saturation harness - fix round 6",
+  "tests": {
+    "command": "./run_tests.sh",
+    "green_result": "263 passed; 0 failed",
+    "no_socket_or_network": true,
+    "red_mutation": "per-finding, each discriminated: C-A 7 fail, C-B 7 fail, C-C 1 fail, I-A 1 fail, I-F 1 fail",
+    "red_prefix_round6": "14 tests: 2 interface errors + 10 behavioural failures (round-6 tests against round-5 tree)",
+    "test_functions": 263
+  },
+  "uid_probe_pin_not_touched": {
+    "note": "NOT re-pinned this round; another workstream (UID round 8) is editing it; volatility is a portability defect for the parent",
+    "sha256": "7ccae39b8c2f8b9906870f775026c9780b6265003747aaebb7e2e611f67259c1"
+  }
+}

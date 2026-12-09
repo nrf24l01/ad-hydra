@@ -6,7 +6,7 @@ import {loadUserDirectory,clearUserDirectory} from '@/shared/users/directory'
 import { api,events,errorMessage } from '@/shared/api/client'
 const emit = defineEmits<{status:[value:string,connected:boolean]}>()
 const route = useRoute(), router = useRouter(), notice = ref('')
-const sections = [{name:'Services',path:'/services'},{name:'Filters',path:'/filters'},{name:'Traffic',path:'/traffic'},{name:'Protocols',path:'/protocols'},{name:'Farm',path:'/farm'},{name:'Flags',path:'/flags'},{name:'Users / audit',path:'/users'},{name:'Settings',path:'/settings'}]
+const sections = [{name:'Services',path:'/services'},{name:'Filters',path:'/filters'},{name:'Traffic',path:'/traffic'},{name:'Protocols',path:'/protocols'},{name:'Mirroring',path:'/mirroring'},{name:'Farm',path:'/farm'},{name:'Flags',path:'/flags'},{name:'Users / audit',path:'/users'},{name:'Settings',path:'/settings'}]
 const abort = new AbortController()
 let mounted=true
 let interval: ReturnType<typeof setInterval> | undefined

@@ -1,0 +1,11 @@
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 2615, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 2609, in main
+    test()
+    ~~~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 619, in test_launch_argv
+    guard = uc.guard_launch_argv("/lab/bin/hydra-guard",
+                                 f"{LAB}/guard/guard.toml", lab_root=LAB)
+TypeError: guard_launch_argv() got an unexpected keyword argument 'lab_root'

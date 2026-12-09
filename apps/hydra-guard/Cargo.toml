@@ -1,0 +1,47 @@
+[package]
+name = "hydra-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Adds the Aya loader and the embedded kernel object. The ordinary build needs
+# no BPF object, nightly toolchain, root or attached interface.
+kernel = ["dep:aya"]
+
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hydra-capture.workspace = true
+hydra-domain.workspace = true
+hydra-ebpf-common.workspace = true
+hydra-wire.workspace = true
+nix = { workspace = true, features = ["user", "time", "socket", "poll"] }
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml = "0.8"
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+
+[dependencies.aya]
+version = "0.16"
+optional = true
+
+[dev-dependencies]
+hydra-capture = { workspace = true, features = ["test-support"] }
+prost-types.workspace = true
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

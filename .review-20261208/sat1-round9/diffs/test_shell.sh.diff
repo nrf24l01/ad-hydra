@@ -1,0 +1,40 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/test_shell.sh	2026-12-06 12:33:53.675081562 +0300
++++ tests/operator/guard-resilience/test_shell.sh	2026-12-08 23:24:05.919029152 +0300
+@@ -160,6 +160,37 @@
+   "staged: a group-writable file is refused when root"
+ expect_eq "$(sat_staged_file_decision 1 0 0 0757 0)" "world-writable" \
+   "staged: a world-writable file is refused when root"
++# Round 9 D3: the checker must reject a staged file without the execute bit.
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0)" "not-executable" \
++  "staged: a root-owned 0400 non-executable file is refused"
++expect_eq "$(sat_staged_file_decision 1 0 0 0644 0)" "not-executable" \
++  "staged: a 0644 non-executable file is refused"
++expect_eq "$(sat_staged_file_decision 1 0 0 0700 0)" "ok" \
++  "staged: a root-owned 0700 executable is ok"
++# The operator-supplied source need not be executable: the harness stages a 0700
++# copy and the staged copy is what must be executable. `require_exec=0` is the
++# source check only.
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0 0)" "ok" \
++  "staged: a source is accepted without the exec bit (harness stages 0700)"
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0 1)" "not-executable" \
++  "staged: a staged file is refused without the exec bit"
++
++# ---------------------------------------------------------------------------
++# Round 9 D4: a missing executed-identity.json must be reported as a missing
++# artifact, not as "an artifact or executed identity changed".
++# ---------------------------------------------------------------------------
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 0 0)" \
++  "FAIL executed identity artifact is missing: /lab/artifacts/executed-identity.json" \
++  "D4: a missing executed-identity.json is reported as missing (not changed)"
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 1 1)" \
++  "PASS executed binaries re-hashed and /proc identity matched" \
++  "D4: a present, matching identity is a PASS"
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 1 0)" \
++  "FAIL executed identity does not match the executed binary" \
++  "D4: a present, mismatching identity is a FAIL"
++expect_eq "$(sat_artifacts_verdict 1 /lab/artifacts/executed-identity.json 1 1)" \
++  "FAIL an artifact changed" \
++  "D4: a changed artifact is still reported as changed"
+ 
+ # ---------------------------------------------------------------------------
+ # Default caps are present and finite.

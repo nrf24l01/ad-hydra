@@ -1,0 +1,20 @@
+#	row	result	evidence
+1	required_tools	PASS	ip ss python3 setpriv getconf sha256sum timeout realpath unshare
+2	capsh_available	PASS	capsh present (manual cross-check only)
+3	bpftool_inventory	PASS	bpftool present (inventory only)
+4	kernel_tcx	PASS	6.8.0-149-generic >= 6.6
+5	glibc_core	PASS	glibc 2.39 >= 2.39
+6	cgroup_swap_bound	PASS	MemorySwapMax=0
+7	cgroup_memory_bound	PASS	MemoryMax=2147483648
+8	cgroup_cpu_bound	PASS	cpu.max=200000 100000
+9	host_is_team2	PASS	10.58.57.3 present
+10	host_not_team1	PASS	Team1 address absent
+11	lab_ids_available	PASS	61001..61006 / 61000..61006 unowned
+12	numeric_uid_launch	PASS	measured from /proc/self/status (6 roles)
+13	run_traversable	PASS	/run mode 755 other-execute bit
+14	approved_scope	PASS	private root-owned 0400 guard-identity attestation
+15	exec_stage_permitted	FAIL	wrong-uid/main expected denied but rc=0
+16	guard_embeds_object	PASS	013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410
+# attempt1 (plain SSH session scope): rows 6,7,8 FAIL (no MemoryMax/CPUQuota, memory.swap.max=max); row 15 FAIL same. 12/16.
+# attempt2 (systemd-run --scope MemoryMax=2G MemorySwapMax=0 CPUQuota=200%): 15/16, only row 15 FAIL.
+# verdict: preflight: fail (driver refuses distinct-uid on non-ok exec_stage_permitted)

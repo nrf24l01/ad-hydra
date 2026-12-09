@@ -1,0 +1,3436 @@
+--- pre/README.md	2026-12-06 11:29:57.666572013 +0300
++++ post/README.md	2026-12-08 22:16:45.122600304 +0300
+@@ -30,7 +30,8 @@
+ |---|---|
+ | `driver.sh` | Orchestrator: `preflight`, `distinct-uid`, `postflight`, `all`, `--dry-run`. Private mount namespace, owned netns/veth, PID start-time/executable identity, `/opt` exec staging, fail-closed cleanup, evidence finalisation. |
+ | `uid_lib.sh` | Self-contained lab helpers. Does **not** source `guard-team1/lib.sh` (its readonly Team1 constants cannot be repointed). Lab/evidence/exec path decisions, mode/ownership checks, the `exec_stage_permitted` probe runner, PID identity, bounded cleanup, evidence writers. The evidence tree is created from an explicit `EVIDENCE_LAYOUT_SUBDIRS` array (one `0700` directory at a time, symlink/non-dir/ownership fail-safe); a brace expansion split across newlines is what blocked Team2 run 1. |
+-| `uid_config.py` | Pure renderer/validator for the Guard TOML and Core snapshot, plus the exact `setpriv` argv builders. |
++| `uid_config.py` | Pure renderer/validator for the Guard TOML and Core snapshot, plus the exact launch (`setpriv` / `uid_exec.py`) argv builders and the `launcher_problems` invariant. |
++| `uid_exec.py` | The verified privilege-drop exec shim: empties the capability sets by the kernel's uid-transition rule, re-reads its own `/proc/self/status` and refuses to exec unless the measurement matches. |
+ | `uid_probe.py` | Pure `/proc` status and capability parsers, peer-decision model, real access probes, secret scanner, read-only SQLite evidence queries, source manifest, lab-id collision decision, and the host-capture completeness verifier. |
+ | `uid_connect.py` | Narrow owned-lab-only Unix connect probe: validates the exact `<lab>/run/guard.sock` path, writes **zero bytes**, and classifies `eacces` / `connected_then_eof` / `connected_open` / `refused` / `timeout` / `unavailable`. Not an application client. |
+ | `uid_api.py` | Bounded Core HTTP client for the **existing** auth/API endpoints; the access token stays in memory and is scanned for, never printed or written. |
+@@ -102,9 +103,11 @@
+ 
+ - after `lab_ids_available` is clean, launch a fixed, trusted, read-only helper
+   (`uid_probe.py self-identity`, zero arguments beyond the subcommand) through
+-  `setpriv` as each bare numeric uid/gid, with `--reuid/--regid`, exactly one of
+-  `--groups 61000` / `--clear-groups`, and every capability set dropped
+-  (`--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp`);
++  the reviewed `uid_exec.py drop-exec` shim as each bare numeric uid/gid. The
++  shim runs as root, empties the capability bounding set, clears the ambient set
++  and only then drops supplementary groups, gid and uid (see
++  §4a — "Why `setpriv` alone is not enough"), and it refuses to exec unless its
++  own `/proc/self/status` shows every capability vector empty;
+ - the child reads its **own** `/proc/self/status` and reports Uid/Gid/Groups and
+   the capability vectors; the harness compares that measurement — never the
+   expected argv — against the reviewed whitelist (6 roles, `61001..61006` /
+@@ -118,11 +121,11 @@
+   `numeric-launch-<role>.json` per role, carrying the measured values and the
+   `/proc/self/status` source.
+ 
+-The helper is staged once into a root-owned, non-writable
+-`/run/hydra-guard-uid-probe-<token>/` directory (file `0755`, marker-checked)
+-and removed on exit. This proves the **numeric exec works**; it deliberately
+-does **not** prove the Guard/Core capability outcome, which stays with the
+-`uid_guard_caps_exact` / `uid_core_caps_exact_zero` case gates.
++The helper and the exec shim are staged once into a root-owned, non-writable
++`/run/hydra-guard-uid-probe-<token>/` directory (helper `0755`, shim `0600`,
++both marker-checked) and removed on exit. This proves the **numeric exec works**;
++it deliberately does **not** prove the Guard/Core capability outcome, which stays
++with the `uid_guard_caps_exact` / `uid_core_caps_exact_zero` case gates.
+ 
+ ### Preflight row contract (16 rows)
+ 
+@@ -163,18 +166,24 @@
+    (`0750 root:61003`) — stages a **copy of the trusted OS helper**
+    (`/usr/bin/true`, SHA-256 recorded and compared) into each, re-reads the
+    actual owner/group/mode before executing, and runs it through the reviewed
+-   `setpriv` argv with every capability dropped:
++   `uid_exec.py drop-exec` shim (see §4a):
+    - root, `61001:61000` and `61002:61002 + 61000` must execute the main copy;
+-   - `61003:61003` must be **denied** on the main copy (no shared group) and must
+-     execute its own client copy;
++   - `61003:61003` must be **denied** on the main copy (no shared group) with a
++     real `EACCES`/`EPERM`, and must execute its own client copy;
+ 4. removes both probe roots and requires them gone (a surviving root is a FAIL);
+ 5. writes `artifacts/identity/exec-stage.json` with the mount decision, the
+-   helper source/staged digests, the measured per-role return codes and the
+-   cleanup result.
++   helper source/staged digests, the measured per-role return codes, the
++   **pre-exec capability record** each role's shim wrote and the cleanup result.
++
++The verdict requires, for every role, the shim's own pre-exec record (`uid`,
++`gid`, five capability vectors) to show empty `CapBnd`/`CapAmb`; for the
++non-root roles all five vectors must be exactly zero. A missing record, an
++unverified mechanism, rc 124 (timeout), rc 125 (shim verification failure), rc
++127 (missing target) or a denial whose errno is not `EACCES`/`EPERM` is a
++**FAIL** — never a denial, never a pass.
+ 
+ It never launches Guard/Core, binds a socket, changes a mount, remounts, bind-
+-mounts or uses `ld-linux`. A timeout (124) is never accepted as an allowed exec
+-or as a filesystem denial. If no exec-capable `/opt` is available, the row FAILs
++mounts or uses `ld-linux`. If no exec-capable `/opt` is available, the row FAILs
+ and the case is refused — there is no escape hatch.
+ 
+ ### Fixture role and the lab-root traversal rule
+@@ -182,7 +191,7 @@
+ The lab root is `0750 root:61000`; traversal is granted to group `61000` only.
+ The fixture therefore runs as uid `61006` **with its own primary gid `61006`
+ and the shared group `61000` as a supplementary group**
+-(`setpriv --reuid 61006 --regid 61006 --groups 61000 …`), exactly like the
++(`python3 <lab>/tools/uid_exec.py drop-exec --uid 61006 --gid 61006 --groups 61000 -- …`), exactly like the
+ authorized Core. Its private `fixture/` directory stays `0700
+ fixture:fixture`, so the group grants traversal only — never read access to
+ Core or Guard state, whose directories are `0700 core:core` / `0700
+@@ -353,16 +362,19 @@
+ setpriv --reuid 61001 --regid 61000 --clear-groups \
+   --bounding-set=-all,+bpf,+net_admin \
+   --inh-caps=+bpf,+net_admin --ambient-caps=+bpf,+net_admin --nnp -- \
++  python3 <lab>/tools/uid_exec.py verify-exec --expect guard -- \
+   /opt/hydra-guard-uid-bin-<token>/hydra-guard --config <lab>/guard/guard.toml
+ ```
+ 
+ `util-linux 2.42.4` `setpriv.c` applies, in order: `PR_SET_KEEPCAPS`,
+ `setresuid`, `setresgid`, `setgroups`, bounding set, inheritable set, ambient
+-set, then `execvp`. The uid drop therefore retains the permitted caps long
+-enough to drop the bounding set and raise the ambient pair; after `execve` of an
+-unprivileged file the process has **exactly** `CAP_BPF` + `CAP_NET_ADMIN` in
+-`CapInh`, `CapPrm`, `CapEff`, `CapAmb` and `CapBnd`. The runtime gate reads the
+-real `/proc/<pid>/status` and requires that exact mask; `CAP_SYS_ADMIN`,
++set, then `execvp`. Raising the ambient pair needs `CAP_SETPCAP`, so it can only
++happen before the uid transition — which is why Guard keeps this shape. The
++process that `setpriv` execs is therefore *not* yet the decision that matters:
++it is `python3 uid_exec.py verify-exec`, which reads its own `/proc/self/status`
++and refuses to exec `hydra-guard` unless **all five** vectors are exactly
++`CAP_BPF` + `CAP_NET_ADMIN`. The runtime gate then re-reads the live
++`/proc/<pid>/status` and requires the same exact mask; `CAP_SYS_ADMIN`,
+ `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are forbidden.
+ 
+ **Version provenance (not a compatibility claim).** 2.42.4 is the `setpriv`
+@@ -383,24 +395,64 @@
+ The Core launch is:
+ 
+ ```
+-setpriv --reuid 61002 --regid 61002 --clear-groups --groups 61000 \
+-  --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- \
++python3 <lab>/tools/uid_exec.py drop-exec --uid 61002 --gid 61002 --groups 61000 -- \
+   /opt/hydra-guard-uid-bin-<token>/hydra-core --socket ... --guard-socket ... \
+   --database ... --key ... serve --snapshot ... --listen 127.0.0.1:<port> \
+   --origin https://localhost:<port>
+ ```
+ 
+-Every Core capability vector must be zero. The supplementary shared gid only
+-grants filesystem traversal of the `0750` run directory and opening the `0660`
+-socket; it does not bypass the peer-uid check.
++Every Core capability vector must be zero, and the shim proves it from Core's
++own `/proc/self/status` before the `execve` of `hydra-core`. The supplementary
++shared gid only grants filesystem traversal of the `0750` run directory and
++opening the `0660` socket; it does not bypass the peer-uid check.
+ 
+ The three negative peers are the **same reviewed Core bytes** launched with
+-`--reuid 61003` (from its own `/opt` client copy), `--reuid 61004 --groups 61000`
+-and `--reuid 0 --groups 61000` (from the main `/opt` stage). No hand-written UDS
++`--uid 61003` (from its own `/opt` client copy), `--uid 61004 --groups 61000`
++and `--uid 0 --groups 61000` (from the main `/opt` stage). No hand-written UDS
+ client or raw gRPC frame is used. 61003 deliberately does **not** get group
+ `61000`: its filesystem denial depends on having no shared group, so it receives
+ a separately owned exec root instead of a group grant.
+ 
++### 4a. Why `setpriv` alone is not enough (round 8)
++
++Team2 run 6 measured `exec_stage_permitted` failing with
++`wrong-uid/main was expected to be denied but rc=0`. The reviewed round-7 argv
++(`setpriv --reuid 61003 --regid 61003 --clear-groups --bounding-set=-all
++--inh-caps=-all --ambient-caps=-all --nnp --`) let uid 61003 execute a
++`0750 root:61000` stage it has no group membership on, and let it execute a
++`0700 root:root` copy of `/usr/bin/true` too. The child's own `/proc/self/status`
++still showed `CapEff=0`.
++
++That is not a broken-DAC host. `setpriv` must keep the **permitted** set alive
++across the uid change (`PR_SET_KEEPCAPS`) so it can rewrite the bounding,
++inheritable and ambient sets as the root it no longer is, and it then re-applies
++the **effective** set it captured while root. The kernel's `execve` permission
++check (`inode_permission` → `MAY_EXEC` → `capable(CAP_DAC_OVERRIDE)`) therefore
++runs with a live `CAP_DAC_OVERRIDE`. Dropping bounding/inheritable/ambient
++cannot fix that, because none of those three is what the check consults.
++
++`uid_exec.py` uses the kernel rule instead of fighting it. It starts as root,
++empties the bounding set (`prctl(PR_CAPBSET_DROP)`, which needs `CAP_SETPCAP`
++*effective*, hence before the drop), clears the ambient set
++(`PR_CAP_AMBIENT_CLEAR_ALL`), sets `PR_SET_NO_NEW_PRIVS`, and only then calls
++`setgroups`/`setresgid`/`setresuid`. Per `capabilities(7)` and
++`cap_emulate_setxuid()`, a uid transition away from 0 clears `cap_permitted` and
++`cap_effective` unless `SECBIT_KEEP_CAPS` is set — and this shim never sets it.
++The exec that follows is decided with no capability at all. The shim re-reads
++its own `/proc/self/status` and **refuses to exec** (exit 125) unless every
++vector is zero, so an unexpected kernel or `setpriv` version cannot turn an
++unverified mechanism into a permission.
++
++The one role that cannot be zeroed is the uid-0 negative peer: the kernel cannot
++strip root. The shim records its measured vectors and the verdict only requires
++`CapBnd`/`CapAmb` to be empty there (which the shim always empties), so nothing
++about root is assumed and the row still fails if the mechanism did not run.
++
++The regression tests pin this behaviour both ways: a `KernelModel` reproduces
++the run-6 leak for the old shape (`_may_exec()` true on a `0700 root:root` file)
++and `EACCES` for the shim shape, and a `SetprivModel` checks a refused
++bounding-set drop / kept capabilities abort with 125 instead of exec'ing.
++
+ ---
+ 
+ ## 5. Numeric uid layout
+@@ -532,9 +584,10 @@
+ 
+ - root; cgroup v2 scope `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`;
+ - kernel ≥ 6.6 (TCX), glibc ≥ 2.39 for `hydra-core`;
+-- `ip`, `ss`, `python3` (3.11+), `setpriv` (util-linux; the numeric launch probe
+-  uses only flags present in Team2's 2.39.3), `unshare`, `timeout`,
++- `ip`, `ss`, `python3` (3.11+), `setpriv` (util-linux), `unshare`, `timeout`,
+   `sha256sum`, `realpath`, `readlink`, `stat`, `find`, `pgrep`, `ps`, `getent`;
++  `setpriv` is now only used for the Guard ambient-capability hop, which
++  `uid_exec.py verify-exec` then verifies before the real Guard exec;
+ - `bpftool` for BPF inventory, `iptables-save`/`nft` for the firewall snapshot,
+   `docker` for the CTF-container snapshot (missing tools make the corresponding
+   host gate NOT RUN, never PASS);
+@@ -602,9 +655,18 @@
+ 
+ Both are pure: no socket, listener, netns, mount, BPF, Hydra process or VM. The
+ only subprocesses are the harness's own Python/`setpriv` argument builders, a
+-temporary SQLite database and the real `driver.sh --dry-run` (which creates
+-nothing and needs no root). The tests do **not** claim to prove the OS peer
+-credential; that requires the Team2 runtime.
++temporary SQLite database, the real `uid_exec.py` run as a non-root user (which
++must fail closed) and the real `driver.sh --dry-run` (which creates nothing and
++needs no root). The tests do **not** claim to prove the OS peer credential; that
++requires the Team2 runtime.
++
++The exec-shim tests are the round-8 regression guard. A `KernelModel` implements
++the two kernel rules the fix relies on — a uid transition away from 0 clears
++permitted+effective, and `CAP_DAC_OVERRIDE` in effective bypasses the `MAY_EXEC`
++DAC check — so the old `setpriv` shape reproduces the run-6 leak (`rc=0` on a
++`0700 root:root` file as 61003) and the shim shape is refused with `EACCES`.
++`uid_exec.Sys` is fully injectable, so no real privilege drop is performed and
++no capability is requested by the test process.
+ 
+ The preflight numeric-launch tests call the **real** `numeric_uid_launch` /
+ `run_preflight` functions with a mocked process runner and `/proc`-shaped
+--- pre/driver.sh	2026-12-06 11:29:32.913419612 +0300
++++ post/driver.sh	2026-12-08 22:16:45.123653395 +0300
+@@ -87,6 +87,10 @@
+ PROBE_61003_ROOT=""
+ EXEC_STAGE_ROOT=""
+ EXEC_CLIENT_ROOT=""
++# The reviewed `uid_exec.py` shim, staged per phase: the preflight uses the
++# world-private copy under /run/hydra-guard-uid-probe-<token>, the case uses
++# <lab>/tools/uid_exec.py.  It is never read from the source tree at runtime.
++EXEC_SHIM=""
+ PROBE_61003_CORE=""
+ OPT_RESIDUE_BEFORE=""
+ 
+@@ -273,7 +277,9 @@
+   say "would refuse unless the /opt mount permits exec and /opt is root-owned, not a symlink"
+   say "would create one private mount namespace, netns $NS_SRV/$NS_CLI and veth $VETH_SRV/$VETH_CLI on ${SUBNET}.0/30"
+   say "would launch the numeric UID/GID preflight probe for 6 roles as bare numeric ids"
+-  say "           (fixed trusted helper, /proc/self/status read back; no passwd/NSS lookup)"
++  say "           (verified uid_exec.py drop-exec: kernel clears permitted/effective at the"
++  say "            uid transition, then the shim re-reads /proc/self/status before exec;"
++  say "            no passwd/NSS lookup, no capability left live at the exec decision)"
+   say "would run: fixture server (uid $FIXTURE_UID, in $NS_SRV)"
+   say "           Guard (uid $GUARD_UID, in $NS_SRV, CapBnd/CapEff exactly CAP_BPF+CAP_NET_ADMIN)"
+   say "           Core  (uid $CORE_UID, supplementary gid $SHARED_GID, loopback API only)"
+@@ -440,10 +446,10 @@
+ # The lab ids deliberately have **no** passwd/group entry, so `id -u <num>` can
+ # never resolve them; that probe was unsatisfiable next to the collision gate.
+ # This probe instead performs the thing the case phases actually do: launch a
+-# fixed, trusted, read-only helper through `setpriv` as the bare numeric
+-# uid/gid, and read back the kernel's own view from the child's
+-# `/proc/self/status`.  The recorded evidence is the measured identity, never
+-# the expected argv.
++# fixed, trusted, read-only helper through the reviewed `uid_exec.py drop-exec`
++# shim as the bare numeric uid/gid, and read back the kernel's own view from the
++# child's `/proc/self/status`.  The recorded evidence is the measured identity,
++# never the expected argv.
+ # ---------------------------------------------------------------------------
+ 
+ # Per-child wall-clock bound; six children, so the total bound is 12 s.
+@@ -461,20 +467,18 @@
+   "fixture:${FIXTURE_UID}:${FIXTURE_GID}:${SHARED_GID}"
+ )
+ 
+-# Pure argv builder.  Mirrors the case-phase launch scope: `--reuid/--regid`,
+-# then exactly one of `--groups`/`--clear-groups` (mutually exclusive in
+-# util-linux), then every capability set dropped.  No capability is added: this
+-# probe must never be a capability workaround.
++# Pure argv builder.  Mirrors the case-phase launch scope: the reviewed
++# `uid_exec.py drop-exec` shim drops supplementary groups, gid and uid in
++# process, after emptying the capability bounding and ambient sets.  The kernel
++# clears the permitted/effective sets on the uid transition, so the helper is
++# exec'd with no capability at all -- `setpriv`'s capability options cannot
++# prove that (they restore the effective set captured while root).
+ numeric_launch_argv() {
+   local uid="$1" gid="$2" groups="$3" helper="$4"
+-  local -a argv=(setpriv --reuid "$uid" --regid "$gid")
+-  if [ -n "$groups" ]; then
+-    argv+=(--groups "$groups")
+-  else
+-    argv+=(--clear-groups)
+-  fi
+-  argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-  argv+=(python3 "$helper" self-identity)
++  [ -n "${EXEC_SHIM:-}" ] || return 1
++  local -a argv=(python3 "$EXEC_SHIM" drop-exec
++    --uid "$uid" --gid "$gid" --groups "$groups" --
++    python3 "$helper" self-identity)
+   printf '%s\0' "${argv[@]}"
+ }
+ 
+@@ -588,7 +592,7 @@
+     return 0
+   fi
+   preflight_row "numeric_uid_launch" PASS \
+-    "measured from /proc/self/status after setpriv exec: ${measured[*]}"
++    "measured from /proc/self/status after the verified privilege drop: ${measured[*]}"
+ }
+ 
+ # Append one row to the numeric-launch evidence ledger.  The measured values are
+@@ -784,6 +788,20 @@
+   fi
+   source_sha="$(sha256_of "$helper_source")"
+ 
++  # The verifying shim is what makes the 61003 denial real; without it the role
++  # matrix would exec with setpriv's restored effective set and the gate would
++  # have to FAIL rather than pass on unproven behaviour.
++  if [ -z "$EXEC_SHIM" ] || [ ! -f "$EXEC_SHIM" ] || [ -L "$EXEC_SHIM" ]; then
++    preflight_row "exec_stage_permitted" FAIL \
++      "the reviewed exec shim is not staged: ${EXEC_SHIM:-unset}"
++    return 0
++  fi
++  if [ "$(sha256_of "$EXEC_SHIM")" != "$(sha256_of "$SCRIPT_DIR/uid_exec.py")" ]; then
++    preflight_row "exec_stage_permitted" FAIL \
++      "the staged exec shim bytes differ from the reviewed source"
++    return 0
++  fi
++
+   if ! install -d -m 0750 -o 0 -g "$SHARED_GID" -- "$EXEC_STAGE_ROOT" 2>/dev/null; then
+     preflight_row "exec_stage_permitted" FAIL "cannot create the exec stage"
+     return 0
+@@ -877,7 +895,7 @@
+     --out "$verdict" >/dev/null 2>&1 || rc=$?
+   if [ "$rc" -eq 0 ]; then
+     preflight_row "exec_stage_permitted" PASS \
+-      "/opt exec mount; root/61001/61002 execute the trusted helper; 61003 denied on main, allowed on its own client stage; both stages removed"
++      "/opt exec mount; root/61001/61002 execute the trusted helper; 61003 denied on main (EACCES), allowed on its own client stage; every role's pre-exec capability record is empty and verified; both stages removed"
+   else
+     local problems
+     problems="$(python3 - "$verdict" <<'PY'
+@@ -1024,7 +1042,12 @@
+   chmod 0600 -- "$PROBE_HELPER_DIR/.owned" || die "cannot protect the probe marker"
+   install -m 0755 -o 0 -g 0 -- "$SCRIPT_DIR/uid_probe.py" \
+     "$PROBE_HELPER_DIR/uid_probe.py" || die "cannot stage the probe helper"
++  # The exec shim runs as root first (it drops the id itself), so it only has to
++  # be readable by root; it is still pinned to the reviewed bytes below.
++  install -m 0600 -o 0 -g 0 -- "$SCRIPT_DIR/uid_exec.py" \
++    "$PROBE_HELPER_DIR/uid_exec.py" || die "cannot stage the exec shim"
+   NUMERIC_LAUNCH_HELPER="$PROBE_HELPER_DIR/uid_probe.py"
++  EXEC_SHIM="$PROBE_HELPER_DIR/uid_exec.py"
+ }
+ 
+ remove_preflight_probe_helper() {
+@@ -1170,6 +1193,7 @@
+     "bootstrap_user.py|$SCRIPT_DIR/$BOOTSTRAP_SCRIPT_REL|$LAB_ROOT/tools/bootstrap_user.py|0|$SHARED_GID|640|" \
+     "uid_probe.py|$SCRIPT_DIR/uid_probe.py|$LAB_ROOT/tools/uid_probe.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_probe.py" \
+     "uid_connect.py|$SCRIPT_DIR/uid_connect.py|$LAB_ROOT/tools/uid_connect.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_connect.py" \
++    "uid_exec.py|$SCRIPT_DIR/uid_exec.py|$LAB_ROOT/tools/uid_exec.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_exec.py" \
+     "fixture.py|$SCRIPT_DIR/$FIXTURE_SCRIPT_REL|$LAB_ROOT/fixture/fixture.py|$FIXTURE_UID|$FIXTURE_GID|700|" <<'PY'
+ import hashlib
+ import json
+@@ -1251,6 +1275,12 @@
+     "$LAB_ROOT/tools/uid_probe.py" || die "cannot stage uid_probe.py"
+   install -m 0640 -o 0 -g "$SHARED_GID" -- "$SCRIPT_DIR/uid_connect.py" \
+     "$LAB_ROOT/tools/uid_connect.py" || die "cannot stage uid_connect.py"
++  # The exec shim is the only privileged launcher: it starts as root, empties the
++  # capability sets and drops the id, then verifies the measured state before the
++  # execve.  Guard reads it as a member of the shared group; every other role is
++  # started by root, so 0640 root:61000 is enough for both.
++  install -m 0640 -o 0 -g "$SHARED_GID" -- "$SCRIPT_DIR/uid_exec.py" \
++    "$LAB_ROOT/tools/uid_exec.py" || die "cannot stage uid_exec.py"
+   install -m 0700 -o "$FIXTURE_UID" -g "$FIXTURE_GID" -- \
+     "$SCRIPT_DIR/$FIXTURE_SCRIPT_REL" "$LAB_ROOT/fixture/fixture.py" \
+     || die "cannot stage fixture.py"
+@@ -1266,6 +1296,7 @@
+   BOOTSTRAP_TOOL="$LAB_ROOT/tools/bootstrap_user.py"
+   PROBE_TOOL="$LAB_ROOT/tools/uid_probe.py"
+   CONNECT_PROBE_TOOL="$LAB_ROOT/tools/uid_connect.py"
++  EXEC_SHIM="$LAB_ROOT/tools/uid_exec.py"
+   FIXTURE_TOOL="$LAB_ROOT/fixture/fixture.py"
+   capture_runtime_bindings || die "a staged runtime script does not match its reviewed source"
+ }
+@@ -1299,7 +1330,8 @@
+   # measurement.
+   local -a argv=()
+   mapfile -d '' -t argv < <(python3 "$SCRIPT_DIR/uid_config.py" fixture-argv \
+-    --script "$FIXTURE_TOOL" --subnet "$SUBNET" --tcp-port "$TCP_PORT" \
++    --script "$FIXTURE_TOOL" --lab-root "$LAB_ROOT" --subnet "$SUBNET" \
++    --tcp-port "$TCP_PORT" \
+     --udp-port "$UDP_PORT" --out-of-scope-port "$OUT_OF_SCOPE_PORT" \
+     --log "$LAB_ROOT/fixture/server.jsonl" --ready "$LAB_ROOT/fixture/ready" \
+     --max-seconds 900) || die "cannot build the fixture launch argv"
+@@ -1403,8 +1435,8 @@
+ 
+ run_fixture_client() {
+   local scope="$1" log="$2"
+-  ip netns exec "$NS_CLI" setpriv --reuid "$FIXTURE_UID" --regid "$FIXTURE_GID" \
+-    --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- \
++  ip netns exec "$NS_CLI" python3 "$EXEC_SHIM" drop-exec \
++    --uid "$FIXTURE_UID" --gid "$FIXTURE_GID" --groups "" -- \
+     timeout 60s python3 "$FIXTURE_TOOL" client \
+       --connect "${SUBNET}.1" --bind-client "${SUBNET}.2" \
+       --tcp-port "$TCP_PORT" --udp-port "$UDP_PORT" \
+@@ -1473,14 +1505,10 @@
+       --drop-uid "$uid" --drop-gid "$gid" --drop-groups "")
+   else
+     local tool="$CONNECT_PROBE_TOOL"
+-    cmd=(setpriv --reuid "$uid" --regid "$gid")
+-    if [ -n "$groups" ]; then
+-      cmd+=(--groups "$groups")
+-    else
+-      cmd+=(--clear-groups)
+-    fi
+-    cmd+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-    cmd+=(python3 "$tool")
++    # Root starts the reviewed shim, which drops to the exact lab id and verifies
++    # the measured capability state before exec'ing the probe.
++    cmd=(python3 "$EXEC_SHIM" drop-exec
++      --uid "$uid" --gid "$gid" --groups "$groups" -- python3 "$tool")
+   fi
+   cmd+=(--socket "$LAB_ROOT/run/guard.sock" --lab-root "$LAB_ROOT" \
+     --timeout-ms 2000)
+@@ -1533,6 +1561,10 @@
+   local pid
+   pid="$(cat "$dir/probe.pid")"
+   track_pid "$pid"
++  # The launcher is the reviewed shim until it execs the Core copy.  Wait for
++  # that exec before measuring, otherwise /proc would describe the shim.
++  wait_for_exec_shim_done "$pid" 10 \
++    || die "$tag probe shim did not exec the reviewed Core copy"
+   capture_proc_status "probe-$tag" "$pid" 2>/dev/null || true
+   # The negative peer is a real Core process.  Bind the bytes the kernel
+   # executed, not the path this script intended to run.
+@@ -1726,8 +1758,8 @@
+     "guard_spool=$LAB_ROOT/guard/spool:read"
+   # The untrusted child's own /proc status proves it holds no capabilities.
+   sh -c 'echo $$ > "$0"; exec "$@"' "$LAB_ROOT/probe-$UNTRUSTED_UID/child.pid" \
+-    setpriv --reuid "$UNTRUSTED_UID" --regid "$UNTRUSTED_GID" --clear-groups \
+-      --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- sleep 5 &
++    python3 "$EXEC_SHIM" drop-exec --uid "$UNTRUSTED_UID" \
++      --gid "$UNTRUSTED_GID" --groups "" -- sleep 5 &
+   local child_launcher=$!
+   track_pid "$child_launcher"
+   wait_for_file "$LAB_ROOT/probe-$UNTRUSTED_UID/child.pid" 10 || warn "untrusted child did not start"
+@@ -1793,6 +1825,7 @@
+     "tests/operator/guard-identity/uid_config.py" \
+     "tests/operator/guard-identity/uid_probe.py" \
+     "tests/operator/guard-identity/uid_connect.py" \
++    "tests/operator/guard-identity/uid_exec.py" \
+     "tests/operator/guard-identity/uid_api.py" \
+     "tests/operator/guard-identity/verify_uid.py" \
+     "tests/operator/guard-identity/evidence/host-snapshot.sh" \
+--- pre/uid_lib.sh	2026-12-06 11:18:06.780882021 +0300
++++ post/uid_lib.sh	2026-12-08 22:16:45.124253011 +0300
+@@ -260,88 +260,123 @@
+   esac
+ }
+ 
+-# One bounded child per role.  Exactly one of --groups/--clear-groups, every
+-# capability set dropped, no capability added.  The probe binary is the already
+-# staged trusted helper copy; this function never chooses a path.
++# One bounded child per role.  The child is the reviewed `uid_exec.py drop-exec`
++# shim: it runs as root, empties the capability bounding set, clears the ambient
++# set and only then drops groups/gid/uid.  The kernel clears the permitted and
++# effective sets on that uid transition, so the `execve` of the staged helper is
++# decided with no capability at all, and the shim re-reads its own
++# /proc/self/status and refuses to exec unless every vector is zero.
++#
++# The previous shape (`setpriv --bounding-set=-all --inh-caps=-all
++# --ambient-caps=-all --nnp`) could not prove that: setpriv keeps the permitted
++# set alive across the uid change and restores the effective set it captured
++# while root, so Team2 run 6 measured uid 61003 executing a `0700 root:root`
++# file with rc=0.  Dropping bounding/inheritable/ambient is therefore not enough.
++#
++# The probe binary is the already staged trusted helper copy; this function
++# never chooses a path.
+ exec_stage_argv() {
+-  local uid="$1" gid="$2" groups="$3" binary="$4"
+-  local -a argv=(setpriv --reuid "$uid" --regid "$gid")
+-  if [ -n "$groups" ]; then
+-    argv+=(--groups "$groups")
+-  else
+-    argv+=(--clear-groups)
+-  fi
+-  argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-  argv+=("$binary")
++  local uid="$1" gid="$2" groups="$3" binary="$4" record="${5:-}"
++  [ -n "${EXEC_SHIM:-}" ] || return 1
++  local -a argv=(python3 "$EXEC_SHIM" drop-exec
++    --uid "$uid" --gid "$gid" --groups "$groups")
++  [ -n "$record" ] && argv+=(--record "$record")
++  argv+=(-- "$binary")
+   printf '%s\0' "${argv[@]}"
+ }
+ 
+-# Production runner: writes the measured return code as JSON and returns 0.
+-# A denied exec is data (rc 126), not a runner failure, so the gate can judge
+-# the whole matrix instead of aborting on the first expected denial.
++# Production runner: writes the measured return code and the shim's pre-exec
++# capability record as JSON and returns 0.  A denied exec is data (rc 126), not
++# a runner failure, so the gate can judge the whole matrix instead of aborting
++# on the first expected denial.
+ exec_stage_runner() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5"
+   local -a argv=()
+-  mapfile -d '' -t argv < <(exec_stage_argv "$uid" "$gid" "$groups" "$binary")
++  local record="${out%.json}-exec.json"
++  rm -f -- "$record"
++  mapfile -d '' -t argv < <(exec_stage_argv "$uid" "$gid" "$groups" "$binary" "$record")
+   [ "${#argv[@]}" -gt 0 ] || return 2
+   rm -f -- "$out"
+   timeout --kill-after=1s "${EXEC_STAGE_TIMEOUT_SECONDS}s" \
+     "${argv[@]}" >"${out%.json}.stdout" 2>"${out%.json}.stderr"
+   local rc=$?
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  python3 - "$out" "$record" "$uid" "$gid" "$groups" "$rc" <<'PY'
++import json
++import sys
++
++out, record_path, uid, gid, groups, rc = sys.argv[1:]
++try:
++    pre_exec = json.load(open(record_path, encoding="utf-8"))
++except Exception:
++    # A missing record is not a pass: the verdict requires the measured
++    # pre-exec state for every role.
++    pre_exec = None
++row = {
++    "rc": int(rc),
++    "uid": int(uid),
++    "gid": int(gid),
++    "groups": [int(group) for group in groups.split(",") if group],
++    "pre_exec": pre_exec,
++}
++with open(out, "w", encoding="utf-8") as handle:
++    json.dump(row, handle, sort_keys=True, indent=2)
++    handle.write("\n")
++PY
+   return 0
+ }
+ 
++# Run one reviewed role row through the supplied runner and append the merged
++# row (role/stage/expected plus the runner's measurement) to "$out.rows".
++exec_stage_row() {
++  local role="$1" stage="$2" uid="$3" gid="$4" groups="$5" binary="$6"
++  local runner="$7" out="$8" expected tmp
++  expected="$(exec_stage_expectation "$role" "$stage")"
++  tmp="${out%.json}-$role-$stage.json"
++  if ! "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp"; then
++    printf '{"role":"%s","stage":"%s","expected":"%s","uid":%s,"gid":%s,"rc":null,"pre_exec":null,"error":"runner"}\n' \
++      "$role" "$stage" "$expected" "$uid" "$gid"
++    return 0
++  fi
++  python3 - "$tmp" "$role" "$stage" "$expected" "$uid" "$gid" <<'PY'
++import json
++import sys
++
++path, role, stage, expected, uid, gid = sys.argv[1:]
++try:
++    row = json.load(open(path, encoding="utf-8"))
++except Exception:
++    row = {}
++if not isinstance(row, dict):
++    row = {}
++row.update({"role": role, "stage": stage, "expected": expected,
++            "uid": int(uid), "gid": int(gid)})
++print(json.dumps(row, sort_keys=True))
++PY
++}
++
+ # Run the five reviewed role checks against an already-created stage pair.
+ # Writes a JSON array of measured rows; the caller adds mount/helper/cleanup and
+ # asks uid_probe.exec_stage_verdict for the decision.  No mount change, no
+ # socket, no Guard/Core runtime: only the supplied fixed helper copy is exec'd.
+ exec_stage_run_probe() {
+   local exec_root="$1" client_root="$2" runner="$3" out="$4"
+-  local role stage expected ids uid gid groups binary tmp rc rc_json row
+-  local -a rows=()
++  local role stage ids uid gid groups binary
++  : > "$out.rows"
+   for role in root guard core wrong-uid; do
+     stage="main"
+-    expected="$(exec_stage_expectation "$role" "$stage")"
+-    [ "$expected" = "invalid" ] && continue
++    [ "$(exec_stage_expectation "$role" "$stage")" = "invalid" ] && continue
+     ids="$(exec_stage_role_ids "$role")" || continue
+     IFS=: read -r uid gid groups <<<"$ids"
+     binary="$exec_root/exec-probe"
+-    tmp="${out%.json}-$role-$stage.json"
+-    "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp" || {
+-      printf '{"role":"%s","stage":"%s","expected":"%s","rc":null,"error":"runner"}\n' \
+-        "$role" "$stage" "$expected"
+-      continue
+-    }
+-    rc_json="$(cat -- "$tmp" 2>/dev/null || true)"
+-    rc="$(python3 -c 'import json,sys
+-try:
+-    print(int(json.loads(sys.argv[1]).get("rc")))
+-except Exception:
+-    print("null")' "$rc_json" 2>/dev/null || echo null)"
+-    printf '{"role":"%s","stage":"%s","expected":"%s","rc":%s}\n' \
+-      "$role" "$stage" "$expected" "$rc"
+-  done > "$out.rows"
++    exec_stage_row "$role" "$stage" "$uid" "$gid" "$groups" "$binary" \
++      "$runner" "$out" >> "$out.rows"
++  done
+ 
+   # The client copy is the only exec path 61003 may use.
+-  role="wrong-uid"; stage="client"
+-  expected="$(exec_stage_expectation "$role" "$stage")"
+-  ids="$(exec_stage_role_ids "$role")"
++  ids="$(exec_stage_role_ids wrong-uid)"
+   IFS=: read -r uid gid groups <<<"$ids"
+-  binary="$client_root/exec-probe"
+-  tmp="${out%.json}-$role-$stage.json"
+-  if "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp"; then
+-    rc_json="$(cat -- "$tmp" 2>/dev/null || true)"
+-    rc="$(python3 -c 'import json,sys
+-try:
+-    print(int(json.loads(sys.argv[1]).get("rc")))
+-except Exception:
+-    print("null")' "$rc_json" 2>/dev/null || echo null)"
+-  else
+-    rc=null
+-  fi
+-  printf '{"role":"%s","stage":"%s","expected":"%s","rc":%s}\n' \
+-    "$role" "$stage" "$expected" "$rc" >> "$out.rows"
++  exec_stage_row wrong-uid client "$uid" "$gid" "$groups" \
++    "$client_root/exec-probe" "$runner" "$out" >> "$out.rows"
+ 
+   python3 - "$out.rows" "$out" <<'PY'
+ import json, sys
+@@ -860,6 +895,9 @@
+   wait_for_file "$pidfile" 10 || return 1
+   STARTED_PID="$(cat "$pidfile")"
+   track_pid "$STARTED_PID"
++  # Do not report a started process until the reviewed shim has exec'd the
++  # target: a caller that measured /proc now would describe the root shim.
++  wait_for_exec_shim_done "$STARTED_PID" 10 || return 1
+   return 0
+ }
+ 
+@@ -872,6 +910,9 @@
+   wait_for_file "$pidfile" 10 || return 1
+   STARTED_PID="$(cat "$pidfile")"
+   track_pid "$STARTED_PID"
++  # Do not report a started process until the reviewed shim has exec'd the
++  # target: a caller that measured /proc now would describe the root shim.
++  wait_for_exec_shim_done "$STARTED_PID" 10 || return 1
+   return 0
+ }
+ 
+@@ -884,6 +925,34 @@
+   [ -e "$path" ]
+ }
+ 
++# Every dropped role is started by the reviewed `python3 uid_exec.py …` shim.
++# Until that shim execs the target, `/proc/<pid>/cmdline` still names the shim
++# and the process's capabilities are still being lowered.  Measuring identity or
++# capability vectors inside that window would describe the root shim, not the
++# dropped process, so every observation first waits for the exec to have
++# happened.  The wait is bounded and a timeout is a failure — never a silent
++# measurement of the shim.  cmdline is used rather than the interpreter name
++# because some roles legitimately exec `python3` as their target.
++wait_for_exec_shim_done() {
++  local pid="$1" seconds="${2:-10}" waited=0 line
++  [ -n "$pid" ] || return 1
++  while [ "$waited" -lt $((seconds * 10)) ]; do
++    [ -d "/proc/$pid" ] || return 1
++    line="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
++    # An unreadable or empty cmdline is "still starting", never "the shim
++    # already exec'd": the wait stays fail-closed rather than assuming.
++    if [ -n "$line" ]; then
++      case "$line" in
++        *"uid_exec.py"*) ;;
++        *) return 0 ;;
++      esac
++    fi
++    sleep 0.1
++    waited=$((waited + 1))
++  done
++  return 1
++}
++
+ wait_for_socket() {
+   local path="$1" seconds="${2:-15}" waited=0
+   while [ ! -S "$path" ] && [ "$waited" -lt $((seconds * 10)) ]; do
+@@ -1057,14 +1126,13 @@
+     argv=(python3 "$SCRIPT_DIR/uid_probe.py" access --out - \
+       --drop-uid "$uid" --drop-gid "$gid" --drop-groups "")
+   else
+-    argv=(setpriv --reuid "$uid" --regid "$gid")
+-    if [ -n "$groups" ]; then
+-      argv+=(--groups "$groups")
+-    else
+-      argv+=(--clear-groups)
+-    fi
+-    argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-    argv+=(python3 "$LAB_ROOT/tools/uid_probe.py" access --out -)
++    # The reviewed exec shim drops groups/gid/uid in-process, so the kernel
++    # clears the permitted/effective sets and the probe reads the target as a
++    # genuinely capless process.  No capability survives to the read.
++    [ -n "${EXEC_SHIM:-}" ] || return 1
++    argv=(python3 "$EXEC_SHIM" drop-exec
++      --uid "$uid" --gid "$gid" --groups "$groups" --
++      python3 "$LAB_ROOT/tools/uid_probe.py" access --out -)
+   fi
+   local spec
+   for spec in "$@"; do
+--- pre/uid_config.py	2026-12-05 23:10:26.890569572 +0300
++++ post/uid_config.py	2026-12-08 22:16:45.124881264 +0300
+@@ -3,8 +3,24 @@
+ 
+ This module never opens a socket, starts a process or touches the host.  It
+ renders the exact Guard TOML and Core snapshot for one transport and prints the
+-``setpriv`` argv the driver must use.  The argv builders are pure so the shell
+-tests can assert the launch semantics without running ``setpriv``.
++launch argv the driver must use.  The argv builders are pure so the shell tests
++can assert the launch semantics without running a privileged child.
++
++Two launch shapes exist, and they are not interchangeable:
++
++* every **dropped-privilege** role (Core, the three negative peers, the fixture,
++  the untrusted child, the connect probes and the preflight exec probe) goes
++  through ``uid_exec.py drop-exec``, which empties the bounding set and lets the
++  kernel's uid transition clear the permitted/effective sets *before* the
++  ``execve`` decision, then verifies the measured state.  ``setpriv``'s
++  ``--bounding-set/--inh-caps/--ambient-caps`` argv cannot do that: it restores
++  the effective set it captured while still root (Team2 run 6 measured a
++  ``0700 root:root`` exec as uid 61003 succeeding with ``rc=0``).
++* the **Guard** role keeps the reviewed ``setpriv`` ambient-capability argv --
++  raising ambient capabilities needs ``CAP_SETPCAP`` and therefore cannot be
++  done after the drop -- and appends ``uid_exec.py verify-exec --expect guard``,
++  so the ``hydra-guard`` exec is decided with exactly ``CAP_BPF+CAP_NET_ADMIN``
++  and nothing else.
+ 
+ The product contract this lab exercises is unchanged:
+ 
+@@ -52,6 +68,15 @@
+ SOCKET_MODE = 0o660
+ SAFE_SOCKET_MODES = (0o600, 0o660)
+ 
++# The reviewed exec shim.  It is staged inside the traversable lab root as
++# `tools/uid_exec.py` (0640 root:61000), exactly like the other runtime helpers,
++# and bound to its source bytes by `capture_runtime_bindings`.
++EXEC_SHIM_REL = "tools/uid_exec.py"
++
++
++def exec_shim_path(lab_root: str) -> str:
++    return f"{lab_root}/{EXEC_SHIM_REL}"
++
+ # Bounded fixture ports.  The service port is the only captured port; the
+ # extra UDP port is the out-of-scope control.
+ TCP_PORT = 21080
+@@ -300,15 +325,118 @@
+     return problems
+ 
+ 
+-def guard_launch_argv(guard_bin: str, config: str) -> list[str]:
++def drop_exec_argv(program: str, args: list[str], *, uid: int, gid: int,
++                   supplementary: tuple[int, ...], lab_root: str) -> list[str]:
++    """The one shape every dropped-privilege role uses.
++
++    ``uid_exec.py drop-exec`` runs as root, empties the capability bounding set,
++    clears the ambient set, then drops groups/gid/uid.  The kernel clears the
++    permitted and effective sets on that uid transition, so the ``execve`` of
++    ``program`` is decided with no capability at all; the shim re-reads its own
++    ``/proc/self/status`` and refuses to exec unless every vector is zero.  The
++    literal ``--`` keeps the "prefix up to the separator" bootstrap shape.
++    """
++    if not lab_root:
++        raise ValueError("lab_root is required to locate the reviewed exec shim")
++    return [
++        "python3",
++        exec_shim_path(lab_root),
++        "drop-exec",
++        "--uid",
++        str(uid),
++        "--gid",
++        str(gid),
++        "--groups",
++        ",".join(str(group) for group in supplementary),
++        "--",
++        program,
++        *args,
++    ]
++
++
++def verify_exec_argv(program: str, args: list[str], *, expect: str,
++                     lab_root: str) -> list[str]:
++    """The verification hop appended after ``setpriv``'s ambient work."""
++    if not lab_root:
++        raise ValueError("lab_root is required to locate the reviewed exec shim")
++    return [
++        "python3",
++        exec_shim_path(lab_root),
++        "verify-exec",
++        "--expect",
++        expect,
++        "--",
++        program,
++        *args,
++    ]
++
++
++SETPRIV_CAP_OPTIONS = ("--bounding-set", "--inh-caps", "--ambient-caps")
++
++
++def launcher_problems(argv: list[str], *, role: str) -> list[str]:
++    """Prove the launch shape cannot repeat the run-6 capability leak.
++
++    The invariant: whatever execs the role's program must have had its
++    permitted/effective sets cleared (or reduced to the reviewed mask) *before*
++    that ``execve``, and the harness must verify it from the child's own
++    ``/proc/self/status``.  ``setpriv``'s capability options alone cannot
++    promise that -- it keeps the permitted set alive across the uid change and
++    restores the effective set it captured while root -- so they are only
++    allowed in front of ``verify-exec``.
++    """
++    problems: list[str] = []
++    if not argv:
++        return [f"{role}: empty launch argv"]
++    shim_name = EXEC_SHIM_REL.rsplit("/", 1)[-1]
++    positions = [index for index, token in enumerate(argv)
++                 if token.rsplit("/", 1)[-1] == shim_name]
++    if not positions:
++        return [f"{role}: launch argv has no reviewed exec shim ({shim_name})"]
++    index = positions[0]
++    if index == 0 or argv[index - 1] != "python3":
++        problems.append(f"{role}: the exec shim is not started through python3")
++    mode = argv[index + 1] if index + 1 < len(argv) else ""
++    if mode not in ("drop-exec", "verify-exec"):
++        problems.append(f"{role}: the exec shim has no reviewed mode")
++    setpriv_caps = [token for token in argv
++                    if token.startswith(SETPRIV_CAP_OPTIONS)]
++    if [token for token in argv[index + 2:]
++            if token.startswith(SETPRIV_CAP_OPTIONS)]:
++        problems.append(f"{role}: setpriv capability options appear after the exec shim")
++    if mode == "verify-exec":
++        if not argv or argv[0] != "setpriv":
++            problems.append(
++                f"{role}: verify-exec requires the reviewed setpriv ambient launch"
++            )
++        if "--expect" not in argv[index:]:
++            problems.append(f"{role}: verify-exec has no capability expectation")
++    elif mode == "drop-exec":
++        if setpriv_caps:
++            problems.append(
++                f"{role}: drop-exec must not rely on setpriv capability options"
++            )
++        if "setpriv" in argv:
++            problems.append(
++                f"{role}: drop-exec is the only privilege drop and must not nest setpriv"
++            )
++    if "--" not in argv[index:]:
++        problems.append(f"{role}: the exec shim has no program separator")
++    return problems
++
++
++def guard_launch_argv(guard_bin: str, config: str, *, lab_root: str) -> list[str]:
+     """Exact non-root Guard launch.
+ 
+     The bounding set is restricted *before* the inheritable/ambient additions so
+-    the kernel accepts them, then the uid/gid drop happens.  setpriv applies the
+-    options to the current process and only the final execve is unprivileged, so
+-    the execve capability transform leaves exactly the ambient pair.  The
+-    harness verifies the actual ``/proc/<pid>/status`` vectors instead of
+-    trusting this argv.
++    the kernel accepts them, then the uid/gid drop happens.  ``setpriv`` applies
++    the options to the current process and only the final execve is unprivileged,
++    so the execve capability transform leaves exactly the ambient pair.  The
++    exec of ``hydra-guard`` is then made by ``verify-exec``, which refuses to
++    continue unless all five capability vectors are exactly
++    ``CAP_BPF+CAP_NET_ADMIN``: ``setpriv`` keeps the permitted set alive across
++    the uid change and restores the effective set, so its own exec of the
++    interpreter is not the decision that matters -- the verified hop is.
+     """
+     return [
+         "setpriv",
+@@ -322,15 +450,19 @@
+         "--ambient-caps=+bpf,+net_admin",
+         "--nnp",
+         "--",
+-        guard_bin,
+-        "--config",
+-        config,
++        *verify_exec_argv(
++            guard_bin,
++            ["--config", config],
++            expect="guard",
++            lab_root=lab_root,
++        ),
+     ]
+ 
+ 
+ def core_launch_argv(
+     core_bin: str,
+     *,
++    lab_root: str,
+     socket: str,
+     guard_socket: str,
+     database: str,
+@@ -342,28 +474,12 @@
+     gid: int = CORE_GID,
+     supplementary: tuple[int, ...] = (SHARED_GID,),
+ ) -> list[str]:
+-    # `--groups` and `--clear-groups` are mutually exclusive in util-linux
+-    # setpriv.  Emit exactly one of them: the shared group when it is needed for
+-    # traversal, otherwise an explicit clear.  Never both.
+-    argv = [
+-        "setpriv",
+-        "--reuid",
+-        str(uid),
+-        "--regid",
+-        str(gid),
+-    ]
+-    if supplementary:
+-        argv.extend(["--groups", ",".join(str(group) for group in supplementary)])
+-    else:
+-        argv.append("--clear-groups")
+-    argv.extend(
++    # The shared group is exactly what the role needs to traverse the 0750 lab
++    # root; an empty tuple means "no supplementary group" and is rendered as an
++    # empty --groups list, never as a second, conflicting option.
++    return drop_exec_argv(
++        core_bin,
+         [
+-            "--bounding-set=-all",
+-            "--inh-caps=-all",
+-            "--ambient-caps=-all",
+-            "--nnp",
+-            "--",
+-            core_bin,
+             "--socket",
+             socket,
+             "--guard-socket",
+@@ -379,14 +495,18 @@
+             listen,
+             "--origin",
+             origin,
+-        ]
++        ],
++        uid=uid,
++        gid=gid,
++        supplementary=supplementary,
++        lab_root=lab_root,
+     )
+-    return argv
+ 
+ 
+ def probe_launch_argv(
+     core_bin: str,
+     *,
++    lab_root: str,
+     uid: int,
+     gid: int,
+     supplementary: tuple[int, ...],
+@@ -400,6 +520,7 @@
+     """A real Core process as the wrong peer.  It never opens a raw socket by hand."""
+     return core_launch_argv(
+         core_bin,
++        lab_root=lab_root,
+         socket=f"/nonexistent/proxy-{uid}.sock",
+         guard_socket=guard_socket,
+         database=database,
+@@ -414,35 +535,21 @@
+ 
+ 
+ def no_cap_launch_argv(program: str, args: list[str], *, uid: int, gid: int,
+-                       supplementary: tuple[int, ...] = ()) -> list[str]:
+-    argv = [
+-        "setpriv",
+-        "--reuid",
+-        str(uid),
+-        "--regid",
+-        str(gid),
+-    ]
+-    if supplementary:
+-        argv.extend(["--groups", ",".join(str(group) for group in supplementary)])
+-    else:
+-        argv.append("--clear-groups")
+-    argv.extend(
+-        [
+-            "--bounding-set=-all",
+-            "--inh-caps=-all",
+-            "--ambient-caps=-all",
+-            "--nnp",
+-            "--",
+-            program,
+-            *args,
+-        ]
++                       supplementary: tuple[int, ...], lab_root: str) -> list[str]:
++    return drop_exec_argv(
++        program,
++        args,
++        uid=uid,
++        gid=gid,
++        supplementary=supplementary,
++        lab_root=lab_root,
+     )
+-    return argv
+ 
+ 
+ def fixture_launch_argv(
+     fixture_script: str,
+     *,
++    lab_root: str,
+     subnet: str,
+     tcp_port: int,
+     udp_port: int,
+@@ -485,6 +592,7 @@
+         uid=uid,
+         gid=gid,
+         supplementary=supplementary,
++        lab_root=lab_root,
+     )
+ 
+ 
+@@ -513,6 +621,7 @@
+         uid=uid,
+         gid=gid,
+         supplementary=supplementary,
++        lab_root=lab_root,
+     )
+ 
+ 
+@@ -537,6 +646,7 @@
+ 
+     fixture = sub.add_parser("fixture-argv")
+     fixture.add_argument("--script", required=True)
++    fixture.add_argument("--lab-root", required=True)
+     fixture.add_argument("--subnet", required=True)
+     fixture.add_argument("--tcp-port", type=int, required=True)
+     fixture.add_argument("--udp-port", type=int, required=True)
+@@ -583,6 +693,7 @@
+     if args.command == "fixture-argv":
+         out = fixture_launch_argv(
+             args.script,
++            lab_root=args.lab_root,
+             subnet=args.subnet,
+             tcp_port=args.tcp_port,
+             udp_port=args.udp_port,
+@@ -596,10 +707,12 @@
+     if args.command == "setpriv":
+         lab = args.lab_root
+         if args.role == "guard":
+-            out = guard_launch_argv(args.binary, f"{lab}/guard/guard.toml")
++            out = guard_launch_argv(args.binary, f"{lab}/guard/guard.toml",
++                                    lab_root=lab)
+         elif args.role == "core":
+             out = core_launch_argv(
+                 args.binary,
++                lab_root=lab,
+                 socket=f"{lab}/run/proxy.sock",
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/core/core.sqlite3",
+@@ -611,7 +724,8 @@
+         elif args.role == "probe-wrong-uid":
+             root = args.probe_root or f"{lab}/probe-{WRONG_UID}"
+             out = probe_launch_argv(
+-                args.binary, uid=WRONG_UID, gid=WRONG_GID, supplementary=(),
++                args.binary, lab_root=lab, uid=WRONG_UID, gid=WRONG_GID,
++                supplementary=(),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{root}/core.sqlite3",
+                 key=f"{root}/jwt.pem",
+@@ -620,7 +734,7 @@
+             )
+         elif args.role == "probe-wrong-group":
+             out = probe_launch_argv(
+-                args.binary, uid=WRONG_GROUP_UID, gid=WRONG_GROUP_GID,
++                args.binary, lab_root=lab, uid=WRONG_GROUP_UID, gid=WRONG_GROUP_GID,
+                 supplementary=(SHARED_GID,),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/probe-{WRONG_GROUP_UID}/core.sqlite3",
+@@ -630,7 +744,8 @@
+             )
+         elif args.role == "probe-root":
+             out = probe_launch_argv(
+-                args.binary, uid=ROOT_UID, gid=ROOT_GID, supplementary=(SHARED_GID,),
++                args.binary, lab_root=lab, uid=ROOT_UID, gid=ROOT_GID,
++                supplementary=(SHARED_GID,),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/probe-{ROOT_UID}/core.sqlite3",
+                 key=f"{lab}/probe-{ROOT_UID}/jwt.pem",
+@@ -657,10 +772,13 @@
+             )
+         elif args.role == "fixture":
+             # The fixture needs the shared group to traverse the 0750 lab root.
+-            out = no_cap_launch_argv(args.binary, [], uid=FIXTURE_UID, gid=FIXTURE_GID,
+-                                     supplementary=(SHARED_GID,))
++            out = no_cap_launch_argv(args.binary, [], uid=FIXTURE_UID,
++                                     gid=FIXTURE_GID, supplementary=(SHARED_GID,),
++                                     lab_root=lab)
+         else:
+-            out = no_cap_launch_argv(args.binary, [], uid=UNTRUSTED_UID, gid=UNTRUSTED_GID)
++            out = no_cap_launch_argv(args.binary, [], uid=UNTRUSTED_UID,
++                                     gid=UNTRUSTED_GID, supplementary=(),
++                                     lab_root=lab)
+         # NUL-separated so a shell can mapfile it without word splitting.  No
+         # trailing NUL: mapfile reads the final element at EOF.
+         sys.stdout.buffer.write(b"\0".join(item.encode() for item in out))
+--- pre/uid_probe.py	2026-12-06 00:12:42.608543912 +0300
++++ post/uid_probe.py	2026-12-08 22:16:45.125448638 +0300
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import errno
+ import hashlib
+ import json
+ import os
+@@ -230,6 +231,30 @@
+     return problems
+ 
+ 
++def drop_cap_problems(caps_int: dict | None) -> list[str]:
++    """An in-process privilege drop must leave no exec-capable credential.
++
++    ``capabilities(7)``: a uid transition away from 0 clears the permitted and
++    effective sets unless ``SECBIT_KEEP_CAPS`` is set.  Nothing in this harness
++    sets that securebit, so a non-empty permitted/effective set means the drop
++    did not take effect the way the gate assumes.  The caller must abort rather
++    than report an access/denial result computed with those credentials.
++    """
++    if not isinstance(caps_int, dict):
++        return ["the drop did not report its capability vectors"]
++    problems: list[str] = []
++    for key in ("CapPrm", "CapEff"):
++        value = caps_int.get(key)
++        if not isinstance(value, int):
++            problems.append(f"{key} was not measured")
++        elif value != 0:
++            problems.append(
++                f"{key}={value:#x} ({','.join(cap_names(value)) or 'none'}) "
++                "survived the privilege drop"
++            )
++    return problems
++
++
+ def authorize(peer_uid: int | None, allowed: int | None, process_uid: int) -> str:
+     """Mirror the product's explicit uid comparison (no root exception).
+ 
+@@ -956,6 +981,14 @@
+     ("wrong-uid", "client", "allowed"),
+ )
+ 
++# Every exec-stage role is a dropped-privilege role, so the exec decision must be
++# made with an empty permitted/effective set -- the exact property that Team2 run
++# 6 failed (uid 61003 executed a 0750 root:61000 stage because setpriv restored
++# the effective set it captured while root).
++EXEC_STAGE_CAP_MASK = 0
++# A filesystem refusal, not a timeout, a signal or a harness error.
++EXEC_STAGE_DENIED_ERRNOS = (errno.EACCES, errno.EPERM)
++
+ _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ 
+@@ -1026,11 +1059,55 @@
+ def _is_sha256(value: object) -> bool:
+     return isinstance(value, str) and bool(_SHA256_RE.match(value))
+ 
++def pre_exec_problems(row: dict) -> list[str]:
++    """The exec decision must be proven capless by the shim's own record.
++
++    The record is written by ``uid_exec.py drop-exec`` *before* its execve and
++    after it re-read its own ``/proc/self/status``, so it describes the exact
++    credentials the kernel used for the exec permission check.  A missing or
++    unverified record is a failure: the gate never falls back to trusting the
++    argv, and never turns an unverifiable mechanism into a permission.
++    """
++    label = f"{row.get('role')}/{row.get('stage')}"
++    record = row.get("pre_exec")
++    if not isinstance(record, dict):
++        return [f"{label} has no verified pre-exec capability record"]
++    problems: list[str] = []
++    if record.get("mode") != "drop-exec":
++        problems.append(f"{label} pre-exec record was not produced by drop-exec")
++    if record.get("ok") is not True or record.get("verified") is not True:
++        detail = "; ".join(record.get("problems") or ["not verified"])
++        problems.append(f"{label} pre-exec capability verification failed: {detail}")
++    caps = record.get("caps_int")
++    if not isinstance(caps, dict):
++        problems.append(f"{label} pre-exec record carries no capability vectors")
++    else:
++        for key in CAP_KEYS:
++            if key not in caps:
++                problems.append(f"{label} pre-exec record is missing {key}")
++            elif caps[key] != EXEC_STAGE_CAP_MASK:
++                problems.append(
++                    f"{label} pre-exec {key}={caps[key]:#x} "
++                    f"({','.join(cap_names(caps[key])) or 'none'}) is not empty"
++                )
++    for key in ("uid", "gid"):
++        want = row.get(key)
++        measured = record.get(key)
++        if (not isinstance(measured, list) or len(measured) != 4
++                or any(value != want for value in measured)):
++            problems.append(
++                f"{label} pre-exec {key} {measured!r} != [{want}, {want}, {want}, {want}]"
++            )
++    return problems
++
++
+ def exec_stage_verdict(spec: dict) -> dict:
+     """Judge the measured per-role exec results, never the expected argv.
+ 
+-    `allowed` means the child exec'd and exited 0.  `denied` means the child was
+-    refused by the filesystem; a timeout (124) is not a denial and is a failure.
++    `allowed` means the child exec'd and exited 0.  `denied` means the shim's
++    execve was refused by the filesystem (rc 126 with ``EACCES``/``EPERM``); a
++    timeout (124), a signal, a verification failure (125) or a missing
++    pre-exec record is a failure, never a denial.
+     """
+     problems: list[str] = []
+     if not isinstance(spec, dict):
+@@ -1082,15 +1159,28 @@
+             problems.append(f"duplicate exec role {key[0]!r}/{key[1]!r}")
+             continue
+         seen.add(key)
++        label = f"{key[0]}/{key[1]}"
+         rc = row.get("rc")
+         if not isinstance(rc, int) or isinstance(rc, bool):
+-            problems.append(f"{key[0]}/{key[1]} has no integer rc")
++            problems.append(f"{label} has no integer rc")
+             continue
++        problems.extend(pre_exec_problems(row))
+         outcome = expected[key]
+-        if outcome == "allowed" and rc != 0:
+-            problems.append(f"{key[0]}/{key[1]} was expected to execute but rc={rc}")
+-        elif outcome == "denied" and (rc == 0 or rc == 124):
+-            problems.append(f"{key[0]}/{key[1]} was expected to be denied but rc={rc}")
++        if outcome == "allowed":
++            if rc != 0:
++                problems.append(f"{label} was expected to execute but rc={rc}")
++        else:
++            if rc != 126:
++                problems.append(
++                    f"{label} was expected to be denied by the filesystem "
++                    f"(rc=126) but rc={rc}"
++                )
++            record = row.get("pre_exec")
++            exec_errno = record.get("exec_errno") if isinstance(record, dict) else None
++            if exec_errno not in EXEC_STAGE_DENIED_ERRNOS:
++                problems.append(
++                    f"{label} denial errno {exec_errno!r} is not EACCES/EPERM"
++                )
+     for key in expected:
+         if key not in seen:
+             problems.append(f"missing exec role {key[0]}/{key[1]}")
+@@ -1190,10 +1280,29 @@
+             os.setgroups(sorted(set(groups)))
+             os.setresgid(args.drop_gid, args.drop_gid, args.drop_gid)
+             os.setresuid(args.drop_uid, args.drop_uid, args.drop_uid)
++            # The uid transition away from 0 clears permitted+effective.  Read
++            # the result instead of assuming it: an unverified capability state
++            # must not be turned into an access result.
++            caps = {}
++            try:
++                for line in Path("/proc/self/status").read_text(
++                        encoding="utf-8").splitlines():
++                    key, sep, rest = line.partition(":")
++                    if sep and key in CAP_KEYS:
++                        caps[key] = int(rest.strip(), 16)
++            except (OSError, ValueError) as error:
++                raise SystemExit(f"cannot read the capability vectors: {error}")
++            drop_problems = drop_cap_problems(caps)
++            if drop_problems:
++                raise SystemExit(
++                    "refusing to report an access result from an unverified "
++                    f"drop: {'; '.join(drop_problems)}"
++                )
+             identity = {
+                 "uid": os.getuid(), "euid": os.geteuid(),
+                 "gid": os.getgid(), "egid": os.getegid(),
+                 "groups": list(os.getgroups()), "via": "in-process setresuid",
++                "caps_int": caps, "caps_source": "/proc/self/status",
+             }
+         data = access_report(args.key)
+         if identity is not None:
+--- pre/uid_connect.py	2026-12-05 21:18:47.709172737 +0300
++++ post/uid_connect.py	2026-12-08 22:16:45.125991846 +0300
+@@ -15,10 +15,12 @@
+ * ``unavailable``        — the path is missing or not a socket;
+ * ``invalid``            — the path failed the owned-lab validation.
+ 
+-The driver runs it under ``setpriv`` as the wrong uid.  The actual Core process
+-remains the protocol peer; this probe exists only to separate "the OS denied the
+-connect" from "the OS allowed the connect and Guard dropped the peer".  A
+-``Core`` log message alone is never treated as proof of the latter.
++The driver runs it through the reviewed ``uid_exec.py drop-exec`` shim (or the
++root-started in-process drop when the target uid cannot traverse the lab root).
++The actual Core process remains the protocol peer; this probe exists only to
++separate "the OS denied the connect" from "the OS allowed the connect and Guard
++dropped the peer".  A ``Core`` log message alone is never treated as proof of the
++latter.
+ """
+ 
+ from __future__ import annotations
+@@ -80,18 +82,72 @@
+     return "unavailable"
+ 
+ 
++CAP_NAMES = {
++    1: "CAP_DAC_OVERRIDE", 6: "CAP_SETGID", 7: "CAP_SETUID",
++    8: "CAP_SETPCAP", 21: "CAP_SYS_ADMIN",
++}
++
++
++def _drop_cap_problems(caps_int: dict | None) -> list[str]:
++    """A uid transition away from 0 must leave permitted/effective empty."""
++    if not isinstance(caps_int, dict):
++        return ["the drop did not measure its capability vectors"]
++    problems: list[str] = []
++    for key in ("CapPrm", "CapEff"):
++        value = caps_int.get(key)
++        if not isinstance(value, int):
++            problems.append(f"{key} was not measured")
++        elif value != 0:
++            names = [name for index, name in CAP_NAMES.items() if value & (1 << index)]
++            problems.append(
++                f"{key}={value:#x} ({','.join(names) or 'unnamed'}) survived the drop"
++            )
++    return problems
++
++
++def _cap_state() -> dict:
++    """Read this process's own capability vectors, or an error marker."""
++    try:
++        text = Path("/proc/self/status").read_text(encoding="utf-8")
++    except OSError as error:  # pragma: no cover - defensive
++        return {"ok": False, "error": f"cannot read /proc/self/status: {error}"}
++    caps: dict[str, int] = {}
++    for line in text.splitlines():
++        key, sep, rest = line.partition(":")
++        if sep and key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
++            try:
++                caps[key] = int(rest.strip(), 16)
++            except ValueError:
++                caps[key] = -1
++    return {"ok": True, "caps_int": caps, "source": "/proc/self/status"}
++
++
+ def drop_privileges(uid: int, gid: int, groups: tuple[int, ...]) -> dict:
+     """Drop a root-started helper to the exact lab uid/gid before any I/O.
+ 
+     Used only when the target uid cannot traverse the lab root to read the
+     helper itself (61003/61005).  The drop is immediate: no attacker-controlled
+     code runs as root, and the result is verified via the real process ids.
++
++    The uid transition away from 0 makes the kernel clear the permitted and
++    effective sets (``capabilities(7)``), so the connect that follows is decided
++    without ``CAP_DAC_OVERRIDE``.  The measured vectors are recorded and a
++    non-empty permitted/effective set aborts the probe: an unverified drop must
++    never be reported as an OS denial.
+     """
+     if os.geteuid() != 0:
+         raise SystemExit("drop requested but the helper is not root")
+     os.setgroups(sorted(set(groups)))
+     os.setresgid(gid, gid, gid)
+     os.setresuid(uid, uid, uid)
++    state = _cap_state()
++    caps = state.get("caps_int") or {}
++    problems = _drop_cap_problems(caps)
++    if problems:
++        raise SystemExit(
++            "refusing to treat an unverified capability state as an OS denial: "
++            + "; ".join(problems)
++        )
+     return {
+         "uid": os.getuid(),
+         "euid": os.geteuid(),
+@@ -99,6 +155,8 @@
+         "egid": os.getegid(),
+         "groups": list(os.getgroups()),
+         "via": "in-process setresuid",
++        "caps_int": caps,
++        "caps_source": state.get("source"),
+     }
+ 
+ 
+--- pre/verify_uid.py	2026-12-06 11:33:52.522547222 +0300
++++ post/verify_uid.py	2026-12-08 22:16:45.127546786 +0300
+@@ -72,6 +72,7 @@
+     "tests/operator/guard-identity/uid_config.py",
+     "tests/operator/guard-identity/uid_probe.py",
+     "tests/operator/guard-identity/uid_connect.py",
++    "tests/operator/guard-identity/uid_exec.py",
+     "tests/operator/guard-identity/uid_api.py",
+     "tests/operator/guard-identity/verify_uid.py",
+     "tests/operator/guard-identity/evidence/host-snapshot.sh",
+@@ -1136,6 +1137,7 @@
+         "bootstrap_user.py": (0, uid_config.SHARED_GID, "640"),
+         "uid_probe.py": (0, uid_config.SHARED_GID, "640"),
+         "uid_connect.py": (0, uid_config.SHARED_GID, "640"),
++        "uid_exec.py": (0, uid_config.SHARED_GID, "640"),
+         "fixture.py": (uid_config.FIXTURE_UID, uid_config.FIXTURE_GID, "700"),
+     }
+     entries = bindings.get("entries")
+--- pre/test_uid.py	2026-12-06 11:29:32.873419329 +0300
++++ post/test_uid.py	2026-12-08 22:16:45.128077106 +0300
+@@ -10,6 +10,7 @@
+ 
+ from __future__ import annotations
+ 
++import errno
+ import json
+ import os
+ import sqlite3
+@@ -23,6 +24,7 @@
+ sys.path.insert(0, str(HERE))
+ 
+ import uid_config as uc  # noqa: E402
++import uid_exec as ue  # noqa: E402
+ import uid_probe as up  # noqa: E402
+ import verify_uid as vu  # noqa: E402
+ 
+@@ -409,6 +411,8 @@
+          "tests/operator/guard-identity/uid_probe.py"),
+         ("uid_connect.py", 0, uc.SHARED_GID, "640",
+          "tests/operator/guard-identity/uid_connect.py"),
++        ("uid_exec.py", 0, uc.SHARED_GID, "640",
++         "tests/operator/guard-identity/uid_exec.py"),
+         ("fixture.py", uc.FIXTURE_UID, uc.FIXTURE_GID, "700", None),
+     ):
+         runtime_entries.append({
+@@ -612,7 +616,8 @@
+ 
+ 
+ def test_launch_argv() -> None:
+-    guard = uc.guard_launch_argv("/lab/bin/hydra-guard", "/lab/guard/guard.toml")
++    guard = uc.guard_launch_argv("/lab/bin/hydra-guard",
++                                 f"{LAB}/guard/guard.toml", lab_root=LAB)
+     expect_eq(guard[0], "setpriv", "Guard launch uses setpriv")
+     expect("--reuid" in guard and guard[guard.index("--reuid") + 1] == str(uc.GUARD_UID),
+            "Guard reuid is the non-root Guard uid")
+@@ -627,53 +632,727 @@
+     expect(not any("sys_admin" in item for item in guard),
+            "no CAP_SYS_ADMIN in the Guard argv")
+     expect("--groups" not in guard, "Guard has no supplementary groups")
++    # The exec of hydra-guard itself is made by the verifying hop, never by the
++    # process whose effective set setpriv restored.
++    shim = uc.exec_shim_path(LAB)
++    expect(shim in guard, "Guard execs hydra-guard through the reviewed exec shim")
++    hop = guard[guard.index(shim) + 1:]
++    expect_eq(hop[:4], ["verify-exec", "--expect", "guard", "--"],
++              "Guard hop verifies exactly CAP_BPF+CAP_NET_ADMIN before the exec")
++    expect_eq(hop[4], "/lab/bin/hydra-guard",
++              "the verified hop execs the reviewed Guard binary")
++    expect_eq(hop[5:], ["--config", f"{LAB}/guard/guard.toml"],
++              "the verified hop keeps the reviewed Guard config")
+ 
+     core = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+     )
+-    expect_eq(core[core.index("--reuid") + 1], str(uc.CORE_UID), "Core reuid")
+-    expect_eq(core[core.index("--regid") + 1], str(uc.CORE_GID), "Core regid")
+-    expect("--groups" in core and core[core.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "Core has the shared supplementary group")
+-    expect("--bounding-set=-all" in core, "Core bounding set empty")
+-    expect("--inh-caps=-all" in core, "Core inheritable empty")
+-    expect("--ambient-caps=-all" in core, "Core ambient empty")
++    expect_eq(core[:3], ["python3", shim, "drop-exec"],
++              "Core is started by the reviewed privilege-drop shim")
++    expect_eq(core[core.index("--uid") + 1], str(uc.CORE_UID), "Core uid")
++    expect_eq(core[core.index("--gid") + 1], str(uc.CORE_GID), "Core gid")
++    expect_eq(core[core.index("--groups") + 1], str(uc.SHARED_GID),
++              "Core has the shared supplementary group")
++    expect_eq(core[core.index("--") + 1], "/lab/bin/hydra-core",
++              "Core drops first and only then execs the reviewed binary")
++    expect("setpriv" not in core, "Core never relies on setpriv capability rewriting")
++    expect(not any(token.startswith(("--bounding-set", "--inh-caps", "--ambient-caps"))
++                   for token in core),
++           "Core argv carries no setpriv capability options")
+     expect(not any("+bpf" in item or "+net_admin" in item for item in core),
+            "Core never receives kernel capabilities")
++    expect_eq(uc.launcher_problems(core, role="core"), [],
++              "the Core launch shape proves a capless exec decision")
+ 
+     wrong = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=uc.WRONG_UID, gid=uc.WRONG_GID,
+-        supplementary=(), guard_socket="/lab/run/guard.sock",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_UID, gid=uc.WRONG_GID,
++        supplementary=(), guard_socket=f"{LAB}/run/guard.sock",
+         database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
+         snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
+         origin="https://localhost:28081",
+     )
+-    expect_eq(wrong[wrong.index("--reuid") + 1], str(uc.WRONG_UID),
++    expect_eq(wrong[wrong.index("--uid") + 1], str(uc.WRONG_UID),
+               "wrong-uid probe is a real different uid")
+-    expect("--groups" not in wrong, "wrong-uid probe has no shared group")
++    expect_eq(wrong[wrong.index("--groups") + 1], "",
++              "wrong-uid probe has no supplementary group")
+ 
+     wrong_group = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=uc.WRONG_GROUP_UID, gid=uc.WRONG_GROUP_GID,
+-        supplementary=(uc.SHARED_GID,), guard_socket="/lab/run/guard.sock",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_GROUP_UID,
++        gid=uc.WRONG_GROUP_GID, supplementary=(uc.SHARED_GID,),
++        guard_socket=f"{LAB}/run/guard.sock",
+         database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
+         snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
+         origin="https://localhost:28081",
+     )
+-    expect("--groups" in wrong_group
+-           and wrong_group[wrong_group.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "wrong-group probe has the shared group")
++    expect_eq(wrong_group[wrong_group.index("--groups") + 1], str(uc.SHARED_GID),
++              "wrong-group probe has the shared group")
+ 
+     root = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=0, gid=0, supplementary=(uc.SHARED_GID,),
+-        guard_socket="/lab/run/guard.sock", database="/lab/probe/core.sqlite3",
+-        key="/lab/probe/jwt.pem", snapshot="/lab/probe/snapshot.json",
+-        listen="127.0.0.1:28081", origin="https://localhost:28081",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=0, gid=0,
++        supplementary=(uc.SHARED_GID,), guard_socket=f"{LAB}/run/guard.sock",
++        database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++        snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++        origin="https://localhost:28081",
++    )
++    expect_eq(root[root.index("--uid") + 1], "0", "root probe is uid 0")
++    expect_eq(root[root.index("--groups") + 1], str(uc.SHARED_GID),
++              "root probe can open the 0660 socket via the group")
++
++
++class KernelModel:
++    """A faithful model of the two kernel rules the fix depends on.
++
++    1. ``cap_emulate_setxuid()`` (security/commoncap.c): a uid transition away
++       from 0 clears ``cap_permitted`` and ``cap_effective`` unless
++       ``SECBIT_KEEP_CAPS`` is set.  ``setpriv`` sets that securebit, which is
++       exactly why its exec decision still had ``CAP_DAC_OVERRIDE``.
++    2. The exec permission check runs with the *current* credentials, so
++       ``CAP_DAC_OVERRIDE`` in ``cap_effective`` bypasses the ``MAY_EXEC`` DAC
++       check while a zero effective set respects the mode bits.
++
++    Every other call is a no-op.  The model is the regression oracle: a launch
++    shape that leaves a capability effective at ``execvp`` gets rc 0 here, which
++    is what Team2 run 6 measured on a real host.
++    """
++
++    CAP_DAC_OVERRIDE = 1
++    # A real kernel only carries bits up to /proc/sys/kernel/cap_last_cap, which
++    # the model fixes at 40 (the highest capability defined today).
++    FULL_MASK = (1 << 41) - 1
++
++    def __init__(self, *, file_uid: int, file_gid: int, file_mode: int,
++                 initial_mask: int | None = None) -> None:
++        mask = self.FULL_MASK if initial_mask is None else initial_mask
++        self.uid = 0
++        self.gid = 0
++        self.groups: list[int] = [0]
++        self.euid = 0
++        self.cap_permitted = mask
++        self.cap_effective = mask
++        self.cap_inheritable = 0
++        self.cap_bounding = mask
++        self.cap_ambient = 0
++        self.no_new_privs = False
++        self.keep_caps = False
++        self.calls: list[str] = []
++        self.file_uid = file_uid
++        self.file_gid = file_gid
++        self.file_mode = file_mode
++
++    # --- Sys interface -----------------------------------------------------
++    def geteuid(self) -> int:
++        return self.euid
++
++    def prctl(self, option: int, arg2: int = 0) -> int:
++        self.calls.append(f"prctl({option},{arg2})")
++        if option == ue.PR_CAPBSET_DROP:
++            self.cap_bounding &= ~(1 << arg2)
++        elif option == ue.PR_SET_NO_NEW_PRIVS:
++            self.no_new_privs = True
++        elif option == ue.PR_CAP_AMBIENT:
++            if arg2 == ue.PR_CAP_AMBIENT_CLEAR_ALL:
++                self.cap_ambient = 0
++        return 0
++
++    def read_last_cap(self) -> int:
++        return 40
++
++    def setgroups(self, groups) -> None:
++        self.calls.append("setgroups")
++        self.groups = sorted(set(int(group) for group in groups))
++
++    def setresgid(self, gid: int) -> None:
++        self.calls.append("setresgid")
++        self.gid = gid
++        self.egid = gid
++
++    def setresuid(self, uid: int) -> None:
++        self.calls.append("setresuid")
++        # cap_emulate_setxuid(): the permitted and effective sets are cleared
++        # when the effective uid leaves 0.  A 0->0 "change" changes nothing, so
++        # the reviewed root role keeps the caps it already had.
++        if self.euid == 0 and uid != 0 and not self.keep_caps:
++            self.cap_permitted = 0
++            self.cap_effective = 0
++        self.uid = uid
++        self.euid = uid
++
++    def read_status(self) -> str:
++        return proc_status_vector(self.uid, self.gid, self.groups,
++                                 self.cap_inheritable, self.cap_permitted,
++                                 self.cap_effective, self.cap_bounding,
++                                 self.cap_ambient)
++
++    def open_record(self, path: str):
++        return open(path, "w", encoding="utf-8")
++
++    def write_record(self, handle, data: dict) -> None:
++        # The real Sys truncates and rewrites, so a second write (adding the
++        # exec errno) replaces the document rather than appending to it.
++        handle.seek(0)
++        handle.truncate()
++        json.dump(data, handle, sort_keys=True, indent=2)
++        handle.write("\n")
++        handle.flush()
++
++    def execvp(self, program: str, argv: list[str]) -> None:
++        """Model the kernel's exec permission decision.
++
++        ``execvp`` in the shim only returns normally when the exec succeeded (in
++        reality the image is replaced); a refusal raises ``OSError`` with the
++        kernel's errno.
++        """
++        self.calls.append("execvp")
++        self.exec_argv = list(argv)
++        self.exec_allowed = self._may_exec()
++        self.exec_effective = self.cap_effective
++        self.exec_permitted = self.cap_permitted
++        if not self.exec_allowed:
++            raise OSError(errno.EACCES, "Permission denied")
++
++    # --- exec permission ---------------------------------------------------
++    def _may_exec(self) -> bool:
++        if self.cap_effective & (1 << self.CAP_DAC_OVERRIDE):
++            return True
++        mode = self.file_mode
++        if self.euid == self.file_uid:
++            return bool(mode & 0o100)
++        for gid in {self.gid, *self.groups}:
++            if gid == self.file_gid:
++                return bool(mode & 0o010)
++        return bool(mode & 0o001)
++
++
++class ChildProcessLike(Exception):
++    """Retained for the setpriv model: it never uses the real shim."""
++
++    def __init__(self, allowed: bool) -> None:
++        self.allowed = allowed
++        self.errno = None if allowed else errno.EACCES
++        self.strerror = "allowed" if allowed else "Permission denied"
++        super().__init__(self.strerror)
++
++
++def proc_status_vector(uid: int, gid: int, groups, inh: int, prm: int,
++                       eff: int, bnd: int, amb: int) -> str:
++    """A truthful /proc/self/status body; only the vectors vary."""
++    return (
++        "Name:\tuid_exec\n"
++        f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
++        f"Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n"
++        f"Groups:\t{' '.join(str(group) for group in groups)}\n"
++        f"CapInh:\t{inh:016x}\n"
++        f"CapPrm:\t{prm:016x}\n"
++        f"CapEff:\t{eff:016x}\n"
++        f"CapBnd:\t{bnd:016x}\n"
++        f"CapAmb:\t{amb:016x}\n"
+     )
+-    expect_eq(root[root.index("--reuid") + 1], "0", "root probe is uid 0")
+-    expect("--groups" in root, "root probe can open the 0660 socket via the group")
++
++
++class SetprivModel(KernelModel):
++    """The round-7 ``setpriv`` shape: uid drop with ``PR_SET_KEEPCAPS``.
++
++    ``setpriv`` must keep the permitted set alive across the uid change to be
++    able to rewrite the bounding/inheritable/ambient sets as the root it no
++    longer is.  It then re-applies, through ``capng_apply(CAPNG_SELECT_BOTH)``,
++    the capability state it captured while the process was still root — which
++    includes the full effective set.  That restored effective set, not the child
++    image, is what the kernel's ``execve`` permission check consults.
++    """
++
++    def __init__(self, *, file_uid: int, file_gid: int, file_mode: int,
++                 final_mask: int) -> None:
++        super().__init__(file_uid=file_uid, file_gid=file_gid,
++                         file_mode=file_mode)
++        self.final_mask = final_mask
++        self.captured_effective = self.cap_effective
++
++    def setresgid(self, gid: int) -> None:
++        self.calls.append("setresgid")
++        self.gid = gid
++        self.egid = gid
++
++    def setresuid(self, uid: int) -> None:
++        # PR_SET_KEEPCAPS: permitted survives the uid change (SECBIT_KEEP_CAPS).
++        self.calls.append("setresuid")
++        self.keep_caps = True
++        self.cap_permitted = self.FULL_MASK
++        self.uid = uid
++        self.euid = uid
++
++    def drop_bounding(self, keep_mask: int) -> None:
++        self.calls.append("capng bounding")
++        self.cap_bounding = keep_mask
++
++    def apply_capability_options(self) -> None:
++        """capng_apply(CAPNG_SELECT_BOTH): re-apply the captured sets."""
++        self.calls.append("capng_apply")
++        self.cap_bounding = self.final_mask
++        self.cap_inheritable = self.final_mask
++        self.cap_permitted = self.final_mask
++        self.cap_ambient = self.final_mask
++        # The leak: the effective set re-applied is the captured one.
++        self.cap_effective = self.captured_effective
++
++
++def test_exec_shim_capability_semantics() -> None:
++    """Round 8: the vulnerable argv shape and the fixed shape, side by side."""
++    # The measured Team2 run-6 target: `0700 root:root` copy of /usr/bin/true,
++    # executed by uid 61003 with no shared group.  The round-7 shape left
++    # CAP_DAC_OVERRIDE effective at the exec decision.
++    vulnerable = SetprivModel(file_uid=0, file_gid=0, file_mode=0o700,
++                              final_mask=0)
++    vulnerable.setresgid(uc.WRONG_GID)
++    vulnerable.setresuid(uc.WRONG_UID)
++    vulnerable.drop_bounding(0)
++    vulnerable.apply_capability_options()
++    try:
++        vulnerable.execvp("/opt/staged/probe", ["probe"])
++    except ChildProcessLike:
++        pass
++    expect_eq(vulnerable.exec_allowed, True,
++              "the round-7 setpriv shape DOES execute the 0700 root:root file "
++              "as 61003 (the run-6 leak)")
++    expect_eq(vulnerable.exec_effective != 0, True,
++              "the leak is a live effective set at the execve decision, not in "
++              "the child (CapEff would read 0 after exec)")
++    expect_eq(vulnerable.cap_bounding, 0,
++              "the round-7 shape really did empty the bounding set, so bounding "
++              "alone is proven insufficient")
++
++    # The fixed shape: the real shim, with the model standing in for the kernel.
++    model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++    rc = ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                          program="/opt/staged/probe", args=[],
++                          sys_layer=model)
++    expect_eq(rc, ue.EXIT_EXEC_DENIED,
++              "the reviewed shim is refused (EACCES) on the 0700 root:root file")
++    expect_eq(model.exec_effective, 0,
++              "no effective capability is live at the shim's execve decision")
++    expect_eq(model.exec_permitted, 0,
++              "no permitted capability is live at the shim's execve decision")
++    expect_eq(model.cap_bounding, 0,
++              "the shim empties the whole bounding set, not just some bits")
++    expect_eq(model.cap_ambient, 0, "the shim clears the ambient set")
++    expect("execvp" in model.calls, "the shim really reaches the execve")
++
++    # Order matters: the bounding set can only be dropped while root, so every
++    # PR_CAPBSET_DROP must precede the uid transition and the execve.
++    first_uid = model.calls.index("setresuid")
++    drops = [index for index, call in enumerate(model.calls)
++             if call.startswith(f"prctl({ue.PR_CAPBSET_DROP},")]
++    expect_eq(len(drops), 41, "the shim drops every one of the 41 capability bits")
++    expect(all(index < first_uid for index in drops),
++           "every bounding-set drop happens before the uid transition")
++    expect(model.calls.index("setresgid") < first_uid,
++           "the gid is dropped before the uid, as the kernel requires")
++    expect(model.calls.index("execvp") > first_uid,
++           "the execve happens only after the verified drop")
++    expect_eq(model.no_new_privs, True, "the shim also sets no_new_privs")
++
++    # The guard/core roles are capless in *this* shim; Guard's CAP_BPF +
++    # CAP_NET_ADMIN come from the separate setpriv ambient hop, which verify-exec
++    # checks.  This shim must never hand them out.
++    for role, uid, gid, groups in (
++        ("guard", uc.GUARD_UID, uc.GUARD_GID, ()),
++        ("core", uc.CORE_UID, uc.CORE_GID, (uc.SHARED_GID,)),
++    ):
++        shared = KernelModel(file_uid=0, file_gid=uc.SHARED_GID,
++                             file_mode=0o750)
++        rc = ue.run_drop_exec(uid=uid, gid=gid, groups=groups,
++                              program="/opt/staged/probe", args=[],
++                              sys_layer=shared)
++        expect_eq(rc, 0, f"{role} may execute the 0750 root:61000 main stage")
++        expect_eq(shared.exec_effective, 0,
++                  f"{role} executes the main stage with no capabilities")
++
++    # 61003 is denied on the main stage but allowed on its own root:61003 stage.
++    denied = KernelModel(file_uid=0, file_gid=uc.SHARED_GID, file_mode=0o750)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=denied),
++              ue.EXIT_EXEC_DENIED,
++              "61003 is denied on the 0750 root:61000 main stage")
++    own = KernelModel(file_uid=0, file_gid=uc.WRONG_GID, file_mode=0o750)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=own),
++              0, "61003 may execute its own 0750 root:61003 client stage")
++    expect_eq(own.exec_effective, 0,
++              "61003 executes its own stage with no capabilities either")
++
++    # 61004 and root must still succeed via group 61000 (the negative peers the
++    # case depends on), and the 61002+61000 positive control the Team2
++    # discriminator measured as rc 0.
++    for role, uid, gid, groups in (
++        ("wrong-group", uc.WRONG_GROUP_UID, uc.WRONG_GROUP_GID, (uc.SHARED_GID,)),
++        ("root", 0, 0, (uc.SHARED_GID,)),
++        ("core", uc.CORE_UID, uc.CORE_GID, (uc.SHARED_GID,)),
++    ):
++        control = KernelModel(file_uid=0, file_gid=uc.SHARED_GID, file_mode=0o750)
++        expect_eq(ue.run_drop_exec(uid=uid, gid=gid, groups=groups,
++                                   program="/opt/staged/probe", args=[],
++                                   sys_layer=control),
++                  0, f"{role} succeeds on the main stage via group 61000")
++
++    # The fixture's own root:61006 stage is a positive too?  No: the fixture only
++    # runs python3 from /usr (world-executable).  Its verified drop is checked by
++    # the untrusted/child tests instead.
++    shared_exe = KernelModel(file_uid=0, file_gid=0, file_mode=0o755)
++    expect_eq(ue.run_drop_exec(uid=uc.FIXTURE_UID, gid=uc.FIXTURE_GID,
++                               groups=(uc.SHARED_GID,),
++                               program="/usr/bin/python3", args=[],
++                               sys_layer=shared_exe),
++              0, "the fixture role executes a world-executable interpreter")
++
++    # The on-disk record is what the gate consumes, so its exact contents are
++    # part of the contract: mode, verified state, the kernel errno on a denial,
++    # and the measured vectors.
++    with tempfile.TemporaryDirectory() as tmp:
++        record = Path(tmp) / "denied.exec.json"
++        denied_model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++        ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                         program="/opt/staged/probe", args=[],
++                         record_path=str(record), sys_layer=denied_model)
++        saved = json.loads(record.read_text())
++        expect_eq(saved.get("mode"), "drop-exec",
++                  "the on-disk pre-exec record names drop-exec")
++        expect_eq(saved.get("verified"), True,
++                  "the on-disk record states the mechanism was verified")
++        expect_eq(saved.get("exec_errno"), errno.EACCES,
++                  "the on-disk record carries the kernel's denial errno")
++        expect_eq(saved.get("caps_int", {}).get("CapEff"), 0,
++                  "the on-disk record carries an empty CapEff")
++        expect_eq(saved.get("uid"), [uc.WRONG_UID] * 4,
++                  "the on-disk record carries the measured uid")
++
++        ok_record = Path(tmp) / "allowed.exec.json"
++        allowed_model = KernelModel(file_uid=0, file_gid=uc.SHARED_GID,
++                                    file_mode=0o750)
++        rc = ue.run_drop_exec(uid=uc.CORE_UID, gid=uc.CORE_GID,
++                              groups=(uc.SHARED_GID,),
++                              program="/opt/staged/probe", args=[],
++                              record_path=str(ok_record),
++                              sys_layer=allowed_model)
++        expect_eq(rc, 0, "the allowed role reaches the execve")
++        allowed_saved = json.loads(ok_record.read_text())
++        expect_eq(allowed_saved.get("verified"), True,
++                  "an allowed role still records its verified pre-exec state")
++        expect("exec_errno" not in allowed_saved,
++               "an allowed role records no denial errno")
++
++
++def test_exec_shim_refuses_unverified_state() -> None:
++    """Fail closed: an unverifiable mechanism must never become a permission."""
++    # A model whose uid transition does NOT clear the sets (i.e. a kernel or a
++    # launch shape where the mechanism does not hold) must abort with 125.
++    class LeakyModel(KernelModel):
++        def setresuid(self, uid: int) -> None:
++            self.calls.append("setresuid")
++            self.uid = uid
++            self.euid = uid
++
++    leaky = LeakyModel(file_uid=0, file_gid=0, file_mode=0o700)
++    rc = ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                          program="/opt/staged/probe", args=[],
++                          sys_layer=leaky)
++    expect_eq(rc, ue.EXIT_VERIFY_FAILED,
++              "kept capabilities abort the shim instead of being exec'd with")
++    expect("execvp" not in leaky.calls,
++           "the shim never reaches an execve it could not verify")
++
++    # A bounding-set drop that is refused must abort, not continue.
++    class RefusingModel(KernelModel):
++        def prctl(self, option: int, arg2: int = 0) -> int:
++            if option == ue.PR_CAPBSET_DROP:
++                raise OSError(errno.EPERM, "Operation not permitted")
++            return super().prctl(option, arg2)
++
++    refusing = RefusingModel(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=refusing),
++              ue.EXIT_VERIFY_FAILED,
++              "a refused bounding-set drop aborts the shim")
++
++    # Non-root input is refused before any syscall.
++    class NonRoot(KernelModel):
++        def geteuid(self) -> int:
++            return 1000
++
++    nonroot = NonRoot(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=nonroot),
++              ue.EXIT_VERIFY_FAILED,
++              "a non-root shim refuses to claim it dropped privileges")
++
++    # Only the reviewed lab ids are accepted: no general privilege-dropping tool.
++    for uid, gid in ((1000, 1000), (61007, 61007), (uc.WRONG_UID, 1234)):
++        model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++        expect_eq(ue.run_drop_exec(uid=uid, gid=gid, groups=(),
++                                   program="/opt/staged/probe", args=[],
++                                   sys_layer=model),
++                  ue.EXIT_VERIFY_FAILED,
++                  f"the shim refuses to drop to {uid}:{gid}")
++        expect("setresuid" not in model.calls,
++               f"the shim performs no syscall for the refused {uid}:{gid}")
++
++    # A record path that cannot be opened fails the run, not the exec.
++    class NoRecord(KernelModel):
++        def open_record(self, path: str):
++            raise OSError(errno.EACCES, "Permission denied")
++
++    norec = NoRecord(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               record_path="/tmp/x", sys_layer=norec),
++              ue.EXIT_VERIFY_FAILED,
++              "an unwritable record aborts the shim (the gate needs the record)")
++
++    # verify-exec (the Guard hop) refuses a wrong capability mask.
++    class StatusOnly(KernelModel):
++        def __init__(self, status: str) -> None:
++            super().__init__(file_uid=0, file_gid=0, file_mode=0o750)
++            self._status = status
++
++        def read_status(self) -> str:
++            return self._status
++
++    guard_mask = (1 << ue.CAP_BPF) | (1 << ue.CAP_NET_ADMIN)
++    correct = StatusOnly(proc_status_vector(uc.GUARD_UID, uc.GUARD_GID, [],
++                                            guard_mask, guard_mask, guard_mask,
++                                            guard_mask, guard_mask))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=correct),
++              0,
++              "verify-exec proceeds to the exec for the exact Guard mask")
++    expect_eq(correct.calls[-1], "execvp", "verify-exec reaches the execve")
++
++    zero_caps = StatusOnly(proc_status_vector(uc.GUARD_UID, uc.GUARD_GID, [], 0,
++                                              0, 0, 0, 0))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=zero_caps),
++              ue.EXIT_VERIFY_FAILED,
++              "verify-exec refuses a Guard process with no capabilities")
++    expect("execvp" not in zero_caps.calls,
++           "verify-exec does not exec an unverified Guard process")
++
++    with_sysadmin = StatusOnly(proc_status_vector(
++        uc.GUARD_UID, uc.GUARD_GID, [],
++        guard_mask | (1 << 21), guard_mask | (1 << 21),
++        guard_mask | (1 << 21), guard_mask, guard_mask))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=with_sysadmin),
++              ue.EXIT_VERIFY_FAILED,
++              "verify-exec refuses CAP_SYS_ADMIN on the Guard process")
++
++    bad_expect = StatusOnly(proc_status_vector(0, 0, [], 0, 0, 0, 0, 0))
++    expect_eq(ue.run_verify_exec(expect="zero", program="/lab/bin/x", args=[],
++                                 sys_layer=bad_expect),
++              0,
++              "verify-exec with expect=zero accepts an all-zero process")
++
++
++def test_exec_shim_cli_and_real_fail_closed() -> None:
++    """The shipped CLI contract, and the real helper on this non-root host."""
++    shim = HERE / "uid_exec.py"
++    # A missing `--` separator is a usage error, never an exec.
++    proc = subprocess.run([sys.executable, str(shim), "drop-exec",
++                           "--uid", "61006", "--gid", "61006",
++                           "/bin/true"], capture_output=True, text=True)
++    expect_eq(proc.returncode, 2, "the CLI requires the '--' separator")
++    proc = subprocess.run([sys.executable, str(shim)], capture_output=True,
++                          text=True)
++    expect_eq(proc.returncode, 2, "the CLI requires a mode")
++    proc = subprocess.run([sys.executable, str(shim), "drop-exec", "--",
++                           "/bin/true"], capture_output=True, text=True)
++    expect(proc.returncode, 2, "the CLI requires --uid/--gid")
++    proc = subprocess.run([sys.executable, str(shim), "bogus", "--",
++                           "/bin/true"], capture_output=True, text=True)
++    expect_eq(proc.returncode, 2, "the CLI refuses an unknown mode")
++
++    # Genuine end-to-end fail-closed: this test process is not root, so the real
++    # helper must refuse (125) and must not exec anything.
++    if os.geteuid() != 0:
++        proc = subprocess.run([sys.executable, str(shim), "drop-exec",
++                               "--uid", "61006", "--gid", "61006",
++                               "--groups", "", "--", "/bin/echo",
++                               "SHOULD_NOT_RUN"],
++                              capture_output=True, text=True)
++        expect_eq(proc.returncode, 125,
++                  "the real shim fails closed when it is not root")
++        expect("SHOULD_NOT_RUN" not in proc.stdout,
++               "the real shim never execs the target when it cannot drop")
++        expect("euid 0" in proc.stderr,
++               "the real shim says why it refused")
++        proc = subprocess.run([sys.executable, str(shim), "verify-exec",
++                               "--expect", "zero", "--", "/bin/echo",
++                               "SHOULD_NOT_RUN"], capture_output=True,
++                              text=True)
++        expect_eq(proc.returncode, 125,
++                  "the real verify-exec fails closed as a normal user")
++        expect("SHOULD_NOT_RUN" not in proc.stdout,
++               "the real verify-exec never execs an unverified process")
++
++
++def test_exec_shim_real_proc_parsing() -> None:
++    """Parse this process's *real* /proc/self/status, not a fixture.
++
++    No privilege is needed and nothing is executed: the point is that the shim's
++    parser and judge consume real kernel output.  A normal unprivileged process
++    here has zero permitted/effective capabilities but a non-empty bounding set,
++    so the shim's zero expectation must refuse it — which is exactly the check
++    that would catch "the bounding set was never cleared".
++    """
++    real = Path("/proc/self/status").read_text(encoding="utf-8")
++    status = ue.parse_status(real)
++    expect_eq(len(status.get("uid") or []), 4,
++              "the real /proc/self/status yields four Uid fields")
++    expect_eq(len(status.get("gid") or []), 4,
++              "the real /proc/self/status yields four Gid fields")
++    for key in ue.CAP_KEYS:
++        expect(isinstance(status["caps_int"].get(key), int),
++               f"the real /proc/self/status yields a numeric {key}")
++    # This test process is not root: Blocked/effective must be empty, and the
++    # bounding set of a normal host process is not.
++    expect_eq(status["caps_int"].get("CapEff"), 0,
++              "the real test process has an empty effective set")
++    expect_eq(ue.caps_problems(status, 0) != [], True,
++              "the shim refuses a real process that still has a bounding set")
++    expect(any("CapBnd" in problem for problem in ue.caps_problems(status, 0)),
++           "the refusal names the non-empty CapBnd")
++    # The root expectation records rather than judges the permitted/effective
++    # sets, but still requires an emptied bounding and ambient set.
++    expect(any("CapBnd" in problem for problem in ue.caps_problems(status, None)),
++           "the root expectation still refuses a non-empty bounding set")
++
++
++def test_in_process_drop_verification() -> None:
++    """61003/61005 drop in process to read their helper; that drop is verified.
++
++    Those two roles cannot traverse the `0750 root:61000` lab root to read the
++    helper, so root starts the helper and drops before any path access.  The
++    drop is the same kernel transition the exec shim relies on, so it is held to
++    the same standard: if permitted/effective are non-empty, the probe aborts
++    instead of reporting a filesystem denial it did not really measure.
++    """
++    expect_eq(up.drop_cap_problems({"CapPrm": 0, "CapEff": 0}), [],
++              "a genuinely capless in-process drop is accepted")
++    leaked = up.drop_cap_problems({"CapPrm": 0, "CapEff": 1 << 1})
++    expect(leaked != [], "a surviving CAP_DAC_OVERRIDE is refused")
++    expect(any("CAP_DAC_OVERRIDE" in problem for problem in leaked),
++           "the refusal names CAP_DAC_OVERRIDE")
++    expect(up.drop_cap_problems({"CapPrm": 1 << 8, "CapEff": 0}) != [],
++           "a surviving CAP_SETPCAP in permitted is refused")
++    expect(up.drop_cap_problems(None) != [],
++           "an unreported capability state is refused (fail closed)")
++    expect(up.drop_cap_problems({"CapPrm": 0}) != [],
++           "a missing CapEff measurement is refused")
++    expect(up.drop_cap_problems({"CapPrm": "0", "CapEff": 0}) != [],
++           "a non-numeric capability vector is refused")
++
++    if ux is not None:
++        expect(hasattr(ux, "_drop_cap_problems"),
++               "uid_connect exposes the same drop verification")
++        expect_eq(ux._drop_cap_problems({"CapPrm": 0, "CapEff": 0}), [],
++                  "uid_connect accepts a capless drop")
++        connect_leak = ux._drop_cap_problems({"CapPrm": 0, "CapEff": 1 << 21})
++        expect(connect_leak != [], "uid_connect refuses a surviving CAP_SYS_ADMIN")
++        expect(any("CAP_SYS_ADMIN" in problem for problem in connect_leak),
++               "uid_connect names CAP_SYS_ADMIN")
++        expect(ux._drop_cap_problems(None) != [],
++               "uid_connect fails closed when the drop reported nothing")
++
++
++def test_launch_argv_capability_verified() -> None:
++    """Round 8: no role may exec after setpriv rewrote its capability state.
++
++    Team2 run 6 measured uid 61003 executing a `0750 root:61000` stage with
++    `rc=0` under the round-7 argv, because `setpriv` restores the effective set
++    it captured while root.  This is the regression guard: the shape that leaked
++    must be refused, and every shipped role must carry the verifying shim.
++    """
++    shim = uc.exec_shim_path(LAB)
++    cases = {
++        "guard": uc.guard_launch_argv("/lab/bin/hydra-guard",
++                                      f"{LAB}/guard/guard.toml", lab_root=LAB),
++        "core": uc.core_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++            guard_socket=f"{LAB}/run/guard.sock",
++            database=f"{LAB}/core/core.sqlite3", key=f"{LAB}/core/jwt.pem",
++            snapshot=f"{LAB}/core/snapshot.json", listen="127.0.0.1:28080",
++            origin="https://localhost:28080"),
++        "probe-wrong-uid": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_UID,
++            gid=uc.WRONG_GID, supplementary=(),
++            guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "probe-wrong-group": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_GROUP_UID,
++            gid=uc.WRONG_GROUP_GID, supplementary=(uc.SHARED_GID,),
++            guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "probe-root": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=0, gid=0,
++            supplementary=(uc.SHARED_GID,), guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "fixture": uc.fixture_launch_argv(
++            "/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++            tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
++            log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready"),
++        "untrusted": uc.no_cap_launch_argv(
++            "sleep", ["5"], uid=uc.UNTRUSTED_UID, gid=uc.UNTRUSTED_GID,
++            supplementary=(), lab_root=LAB),
++    }
++    for role, argv in cases.items():
++        expect_eq(uc.launcher_problems(argv, role=role), [],
++                  f"{role} launch argv proves a capless exec decision")
++        expect(shim in argv, f"{role} launch argv carries the reviewed exec shim")
++
++    # The exact round-7 shape the Team2 run-6 measurement defeated.
++    legacy_core = [
++        "setpriv", "--reuid", "61002", "--regid", "61002",
++        "--groups", "61000", "--bounding-set=-all", "--inh-caps=-all",
++        "--ambient-caps=-all", "--nnp", "--", "/lab/bin/hydra-core",
++    ]
++    legacy_problems = uc.launcher_problems(legacy_core, role="core")
++    expect(legacy_problems != [],
++           "the round-7 setpriv capability argv is refused (it leaked "
++           "CAP_DAC_OVERRIDE at the execve decision)")
++    expect(any("exec shim" in problem for problem in legacy_problems),
++           "the refusal names the missing exec shim")
++
++    legacy_guard = [
++        "setpriv", "--reuid", "61001", "--regid", "61000", "--clear-groups",
++        "--bounding-set=-all,+bpf,+net_admin", "--inh-caps=+bpf,+net_admin",
++        "--ambient-caps=+bpf,+net_admin", "--nnp", "--", "/lab/bin/hydra-guard",
++        "--config", f"{LAB}/guard/guard.toml",
++    ]
++    expect(uc.launcher_problems(legacy_guard, role="guard") != [],
++           "the round-7 Guard argv is refused (its exec decision was unverified)")
++
++    # A shim that is not a verified hop must not be accepted either.
++    expect(uc.launcher_problems(
++        ["python3", shim, "verify-exec", "--expect", "zero", "--", "/lab/bin/x"],
++        role="core") != [],
++        "verify-exec is refused unless setpriv did the ambient work")
++    expect(uc.launcher_problems(
++        ["python3", shim, "drop-exec", "--uid", "61002", "--gid", "61002",
++         "--groups", "", "--", "/lab/bin/x"], role="core") == [],
++        "drop-exec is accepted as the single privilege drop")
++    expect(uc.launcher_problems([], role="core") != [], "an empty argv is refused")
++    expect(uc.launcher_problems(["/lab/bin/hydra-core"], role="core") != [],
++           "an argv without the shim is refused")
+ 
+ 
+ def test_secret_scanner() -> None:
+@@ -1415,23 +2094,30 @@
+ 
+ def test_core_argv_group_semantics() -> None:
+     core = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+     )
+-    expect("--groups" in core, "Core argv has --groups when supplementary is set")
++    expect_eq(core[core.index("--groups") + 1], str(uc.SHARED_GID),
++              "Core argv carries the shared group when supplementary is set")
+     expect("--clear-groups" not in core,
+-           "Core argv never combines --groups with --clear-groups")
++           "Core argv never passes --clear-groups")
+     core_none = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+         supplementary=(),
+     )
+-    expect("--clear-groups" in core_none, "Core argv clears groups when none are set")
+-    expect("--groups" not in core_none, "Core argv has no --groups when none are set")
++    expect_eq(core_none[core_none.index("--groups") + 1], "",
++              "Core argv carries an empty group list when none are set")
++    expect_eq(core_none.count("--groups"), 1,
++              "Core argv carries exactly one group option")
++    expect("--clear-groups" not in core_none,
++           "Core argv never passes --clear-groups")
++    expect_eq(uc.launcher_problems(core_none, role="core"), [],
++              "the group-less Core shape still proves a capless exec decision")
+ 
+ 
+ def test_capture_gate_uses_db_cursor() -> None:
+@@ -1515,23 +2201,29 @@
+     if fn is None:
+         bad("uid_config.fixture_launch_argv is implemented", "missing (RED)")
+         return
+-    argv = fn("/lab/fixture/fixture.py", subnet="10.213.76", tcp_port=21080,
+-               udp_port=21090, out_of_scope_port=21999,
++    argv = fn("/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++               tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
+                log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready")
+-    expect_eq(argv[0], "setpriv", "fixture launch uses setpriv")
+-    expect_eq(argv[argv.index("--reuid") + 1], str(uc.FIXTURE_UID),
+-              "fixture reuid is the fixture uid")
+-    expect_eq(argv[argv.index("--regid") + 1], str(uc.FIXTURE_GID),
++    expect_eq(argv[0], "python3", "fixture launch starts python3")
++    expect_eq(argv[1], uc.exec_shim_path(LAB),
++              "fixture launch runs the reviewed exec shim")
++    expect_eq(argv[2], "drop-exec", "fixture launch uses the drop-exec shim")
++    expect_eq(argv[argv.index("--uid") + 1], str(uc.FIXTURE_UID),
++              "fixture uid is the fixture uid")
++    expect_eq(argv[argv.index("--gid") + 1], str(uc.FIXTURE_GID),
+               "fixture keeps its own primary gid")
+-    expect("--groups" in argv and argv[argv.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "fixture gets the shared group as a supplementary group")
+-    expect("--clear-groups" not in argv,
+-           "fixture never combines --groups with --clear-groups")
+-    expect("--bounding-set=-all" in argv, "fixture bounding set is empty")
+-    expect("--inh-caps=-all" in argv, "fixture inheritable caps empty")
+-    expect("--ambient-caps=-all" in argv, "fixture ambient caps empty")
++    expect_eq(argv[argv.index("--groups") + 1], str(uc.SHARED_GID),
++              "fixture gets the shared group as a supplementary group")
++    expect("--clear-groups" not in argv, "fixture never passes --clear-groups")
++    expect("setpriv" not in argv,
++           "fixture never relies on setpriv capability rewriting")
++    expect(not any(token.startswith(("--bounding-set", "--inh-caps", "--ambient-caps"))
++                   for token in argv),
++           "fixture argv carries no setpriv capability options")
+     expect(not any("+bpf" in item or "+net_admin" in item for item in argv),
+            "fixture receives no capability")
++    expect_eq(argv[argv.index("--") + 1], "python3",
++              "fixture drops first and only then execs the interpreter")
+     expect("server" in argv, "fixture runs the server mode")
+     expect(argv[argv.index("--bind") + 1] == "10.213.76.1",
+            "fixture binds the case address")
+@@ -1539,12 +2231,14 @@
+     expect(argv[argv.index("--ready") + 1] == "/lab/fixture/ready",
+            "fixture readiness path")
+     # A caller may still ask for no supplementary group (unit coverage only).
+-    bare = fn("/lab/fixture/fixture.py", subnet="10.213.76", tcp_port=21080,
+-              udp_port=21090, out_of_scope_port=21999,
++    bare = fn("/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++              tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
+               log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready",
+               supplementary=())
+-    expect("--clear-groups" in bare, "fixture launch can clear groups when asked")
+-    expect("--groups" not in bare, "fixture launch never emits both group flags")
++    expect_eq(bare[bare.index("--groups") + 1], "",
++              "fixture launch can clear groups when asked")
++    expect_eq(bare.count("--groups"), 1,
++              "fixture launch carries exactly one group option")
+ 
+ 
+ # Clean-host content for the six observations the producer always writes
+@@ -1776,17 +2470,35 @@
+     expect_eq(fn(mountinfo, "/opt")["result"], "ok",
+               "exec mount: the /opt mount itself is covered")
+ 
++    def row_for(role: str, stage: str, outcome: str, **overrides) -> dict:
++        uid = {"root": 0, "guard": uc.GUARD_UID, "core": uc.CORE_UID,
++               "wrong-uid": uc.WRONG_UID}[role]
++        gid = {"root": 0, "guard": uc.GUARD_GID, "core": uc.CORE_GID,
++               "wrong-uid": uc.WRONG_GID}[role]
++        zero = {"CapInh": 0, "CapPrm": 0, "CapEff": 0, "CapAmb": 0, "CapBnd": 0}
++        row = {
++            "role": role, "stage": stage, "expected": outcome,
++            "uid": uid, "gid": gid,
++            "rc": 0 if outcome == "allowed" else 126,
++            "pre_exec": {
++                "mode": "drop-exec", "expect": "zero", "verified": True,
++                "ok": True, "problems": [],
++                "uid": [uid] * 4, "gid": [gid] * 4, "caps_int": dict(zero),
++                **({} if outcome == "allowed" else {"exec_errno": errno.EACCES}),
++            },
++        }
++        row["pre_exec"].update(overrides.pop("pre_exec", {}))
++        row.update(overrides)
++        return row
++
+     def spec(**overrides):
+         data = {
+             "mount": {"result": "ok"},
+             "helper": {"source_sha256": "a" * 64, "staged_sha256": "a" * 64,
+                        "source": "/usr/bin/true"},
+             "cleanup": {"exec_root_gone": True, "client_root_gone": True},
+-            "roles": [
+-                {"role": role, "stage": stage,
+-                 "rc": 0 if outcome == "allowed" else 126}
+-                for role, stage, outcome in up.EXEC_STAGE_ROLES
+-            ],
++            "roles": [row_for(role, stage, outcome)
++                      for role, stage, outcome in up.EXEC_STAGE_ROLES],
+         }
+         data.update(overrides)
+         return data
+@@ -1796,6 +2508,7 @@
+     expect_eq(good["ok"], True, "exec verdict: the reviewed role matrix passes")
+     expect_eq(good["problems"], [], "exec verdict: no problems on the clean matrix")
+ 
++    # The regression Team2 run 6 actually measured: 61003/main executes.
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+         if row["role"] == "wrong-uid" and row["stage"] == "main":
+@@ -1806,19 +2519,76 @@
+     expect(any("wrong-uid/main" in problem for problem in bad_main["problems"]),
+            "exec verdict: names the wrong-uid/main role")
+ 
++    # A live CAP_DAC_OVERRIDE at the exec decision is now a first-class failure,
++    # even when the measured rc looks like a denial.
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+-        if row["role"] == "guard":
+-            row["rc"] = 126
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "caps_int": {**row["pre_exec"]["caps_int"],
++                                           "CapEff": 1 << 1}}
++    leaked = verdict(spec(roles=rows))
++    expect_eq(leaked["ok"], False,
++              "exec verdict: a live CAP_DAC_OVERRIDE at the exec decision fails")
++    expect(any("CAP_DAC_OVERRIDE" in problem for problem in leaked["problems"]),
++           "exec verdict: the leak names CAP_DAC_OVERRIDE")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "caps_int": {**row["pre_exec"]["caps_int"],
++                                           "CapBnd": 1 << 21}}
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+-              "exec verdict: a denied allowed role is a failure")
++              "exec verdict: a non-empty bounding set at the exec decision fails")
+ 
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+         if row["role"] == "guard":
+-            row["rc"] = 124
++            row["pre_exec"] = {**row["pre_exec"], "verified": False,
++                              "ok": False, "problems": ["mechanism unavailable"]}
++    unverified = verdict(spec(roles=rows))
++    expect_eq(unverified["ok"], False,
++              "exec verdict: an unverified mechanism fails closed")
++    expect(any("mechanism unavailable" in problem for problem in unverified["problems"]),
++           "exec verdict: the unverified reason is surfaced")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = None
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+-              "exec verdict: a timeout is never an allowed exec")
++              "exec verdict: a missing pre-exec record is a failure")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "uid": [uc.WRONG_UID] * 4}
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a pre-exec uid that differs from the role is a failure")
++
++    # A denial must be EACCES/EPERM, not a generic non-zero rc.
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"], "exec_errno": errno.EPERM}
++    expect_eq(verdict(spec(roles=rows))["ok"], True,
++              "exec verdict: EPERM is an accepted filesystem denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"], "exec_errno": errno.ENOENT}
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: ENOENT is not a permission denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["rc"] = 125
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a shim verification failure is never a denial")
+ 
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+@@ -1827,6 +2597,27 @@
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+               "exec verdict: a timeout is not a filesystem denial")
+ 
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["rc"] = 127
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a missing target is not a permission denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "guard":
++            row["rc"] = 126
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a denied allowed role is a failure")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "guard":
++            row["rc"] = 124
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a timeout is never an allowed exec")
++
+     expect_eq(verdict(spec(roles=spec()["roles"][:-1]))["ok"], False,
+               "exec verdict: a missing role is a failure")
+     duplicated = spec()["roles"] + [dict(spec()["roles"][0])]
+@@ -1887,6 +2678,12 @@
+         test_fixture_launch_argv,
+         test_host_capture_verify,
+         test_exec_stage_decisions,
++        test_launch_argv_capability_verified,
++        test_in_process_drop_verification,
++        test_exec_shim_real_proc_parsing,
++        test_exec_shim_capability_semantics,
++        test_exec_shim_refuses_unverified_state,
++        test_exec_shim_cli_and_real_fail_closed,
+     ):
+         test()
+     print(f"\n{CHECKS} checks, {FAILS} failed")
+--- pre/test_shell.sh	2026-12-06 11:26:54.272142585 +0300
++++ post/test_shell.sh	2026-12-08 22:16:45.128653537 +0300
+@@ -58,7 +58,8 @@
+ 
+ FILES=(
+   "$HERE/driver.sh" "$HERE/uid_lib.sh" "$HERE/uid_config.py"
+-  "$HERE/uid_probe.py" "$HERE/uid_connect.py" "$HERE/uid_api.py" "$HERE/verify_uid.py"
++  "$HERE/uid_probe.py" "$HERE/uid_connect.py" "$HERE/uid_exec.py"
++  "$HERE/uid_api.py" "$HERE/verify_uid.py"
+   "$HERE/evidence/host-snapshot.sh"
+ )
+ 
+@@ -238,28 +239,26 @@
+   --listen 127.0.0.1:28080 --origin https://localhost:28080)
+ core_line=" ${argv_core[*]} "
+ case "$core_line" in
+-  *" --reuid $CORE_UID "*) ok "Core argv reuid=$CORE_UID" ;;
+-  *) bad "Core argv reuid=$CORE_UID" ;;
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec "*) \
++    ok "Core is started by the reviewed privilege-drop shim" ;;
++  *) bad "Core is started by the reviewed privilege-drop shim (got '$core_line')" ;;
+ esac
+ case "$core_line" in
+-  *" --groups $SHARED_GID "*) ok "Core argv supplementary shared gid" ;;
+-  *) bad "Core argv supplementary shared gid" ;;
++  *" --uid $CORE_UID --gid $CORE_GID "*) ok "Core drop uid/gid is 61002:61002" ;;
++  *) bad "Core drop uid/gid is 61002:61002" ;;
+ esac
+ case "$core_line" in
+-  *" --clear-groups "*) bad "Core argv does not combine --groups with --clear-groups" ;;
+-  *) ok "Core argv does not combine --groups with --clear-groups" ;;
++  *" --groups $SHARED_GID -- "*) ok "Core drop carries the shared supplementary group" ;;
++  *) bad "Core drop carries the shared supplementary group" ;;
+ esac
+ case "$core_line" in
+-  *" --bounding-set=-all "*) ok "Core bounding set empty" ;;
+-  *) bad "Core bounding set empty" ;;
++  *"setpriv"*) bad "Core argv never relies on setpriv capability rewriting" ;;
++  *) ok "Core argv never relies on setpriv capability rewriting" ;;
+ esac
+ case "$core_line" in
+-  *" --inh-caps=-all "*) ok "Core inheritable empty" ;;
+-  *) bad "Core inheritable empty" ;;
+-esac
+-case "$core_line" in
+-  *" --ambient-caps=-all "*) ok "Core ambient empty" ;;
+-  *) bad "Core ambient empty" ;;
++  *"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "Core argv carries no setpriv capability options" ;;
++  *) ok "Core argv carries no setpriv capability options" ;;
+ esac
+ case "$core_line" in
+   *"+bpf"*|*"+net_admin"*) bad "Core argv never grants kernel caps" ;;
+@@ -278,12 +277,12 @@
+   --origin https://localhost:28081)
+ wrong_line=" ${argv_wrong[*]} "
+ case "$wrong_line" in
+-  *" --reuid $WRONG_UID "*) ok "wrong-uid probe reuid=$WRONG_UID" ;;
+-  *) bad "wrong-uid probe reuid=$WRONG_UID" ;;
++  *" --uid $WRONG_UID --gid $WRONG_GID "*) ok "wrong-uid probe drops to 61003:61003" ;;
++  *) bad "wrong-uid probe drops to 61003:61003" ;;
+ esac
+ case "$wrong_line" in
+-  *" --groups "*) bad "wrong-uid probe has no shared group" ;;
+-  *) ok "wrong-uid probe has no shared group" ;;
++  *" --groups  -- "*) ok "wrong-uid probe has no supplementary group" ;;
++  *) bad "wrong-uid probe has no supplementary group" ;;
+ esac
+ 
+ argv_wrong_group=()
+@@ -293,8 +292,8 @@
+   --origin https://localhost:28081)
+ wrong_group_line=" ${argv_wrong_group[*]} "
+ case "$wrong_group_line" in
+-  *" --groups $SHARED_GID "*) ok "wrong-group probe has the shared group" ;;
+-  *) bad "wrong-group probe has the shared group" ;;
++  *" --groups $SHARED_GID -- "*) ok "wrong-group probe has the shared group" ;;
++  *) bad "wrong-group probe has the shared group (got '$wrong_group_line')" ;;
+ esac
+ 
+ argv_root=()
+@@ -304,7 +303,7 @@
+   --origin https://localhost:28081)
+ root_line=" ${argv_root[*]} "
+ case "$root_line" in
+-  *" --reuid 0 "*) ok "root probe is uid 0" ;;
++  *" --uid 0 --gid 0 "*) ok "root probe is uid 0" ;;
+   *) bad "root probe is uid 0" ;;
+ esac
+ 
+@@ -316,12 +315,12 @@
+   --lab-root /run/hydra-guard-uid-aaaaaaaa)
+ connect_line=" ${argv_connect[*]} "
+ case "$connect_line" in
+-  *" --reuid $WRONG_UID "*) ok "connect probe reuid=$WRONG_UID" ;;
+-  *) bad "connect probe reuid=$WRONG_UID" ;;
++  *" --uid $WRONG_UID --gid $WRONG_GID "*) ok "connect probe drops to 61003:61003" ;;
++  *) bad "connect probe drops to 61003:61003" ;;
+ esac
+ case "$connect_line" in
+-  *" --groups "*) bad "connect probe wrong-uid has no shared group" ;;
+-  *) ok "connect probe wrong-uid has no shared group" ;;
++  *" --groups  -- "*) ok "connect probe wrong-uid has no supplementary group" ;;
++  *) bad "connect probe wrong-uid has no supplementary group" ;;
+ esac
+ case "$connect_line" in
+   *"/lab/tools/uid_connect.py"*) ok "connect probe runs uid_connect.py" ;;
+@@ -337,13 +336,43 @@
+   *) bad "connect probe is bounded" ;;
+ esac
+ 
+-# Core with no supplementary group must clear groups, not pass --groups.
++# The bootstrap splice: the reviewed prefix up to the program separator is
++# reused to run the password helper as the Core uid, so it must also be the
++# verified shim rather than a setpriv capability rewrite.
++bootstrap_prefix="$(python3 - "$HERE" <<'PY'
++import sys
++sys.path.insert(0, sys.argv[1])
++import uid_config
++argv = uid_config.core_launch_argv(
++    "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
++    socket="/lab/run/proxy.sock", guard_socket="/lab/run/guard.sock",
++    database="/lab/core/core.sqlite3", key="/lab/core/jwt.pem",
++    snapshot="/lab/core/snapshot.json", listen="127.0.0.1:28080",
++    origin="https://localhost:28080")
++prefix = []
++for token in argv:
++    prefix.append(token)
++    if token == "--":
++        break
++print(" ".join(prefix))
++PY
++) "
++case " $bootstrap_prefix " in
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec --uid 61002 --gid 61002 --groups 61000 -- "*) \
++    ok "the bootstrap prefix is the verified drop shim, not a setpriv shape" ;;
++  *) bad "the bootstrap prefix is the verified drop shim, not a setpriv shape (got '$bootstrap_prefix')" ;;
++esac
++case " $bootstrap_prefix " in
++  *"setpriv"*) bad "the bootstrap prefix never relies on setpriv capability rewriting" ;;
++  *) ok "the bootstrap prefix never relies on setpriv capability rewriting" ;;
++esac
+ core_none_line=" $(python3 - "$HERE" <<'PY'
+ import sys
+ sys.path.insert(0, sys.argv[1])
+ import uid_config
+ print(" ".join(uid_config.core_launch_argv(
+-    "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
++    "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
++    socket="/lab/run/proxy.sock",
+     guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+     key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
+     listen="127.0.0.1:28080", origin="https://localhost:28080",
+@@ -351,12 +380,12 @@
+ PY
+ ) "
+ case "$core_none_line" in
+-  *" --clear-groups "*) ok "Core argv clears groups when none are set" ;;
+-  *) bad "Core argv clears groups when none are set" ;;
++  *" --groups  -- "*) ok "Core argv renders an empty group list when none are set" ;;
++  *) bad "Core argv renders an empty group list when none are set" ;;
+ esac
+ case "$core_none_line" in
+-  *" --groups "*) bad "Core argv has no --groups when none are set" ;;
+-  *) ok "Core argv has no --groups when none are set" ;;
++  *"--clear-groups"*) bad "Core argv never emits --clear-groups" ;;
++  *) ok "Core argv never emits --clear-groups" ;;
+ esac
+ 
+ # ---------------------------------------------------------------------------
+@@ -939,25 +968,22 @@
+ # ---------------------------------------------------------------------------
+ 
+ numeric_argv=()
++EXEC_SHIM="$HERE/uid_exec.py"
++export EXEC_SHIM
+ mapfile -d '' -t numeric_argv < <(numeric_launch_argv 61001 61000 "" /lab/tools/uid_probe.py)
+ numeric_line=" ${numeric_argv[*]} "
+ case "$numeric_line" in
+-  *" --reuid 61001 --regid 61000 --clear-groups "*) \
+-    ok "numeric launch uses the bare numeric uid/gid and clears groups" ;;
+-  *) bad "numeric launch uses the bare numeric uid/gid and clears groups" ;;
+-esac
+-case "$numeric_line" in
+-  *" --groups "*) bad "numeric launch never combines --groups with --clear-groups" ;;
+-  *) ok "numeric launch never combines --groups with --clear-groups" ;;
++  *" python3 $HERE/uid_exec.py drop-exec --uid 61001 --gid 61000 --groups  -- "*) \
++    ok "numeric launch drops through the reviewed exec shim" ;;
++  *) bad "numeric launch drops through the reviewed exec shim (got '$numeric_line')" ;;
+ esac
+ case "$numeric_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp "*) \
+-    ok "numeric launch drops every capability" ;;
+-  *) bad "numeric launch drops every capability" ;;
++  *"setpriv"*) bad "numeric launch never relies on setpriv capability rewriting" ;;
++  *) ok "numeric launch never relies on setpriv capability rewriting" ;;
+ esac
+ case "$numeric_line" in
+-  *"+bpf"*|*"+net_admin"*|*"-all,+"*) bad "numeric launch adds no capability" ;;
+-  *) ok "numeric launch adds no capability" ;;
++  *" --groups "*) ok "numeric launch passes exactly one group option" ;;
++  *) bad "numeric launch passes exactly one group option" ;;
+ esac
+ case "$numeric_line" in
+   *"/lab/tools/uid_probe.py self-identity"*) \
+@@ -968,12 +994,12 @@
+ mapfile -d '' -t numeric_argv_groups < <(numeric_launch_argv 61002 61002 61000 /lab/tools/uid_probe.py)
+ numeric_groups_line=" ${numeric_argv_groups[*]} "
+ case "$numeric_groups_line" in
+-  *" --groups 61000 "*) ok "numeric launch sets the supplementary group when given" ;;
++  *" --groups 61000 -- "*) ok "numeric launch sets the supplementary group when given" ;;
+   *) bad "numeric launch sets the supplementary group when given" ;;
+ esac
+ case "$numeric_groups_line" in
+-  *" --clear-groups "*) bad "numeric launch uses --groups xor --clear-groups" ;;
+-  *) ok "numeric launch uses --groups xor --clear-groups" ;;
++  *"--clear-groups"*) bad "numeric launch never emits --clear-groups" ;;
++  *) ok "numeric launch never emits --clear-groups" ;;
+ esac
+ 
+ # Stray and duplicate rows are refused by the production recorder.
+@@ -1097,30 +1123,36 @@
+ 
+ fixture_argv=()
+ mapfile -d '' -t fixture_argv < <(python3 "$HERE/uid_config.py" fixture-argv \
+-  --script /lab/fixture/fixture.py --subnet 10.213.76 --tcp-port 21080 \
++  --script /lab/fixture/fixture.py --lab-root /run/hydra-guard-uid-aaaaaaaa \
++  --subnet 10.213.76 --tcp-port 21080 \
+   --udp-port 21090 --out-of-scope-port 21999 --log /lab/fixture/server.jsonl \
+   --ready /lab/fixture/ready --max-seconds 900 2>/dev/null)
+ fixture_line=" ${fixture_argv[*]} "
+ case "$fixture_line" in
+-  *" --reuid 61006 --regid 61006 --groups 61000 "*) \
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec "*) \
++    ok "fixture launch runs the reviewed privilege-drop shim" ;;
++  *) bad "fixture launch runs the reviewed privilege-drop shim (got '$fixture_line')" ;;
++esac
++case "$fixture_line" in
++  *" --uid 61006 --gid 61006 --groups 61000 -- "*) \
+     ok "fixture launch keeps its own gid and adds the shared group" ;;
+   *) bad "fixture launch keeps its own gid and adds the shared group (got '$fixture_line')" ;;
+ esac
+ case "$fixture_line" in
+-  *" --clear-groups "*) bad "fixture launch never combines --groups with --clear-groups" ;;
+-  *) ok "fixture launch never combines --groups with --clear-groups" ;;
++  *"--clear-groups"*) bad "fixture launch never emits --clear-groups" ;;
++  *) ok "fixture launch never emits --clear-groups" ;;
+ esac
+ case "$fixture_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp "*) \
+-    ok "fixture launch drops every capability" ;;
+-  *) bad "fixture launch drops every capability" ;;
++  *"setpriv"*|*"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "fixture launch never relies on setpriv capability rewriting" ;;
++  *) ok "fixture launch never relies on setpriv capability rewriting" ;;
+ esac
+ case "$fixture_line" in
+   *"+bpf"*|*"+net_admin"*) bad "fixture launch adds no capability" ;;
+   *) ok "fixture launch adds no capability" ;;
+ esac
+ case "$fixture_line" in
+-  *" /lab/fixture/fixture.py server --bind 10.213.76.1 --tcp-port 21080 "*) \
++  *" -- python3 /lab/fixture/fixture.py server --bind 10.213.76.1 --tcp-port 21080 "*) \
+     ok "fixture launch targets the staged script with the case ports" ;;
+   *) bad "fixture launch targets the staged script with the case ports" ;;
+ esac
+@@ -1153,11 +1185,10 @@
+ 
+ def argv_groups(line):
+     parts = line.split()
+-    if "--clear-groups" in parts:
++    if "--groups" not in parts:
+         return []
+-    if "--groups" in parts:
+-        return [int(g) for g in parts[parts.index("--groups") + 1].split(",") if g]
+-    return []
++    value = parts[parts.index("--groups") + 1]
++    return [int(g) for g in value.split(",") if g and g != "--"]
+ 
+ def perm_bits(entry):
+     mode = entry[3]
+@@ -1296,6 +1327,34 @@
+ else
+   ok "exec stage: the client root does not use the shared group"
+ fi
++# The exec stage must not be measured until the shim has exec'd: a /proc read
++# during the shim window describes the root interpreter, not the dropped role.
++# This is exercised against a real process, not a fixture.
++sleep_shim=$$
++wait_for_exec_shim_done "$sleep_shim" 1 \
++  && ok "exec-shim wait returns for an already-exec'd process" \
++  || bad "exec-shim wait returns for an already-exec'd process"
++if ( exec sleep 5 ) & then
++  shim_pid=$!
++  if wait_for_exec_shim_done "$shim_pid" 1; then
++    ok "exec-shim wait does not block a process whose cmdline has no shim"
++  else
++    bad "exec-shim wait does not block a process whose cmdline has no shim"
++  fi
++  kill "$shim_pid" 2>/dev/null || true
++  wait "$shim_pid" 2>/dev/null || true
++fi
++if wait_for_exec_shim_done "" 1; then
++  bad "exec-shim wait refuses an empty pid"
++else
++  ok "exec-shim wait refuses an empty pid"
++fi
++if wait_for_exec_shim_done 999999 1; then
++  bad "exec-shim wait times out for a pid that never ran a shim"
++else
++  ok "exec-shim wait times out for a pid that never ran a shim"
++fi
++
+ owner_probe="$tmp/ownerprobe"
+ mkdir -p "$owner_probe"
+ chmod 0750 "$owner_probe"
+@@ -1375,14 +1434,14 @@
+ mapfile -d '' -t exec_argv < <(exec_stage_argv 61001 61000 "" /opt/stage/exec-probe)
+ exec_line=" ${exec_argv[*]} "
+ case "$exec_line" in
+-  *"setpriv --reuid 61001 --regid 61000 --clear-groups "*) \
+-    ok "exec argv: guard drops to 61001:61000 with an explicit clear" ;;
+-  *) bad "exec argv: guard drops to 61001:61000 with an explicit clear" ;;
++  *" python3 $EXEC_SHIM drop-exec --uid 61001 --gid 61000 --groups  -- "*) \
++    ok "exec argv: guard drops to 61001:61000 with no supplementary group" ;;
++  *) bad "exec argv: guard drops to 61001:61000 with no supplementary group (got '$exec_line')" ;;
+ esac
+ case "$exec_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- /opt/stage/exec-probe"*) \
+-    ok "exec argv: every capability is dropped and only the fixed helper runs" ;;
+-  *) bad "exec argv: every capability is dropped and only the fixed helper runs" ;;
++  *"setpriv"*|*"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "exec argv: never relies on setpriv capability rewriting" ;;
++  *) ok "exec argv: never relies on setpriv capability rewriting" ;;
+ esac
+ case "$exec_line" in
+   *"+bpf"*|*"+net_admin"*) bad "exec argv: no capability is added" ;;
+@@ -1391,12 +1450,12 @@
+ mapfile -d '' -t exec_argv_core < <(exec_stage_argv 61002 61002 61000 /opt/stage/exec-probe)
+ exec_core_line=" ${exec_argv_core[*]} "
+ case "$exec_core_line" in
+-  *" --groups 61000 "*) ok "exec argv: core carries the shared group" ;;
+-  *) bad "exec argv: core carries the shared group" ;;
++  *" --groups 61000 -- "*) ok "exec argv: core carries the shared group" ;;
++  *) bad "exec argv: core carries the shared group (got '$exec_core_line')" ;;
+ esac
+ case "$exec_core_line" in
+-  *" --clear-groups "*) bad "exec argv: core never combines --groups and --clear-groups" ;;
+-  *) ok "exec argv: core never combines --groups and --clear-groups" ;;
++  *"--clear-groups"*) bad "exec argv: core never emits --clear-groups" ;;
++  *) ok "exec argv: core never emits --clear-groups" ;;
+ esac
+ 
+ exec_probe_root="$tmp/execprobe"
+@@ -1421,6 +1480,28 @@
+   ok "exec pin: a missing staged file is refused"
+ fi
+ 
++# Stub runners write the same row shape as the production runner: the measured
++# rc plus the shim's pre-exec capability record.  They never execute anything.
++stub_exec_row() {
++  local uid="$1" gid="$2" groups="$3" rc="$4" out="$5" errno_value="$6"
++  python3 - "$uid" "$gid" "$groups" "$rc" "$out" "$errno_value" <<'PY'
++import json, sys
++uid, gid, groups, rc, out, errno_value = sys.argv[1:]
++uid_i, gid_i = int(uid), int(gid)
++groups_i = [int(g) for g in groups.split(",") if g]
++record = {
++    "mode": "drop-exec", "expect": "zero" if uid_i else "root",
++    "expect_mask": 0, "verified": True, "ok": True, "problems": [],
++    "uid": [uid_i] * 4, "gid": [gid_i] * 4, "groups": groups_i,
++    "caps_int": {k: 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd")},
++}
++if int(rc) != 0 and errno_value:
++    record["exec_errno"] = int(errno_value)
++row = {"rc": int(rc), "uid": uid_i, "gid": gid_i, "groups": groups_i,
++       "pre_exec": record}
++json.dump(row, open(out, "w", encoding="utf-8"), sort_keys=True, indent=2)
++PY
++}
+ stub_exec_runner() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
+   case "$uid:$binary" in
+@@ -1428,16 +1509,12 @@
+     61003:*client*) rc=0 ;;
+     *) rc=0 ;;
+   esac
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  stub_exec_row "$uid" "$gid" "$groups" "$rc" "$out" 13
+   return 0
+ }
+ stub_exec_runner_bad() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
+-  case "$uid:$binary" in
+-    61003:*main*) rc=0 ;;
+-    *) rc=0 ;;
+-  esac
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  stub_exec_row "$uid" "$gid" "$groups" 0 "$out" ""
+   return 0
+ }
+ 
+@@ -1466,10 +1543,42 @@
+ rows = json.load(open(sys.argv[1], encoding="utf-8"))["roles"]
+ by = {(row["role"], row["stage"]): row for row in rows}
+ assert by[("wrong-uid", "main")]["rc"] == 0
++assert by[("wrong-uid", "main")]["pre_exec"]["ok"] is True
+ PY
+ [ "$?" -eq 0 ] && ok "exec probe: a 61003 main-stage success is captured, not hidden" \
+   || bad "exec probe: a 61003 main-stage success is captured, not hidden"
+ 
++# A runner that omits the pre-exec record must be refused, not treated as a pass.
++stub_exec_runner_no_record() {
++  local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
++  case "$uid:$binary" in
++    61003:*main*) rc=126 ;;
++    *) rc=0 ;;
++  esac
++  printf '{"rc": %d, "uid": %s, "gid": %s}\n' "$rc" "$uid" "$gid" > "$out"
++  return 0
++}
++exec_stage_run_probe "$exec_probe_root/main" "$exec_probe_root/client" \
++  stub_exec_runner_no_record "$exec_probe_root/roles-norec.json" \
++  || bad "exec probe: the no-record role run completes"
++python3 - "$exec_probe_root/roles-norec.json" "$HERE" <<'PY'
++import json, sys
++rows = json.load(open(sys.argv[1], encoding="utf-8"))["roles"]
++sys.path.insert(0, sys.argv[2])
++import uid_probe as up
++spec = {
++    "mount": {"result": "ok"},
++    "helper": {"source_sha256": "a" * 64, "staged_sha256": "a" * 64},
++    "cleanup": {"exec_root_gone": True, "client_root_gone": True},
++    "roles": rows,
++}
++verdict = up.exec_stage_verdict(spec)
++assert verdict["ok"] is False, verdict
++assert any("no verified pre-exec capability record" in p for p in verdict["problems"]), verdict
++PY
++[ "$?" -eq 0 ] && ok "exec verdict: a missing pre-exec record is fail-closed" \
++  || bad "exec verdict: a missing pre-exec record is fail-closed"
++
+ sha="$(sha256sum /bin/true | cut -d' ' -f1)"
+ python3 - "$exec_probe_root/spec.json" "$exec_probe_root/roles.json" "$sha" <<'PY'
+ import json, sys
+@@ -1891,7 +2000,7 @@
+   bad "start_fixture succeeds with a correct ready document"
+ fi
+ case " $(tr '\n' ' ' < "$fixture_case/argv.txt") " in
+-  *" --reuid 61006 --regid 61006 --groups 61000 "*) \
++  *" drop-exec --uid 61006 --gid 61006 --groups 61000 -- "*) \
+     ok "start_fixture launches the fixture with the shared group" ;;
+   *) bad "start_fixture launches the fixture with the shared group" ;;
+ esac
+--- /dev/null	2026-12-06 02:00:59.607207389 +0300
++++ post/uid_exec.py	2026-12-08 22:16:45.126575141 +0300
+@@ -0,0 +1,530 @@
++#!/usr/bin/env python3
++"""Capability-verified privilege-drop exec shim for the distinct-UID lab.
++
++Why this exists (measured, not inferred)
++----------------------------------------
++``setpriv(1)`` drops uid/gid *and* rewrites the capability sets in one process.
++To do that it must keep the permitted set alive across the uid change
++(``PR_SET_KEEPCAPS``) and then re-apply the in-memory capability state
++(``capng_apply(CAPNG_SELECT_BOTH)``); that re-apply restores the *effective*
++set it captured while the process was still root.  The kernel's exec permission
++check (``inode_permission`` -> ``MAY_EXEC`` -> ``capable(CAP_DAC_OVERRIDE)``)
++therefore runs with a live ``CAP_DAC_OVERRIDE`` even though the new image starts
++with ``CapEff=0``.  The leak is at the ``execve`` decision, not in the child.
++
++Team2 run 6 measured exactly that: the reviewed
++``--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp`` argv executed a
++``0700 root:root`` copy of ``/usr/bin/true`` as uid 61003 (``rc=0``) while the
++child's own ``/proc/self/status`` showed ``CapEff=0``, and an in-process
++``setgid``/``setuid``/``execv`` (the kernel clears permitted+effective on the
++uid transition) was refused with ``EACCES``.  See
++``/tmp/opencode/team2-identity-run6-20261208-w66ibh6u/logs/discriminator-setpriv-vs-setuid.log``.
++
++Kernel semantics this shim relies on (stable, documented)
++---------------------------------------------------------
++* ``capabilities(7)``: ``P'(permitted) = (P(inheritable) & F(inheritable)) |
++  (F(permitted) & cap_bset) | P'(ambient)`` and ``P'(effective) =
++  F(effective) ? P'(permitted) : P'(ambient)``.  For a file with no file
++  capabilities and no setuid/setgid bit, ``F(*)`` is empty, so an empty
++  inheritable/ambient set yields an empty permitted/effective set in the new
++  image.
++* ``cap_emulate_setxuid()`` (``security/commoncap.c``): a transition away from
++  uid 0 clears ``cap_permitted`` and ``cap_effective`` unless
++  ``SECBIT_KEEP_CAPS`` is set.  ``setpriv`` needs that securebit; this shim
++  does not, so the transition itself is what zeroes the two sets.
++* ``prctl(PR_CAPBSET_DROP)`` needs ``CAP_SETPCAP`` *effective*, so the bounding
++  set can only be emptied while the process is still root.
++* The ambient set may only contain capabilities that are already in both the
++  permitted and the inheritable set.  Guard therefore cannot get
++  ``CAP_BPF+CAP_NET_ADMIN`` from this shim (setting the inheritable set needs
++  ``CAP_SETPCAP``); it keeps the reviewed ``setpriv`` ambient mechanism and this
++  shim verifies the result.
++
++Modes
++-----
++``drop-exec``   Starts as root.  Empties the bounding set, clears the ambient
++                set, then drops supplementary groups, gid and uid.  The kernel
++                clears permitted+effective on the uid transition, so the
++                ``execve`` that follows is decided without any capability.  The
++                shim re-reads its own ``/proc/self/status`` and refuses to exec
++                unless every vector is exactly zero, and it writes that measured
++                state as the pre-exec record the verdict consumes.
++``verify-exec`` Starts as the already-dropped uid (``setpriv`` did the ambient
++                work).  Verifies the exact expectation (``zero`` or ``guard``)
++                and refuses to exec otherwise.  Used for the Guard role, whose
++                only allowed state is ``CAP_BPF+CAP_NET_ADMIN`` in all five
++                vectors.
++
++Exit codes
++----------
++``125``  the mechanism could not be verified (never treated as a denial)
++``126``  the target exec was refused (``EACCES``/``EPERM``/``ENOEXEC``/...)
++``127``  the target path does not exist (``ENOENT``/``ENOTDIR``)
++
++Nothing here widens a mode, mounts anything, creates an account, sets a file
++capability or leaves global state behind.  The only write is the optional
++record file, opened as root before the drop.
++"""
++
++from __future__ import annotations
++
++import argparse
++import ctypes
++import json
++import os
++import sys
++from pathlib import Path
++
++# linux/capability.h indexes used by this lab.
++CAP_NET_ADMIN = 12
++CAP_BPF = 39
++CAP_KEYS = ("CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd")
++
++CAP_NAMES = {
++    0: "CAP_CHOWN", 1: "CAP_DAC_OVERRIDE", 2: "CAP_DAC_READ_SEARCH",
++    3: "CAP_FOWNER", 4: "CAP_FSETID", 5: "CAP_KILL", 6: "CAP_SETGID",
++    7: "CAP_SETUID", 8: "CAP_SETPCAP", 9: "CAP_LINUX_IMMUTABLE",
++    10: "CAP_NET_BIND_SERVICE", 11: "CAP_NET_BROADCAST", 12: "CAP_NET_ADMIN",
++    13: "CAP_NET_RAW", 14: "CAP_IPC_LOCK", 15: "CAP_IPC_OWNER",
++    16: "CAP_SYS_MODULE", 17: "CAP_SYS_RAWIO", 18: "CAP_SYS_CHROOT",
++    19: "CAP_SYS_PTRACE", 20: "CAP_SYS_PACCT", 21: "CAP_SYS_ADMIN",
++    22: "CAP_SYS_BOOT", 23: "CAP_SYS_NICE", 24: "CAP_SYS_RESOURCE",
++    25: "CAP_SYS_TIME", 26: "CAP_SYS_TTY_CONFIG", 27: "CAP_MKNOD",
++    28: "CAP_LEASE", 29: "CAP_AUDIT_WRITE", 30: "CAP_AUDIT_CONTROL",
++    31: "CAP_SETFCAP", 32: "CAP_MAC_OVERRIDE", 33: "CAP_MAC_ADMIN",
++    34: "CAP_SYSLOG", 35: "CAP_WAKE_ALARM", 36: "CAP_BLOCK_SUSPEND",
++    37: "CAP_AUDIT_READ", 38: "CAP_PERFMON", 39: "CAP_BPF",
++    40: "CAP_CHECKPOINT_RESTORE",
++}
++
++# Capabilities that must never be effective at an exec decision in this lab.
++# The zero expectation already forbids them; they are listed separately so a
++# failure names the dangerous capability instead of "the mask differs".
++FORBIDDEN_AT_EXEC = (1, 2, 6, 7, 8, 19, 21)
++
++EXPECTATIONS = {
++    # Every dropped-privilege role must reach its execve with all five vectors
++    # empty.
++    "zero": 0,
++    # The Guard role keeps exactly the two reviewed kernel capabilities.
++    "guard": (1 << CAP_NET_ADMIN) | (1 << CAP_BPF),
++    # The `root` role is uid 0: it is the one identity the kernel cannot strip
++    # to zero, and the gate's claim for it is only "root may execute the main
++    # stage".  Its measured vectors are still recorded, never assumed, and no
++    # role denies on the strength of them.
++    "root": None,
++}
++
++# The lab only ever drops to these numeric ids.  Refusing anything else keeps
++# the helper from being repurposed as a general privilege-dropping tool.
++LAB_IDS = frozenset({0} | set(range(61000, 61007)))
++
++# prctl(2) option numbers (stable kernel ABI).
++PR_CAPBSET_DROP = 24
++PR_SET_NO_NEW_PRIVS = 38
++PR_CAP_AMBIENT = 47
++PR_CAP_AMBIENT_CLEAR_ALL = 4
++
++LAST_CAP_FALLBACK = 63
++
++EXIT_VERIFY_FAILED = 125
++EXIT_EXEC_DENIED = 126
++EXIT_EXEC_MISSING = 127
++
++
++def cap_names(value: int) -> list[str]:
++    return [CAP_NAMES.get(index, f"CAP_{index}")
++            for index in range(64) if value & (1 << index)]
++
++
++def parse_status(text: str) -> dict:
++    """Parse the identity/capability fields this lab measures."""
++    data: dict = {"uid": [], "gid": [], "groups": [], "caps": {}, "caps_int": {}}
++    for line in text.splitlines():
++        key, sep, rest = line.partition(":")
++        if not sep:
++            continue
++        value = rest.strip()
++        if key in ("Uid", "Gid"):
++            try:
++                data[key.lower()] = [int(item) for item in value.split()]
++            except ValueError:
++                data[key.lower()] = []
++        elif key == "Groups":
++            try:
++                data["groups"] = [int(item) for item in value.split()] if value else []
++            except ValueError:
++                data["groups"] = []
++        elif key in CAP_KEYS:
++            try:
++                data["caps_int"][key] = int(value, 16)
++            except ValueError:
++                data["caps_int"][key] = -1
++            data["caps"][key] = value
++    return data
++
++
++def caps_problems(status: dict, expect_mask: int | None) -> list[str]:
++    """Check the capability state the exec decision will use.
++
++    ``expect_mask`` is an exact mask, or ``None`` for the reviewed uid-0 role.
++    Root cannot be stripped by the kernel, so its permitted/effective sets are
++    *recorded* rather than judged -- but even root must have an empty bounding
++    set and an empty ambient set here, because this shim always empties them and
++    a non-empty one would mean the mechanism did not run.
++    """
++    problems: list[str] = []
++    caps = status.get("caps_int") or {}
++    for key in CAP_KEYS:
++        if key not in caps:
++            problems.append(f"{key} missing from /proc/self/status")
++            continue
++        if expect_mask is None:
++            if key in ("CapBnd", "CapAmb") and caps[key] != 0:
++                problems.append(
++                    f"{key}={caps[key]:#x} "
++                    f"({','.join(cap_names(caps[key])) or 'none'}) is not empty"
++                )
++            continue
++        if caps[key] != expect_mask:
++            problems.append(
++                f"{key}={caps[key]:#x} ({','.join(cap_names(caps[key])) or 'none'}) "
++                f"!= required {expect_mask:#x} "
++                f"({','.join(cap_names(expect_mask)) or 'none'})"
++            )
++    if expect_mask is None:
++        return problems
++    for key in ("CapPrm", "CapEff"):
++        value = caps.get(key)
++        if not isinstance(value, int):
++            continue
++        for index in FORBIDDEN_AT_EXEC:
++            if value & (1 << index):
++                problems.append(f"{key} carries {CAP_NAMES[index]}")
++    return problems
++
++
++def identity_problems(status: dict, *, uid: int, gid: int,
++                      groups: tuple[int, ...], expect_mask: int) -> list[str]:
++    """The full drop-exec expectation: ids, groups and every capability."""
++    problems: list[str] = []
++    real_uid = status.get("uid") or []
++    real_gid = status.get("gid") or []
++    if len(real_uid) != 4 or any(value != uid for value in real_uid):
++        problems.append(f"Uid {real_uid} != [{uid}, {uid}, {uid}, {uid}]")
++    if len(real_gid) != 4 or any(value != gid for value in real_gid):
++        problems.append(f"Gid {real_gid} != [{gid}, {gid}, {gid}, {gid}]")
++    if sorted(status.get("groups") or []) != sorted(set(groups)):
++        problems.append(f"Groups {status.get('groups')} != {sorted(set(groups))}")
++    problems.extend(caps_problems(status, expect_mask))
++    return problems
++
++
++class Sys:
++    """The real syscall layer.  Every call is injectable for the unit tests."""
++
++    def __init__(self) -> None:
++        self._libc = ctypes.CDLL(None, use_errno=True)
++
++    def geteuid(self) -> int:
++        return os.geteuid()
++
++    def prctl(self, option: int, arg2: int = 0) -> int:
++        ctypes.set_errno(0)
++        result = self._libc.prctl(
++            ctypes.c_int(option),
++            ctypes.c_ulong(arg2),
++            ctypes.c_ulong(0),
++            ctypes.c_ulong(0),
++            ctypes.c_ulong(0),
++        )
++        if result < 0:
++            error = ctypes.get_errno()
++            raise OSError(error, os.strerror(error))
++        return result
++
++    def read_last_cap(self) -> int:
++        try:
++            return int(Path("/proc/sys/kernel/cap_last_cap").read_text(
++                encoding="utf-8").strip())
++        except (OSError, ValueError):
++            return LAST_CAP_FALLBACK
++
++    def setgroups(self, groups) -> None:
++        os.setgroups(sorted(set(int(group) for group in groups)))
++
++    def setresgid(self, gid: int) -> None:
++        os.setresgid(gid, gid, gid)
++
++    def setresuid(self, uid: int) -> None:
++        os.setresuid(uid, uid, uid)
++
++    def read_status(self) -> str:
++        return Path("/proc/self/status").read_text(encoding="utf-8")
++
++    def open_record(self, path: str):
++        return open(path, "w", encoding="utf-8")
++
++    def write_record(self, handle, data: dict) -> None:
++        handle.seek(0)
++        handle.truncate()
++        json.dump(data, handle, sort_keys=True, indent=2)
++        handle.write("\n")
++        handle.flush()
++        os.fsync(handle.fileno())
++
++    def execvp(self, program: str, argv: list[str]) -> None:
++        os.execvp(program, argv)
++
++
++def _exec_exit_code(error: OSError) -> int:
++    if error.errno in (getattr(os, "ENOENT", 2), getattr(os, "ENOTDIR", 20)):
++        return EXIT_EXEC_MISSING
++    return EXIT_EXEC_DENIED
++
++
++def _record_base(mode: str, expect: str, target: str) -> dict:
++    return {
++        "mode": mode,
++        "expect": expect,
++        "expect_mask": EXPECTATIONS[expect],
++        "target": target,
++        "source": "/proc/self/status",
++        "verified": False,
++        "ok": False,
++        "problems": [],
++    }
++
++
++def _fill_measured(record: dict, status: dict) -> None:
++    record["uid"] = list(status.get("uid") or [])
++    record["gid"] = list(status.get("gid") or [])
++    record["groups"] = list(status.get("groups") or [])
++    record["caps"] = dict(status.get("caps") or {})
++    record["caps_int"] = dict(status.get("caps_int") or {})
++
++
++def run_drop_exec(*, uid: int, gid: int, groups: tuple[int, ...],
++                  program: str, args: list[str], record_path: str = "",
++                  sys_layer=None) -> int:
++    """Drop every privilege, verify it, then exec ``program``.
++
++    Returns only on failure; on success the process image is replaced.  The one
++    exception is the reviewed ``root`` role (uid 0): it keeps its own capability
++    sets because the kernel cannot strip uid 0, and the gate's only claim for it
++    is "root may execute the main stage".  It still empties the bounding and
++    ambient sets and still records the measured vectors, so nothing is assumed.
++    """
++    layer = sys_layer or Sys()
++    expect = "zero" if uid != 0 else "root"
++    record = _record_base("drop-exec", expect, program)
++    record["requested_uid"] = uid
++    record["requested_gid"] = gid
++    record["requested_groups"] = sorted(set(groups))
++
++    if layer.geteuid() != 0:
++        record["problems"] = ["drop-exec requires euid 0"]
++        print("uid_exec: drop-exec requires euid 0", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++    if uid not in LAB_IDS or gid not in LAB_IDS:
++        record["problems"] = [
++            f"refusing to drop to {uid}:{gid}; only the reviewed lab ids are allowed"
++        ]
++        for problem in record["problems"]:
++            print(f"uid_exec: {problem}", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++    if any(group not in LAB_IDS for group in groups):
++        record["problems"] = [
++            f"refusing supplementary groups {sorted(groups)}; "
++            "only the reviewed lab ids are allowed"
++        ]
++        for problem in record["problems"]:
++            print(f"uid_exec: {problem}", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++
++    handle = None
++    if record_path:
++        try:
++            handle = layer.open_record(record_path)
++        except OSError as error:
++            # Fail closed: a gate that cannot record its measurement must not
++            # silently become a permission.
++            print(f"uid_exec: cannot open the record {record_path}: {error}",
++                  file=sys.stderr)
++            return EXIT_VERIFY_FAILED
++
++    try:
++        layer.prctl(PR_SET_NO_NEW_PRIVS, 1)
++    except OSError as error:
++        record["problems"] = [f"PR_SET_NO_NEW_PRIVS failed: {error}"]
++        _finish(handle, record, layer)
++        _close(handle)
++        return EXIT_VERIFY_FAILED
++
++    # The bounding set can only be emptied while CAP_SETPCAP is still effective,
++    # i.e. before the uid transition.  `cap_last_cap` bounds the real index space;
++    # EINVAL only means the index is past it, so it is not an error.  Every real
++    # index must be dropped, and the status verification below is the authority.
++    drop_errors: list[str] = []
++    for index in range(layer.read_last_cap() + 1):
++        try:
++            layer.prctl(PR_CAPBSET_DROP, index)
++        except OSError as error:
++            if error.errno != getattr(os, "EINVAL", 22):
++                drop_errors.append(f"PR_CAPBSET_DROP({index}): {error}")
++    if drop_errors:
++        record["problems"] = drop_errors
++        _finish(handle, record, layer)
++        _close(handle)
++        return EXIT_VERIFY_FAILED
++
++    try:
++        layer.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
++    except OSError as error:
++        # Kernels without ambient support already have an empty ambient set;
++        # the status verification below is the authority either way.
++        if error.errno not in (getattr(os, "EINVAL", 22), getattr(os, "ENOSYS", 38)):
++            record["problems"] = [f"clearing the ambient set failed: {error}"]
++            _finish(handle, record, layer)
++            _close(handle)
++            return EXIT_VERIFY_FAILED
++
++    # Group/gid first, uid last.  For a non-root target this is the transition
++    # that makes the kernel clear cap_permitted and cap_effective
++    # (capabilities(7), cap_emulate_setxuid()).  For the root role no id actually
++    # changes, which is why its expectation is "record, do not judge".
++    try:
++        layer.setgroups(groups)
++        layer.setresgid(gid)
++        layer.setresuid(uid)
++    except OSError as error:
++        record["problems"] = [f"dropping groups/gid/uid failed: {error}"]
++        _finish(handle, record, layer)
++        _close(handle)
++        return EXIT_VERIFY_FAILED
++
++    try:
++        status = parse_status(layer.read_status())
++    except OSError as error:
++        record["problems"] = [f"cannot read /proc/self/status: {error}"]
++        _finish(handle, record, layer)
++        _close(handle)
++        return EXIT_VERIFY_FAILED
++
++    _fill_measured(record, status)
++    problems = identity_problems(status, uid=uid, gid=gid, groups=groups,
++                                expect_mask=EXPECTATIONS[expect])
++    record["problems"] = problems
++    record["verified"] = not problems
++    record["ok"] = not problems
++    _finish(handle, record, layer)
++    if problems:
++        _close(handle)
++        for problem in problems:
++            print(f"uid_exec: {problem}", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++
++    return _exec(layer, record, handle, program, args)
++
++
++def run_verify_exec(*, expect: str, program: str, args: list[str],
++                    sys_layer=None) -> int:
++    """Verify an already-dropped process, then exec ``program``."""
++    layer = sys_layer or Sys()
++    record = _record_base("verify-exec", expect, program)
++    try:
++        status = parse_status(layer.read_status())
++    except OSError as error:
++        record["problems"] = [f"cannot read /proc/self/status: {error}"]
++        return EXIT_VERIFY_FAILED
++
++    _fill_measured(record, status)
++    problems = caps_problems(status, EXPECTATIONS[expect])
++    record["problems"] = problems
++    record["verified"] = not problems
++    record["ok"] = not problems
++    if problems:
++        for problem in problems:
++            print(f"uid_exec: {problem}", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++
++    try:
++        layer.prctl(PR_SET_NO_NEW_PRIVS, 1)
++    except OSError as error:
++        print(f"uid_exec: PR_SET_NO_NEW_PRIVS failed: {error}", file=sys.stderr)
++        return EXIT_VERIFY_FAILED
++
++    return _exec(layer, record, None, program, args)
++
++
++def _finish(handle, record: dict, layer) -> None:
++    """Write the record.  The handle is kept open so a refused exec can add
++    the kernel's errno to the same document."""
++    if handle is None:
++        return
++    try:
++        layer.write_record(handle, record)
++    except OSError as error:  # pragma: no cover - defensive
++        print(f"uid_exec: cannot write the record: {error}", file=sys.stderr)
++
++
++def _close(handle) -> None:
++    if handle is None:
++        return
++    try:
++        handle.close()
++    except OSError:  # pragma: no cover - defensive
++        pass
++
++
++def _exec(layer, record: dict, handle, program: str, args: list[str]) -> int:
++    argv = [program, *args]
++    try:
++        layer.execvp(program, argv)
++    except OSError as error:
++        record["exec_errno"] = error.errno
++        record["exec_error"] = error.strerror or str(error)
++        _finish(handle, record, layer)
++        _close(handle)
++        print(f"uid_exec: exec {program} refused: {error}", file=sys.stderr)
++        return _exec_exit_code(error)
++    return 0  # pragma: no cover - execvp never returns on success
++
++
++def main(argv: list[str]) -> int:
++    if "--" not in argv:
++        print("uid_exec: a literal '--' must separate the shim options from the "
++              "program", file=sys.stderr)
++        return 2
++    split = argv.index("--")
++    head, tail = argv[:split], argv[split + 1:]
++    if not head:
++        print("uid_exec: a mode is required", file=sys.stderr)
++        return 2
++    if not tail:
++        print("uid_exec: a program is required after '--'", file=sys.stderr)
++        return 2
++
++    mode, options = head[0], head[1:]
++    if mode == "drop-exec":
++        parser = argparse.ArgumentParser(prog="uid_exec.py drop-exec")
++        parser.add_argument("--uid", type=int, required=True)
++        parser.add_argument("--gid", type=int, required=True)
++        parser.add_argument("--groups", default="")
++        parser.add_argument("--record", default="")
++        args = parser.parse_args(options)
++        groups = tuple(int(item) for item in args.groups.split(",") if item.strip())
++        return run_drop_exec(uid=args.uid, gid=args.gid, groups=groups,
++                             program=tail[0], args=tail[1:],
++                             record_path=args.record)
++    if mode == "verify-exec":
++        parser = argparse.ArgumentParser(prog="uid_exec.py verify-exec")
++        parser.add_argument("--expect", choices=sorted(EXPECTATIONS), required=True)
++        args = parser.parse_args(options)
++        return run_verify_exec(expect=args.expect, program=tail[0], args=tail[1:])
++    print(f"uid_exec: unknown mode {mode!r}", file=sys.stderr)
++    return 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,7 @@
+# Isolated kernel toolchain pin. The build script uses the same pins from an
+# isolated `$HOME/.guard-tools` install; this file documents them for rustup
+# users and must stay in sync with scripts/build-ebpf.sh.
+[toolchain]
+channel = "nightly-2026-10-23"
+profile = "minimal"
+components = ["rust-src"]

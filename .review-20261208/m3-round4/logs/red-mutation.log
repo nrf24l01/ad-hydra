@@ -1,0 +1,90 @@
+test_a_mismatched_sample_is_refused (test_round4_production.C1RealAckPins.test_a_mismatched_sample_is_refused) ... ok
+test_baseline_uses_the_real_ack_id_and_revision (test_round4_production.C1RealAckPins.test_baseline_uses_the_real_ack_id_and_revision) ... FAIL
+test_a_four_sample_case_is_accepted (test_round4_production.C2PerPathSequence.test_a_four_sample_case_is_accepted) ... FAIL
+test_a_wrong_sequence_file_is_refused (test_round4_production.C2PerPathSequence.test_a_wrong_sequence_file_is_refused) ... ok
+test_host_snapshot_is_the_14_entry_capture (test_round4_production.I10OrderingAndHost.test_host_snapshot_is_the_14_entry_capture) ... ok
+test_window_is_sampled_before_collector_release (test_round4_production.I10OrderingAndHost.test_window_is_sampled_before_collector_release) ... ok
+test_lab_root_precedes_positionals (test_round4_production.I3CompareArgOrder.test_lab_root_precedes_positionals) ... FAIL
+test_partial_cgroup_failure_is_removed (test_round4_production.I4PartialCgroupCleanup.test_partial_cgroup_failure_is_removed) ... ok
+test_state_is_kept_when_children_are_alive (test_round4_production.I5NoRemovalWhilePidsAlive.test_state_is_kept_when_children_are_alive) ... FAIL
+test_a_silent_accept_is_flagged (test_round4_production.I6DerivedFields.test_a_silent_accept_is_flagged) ... ok
+test_guard_result_fields_derive_from_history (test_round4_production.I6DerivedFields.test_guard_result_fields_derive_from_history) ... ok
+test_collector_observation_has_no_reconnect_bounded_duplicate (test_round4_production.I7NoDuplicateGate.test_collector_observation_has_no_reconnect_bounded_duplicate) ... FAIL
+test_a_sample_without_the_pinned_object_hash_is_ineligible (test_round4_production.I8ObjectAndNetns.test_a_sample_without_the_pinned_object_hash_is_ineligible) ... FAIL
+test_labnet_reports_a_real_freshness_flag (test_round4_production.I8ObjectAndNetns.test_labnet_reports_a_real_freshness_flag) ... ok
+test_burst_seconds_is_the_client_runtime (test_round4_production.I9BurstSeconds.test_burst_seconds_is_the_client_runtime) ... ok
+test_a_typed_probe_refusal_is_not_run (test_round4_production.NonBlocking.test_a_typed_probe_refusal_is_not_run) ... ok
+test_limits_samples_are_schema_validated (test_round4_production.NonBlocking.test_limits_samples_are_schema_validated) ... ok
+
+======================================================================
+FAIL: test_baseline_uses_the_real_ack_id_and_revision (test_round4_production.C1RealAckPins.test_baseline_uses_the_real_ack_id_and_revision)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 53, in test_baseline_uses_the_real_ack_id_and_revision
+    self.assertEqual(
+    ~~~~~~~~~~~~~~~~^
+        argv[argv.index("--expect-applied-revision") + 1], "2")
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '1' != '2'
+- 1
++ 2
+
+
+======================================================================
+FAIL: test_a_four_sample_case_is_accepted (test_round4_production.C2PerPathSequence.test_a_four_sample_case_is_accepted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 143, in test_a_four_sample_case_is_accepted
+    self.assertEqual(gate["status"], acceptance.PASS, gate)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'PASS'
+- FAIL
++ PASS
+ : {'name': 'samples', 'status': 'FAIL', 'detail': {'problems': ['saturation-baseline: sample.sequence 1 != filename 0', 'saturation-baseline: sample.sequence 2 != filename 0', 'saturation-baseline: sample.sequence 3 != filename 0']}}
+
+======================================================================
+FAIL: test_lab_root_precedes_positionals (test_round4_production.I3CompareArgOrder.test_lab_root_precedes_positionals)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 163, in test_lab_root_precedes_positionals
+    self.assertEqual(argv[3], "--lab-root")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '/tmp/m3-r4-i6q5nguq/hydra-mirror-saturati[56 chars]line' != '--lab-root'
+- /tmp/m3-r4-i6q5nguq/hydra-mirror-saturation-evidence-run-20261206/raw/host-before-saturation-baseline
++ --lab-root
+
+
+======================================================================
+FAIL: test_state_is_kept_when_children_are_alive (test_round4_production.I5NoRemovalWhilePidsAlive.test_state_is_kept_when_children_are_alive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 212, in test_state_is_kept_when_children_are_alive
+    self.assertTrue(staged.exists(),
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+                    "owned state was removed while PIDs were alive")
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : owned state was removed while PIDs were alive
+
+======================================================================
+FAIL: test_collector_observation_has_no_reconnect_bounded_duplicate (test_round4_production.I7NoDuplicateGate.test_collector_observation_has_no_reconnect_bounded_duplicate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 255, in test_collector_observation_has_no_reconnect_bounded_duplicate
+    self.assertNotIn("reconnect_bounded", observation)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'reconnect_bounded' unexpectedly found in {'listener_present': False, 'readonly_observation': True, 'unowned_host_target': False, 'root_parent_checked': True, 'sink_error_observed': False, 'reconnect_bounded': True, 'last_error_class': 'none'}
+
+======================================================================
+FAIL: test_a_sample_without_the_pinned_object_hash_is_ineligible (test_round4_production.I8ObjectAndNetns.test_a_sample_without_the_pinned_object_hash_is_ineligible)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-mutation-copy/test_round4_production.py", line 273, in test_a_sample_without_the_pinned_object_hash_is_ineligible
+    self.assertFalse(verdict["approved"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.184s
+
+FAILED (failures=6)
+MUTATION_EXIT=1

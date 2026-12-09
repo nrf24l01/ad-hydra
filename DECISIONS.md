@@ -756,3 +756,788 @@ is **UNMEASURED**; r14 is **NOT RUN**.
   concurrent barrier one transaction, failed/busy/rollback no cache entry, capture/durable bypass,
   clone/instance isolation, full-key byte bounds and both 36-byte/128-byte memory estimates. No
   Hydra, fixture, e2e, network or runtime was run by the implementer.
+
+## 043 — Guard-first delivery: Core+Guard default, shared capture crate, Guard/mirror contracts (2026-12-04)
+
+User-priority override recorded before/with implementation. The latest user direction makes
+Guard-first the delivery: Proxy is deprecated for *this* delivery, eBPF capture plus independent
+diagnostic mirroring are the focus, and the historical Proxy Gate 3 / throughput / visibility
+acceptance **no longer blocks Guard**. Those historical failures stay recorded and their
+thresholds are **not** relaxed; they are simply no longer a gate on Guard. Product truth is still
+`SPEC.md` §15, `docs/HYDRA_MULTI_BACKEND_SPEC.md`, ADR-041 and `REPOSITORY_STRUCTURE.md`. Plan:
+[`docs/guard-first-work-plan.md`](docs/guard-first-work-plan.md). Peer implementation notes:
+[`docs/guard-mirroring-implementation.md`](docs/guard-mirroring-implementation.md) (mirror domain +
+Guard engine), [`docs/guard-kernel-implementation.md`](docs/guard-kernel-implementation.md)
+(kernel ABI + object), [`docs/guard-ui-implementation.md`](docs/guard-ui-implementation.md)
+(frontend). No runtime, eBPF attach, capture fixture or e2e test was run locally; all privileged
+checks are **NOT RUN** until executed on the team1 VM under operator authorization. *(Dated
+2026-12-04 statement, preserved as written. For runtime placement the newer record applies: the
+2026-12-05 narrow authorization also covers Team2 for Guard-only lab tests — see DECISIONS046 D7
+and `docs/multi-backend-progress.md` §1.)*
+
+- **D1 — Core+Guard is a real default pair.** Core connects to the Guard's protected UDS, applies a
+  validated guard-scoped service snapshot, and reports the Guard's *own* applied revision. An absent
+  Guard is `installed: false`, never a fabricated connected backend, and never fails the control
+  plane. The Proxy path is unchanged and still compiled; no new Proxy feature/perf work is in scope.
+- **D2 — Shared capture crate (`crates/hydra-capture`).** The Proxy's approved bounded durable spool
+  (design §9) is extracted verbatim into `hydra-capture` and consumed by both data planes. The Proxy
+  re-exports the same types through its existing module path, so no Proxy call site or test changed
+  meaning. All 76 spool behavioural tests moved with import-only edits and pass unchanged under
+  `cargo test -p hydra-capture`. `hydra-capture` depends only on `hydra-wire` + serialization; it has
+  no networking, database, UI or app dependency (enforced by `check-architecture.py`). A
+  `test-support` feature exposes the deterministic spool helpers to another crate's test build; it is
+  never enabled in a production build. Core never spools and never depends on this crate.
+- **D3 — Guard contracts reuse canonical Proxy types.** `contracts/hydra/guard/v1/guard.proto`
+  (package `hydra.guard.v1`) imports `hydra/proxy/v1/proxy.proto` and **reuses** its common types
+  (`ServiceConfig`, `ApplyResult`, `EventBatch`, `AckCapture*`, `GetFlowHistory*`,
+  `GetCaptureBody*`, `InspectionMode`, `Transport`, `Direction`). Only genuinely new Guard
+  operations and Guard-only messages live in it (status/apply/capture-ACK + mirror apply/status).
+  `CaptureMessage` gains one additive `optional CaptureCoverage coverage = 35` (fields ended at 34);
+  no existing proxy field number is changed. Generated Rust is produced by the **same**
+  `hydra-wire` build into the **same** repository-relative `target/generated/hydra-wire` with the
+  same staging-rename publishing and exported `OUT_DIR` (DECISIONS040, ADR-041 §11 Option A). No
+  codegen rewrite, no hand-edited generated code, and the proxy module's output is unchanged by the
+  addition. `scripts/check-contracts.sh` now descriptor-checks both protos (guard with
+  `--include_imports`) and `check-architecture.py` asserts both canonical paths.
+- **D4 — Coverage is independent of parse state and verdict.** `CaptureCoverageState`
+  (`complete_for_scope`/`partial`/`gap`/`opaque`/`unknown`) is a separate domain type and wire field;
+  absence means `unspecified`, never `complete_for_scope`. A partial observation never supports a
+  definitive negative. The Proxy leaves coverage absent (it does not measure scope completeness);
+  only a Guard producer sets it.
+- **D5 — Source-aware durable storage.** `DurableBatch` carries a `CaptureSource {kind, instance_id}`;
+  the durable commit writes `capture_source(epoch, backend_kind, instance_id, …)` in the **same**
+  transaction as the rows and cursor, and `Traffic::capture_epoch_for(kind)` selects a producer's own
+  epoch. A mixed Proxy+Guard installation keeps two independent cursors; `capture_epoch()` keeps its
+  proxy meaning. Migrations: `0031_capture_source.sql` (traffic feature, depends on `capture_ack`),
+  `0032_mirroring.sql` (mirror policy/destination/status, config only, no payload),
+  `0033_backend_instance_identity.sql` (adds `backend_instances.last_instance_id`). Existing epochs
+  backfill as `proxy`. Core remains the only SQLite owner; Guard owns only bounded local state.
+- **D6 — Mirror control is Core policy only.** Core owns `MirrorPolicy`, destinations, desired/applied
+  revisions, actor attribution and audit (`modules/mirroring`, real authenticated CRUD under
+  `/api/v1/mirroring/*`). It never consumes the packet-rate mirror stream and never stores payload.
+  The Guard applies a validated `MirrorSnapshot` and owns queues/workers/collector connections/archive
+  bytes. Defaults are `enabled=false` and `metadata_only`; raw capture needs a separate, audited,
+  Core-owned `raw_content_approved` flag that a request body cannot set. A failed Guard apply is a
+  bounded status-history row and never advances `applied_revision`. `created_by`/`updated_by` come
+  from the authenticated actor, never from input.
+- **D7 — Honest status.** `/api/v1/system/guard` and the Guard `GuardStatus` separate applied
+  revision from capture health and from verdict; `supported_inspection_modes` never advertises
+  `STRICT_RESPONSE` (the domain `InspectionMode::is_available` and the capability matrix are the
+  source of truth). `tcx_probe`, `cleanup_verified`, ABI version and object SHA are reported only as
+  actually measured; `cleanup_verified` stays false until a real SIGKILL-detachment measurement.
+- **D8 — Verification scope of this change.** Static + non-network unit verification only:
+  `cargo check --workspace --all-targets`; `cargo test -p hydra-capture` (76), `-p hydra-wire` (44,
+  incl. coverage + mirror conversions), `-p hydra-guard` (185, peer-owned), `-p hydra-core --lib`
+  mirroring (8) / guard_client (7) / traffic (209) / proxy_client::capture (53);
+  `python3 scripts/check-architecture.py`; OpenAPI snapshot regenerated from the real handlers and
+  deterministic. **NOT RUN:** any Hydra runtime, eBPF load/attach/TCX probe, capture fixture, network
+  or e2e test, mirror collector/archive, SIGKILL cleanup, frontend browser, workspace-wide
+  `fmt`/`clippy -D warnings`/full test sweep (reserved for the integration pass after peer freeze).
+  `STRICT_RESPONSE`, FAST and SHADOW are not advertised as working beyond the domain capability
+  matrix; the first slice is OBSERVE only.
+
+## 044 — Core capture-session seam: injected data-plane transport for the shared durable consumer (2026-12-05)
+
+**Context.** The run-5 diagnosis
+(`/tmp/opencode/guard-core-ingest-diagnosis-20261204/report.md`) proved that the shared Core
+`CaptureConsumer` hard-wired the Proxy transport: on the Guard socket its first RPC was
+`hydra.proxy.v1.ProxyControl/GetStatus` and its stream would have been
+`hydra.proxy.v1.ProxyTelemetry/StreamTelemetry`, while `hydra-guard` serves only
+`hydra.guard.v1.*`. Every Guard capture session therefore ended `UNIMPLEMENTED` before a stream
+existed; the failure was logged at `debug`, so Core wrote no rows, no `capture_source`, no
+`capture_ack` and no WARN. The design already specified the missing piece
+(`docs/multi-backend-guard-capture-design.md` §7: a `CaptureSession` seam); only the `CaptureAck`
+half existed.
+
+**Decision.** Implement the designed seam by dependency injection, exactly like `CaptureAck`, in
+Core only:
+
+- `infrastructure/capture_session.rs` defines the backend-neutral `CaptureSession` trait
+  (`source() -> CaptureSource`, `readiness() -> CaptureReadiness`, `open(epoch, after,
+  max_batch_events) -> CaptureStream`) and the shared `CAPTURE_PROTOCOL_VERSION = 1`.
+  *(Superseded by the review-round-2 addendum below: `source()` is removed and readiness
+  carries the resolved source.)*
+- `infrastructure/proxy_client/session.rs` (`ProxyCaptureSession`) reproduces the pre-fix
+  behavior: Proxy UDS connect, `ProxyControl/GetStatus`, ready iff
+  `capture_protocol_version >= 1`, then `ProxyTelemetry/StreamTelemetry` with the same
+  version/epoch/cursor request.
+- `infrastructure/guard_client/session.rs` (`GuardCaptureSession`) uses `GuardControl/GetStatus`
+  and `GuardTelemetry/StreamTelemetry`. Readiness follows the Guard's own wire contract:
+  `capture.spool_epoch_id` non-empty **and** `!capture.halted`. The Guard has no
+  `capture_protocol_version` field and none is invented.
+- `CaptureConsumer` now takes `Arc<dyn CaptureSession>` and no longer names any generated gRPC
+  client. Epoch selection (`capture_epoch_for(session.source().kind)`), cursor resume, reorder
+  window, definitive gap proof, coalescing, commit-then-ACK and resync are unchanged. The writer
+  stamps the session's `CaptureSource`; both adapters report an empty `instance_id`, so committed
+  bytes are identical to before. *(Superseded for Guard by the review-round-2 addendum below: the
+  Guard stamps the advertised `instance_id`; the Proxy remains empty.)*
+- Both spawn sites construct their own session (`ProxyCaptureSession` / `GuardCaptureSession`);
+  `app.rs` is unchanged. `new_for_source` is removed with the enum branch it existed for.
+
+**Tradeoffs and limits (explicit).**
+
+- *Two connections per session instead of one.* `readiness()` connects + `GetStatus`, `open()`
+  connects + `StreamTelemetry`; the pre-fix code reused one channel for status and stream. The
+  adapters are stateless (no cached channel), which keeps them testable and avoids a
+  readiness/open ordering invariant. This changes connection count, not wire semantics, requests,
+  bounds or durability; each channel is dropped with the session. Accepted deliberately.
+- *`open()` returns a boxed `Stream`, not `tonic::Streaming`.* `tonic::Streaming` cannot be
+  constructed without a live HTTP/2 body, which would force every consumer test to bind a socket.
+  The adapters still return the generated client stream (`into_inner()` boxed); the consumer
+  already read a generic `Stream`.
+- *Failure visibility.* The session-failure log was `debug` only, which is why run 5 was silent.
+  The supervisor now logs **one** WARN per consecutive failure streak (first failure), then
+  `debug`; a successful session resets the streak. The WARN carries the same bounded tonic/io
+  error text already emitted at debug — no payload, no secret, no request body. This hunk is
+  small and independently revertible if review prefers to defer observability.
+- *Stale-epoch asymmetry was NOT fixed in this transport/identity slice (historical).*
+  `apps/hydra-guard/src/grpc/telemetry.rs` then rejected a non-empty `spool_epoch_id` that
+  differs from the current Guard epoch with `FAILED_PRECONDITION`, while the Proxy resets
+  `after = 0` and records a `spool_epoch_change` loss. After a Guard restart with a new epoch,
+  Core would have held the old committed epoch and every stream open would have been refused.
+  That was a Guard-side behavioral change plus its own tests and a **separate follow-up**; this
+  slice made no restart-recovery claim. The follow-up is now implemented and independently
+  reviewed (source-level only) — see the review-round-3 addendum below. This bullet is retained
+  as the truthful historical state of this slice, not erased.
+- *No scope expansion.* No proto, Guard, kernel, migration, contract or frontend change; no mode
+  enabled; no gate weakened; Core remains the only SQLite owner and the data path still never
+  blocks on Core/gRPC/SQLite.
+
+**Dependency direction.** The seam is a leaf in `infrastructure`: it depends on the shared
+`hydra-domain`/`hydra-wire` types and the existing `modules::traffic::CaptureSource` data type, and
+on no generated client, no SQLite and no other adapter. Both adapters depend on the seam; the
+adapters do not depend on each other for the session. This is the same infrastructure→modules
+import direction that `proxy_client` already uses (it imports `modules::services`,
+`modules::traffic`, `modules::flags`); no crate boundary or data-plane→Core import is added. The
+pre-existing `GuardCaptureAck` reuses `proxy_client::capture::CaptureAck` and the shared
+`CaptureConsumer` by design ("reuse the real consumer, no fork"), unchanged by this decision.
+
+**Verification (static + non-network only).** `cargo check -p hydra-core --all-targets`,
+`cargo clippy -p hydra-core --all-targets -- -D warnings`, `cargo fmt -p hydra-core -- --check`,
+`python3 scripts/check-architecture.py`; the new socket-free tests (injected session selection,
+per-source resume, readiness gate, rate-bounded WARN helper, typed Proxy/Guard readiness) run
+green; the temp-UDS Guard/Proxy wire tests are compiled (`--no-run`) but **NOT RUN** under the
+local-runtime restriction. RED is proven by compiling the same tests against the pre-fix files
+(`E0432 unresolved import crate::infrastructure::capture_session`). Runtime acceptance is a
+separate team1 task and is **NOT RUN** here. `scripts/check-contracts.sh` is **NOT RUN** because
+it executes the Core binary and no proto/OpenAPI surface changed.
+
+### 044 addendum — review round 1 (2026-12-05): evidence fixes only, no product change
+
+Independent review `/tmp/opencode/core-guard-ingest-review-20261205/report.md` returned
+conditional APPROVE with I1–I5. Disposition:
+
+- **I1 is rejected on byte evidence, not accepted.** `repository.rs:1843` already reads
+  `LEFT JOIN capture_source s ON s.epoch=a.spool_epoch_id` (no spaces around `=`); the reported
+  `s.epo.spool_epoch_id` is the `s.epoch` + `=a.` sequence with `=a` lost in text rendering
+  (hex `73 2e 65 70 6f 63 68 3d 61 2e …`). No product SQL was changed. The valid part of I1 —
+  a non-discriminating fixture — is fixed by a Proxy-newest mixed fixture that asserts both
+  source epochs/cursors, a companion test that proves a kind-agnostic query fails on it, and a
+  test that executes the exact product query literal extracted from source.
+- **I2** is closed by a fresh, empty `CARGO_TARGET_DIR` build with the kache wrapper explicitly
+  disabled (`RUSTC_WRAPPER=`, `CC/CXX/HOST_CC/HOST_CXX` unwrapped), offline and sequential, with
+  the test-binary path taken from `cargo --message-format=json`.
+- **I3** is closed by recording and asserting the Guard `StreamTelemetry` request
+  (`capture_protocol_version`, `spool_epoch_id`, `after_sequence`, `max_events_per_batch`) for
+  both a fresh and a resumed source, and by making the not-ready test prove no stream was sent.
+- **I4** stays VM-pending; **I5** removes the VM-rebuild instruction in favour of copy + hash
+  verification with a GLIBC ≥ 2.39 preflight.
+- **M3 accepted as a documented limitation:** the failure-streak counter resets on any `Ok(())`,
+  so alternating open-then-EOF/open-failure can log one WARN per retry interval. Bounded per
+  interval, no payload or secret; a stricter limiter would be its own change.
+- Connection accounting corrected: three concurrent channels per capture session (ACK,
+  readiness, stream) versus two before, not two versus one.
+
+Because no product source changed, the release artifact `0ab8fcb2…` and the active pins stand;
+only the test binary is rebuilt for clean provenance.
+
+### 044 addendum — review round 2 (2026-12-05): advertised Guard source identity carried by readiness
+
+**Context.** Independent review `/tmp/opencode/core-source-identity-review-20261205/report.md`
+(F-4) found the 044 text above stale for Guard after the F-A fix
+(`/tmp/opencode/core-source-identity-fix-20261205/report.md`): the durable
+`capture_source.instance_id` was empty even though the Guard advertises an identity. This
+addendum records the accepted implementation and supersedes only those identity sentences for
+Guard; the rest of 044 stands.
+
+**Decision (Guard only).**
+
+- `CaptureReadiness { ready, source: Option<CaptureSource> }` is produced by the **same**
+  `GuardControl/GetStatus` observation that proves readiness. `CaptureSession::source()` is
+  removed, so there is no accessor that could stamp an identity never observed and no
+  `readiness()`→`source()` call-order invariant.
+- Guard ready + non-empty `instance_id` → `CaptureReadiness::ready(CaptureSource::guard(id))`;
+  the shared consumer stamps that source onto every committed batch of the session. Guard not
+  ready → `not_ready()` with no source (existing wait behavior).
+- Guard ready + **empty** `instance_id` → bounded error, no stream, no commit, no ACK; the
+  supervisor logs one WARN per failure streak. No placeholder is invented. The Guard always
+  advertises an id (config → persisted state → generated UUID), so this only affects an
+  older/nonconforming producer; it is fail-closed by design, not an ingest failure.
+- Proxy is unchanged: `CaptureReadiness::ready(CaptureSource::proxy())` with its current empty
+  `instance_id`. `ProxyStatus.proxy_instance_id` is still the epoch alias, not a distinct
+  instance identity.
+- No proto, schema, OpenAPI, migration, frontend or contract change. `capture_source` keeps
+  `epoch` as primary key; `(backend_kind, epoch)` remains the selection identity and
+  `instance_id` remains descriptive metadata, not a key.
+
+**Identity bound and its limit (F-2 deferred).** Core truncates the advertised id to 128
+**Unicode scalar values** (`chars().take(128)`), matching
+`backend_instances.last_instance_id`; it does **not** enforce or validate a byte length. The
+Guard's config and persisted-state validators bound the configured id to ≤128 **bytes**, so a
+conforming producer's id is preserved exactly and cannot be truncated. For a nonconforming
+producer the stored value is a truncated identity, not a byte-validated one; this asymmetry is
+recorded and deferred (minor, unreachable for conforming producers), not claimed as Core byte
+validation.
+
+**Storage semantics (F-1 accepted, no schema change).** `capture_source` is one row per epoch
+and the durable upsert keeps the **latest non-empty** `instance_id` for that epoch. If the same
+spool epoch is later served by a different instance (for example state-file loss with the spool
+retained), the row describes the most recent serving instance. It is **not** immutable
+per-batch history and there is no per-instance provenance guarantee beyond what is actually
+stored; multi-instance support is not claimed. The epoch primary key bounds this.
+
+**Verification actually performed (static only).** `cargo fmt -p hydra-core -- --check`,
+`cargo check -p hydra-core --all-targets`, `cargo clippy -p hydra-core --all-targets -- -D
+warnings`, `cargo test -p hydra-core --lib --no-run` and
+`python3 scripts/check-architecture.py` pass. The affected pure/SQLite/mock runs report **78
+distinct tests green across 5 filtered runs (82 executions)**, not 82 distinct tests (F-5
+corrected). The Guard/Proxy temp-UDS wire tests are **compiled only, NOT RUN** under the
+local-runtime restriction. `scripts/check-contracts.sh` is **NOT RUN** (no proto/OpenAPI
+surface changed; it executes the Core binary).
+
+**Runtime and artifacts.** Runtime acceptance is **NOT RUN / not claimed**. The previously
+approved Core `0ab8fcb2…` **does not include** this identity change; a new Core/test build is
+required before the team1 Phase A/B re-run. No Guard/kernel/helper/config pin was refreshed and
+no binary or FINAL tarball was rebuilt for this change. The F-A gate
+(`guard_capture_source_present`, non-empty producer `instance_id`) remains red until that run.
+
+**Deferred minors (accepted, no source/test change in this docs pass).** F-1 latest-serving
+storage semantics (above); F-2 char-vs-byte bound (above); F-3 missing multibyte bound test;
+F-5 test-total wording. None is blocking and none changes the contract.
+
+### 044 addendum — review round 3 (2026-12-05): Guard stale-epoch source fix reviewed; docs prerequisite only
+
+**Context.** The stale-epoch follow-up promised above was implemented as a two-file Guard change
+(`apps/hydra-guard/src/grpc/telemetry.rs`, `apps/hydra-guard/src/grpc/tests.rs`) and independently
+reviewed: `/tmp/opencode/guard-stale-epoch-fix-20261205/report.md` (implementer) and
+`/tmp/opencode/guard-stale-epoch-review-20261205/report.md` (**APPROVE — source-level**, for a
+future Guard build and TB-02b team1 validation only). This addendum records the reviewed contract
+and closes review finding **P1** (the stale documentation); it is a documentation change only.
+
+**Reviewed Guard source contract (matches the Proxy data plane).** A non-empty request
+`spool_epoch_id` that differs from the current spool epoch is a capture-epoch change, not a client
+error: the stream is served from the **current** epoch at sequence 0, every batch is stamped with
+the current epoch, and the stale cursor is never resumed. Matching and empty epochs keep their
+exact previous cursor semantics (`after_sequence` is used unchanged, including the empty-epoch
+case, which is not forced to 0). ACK remains strict and epoch-scoped
+(`request.proxy_epoch_id == spool.epoch()`), so old-epoch data can never be acknowledged against
+the new epoch. There is no silent epoch merge or renumber; the epoch change is explicit on the
+wire and in Core. Protocol-version rejection, the single-consumer permit, batching/chunking,
+bounds, cancellation and `halted` handling are unchanged.
+
+**Core side (existing behavior, cited not executed).** Core opens with its **committed** epoch and
+cursor. On the first delivered batch whose epoch differs from the committed one, the shared
+consumer resets the reorder window, commits an empty durable reset with the
+`spool_epoch_change` loss, then processes the new epoch's events; ACK happens after that commit.
+The reset row's `count` is the reorder-window drop count at reset time and its range is the fixed
+marker `first_seq = last_seq = 1`; it is **not** a quantified count of the discarded old-epoch
+tail (that tail is gone with the old spool and is not knowable). `capture_source` remains one row
+per `(backend_kind, epoch)` and keeps the latest non-empty serving `instance_id`, per the
+round-2 addendum; no schema, proto or migration changed.
+
+**Empty new spool.** With a stale non-empty epoch and a new spool that has zero durable events,
+`StreamTelemetry` succeeds and stays idle (no error, no invented epoch-announcement batch, no
+premature ACK). `GetStatus` already reports the current epoch, but Core learns the new epoch from
+the first **delivered batch**, not proactively from `GetStatus`, so the `spool_epoch_change` row
+is written when the first new-epoch batch is delivered. No data is lost because none exists; no
+new-epoch row is written before the reset row.
+
+**Evidence boundary (explicit).** The change is **source-reviewed only**. It is **not** in the
+run-7 Guard `4438e6f0…` or the current pin; no Guard/kernel/Core artifact was rebuilt or
+refreshed, no binary hash exists for the next Guard, and none is invented here. No runtime,
+restart, upgrade, capture, eBPF or e2e case was run for this fix. The normative artifacts remain
+Core `89f41a8c…` and kernel object `013e95e4…`; the next Guard hash is **unknown until a future
+reviewed build**. Run-7's bounded facts are unchanged: TCP `62/62` PASS, UDP `61 PASS / 1 FAIL`
+(`decoded_preview_and_coverage`), acceptance `ok: false` — this fix is not credited with either.
+The review's **P2** (no unit test for the empty-new-spool edge) is deferred to a focused
+test/runtime case; **P3/P6/P7** are accepted minors with no code change in this docs pass.
+
+**Gate effect.** This closes the **documentation** prerequisite (P1) for a future release/pin. It
+does **not** unblock release or pinning: the TB-02b runtime cases (same-epoch resume, new-epoch
+reset with one explicit loss row, empty-new-spool idle/first-batch, Core restart, upgrade in
+place, host hygiene) are all **NOT RUN**. `DECISIONS044` continues to claim no restart recovery
+until TB-02b executes on team1 and is reviewed.
+
+**Test-artifact clarification (2026-12-05, build/static only).** The "release/pin not unblocked"
+statement above refers to **production release** approval, which remains blocked on TB-02b. It does
+**not** prevent staging an approved **bounded-validation test** artifact: one new Guard
+(`6f835ffa…`, built from this reviewed stale-epoch source plus the reviewed UDP datagram-boundary
+fix) is pinned only for the Team1 TCP/UDP crash validation, not as a production release. TCP/UDP on
+the new Guard and TB-02b remain **NOT RUN**.
+
+## 045 — Guard egress payload nonlinearity: one bounded helper-39 pull and one retry (2026-12-05)
+
+**Decision.** Keep `bpf_skb_load_bytes_relative` (helper 68) as the primary egress
+payload read. On a **failed egress read only**, call `bpf_skb_pull_data`
+(helper 39) once with `min(skb->len, 320)` and retry helper 68 exactly once. The
+code is implemented in `ebpf/hydra-ebpf/src/{classify,kernel,capture}.rs` and
+approved for a bounded load test by independent kernel delta review #5
+(`docs/guard-kernel-review.md`); the exact object is
+`013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410`
+(182 368 B).
+
+**Why.** Run 6 proved egress TCP payloads sit in page frags while helper 68 is
+linear-only, so `kernel_payload_read_failed` rose 0 → 5 → 10 and no
+ServerToClient payload record was emitted. Reading egress with helper 26 at an
+assumed `L2 + payload_offset` was rejected: it reintroduces the L2 assumption the
+design avoids. The chosen repair is lazy (only after a failed read), egress-only,
+bounded and fail-closed.
+
+**Bound and exact guarantee.** The pull request is `min(skb->len, 320)`, never an
+unbounded packet. `MAX_PULL_BYTES = 320` is a compile-time constant with a
+compile-time assert; it must not grow silently. The exact coverage inequality is
+
+```
+captured iff  L2 + payload_offset + min(payload_len,128) <= min(skb->len, 320)
+```
+
+If `skb->len <= 320` the whole packet is pulled, so the retry cannot fail for a
+packet the classifier already accepted. If `skb->len > 320`, a full 128-byte
+preview is still guaranteed for `L2 <= 72` at maximum headers. Payload ends
+beyond the pulled prefix, `L2 > 72` layouts, failed pulls and `ENOMEM` remain
+explicit, counted `payload_read_failed` gaps. No universal nonlinear-coverage or
+performance claim is made.
+
+**Invariants preserved.** Ingress never pulls; zero-length payloads never read or
+pull; a linear egress payload never pulls. The fixed 128-byte preview copy is
+unchanged; `classifier` and `maps` sections are byte-identical to the prior
+object; there is no ABI, map, event, wire, proto, OpenAPI, migration, config,
+Guard, Core or harness change in the kernel delta. Both failure edges use the
+existing counter slot 7, so no consumer change is required. The helper is called
+through Aya's safe wrapper; no new `unsafe` block.
+
+**Publication and pins.** The reviewed bytes were promoted to
+`target/generated/hydra-ebpf/guard-ebpf.o` and its sidecar by the existing
+same-directory temp + `sync` + `rename` publication procedure (no rebuild, no
+flag change). The kernel-enabled Guard was rebuilt from those bytes
+(`4438e6f0…`), the embedded object extracted and `cmp`-identical to the
+candidate. The probe pin, driver/README/test fixtures and example
+`expected_object_sha256` were refreshed together; the superseded `ff02c40c…`
+object is refused as "not the current pin" and is **not** labelled
+verifier-rejected.
+
+**Deferred.** No object-level predicate for the helper-39 length was added
+(review P3-1/N10); a future edit that bypassed the compile-time constant and the
+review could cause a bounded linearisation/`ENOMEM` regression, not a safety or
+byte-integrity defect. Add such a predicate before the pattern is reused. The
+`.rel.text` bytes differ from the prior object only because offsets moved; the
+relocation target sequence is identical.
+
+**Runtime status.** Verifier load of `013e95e4…`, TCX attach/chain, capture, byte
+integrity, UDP, `SIGKILL`, saturation, mirroring and production readiness are
+**NOT RUN**. The run-6 expectations are predictions from the emitted code, not
+measurements.
+
+## 046 — Guard-only delivery scope: Proxy is out of delivery gates, code and history preserved (2026-12-05)
+
+**Context.** Explicit user delivery amendment, quoted exactly: *"Proxy is deprecated, no proxy, we
+capture via ebpf"*. This is narrower than DECISIONS043 (Guard-first, with the Proxy still compiled
+and unchanged) and narrower than `docs/guard-first-work-plan.md`'s "Core + Guard, with no Proxy
+process": it removes the Proxy from the **delivery** — no Proxy delivery artifact, build, deploy,
+acceptance or release gate — while leaving the Proxy code, contracts and history in the tree and in
+the product record. It also supersedes, for this delivery only, every older "default pair = Core+Proxy" assumption, including the two-process-smoke wording in
+`AGENTS.md` and the Core+Proxy release route in `docs/operator-ready-release-checklist.md`.
+`SPEC.md` §12 item 9 still requires that a proxy-only deployment works; that remains product truth
+for the product and is **out of delivery scope** here, recorded by a narrow dated clarification in
+§15 rather than by rewriting §12.
+
+**Decision.**
+
+- **D1 — The supported pair is Core + Guard only.** For this delivery the only supported default
+  pair is `hydra-core` + `hydra-guard`, and the only required two-process smoke is Core+Guard; that
+  smoke is **CLOSED by run-8 evidence** (D9). Proxy **delivery** artifacts, acceptance and release
+  gates leave the checklist. This is a scope change, not a capability claim: no Guard gate is
+  promoted by the scope change itself. "No Proxy build" means no Proxy delivery artifact, deploy,
+  acceptance or release gate: workspace compilation and the existing static/contract compatibility
+  checks of the preserved Proxy code remain **allowed, not required**, where the host already permits
+  builds and checks (for example `cargo check --workspace`, `scripts/check-contracts.sh`), and
+  they are preservation checks, not Proxy delivery gates. This creates **no new dedicated Proxy
+  build or test requirement**, and no local runtime, deployment or SSH is authorised by it.
+- **D2 — Proxy code, contracts and history are preserved, not deleted or rewritten.**
+  `apps/hydra-proxy`, `contracts/hydra/proxy/v1/proxy.proto` with its field numbers, Proxy tests,
+  Proxy docs, Proxy artifacts and every historical Core+Proxy result stay exactly as they are. No
+  Proxy source file, contract, generated output, pin or evidence is removed by this amendment. A
+  future Proxy delivery would need its own explicit user direction and its own gates; nothing here
+  is a permanent product removal.
+- **D3 — Historical Core+Proxy results are labelled out of delivery, not re-scored.** The recorded
+  Proxy Gate 3 latency failures (last measured r12 39.058 s against the unchanged 15 s median
+  bound; r13/r14 UNMEASURED), the unrebuilt Proxy release repack and the absent Core+Proxy smoke are
+  **out of delivery scope**. They are **not** a new PASS, **not** blockers, and their absence must
+  not be read as success. Their thresholds are not relaxed.
+- **D4 — Mixed Proxy+Guard is out of delivery and is not claimed validated.** The mixed
+  three-process topology remains permitted by `SPEC.md` §15 and ADR-041 for any future delivery, but
+  no mixed run, ownership proof or smoke test is claimed here. Under "no proxy" it is not a gate.
+- **D5 — Architecture and mode gates are unchanged.** Core remains the only SQLite owner; Guard
+  stays independent, bounded and last-known-good only; kernel observations stay bounded and cheap;
+  OBSERVE plus diagnostic mirroring remain the available scope; SHADOW/FAST/STRICT_RESPONSE stay
+  unavailable and unadvertised until their documented gates pass; mirroring stays diagnostics-only,
+  default-off and independently bounded. No new feature is introduced by this scope change and no
+  migration to another feature is authorised.
+- **D6 — Existing production processes and services are not to be disrupted.** On **Team1** the
+  pre-existing production `hydra-core`/`hydra-proxy` processes (run-8 baseline PIDs 684/683, no
+  `hydra-guard`) must not be killed, restarted, reconfigured or attached to by this delivery-scope
+  change; those PIDs are the **Team1 run-8 observation only** and are not claimed to be the current
+  or future production state on any host. On **Team2** the 2026-12-05 preflight found **no Hydra
+  state at all** — `systemctl list-unit-files 'hydra*'` → 0, `ps` for `hydra-core|hydra-proxy|
+  hydra-guard` → 0, 0 netns, no Hydra BPF objects, qdisc, iptables/nft rules, pins or stage
+  (`/tmp/opencode/team2-parallel-validation-20261205-132500-7f3c/report.md` §2.2–§2.3) — while
+  eight existing Docker CTF containers and their ~20 published listeners are Team2's live operator
+  services and must be preserved untouched. The rule is therefore: do not disturb any production
+  process or service actually found; a scope change is **not** authorization to do so, and
+  Guard-only runs keep the existing host-invariance checks and must not target those listeners.
+- **D7 — Runtime authorization for this session (narrow).** Local runtime stays forbidden under the
+  2026-12-01 restriction (`docs/multi-backend-progress.md` §1); nothing here lifts it. The user's
+  exact words for the second VM, as quoted in the Team2 preflight report §1, are: *"You can also use
+  team2 vm to parallel test"*. Applied narrowly for **this session only**, that authorization plus
+  the existing Team1 authorization covers **Team1 and Team2 as target VMs** for **Guard-only** lab
+  runtime work inside this delivery's target scope. It does not cover the gateway or ForcAD, does
+  not authorize any other host, and does not cover Proxy or mixed runtime gates. It is recorded as
+  the user's quote plus the applied scope, not as a paraphrase of authorization text.
+- **D8 — Guard gates that remain open are unchanged.** Restart/upgrade TB-02b
+  (`guard_restart_same_epoch`, `guard_restart_new_epoch`, `guard_restart_new_epoch_empty_spool`,
+  `core_restart`, `upgrade_in_place`), live mirroring (collector/archive/slow/full/disable, dedupe,
+  no self-capture, plus the `SPEC.md` §15 secret/replay/credential/audit obligations), saturation/
+  loss, the distinct-UID socket path, resource measurements and the release bundle rebuild/repack
+  are all still **NOT RUN / NOT DONE**. The Core+Guard two-process smoke is **not** in this open
+  list: it is closed by run-8 evidence (D9). Currently true and unchanged: Guard `6f835ffa…` TCP
+  62/62 PASS and UDP 62/62 PASS with acceptance `ok:true` on Team1 run 8. These are bounded
+  two-process and crash-validation results, not production readiness.
+- **D9 — The required Core+Guard two-process smoke is CLOSED by run-8 evidence (bounded).** Parent
+  ruling applied: run-8's Core+Guard slice *is* the delivery's two-process smoke, because it ran a
+  real `hydra-core` control plane (startup with a validated one-service config/snapshot, real
+  capture ingest, commit and ACK against SQLite) together with a real `hydra-guard` data plane (TCX
+  attach, capture, preview/byte integrity, `SIGKILL` detach) for **TCP 62/62** and **UDP 62/62**
+  with acceptance `ok:true` — evidence `docs/team1-guard-runtime-run8.md` and `PROCCESS.md` §28.
+  No Core→Guard snapshot **apply** (applied-revision assertion) is claimed: the configs were
+  validated and both processes started, and run 8 asserts no apply path. The Core+Guard smoke is
+  therefore the run-8 crash slice itself; **R5/TB-06 is the separate Core+Proxy smoke task** (class
+  C, required only if the Proxy pair is advertised, and it is not advertised in this delivery) and
+  remains out of delivery (D3). **Scope of this closure, explicit:** it closes the *smoke
+  obligation* only. It is **not** a whole-product acceptance, not an authentication or security
+  review result, not release readiness, not production readiness, and it does not cover TB-02b
+  restart/upgrade, mirroring, saturation, distinct-UID, resource measurements or any other smoke
+  variant. The R5/TB-06 Core+Proxy attempt stays BLOCKED on artifact provenance and out of delivery
+  — not re-scored here.
+
+**Fix round 1 (2026-12-05, documentation only — review P1–P6).** Independent review
+`/tmp/opencode/guard-only-scope-review-20261205/report.md` returned **Spec: APPROVE / Quality:
+REQUEST CHANGES**; the six fixes are applied in this entry and the linked docs, without touching
+source, artifacts, pins, generated contracts, codegen, builds, runtime, network or Git:
+
+- **P1 (required smoke unowned).** Parent ruling applied as D9 above: the run-8 Core+Guard slice
+  **is** the delivery's bounded two-process smoke and is marked **CLOSED** in D1/D8/D9,
+  `PROCCESS.md` §29 G0 and `docs/multi-backend-progress.md` §4. No duplicate or unowned gate was
+  added and no other smoke variant is claimed.
+- **P2a (Team2 host state wrong).** D6, `PROCCESS.md` §29 and the progress update now scope the
+  `hydra-core` 684 / `hydra-proxy` 683 PIDs to **Team1 run 8 only**, state that Team2's preflight
+  found no Hydra state, and record Team2's eight Docker CTF containers / ~20 listeners as services
+  to preserve. The PIDs are explicitly not a permanent current-state claim.
+- **P2b (`HANDOFF.md` stale).** A dated run-8 current-baseline pointer is prepended; the older
+  Guard notice stays verbatim and is explicitly marked pre-run-8.
+- **P2c/P4 ("no Proxy build" ambiguous).** D1, `PROCCESS.md` §29, the progress update, `SPEC.md`
+  §15 and `AGENTS.md` now say: no Proxy **delivery** artifact/build/deploy/acceptance/release gate,
+  while workspace compilation and static/contract compatibility checks of the preserved Proxy code
+  stay allowed where the host permits builds, as preservation checks and not as a new dedicated
+  Proxy testing requirement.
+- **P2d/P5 (Team1-only leftovers).** `PROCCESS.md` §1's runtime row, `SPEC.md` §15's execution
+  restriction and `docs/multi-backend-progress.md` §1/§4 now carry the narrow 2026-12-05
+  Team1+Team2 Guard-only session authorization, keep local runtime forbidden, exclude
+  gateway/ForcAD/other hosts, and mark the formal Team1 gate row as not excluding the Team2
+  parallel validation.
+- **P6 (`AGENTS.md`).** A dated delivery-scope pointer note is added at the top of `AGENTS.md`
+  naming `SPEC.md` §15 and DECISIONS046 as superseding the Core+Proxy smoke obligation **for this
+  delivery only**; no architecture, contract, history or `unsafe`-scope section is modified or
+  removed.
+- **Minors applied cheaply in the same hunks:** the exact Team2 quote *"You can also use team2 vm to
+  parallel test"* replaces the "relayed, text unavailable" wording; G1 now reads "33/33 load-only
+  (run 7)" instead of "cumulative"; G4 states 27 durable/ACK records = 3 `flow_opened` + 24 message
+  observations, stored as 24 message rows and 19 event rows (16 `capture_terminal`), not 27 event
+  rows; G7 lists the `SPEC.md` §15 secret/replay/credential/audit obligations required before any
+  future PASS. G8–G10 keep **NOT RUN** with no invented pass criteria, and the remaining minors
+  (G8–G10 case definitions, top-line "verified on the team1 VM" wording) are **deferred** as
+  recorded.
+
+**Verification of this change (docs only).** No product source, artifact, pin, generated contract,
+codegen, build, runtime, network, SSH, BPF or Git write was performed. Files touched: `DECISIONS.md`,
+`PROCCESS.md` (new §29 plus a top scope notice; the run-8 entry is untouched),
+`docs/multi-backend-progress.md`, `docs/HANDOFF.md`,
+`docs/operator-ready-release-checklist.md` (out-of-delivery banner), a narrow dated
+delivery-scope paragraph in `SPEC.md` §15 and the dated delivery-scope pointer in `AGENTS.md`.
+The pre-existing dirty tree is preserved. Because nothing executable changed, no build or test
+gate is claimed by this entry.
+
+## 047 — Guard kernel attachment requires CAP_BPF + CAP_NET_ADMIN + CAP_PERFMON (2026-12-08)
+
+**Context.** Explicit user decision, 2026-12-08: the Guard runs with
+`CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`. This is the documented attachment
+requirement, chosen over rewriting the kernel object or running Guard as root.
+It is a **formal contract change**, recorded here, not a silent relaxation.
+
+**Measured basis (Team2 run 8, 2026-12-08).** With Guard holding exactly
+`CAP_BPF` + `CAP_NET_ADMIN` (`0x0000008000001000`), the embedded object's
+`BPF_PROG_LOAD` returned `EACCES` and the verifier output ended
+
+```
+R5 tried to add from different maps, paths or scalars, pointer arithmetic with it prohibited for !root
+```
+
+Guard then logged `startup capture did not attach; Guard serves control only`
+and capture never became durable. The kernel verifier permits pointer arithmetic
+on map/stack pointers only when `allow_ptr_leaks` is true, which requires
+`CAP_PERFMON` (or root). The reviewed object indexes a slice over a map value
+(`TcReader`, the `SCOPES`/`COUNTERS` paths in the verifier dump), so the older
+pair is insufficient **by construction** on this kernel, not by misconfiguration:
+`kernel.unprivileged_bpf_disabled` was `2` and the run's preflight was 16/16.
+Earlier capture runs passed only because Guard ran as **root**; this is the first
+run that reached the case phase with a genuinely non-root, capability-bounded
+Guard. Evidence:
+`/tmp/opencode/team2-identity-run8-20261208-lep32ocn/` and
+`docs/team2-guard-identity-run8.md`.
+
+**Decision.**
+
+- **D1 — The Guard attachment capability set is exactly
+  `CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`.** All five capability vectors
+  (`CapInh`, `CapPrm`, `CapEff`, `CapAmb`, `CapBnd`) must equal that exact mask
+  for the Guard process. The comparison stays **exact, not a subset**: a missing
+  `CAP_PERFMON`, a missing `CAP_BPF`, a missing `CAP_NET_ADMIN`, or any extra
+  capability (`CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
+  `CAP_SYS_PTRACE`, `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_NET_RAW`, …)
+  still fails the gate.
+- **D2 — Guard remains the only privileged role, and gains nothing else.**
+  `CAP_PERFMON` is the sole addition. `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE` and
+  `CAP_DAC_READ_SEARCH` remain forbidden on Guard. The bounding set, inheritable
+  set and ambient set are each exactly the same three capabilities; no ambient
+  capability outside the bounding set exists.
+- **D3 — This does not change the Core or fixture contracts, and no other role
+  gains anything.** Core stays at zero capabilities in every vector, the fixture
+  stays at zero, and the untrusted child, the negative peers and the preflight
+  exec-stage probe keep their all-zero expectations. The uid-0 `root` row keeps
+  its recorded-not-stripped rule and does not gain `CAP_PERFMON` (it already has
+  the full root set and is not judged on `CapInh`/`CapPrm`/`CapEff`).
+- **D4 — The privilege-drop mechanism is unchanged.** The shim still empties the
+  bounding set, clears the ambient set, sets `PR_SET_NO_NEW_PRIVS`, performs the
+  uid transition, re-reads `/proc/self/status` and fails closed with exit 125 if
+  the measurement does not match. Only the *expected* Guard mask widened, by one
+  capability, in all five vectors.
+- **D5 — The 16-row preflight contract is unchanged.** No row is added, removed,
+  reordered or relaxed; `exec_stage_permitted` still requires the uid-0 root row
+  to declare `--allow-uid-zero` and every non-root row to be capless at the
+  execve.
+
+**Options considered and rejected by explicit user direction.**
+
+1. **Rewrite the kernel object** so it performs no map-value pointer arithmetic
+   (index with explicit `bpf_map_lookup_elem` on separate keys, or restructure
+   `TcReader` to avoid slice indexing). Rejected: it changes reviewed kernel
+   source and the pinned object, and would need a new kernel review, new artifact
+   pins and a new load-test round for a deployment requirement that the
+   capability model can express directly.
+2. **Run Guard as root.** Rejected: it abandons the non-root data-plane
+   boundary the whole distinct-UID contract exists to prove, and would make
+   `uid_guard_caps_exact` and every boundary gate meaningless.
+
+The user chose the third option — record the requirement — and that is this
+entry.
+
+**Consistency with `AGENTS.md`.** `AGENTS.md` states *"Guard installation/
+attachment is narrowly privileged"* and forbids wildcard attachment, arbitrary
+host execution and packet injection. `CAP_PERFMON` is a narrowly scoped
+performance/BPF-inspection capability that is required for the verifier's
+`allow_ptr_leaks` behaviour on a program that only reads its own attached traffic
+scope; it does not widen Guard's attachment scope, its reachable traffic, or its
+ability to run anything. Guard is still the single privileged role, still
+non-root, and still bounded to exactly three capabilities. No `unsafe` scope, no
+Core privilege and no permanent kernel capability for Core/UI is introduced.
+
+**Verification of this change.** Harness and docs only. Files touched:
+`DECISIONS.md` (this entry), and in `tests/operator/guard-identity/`
+`uid_config.py`, `uid_probe.py`, `uid_exec.py`, `verify_uid.py`, `driver.sh`,
+`evidence/host-snapshot.sh`, `README.md`, `test_uid.py`, `test_shell.sh`.
+No product/Core/Guard/kernel/config/probe/contracts file, no build, no
+runtime, no network/SSH/BPF/Hydra/mount/UID operation and no Git write was
+performed. Static evidence is the pure test suites (`test_uid.py` and
+`test_shell.sh`), which fail closed on any capability drift and on a real host
+mutation. Runtime remains **NOT RUN**; nothing here is an acceptance claim.
+
+## 048 — Team2 CTF lab quiesce authorized for M3 windows (2026-12-09)
+
+**Decision (operator, 2026-12-09).** Team2 (`10.58.57.3`) is the operator's own
+A/D VM. For M3 (Guard mirror saturation) runtime windows the standing CTF lab —
+eight Docker containers under `/srv/ctf-services/{auto,bazaar,invoice,minerfarm,vault,wow}`
+(started 2026-11-22 by `ctf-services.service` running
+`/usr/local/sbin/ctf-start-services.sh`, i.e. `docker compose -p ctf-<name> up -d --build`
+per project) — may be quiesced for the duration of a run and must be restored
+afterwards.
+
+**Procedure recorded for run windows:**
+1. Before the run: inventory and record the container list (`docker ps`),
+   then `docker stop $(docker ps -q)`. The Docker daemon stays up;
+   `docker ps -q` returns empty, so the M3 `host_no_docker_conflict` gate
+   observes a genuinely clean host rather than an asserted one.
+2. After the run and owned teardown: restore with
+   `systemctl restart ctf-services.service` (re-runs the boot-path start
+   script for all six compose projects) and verify all eight containers are
+   up again.
+3. The quiesce window, the observed container list and the restoration
+   verification are recorded in the run's evidence and run doc.
+
+**Boundaries unchanged.** This authorization covers Team2's CTF lab only and
+only for M3 runtime windows. It does not authorize stopping anything during
+capture, does not touch Team1, does not change the M3 gate semantics (the gate
+still fails closed on any running container it observes), and does not relax
+any other host precondition. Without this authorization the standing rule —
+preserve unrelated services, do not stop another standing lab — applies.
+
+## 049 — M3 baseline gate is delta-based; Guard counter findings to be fixed (2026-12-09)
+
+**Decision (operator, 2026-12-09).** Two operator decisions from the run-5
+diagnosis (`docs/team2-guard-m3-run5.md` §7):
+
+1. **M3 baseline eligibility gate becomes delta-based.** The zero-loss gate
+   (`loss_entries == 0 && healthy`) is unsatisfiable on any live veth because
+   ambient ARP/IPv6 frames always bump `kernel_unsupported_shape` → capture
+   `degraded` → `eligible_for_baseline: false`. The gate is changed to baseline
+   the ambient loss at a pre-traffic sample and disqualify only when loss
+   **grows** during the measurement window. This measures what the baseline
+   actually claims (no new loss), and matches the Team1 lifecycle precedent
+   that small `kernel_unsupported_shape` counts are expected non-IP frames. It
+   is a gate-semantics change authorized by the operator; it does not relax the
+   overflow verdict conjunction (queue at bound + positive drop delta + no
+   `last_error` + flat emitted), which is unchanged.
+
+2. **Guard product counter findings are fixed in this delivery**, not deferred:
+   (a) `admission_queue_full` must not label account-mutex contention
+   (`try_lock` failure → `AdmissionBusy`) as a queue overflow — surface the
+   spool's `AdmissionBusy` outcome distinctly in `GuardCaptureStatus.loss`;
+   (b) the `kernel_unsupported_shape` severity path must not treat out-of-scope
+   non-IP frames as capture loss (scope-filter or split the counter so ambient
+   frames do not force `degraded`), while preserving fail-closed behavior for
+   real in-scope loss. Kernel-side semantics stay within the Aya-first boundary:
+   counter changes are bounded counters in `ebpf/hydra-ebpf` with the versioned
+   ABI in `hydra-ebpf-common`; no rule/parser/regex in the kernel.
+
+**Evidence discipline unchanged.** Both changes go through the same
+implement → RED/GREEN → independent review → VM run pipeline as everything
+else. A kernel-object counter change re-pins `guard-ebpf.o`; the new pin
+replaces `013e95e4…` only after build and review, recorded in the run
+evidence. Prior runs are not retroactively re-judged; run-5 remains a
+truthful BLOCKED/FAIL record.
+
+## 050 — Round-17: pin-coupled ambient tolerated set and scoped baseline provenance (2026-12-09)
+
+The round-16 review (`.review-20261208/m3-round16/review.md`, `be414902…142f0`)
+returned **CHANGES_REQUIRED** with one blocking finding: the delta gate's
+tolerated set was written as the literal code `kernel_unsupported_shape`, but
+DECISIONS 049 item 2 (the same delivery) turns that code into in-scope loss and
+introduces `kernel_ambient_non_ip` — so the gate as delivered would tolerate
+nothing the product actually emits ambient-side and would still fail the
+baseline case. Resolved as follows.
+
+- **Pin-coupled tolerance, not a constant.** `AMBIENT_TOLERATED_LOSS` is
+  replaced by `AMBIENT_LOSS_BY_KERNEL_OBJECT` keyed by the kernel object sha256
+  the sample itself reports: run-5 object `013e95e4…` →
+  `kernel_unsupported_shape`; DECISIONS 049 item 2 object `e0e1ccc3…` →
+  `kernel_ambient_non_ip`; any other object → empty set (fail closed). The map
+  is data, not a redesign of the gate; growth/reset semantics are unchanged.
+- **Scoped provenance.** Only the `saturation-baseline` case's provenance gate
+  passes `ambient_degraded_ok=True` (suppresses exactly one problem — the
+  degraded flag); every saturation path keeps the strict default. Gate detail
+  records the scoping decision explicitly.
+- **Counter reset is not tolerance.** A decreasing loss counter
+  (`loss_counter_reset`) disqualifies: the series changed, nothing was proven.
+- **Pins re-cut for the 049.2 product** (guard, kernel object, probe
+  recognition set; store `/var/tmp/hydra-pinned-20261209`); superseded pins
+  recorded, prior store untouched.
+- Suite after the change: 453 tests OK (438 prior + 15 new round-17 cases).
+
+No gate is relaxed beyond the pin-coupled set: growth, reset, in-scope codes,
+halted/partial captures and pin mismatches still disqualify, and the overflow
+conjunction is untouched.
+
+## 051 — Baseline delta gate: ambient growth and bounded-preview truncation are recorded, not severity-driving (2026-12-09, operator)
+
+Run 6 (`docs/team2-guard-m3-run6.md`) produced the first kernel-attached
+end-to-end baseline measurement and disqualified it on three loss codes. The
+operator reviewed the attribution and decided the gate semantics for two of
+them. This entry extends DECISIONS 049; it does not relax record loss.
+
+- **Ambient growth is tolerated, not disqualified.** Under DECISIONS 049 the
+  ambient code was tolerated only while it did not grow. Run 6 measured
+  `kernel_ambient_non_ip: 9 → 11` — and run 5 measured the identical shape
+  under the superseded object's code. The growth is generated by the fixture's
+  own first packets (ARP / IPv6 ND on the lab link), i.e. by the very traffic
+  the case exists to measure, so a no-growth rule is unsatisfiable for
+  `saturation-baseline`. The ambient code of the sample's own pinned kernel
+  object (`AMBIENT_LOSS_BY_KERNEL_OBJECT`, unchanged, still fail-closed for an
+  unknown object) is now recorded in `loss_delta` and never disqualifying.
+- **`kernel_preview_truncated` is a non-severity code.** The kernel counts it
+  for records that **reached** the ring with the bounded 128-byte preview
+  shorter than the packet (`ebpf/hydra-ebpf/src/capture.rs:116-124`); a record
+  lost to a failed reserve is `kernel_reserve_failed`. The product itself
+  excludes it from `KernelCounters::indicates_loss()` and `capture_degraded`
+  (`apps/hydra-guard/src/capture/mod.rs:258-268`,
+  `apps/hydra-guard/src/grpc/control.rs:366-370` — "reported, never
+  severity-driving"). Run 6 measured `0 → 400` for a 200-byte-payload burst
+  against the pinned `preview_bytes = 128`. The harness now has the same
+  reading via `NON_SEVERITY_LOSS_CODES`, which contains exactly this code.
+- **Record loss still disqualifies.** `mirror_dropped` (and every other code
+  outside the two classes) still disqualifies on any growth, any count, or a
+  new appearance. Run 6's `mirror_dropped: 0 → 35` therefore remains a real
+  finding: the baseline burst is unpaced while the baseline mirror policy queue
+  is pinned to 64 records, so the fixture momentarily overflows its own queue
+  budget. Fixture calibration (pacing or a wider baseline queue pin) is a
+  separate decision and is **not** taken here.
+- **Counter reset is unchanged.** A decreasing counter disqualifies for
+  **every** code, including the two non-severity classes: the series changed
+  (epoch change / re-attach), so nothing was proven. This is an integrity check,
+  independent of severity.
+- **Unchanged:** the overflow verdict conjunction, every absolute-mode strict
+  check, all pins, the caps, and every provenance rule.
+
+Gate detail now records `non_severity_codes` and `non_severity_decision:
+"DECISIONS-051"` next to the existing `decision: "DECISIONS-049"`. Suite after
+the change: **456 tests OK** (453 prior + 3 new DECISIONS-051 cases; 3 prior
+round-16/round-17 cases updated to the new semantics with their intent
+preserved — the "a new code disqualifies" case now uses `mirror_dropped`, a
+real record-loss code, instead of `kernel_preview_truncated`).
+
+## 052 — Baseline burst pacing: satisfy the zero-queue/zero-drop baseline at the pinned 64-record queue (2026-12-09, operator)
+
+DECISIONS 051 left one run-6 finding open: `mirror_dropped: 0 → 35` in the
+baseline window. Attribution (run-6 doc §4.3): the baseline burst was
+unpaced (`interval_ms = 0`; 400 events in under a second) while the baseline
+mirror policy queue is pinned to `65536 B / 64 records`, so the queue
+transiently overflowed on arrival rate alone (peak 64 queued + 35 dropped = 99
+outstanding; the single worker emitted 300 records by the first post-burst
+sample). Product defaults are 8 MiB / 65 536 records, so this was fixture
+calibration, not a product queue-capacity defect.
+
+- **Decision:** pace the baseline burst at `BASELINE_CLIENT_INTERVAL_MS = 10`
+  ms/request (`m3_contract.py`), passed by the baseline traffic path
+  (`m3_runtime.ProductionRuntime._traffic`). 200 requests take ~2 s — well
+  inside the 25 s burst budget — and the continuously reading metadata-only
+  collector plus the measured >300 records/s worker keep the queue near zero.
+- **What is NOT changed:** the queue pin (`65536/64` for the baseline, `16`
+  records for the queue-full case), the burst plan (200 × 200 B), every cap
+  (12 MiB / 9000 messages / 25 s / 45 s / 65 536 / 16), the product artifacts
+  and their pins, and the overflow verdict conjunction. The queue-full case
+  keeps its own `QUEUE_FULL_CLIENT_INTERVAL_MS = 20` pacing.
+- **New coverage:** `test_round18_production.py` (6 cases) drives the real
+  `run_case` chain and asserts the baseline client argv carries exactly the
+  paced interval, that the interval is bounded and fits the burst budget, that
+  queue-full keeps its own interval, and that the exact run-6 loss window now
+  disqualifies on `mirror_dropped` alone (the two DECISIONS 051 classes are
+  recorded, and a reset of either still disqualifies).
+- Suite after the change: **462 tests OK** (456 after DECISIONS 051 + 6 new
+  round-18 cases).

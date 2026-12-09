@@ -1,0 +1,7 @@
+{
+  "success": false,
+  "error": {
+    "category": "bracket",
+    "code": "identity_instance_changed"
+  }
+}

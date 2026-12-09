@@ -1,0 +1,160 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/test_producer_integration.sh	2026-12-08 21:17:08.522528560 +0300
++++ tests/operator/guard-resilience/test_producer_integration.sh	2026-12-08 23:23:55.924935204 +0300
+@@ -445,6 +445,157 @@
+   bad "I4: a timed-out ps was masked (complete=$complete)"
+ fi
+ 
++# ---------------------------------------------------------------------------
++# Round 9 D1: the lab layout makes Core's database parent an owned private 0700.
++# Core refuses a database parent with any group/world bits (db/mod.rs
++# protect_storage: uid == euid and mode & 0o077 == 0). The lab previously left
++# core/ at 0755, so Core never started.
++# ---------------------------------------------------------------------------
++d1_lab="$tmp/d1-lab"
++d1_script="$tmp/d1.sh"
++cat > "$d1_script" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_apply_lab_layout "$d1_lab"
++echo "RC=\$?"
++for d in core run guard artifacts; do
++  printf '%s=%s\n' "\$d" "\$(stat -c '%a:%u' -- "$d1_lab/\$d" 2>/dev/null)"
++done
++mode="\$(stat -c '%a' -- "$d1_lab/core" 2>/dev/null)"
++owner="\$(stat -c '%u' -- "$d1_lab/core" 2>/dev/null)"
++uid="\$(id -u)"
++if [ "\$owner" = "\$uid" ] && [ \$(( 0\$mode & 077 )) -eq 0 ]; then echo "CORE_OK"; else echo "CORE_BAD"; fi
++EOF
++out="$(run_child "$d1_script")"
++if printf '%s' "$out" | grep -qx 'RC=0' && printf '%s' "$out" | grep -qx 'CORE_OK'; then
++  ok "D1: the lab core/ directory is an owned private 0700 directory"
++else
++  bad "D1: the lab core/ directory is not an owned private 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++for d in core run guard artifacts; do
++  if printf '%s' "$out" | grep -Eq "^$d=700:"; then
++    ok "D1: the lab $d/ directory is 0700"
++  else
++    bad "D1: the lab $d/ directory is not 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++  fi
++done
++
++# ---------------------------------------------------------------------------
++# Round 9 D2: sat_create_netns records /run/netns ownership at creation, so a
++# mount created by `ip netns add` on a host without a baseline mount is
++# attributed to this run and cleanup can remove exactly what it created.
++# ---------------------------------------------------------------------------
++d2_absent="$tmp/d2-absent.sh"
++cat > "$d2_absent" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_diag() { :; }
++RESULTS_FILE="$tmp/d2-absent.tsv"; : > "\$RESULTS_FILE"
++NS_SRV=vrsrv; NS_CLI=vrcli; VETH_SRV=vrs; VETH_CLI=vrc; SUBNET=10.213.77
++NETNS_MOUNT_CREATED=0
++ip() { if [ "\$1" = "netns" ] && [ "\$2" = "add" ]; then NETNS_MOUNT_CREATED=1; fi; return 0; }
++capture_netns_baseline() { NETNS_BASELINE_PRESENT=0; NETNS_BASELINE_DIR_PRESENT=0; NETNS_BASELINE_MOUNT_ID=""; NETNS_BASELINE_FSTYPE=""; }
++netns_mount_present() { [ "\$NETNS_MOUNT_CREATED" = "1" ]; }
++netns_mount_id() { echo 4242; }
++netns_mount_fstype() { echo tmpfs; }
++if sat_create_netns sat_network_isolated; then echo "CREATE_OK"; else echo "CREATE_FAIL"; fi
++echo "OWNERSHIP=\${NETNS_OWNERSHIP:-unset}"
++echo "CREATED_ID=\${NETNS_CREATED_MOUNT_ID:-unset}"
++EOF
++out="$(run_child "$d2_absent")"
++if printf '%s' "$out" | grep -qx 'OWNERSHIP=owned' && printf '%s' "$out" | grep -qx 'CREATED_ID=4242'; then
++  ok "D2: a mount created on a host without /run/netns is attributed as owned"
++else
++  bad "D2: the created /run/netns mount was not attributed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# The pre-existing (baseline-present) state is classified `preexisting` and the
++# created-mount id stays empty; a foreign mount is never removed.
++source "$HERE/saturation_lib.sh"
++expect_eq "$(netns_ownership_outcome 1 999 tmpfs 1)" "preexisting" \
++  "D2: a pre-existing /run/netns mount is classified preexisting"
++expect_eq "$(netns_ownership_outcome 0 4242 tmpfs 0)" "owned" \
++  "D2: a mount created on an absent baseline is classified owned"
++d2_pre="$tmp/d2-pre.sh"
++cat > "$d2_pre" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_diag() { :; }
++RESULTS_FILE="$tmp/d2-pre.tsv"; : > "\$RESULTS_FILE"
++NETNS_BASELINE_PRESENT=1; NETNS_BASELINE_MOUNT_ID=999; NETNS_BASELINE_FSTYPE=tmpfs; NETNS_BASELINE_DIR_PRESENT=1
++netns_mount_present() { return 0; }
++netns_mount_id() { echo 999; }
++netns_mount_fstype() { echo tmpfs; }
++UMOUNT_CALLED=0
++umount() { UMOUNT_CALLED=1; return 0; }
++OWNED_NETNS=()
++if cleanup_netns_mount; then echo "CLEANUP_OK"; else echo "CLEANUP_FAIL"; fi
++echo "UMOUNT_CALLED=\$UMOUNT_CALLED"
++grep -q 'netns_dir_cleanup.PASS' "\$RESULTS_FILE" && echo "LEFT_UNTOUCHED" || echo "NOT_PASS"
++EOF
++out="$(run_child "$d2_pre")"
++if printf '%s' "$out" | grep -qx 'CLEANUP_OK' \
++   && printf '%s' "$out" | grep -qx 'UMOUNT_CALLED=0' \
++   && printf '%s' "$out" | grep -qx 'LEFT_UNTOUCHED'; then
++  ok "D2: a pre-existing foreign /run/netns mount is verified untouched, never unmounted"
++else
++  bad "D2: a pre-existing foreign /run/netns mount was disturbed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# ---------------------------------------------------------------------------
++# Round 9 D3: the staging step sets the executed probe to 0700 (from any safe
++# source mode), and sat_probe_call surfaces a real exec failure, never exit 0.
++# ---------------------------------------------------------------------------
++d3_src="$tmp/d3-src-probe"; printf '#!/bin/sh\nexit 0\n' > "$d3_src"; chmod 0400 "$d3_src"
++d3_dest="$tmp/d3-dest-probe"
++d3_stage="$tmp/d3-stage.sh"
++cat > "$d3_stage" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++if sat_stage_probe "$d3_src" "$d3_dest"; then echo "STAGE_OK"; else echo "STAGE_FAIL"; fi
++echo "MODE=\$(stat -c '%a' -- "$d3_dest" 2>/dev/null)"
++echo "BYTES=\$(cmp -s "$d3_src" "$d3_dest" && echo same || echo differ)"
++EOF
++out="$(run_child "$d3_stage")"
++if printf '%s' "$out" | grep -qx 'STAGE_OK' \
++   && printf '%s' "$out" | grep -qx 'MODE=700' \
++   && printf '%s' "$out" | grep -qx 'BYTES=same'; then
++  ok "D3: the staging step sets the executed probe to 0700 from a 0400 source"
++else
++  bad "D3: the staging step did not set 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++d3_mock="$tmp/d3-exit7"; printf '#!/bin/sh\nexit 7\n' > "$d3_mock"; chmod 0700 "$d3_mock"
++d3_exec="$tmp/d3-exec.sh"
++cat > "$d3_exec" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++SAT_LAB_ROOT="$tmp/d3-lab"; mkdir -p "\$SAT_LAB_ROOT"/{run,artifacts,logs}; chmod 0700 "\$SAT_LAB_ROOT"/{run,artifacts}
++SAT_DIAG_FILE="$tmp/d3-diag.tsv"; : > "\$SAT_DIAG_FILE"
++PROBE_TOOL="$d3_mock"; SAT_PROBE_TOOL_OK=1
++sat_probe_tool_reverify() { return 0; }
++if sat_probe_call t0 "$tmp/d3-out.json" >/dev/null 2>&1; then echo "CALL_OK"; else echo "CALL_REFUSED"; fi
++grep -q 'exit 7' "\$SAT_DIAG_FILE" && echo "REAL_EXIT" || echo "WRONG_EXIT"
++grep -q 'exit 0' "\$SAT_DIAG_FILE" && echo "SAW_EXIT0" || echo "NO_EXIT0"
++EOF
++out="$(run_child "$d3_exec")"
++if printf '%s' "$out" | grep -qx 'CALL_REFUSED' \
++   && printf '%s' "$out" | grep -qx 'REAL_EXIT' \
++   && printf '%s' "$out" | grep -qx 'NO_EXIT0'; then
++  ok "D3: sat_probe_call surfaces the real exec failure (exit 7), never success"
++else
++  bad "D3: sat_probe_call masked the real exec failure ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# ---------------------------------------------------------------------------
++# Round 9 D4: a missing executed-identity.json is reported as a missing
++# artifact, not as "an artifact or executed identity changed". This is the pure
++# verdict helper `sat_postflight` uses; tested here because `sat_postflight`
++# itself lives in driver.sh (not sourceable) and the artifact SHA pins are
++# readonly.
++# ---------------------------------------------------------------------------
++# (behavioural D4 coverage is in test_shell.sh via sat_artifacts_verdict)
++
+ echo
+ if [ "$FAILS" -ne 0 ]; then
+   echo "$FAILS failure(s)"

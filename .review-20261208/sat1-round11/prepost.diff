@@ -1,0 +1,795 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round11/pre/guard-resilience-snapshot/driver.sh	2026-12-08 23:25:50.903013999 +0300
++++ tests/operator/guard-resilience/driver.sh	2026-12-09 00:04:45.099677603 +0300
+@@ -240,13 +240,38 @@
+ # Core start.
+ # ---------------------------------------------------------------------------
+ 
++# Start Core and wait for genuine readiness.
++#
++# `lifecycle_start_core` proves the child identity, the lab uid and that the API
++# port listens. The port listens at app.rs:247, before the app.rs:304
++# startup-complete log, so that alone does not mean Core finished starting; the
++# bounded `sat_wait_core_startup_complete` closes that gap. Bootstrap is NOT part
++# of Core start: a bootstrap failure must never be reported as "Core did not
++# start" (round-11 D5).
+ sat_start_core() {
+   API_PORT="$(free_loopback_port)" || return 1
+   lifecycle_start_core "$API_PORT" || return 1
+-  sat_bootstrap_user || return 1
++  sat_wait_core_startup_complete "$SAT_LAB_ROOT/logs/core.log" 20 || return 1
++  CORE_RUNNING=1
+   return 0
+ }
+ 
++# Create the lab admin user and attribute any failure to `bootstrap_user`. Core is
++# already known to be running here, so `sat_start_attribution` names the bootstrap
++# stage and the diagnostic never claims "Core did not start".
++sat_bootstrap_lab_user() {
++  local attribution suffix=""
++  if sat_bootstrap_user; then
++    return 0
++  fi
++  attribution="$(sat_start_attribution "${CORE_RUNNING:-0}" bootstrap_user)"
++  # Only claim Core is running when it actually is.
++  [ "${CORE_RUNNING:-0}" = "1" ] && suffix=" (Core is running)"
++  sat_diag "$attribution" FAIL \
++    "lab admin user was not created: ${BOOTSTRAP_ERROR:-bootstrap failed}${suffix}"
++  return 1
++}
++
+ # ---------------------------------------------------------------------------
+ # SAT-1 spool_cap.
+ # ---------------------------------------------------------------------------
+@@ -259,20 +284,20 @@
+   local peak_out="$artifacts/spool-peak.json"
+   local cg_t0="$artifacts/cgroup-t0.json" cg_t1="$artifacts/cgroup-t1.json" cg_t2="$artifacts/cgroup-t2.json"
+ 
+-  sat_create_netns "sat_network_isolated" || return 0
+-  sat_write_config || { sat_diag config_render FAIL "cannot render the Guard config"; return 0; }
+-  sat_write_core_snapshot || { sat_diag snapshot_render FAIL "cannot render the Core snapshot"; return 0; }
++  sat_create_netns "sat_network_isolated" || { SAT_ABORT_STAGE=netns; return 0; }
++  sat_write_config || { SAT_ABORT_STAGE=config_render; sat_diag config_render FAIL "cannot render the Guard config"; return 0; }
++  sat_write_core_snapshot || { SAT_ABORT_STAGE=snapshot_render; sat_diag snapshot_render FAIL "cannot render the Core snapshot"; return 0; }
+ 
+   sat_config_check && config_ok=1 || config_ok=0
+   sat_diag sat_config_check "$( [ "$config_ok" -eq 1 ] && echo PASS || echo FAIL )" \
+     "config + snapshot shape validated and hydra-guard --check"
+ 
+-  sat_start_guard || return 0
++  sat_start_guard || { SAT_ABORT_STAGE=guard_start; return 0; }
+   sat_guard_attachment_evidence "$artifacts/guard-attachment.json" || true
+ 
+   # T0: pre-burst, no Core consumer. The probe measures the Guard's own counters
+   # here and learns the instance/epoch pins for t1/t2.
+-  sat_spool_state "$t0" || { sat_diag spool_t0 FAIL "spool state unreadable"; return 0; }
++  sat_spool_state "$t0" || { SAT_ABORT_STAGE=spool_t0; sat_diag spool_t0 FAIL "spool state unreadable"; return 0; }
+   sat_cgroup_sample "$cg_t0" || sat_diag cgroup_t0 FAIL "T0 cgroup sample unavailable"
+   sat_probe_t0 || true
+ 
+@@ -340,9 +365,18 @@
+ 
+   CORE_START_EPOCH="$(sat_now_epoch)"
+   if ! sat_start_core; then
+-    sat_diag core_start FAIL "Core did not start"
++    SAT_ABORT_STAGE=core_start
++    sat_diag core_start FAIL "$(sat_core_start_failure_reason)"
++    return 0
++  fi
++  sat_diag core_start PASS "Core management API ready; startup seeding complete"
++  # The lab admin user is a separate step with its own attribution. A lock
++  # contention here is NOT a Core start failure.
++  if ! sat_bootstrap_lab_user; then
++    SAT_ABORT_STAGE=bootstrap_user
+     return 0
+   fi
++  sat_diag bootstrap_user PASS "lab admin user created"
+   sat_executed_identity "$artifacts/executed-identity.json" "$CORE_PID" "$GUARD_PID" \
+     || sat_diag executed_identity FAIL "an executed binary does not match its identity file"
+ 
+@@ -350,6 +384,7 @@
+   epoch="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("epoch",""))' "$t1" 2>/dev/null || true)"
+   durable="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("durable_seq",0))' "$t1" 2>/dev/null || true)"
+   if [ -z "$epoch" ]; then
++    SAT_ABORT_STAGE=spool_epoch
+     sat_diag spool_epoch FAIL "spool epoch is unreadable"
+     return 0
+   fi
+@@ -385,6 +420,7 @@
+           open(out, "w"), indent=2, sort_keys=True)
+ PYEOF
+ 
++  SAT_CASE_REACHED_FINALIZE=1
+   sat_collect_spool_evidence
+ }
+ 
+@@ -562,8 +598,11 @@
+     fi
+   fi
+   # A missing executed-identity.json is reported as the specific missing artifact,
+-  # not as the generic "an artifact changed".
+-  verdict="$(sat_artifacts_verdict "$artifacts_changed" "$identity" "$identity_present" "$identity_ok")"
++  # not as the generic "an artifact changed". A case that aborted before finalize
++  # never wrote it, so that case is NOT RUN (naming the stage) rather than a false
++  # FAIL; a completed run that lost it is still a FAIL (round-11 D5).
++  verdict="$(sat_artifacts_verdict "$artifacts_changed" "$identity" "$identity_present" \
++    "$identity_ok" "${SAT_CASE_REACHED_FINALIZE:-0}" "${SAT_ABORT_STAGE:-}")"
+   record postflight "artifacts_unchanged_after" "${verdict%% *}" "${verdict#* }"
+   local pins
+   pins="$(find /sys/fs/bpf -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+@@ -585,10 +624,11 @@
+   fi
+   sat_fill_missing_not_run "$CASE" preflight "the producer recorded no preflight result for this gate"
+   record postflight "$HOST_GATE" "NOT RUN" "$HOST_PENDING_MARKER; run finalize after an independent host measurement"
+-  local phase
++  local phase notrun_reason
++  notrun_reason="$(sat_not_run_reason)"
+   for phase in $(sat_case_phases "$CASE"); do
+     [ "$phase" = "preflight" ] && continue
+-    sat_fill_missing_not_run "$CASE" "$phase" "the producer recorded no result for this gate"
++    sat_fill_missing_not_run "$CASE" "$phase" "$notrun_reason"
+   done
+ }
+ 
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round11/pre/guard-resilience-snapshot/README.md	2026-12-08 23:27:44.287074033 +0300
++++ tests/operator/guard-resilience/README.md	2026-12-09 00:01:37.613831096 +0300
+@@ -1,9 +1,9 @@
+ # Guard resilience harness — TB-04 SAT-1 `spool_cap` (SAT-2 and TB-RES UNAVAILABLE)
+ 
+-**Current status: round 9 (run-1 blocker fixes: Core data dir, netns ownership,
+-probe staging/exec, missing-identity reporting). SAT-1 runtime is NOT approved
+-and was NOT run by this round.** No saturation, loss, monotonicity or resource
+-PASS is claimed.
++**Current status: round 11 (run-2 blocker fix D5: genuine Core readiness,
++bounded bootstrap retry, correct attribution, aborted-before-finalize
++postflight). SAT-1 runtime is NOT approved and was NOT run by this round.** No
++saturation, loss, monotonicity or resource PASS is claimed.
+ 
+ | Round | Scope | State |
+ |---|---|---|
+@@ -15,7 +15,9 @@
+ | 6 | executable-join fixes C1/C2 + I1–I4 | preserved |
+ | 7 | strict peak coverage (I-C2) + strict API base/port (I-I2) + cleanup/persist/TOC hardening | preserved |
+ | 8 | durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes | preserved |
+-| **9** | **run-1 blocker fixes: D1 Core `core/` 0700, D2 netns ownership at creation, D3 probe staging/exec, D4 missing-identity reporting** | **current** |
++| 9 | run-1 blocker fixes: D1 Core `core/` 0700, D2 netns ownership at creation, D3 probe staging/exec, D4 missing-identity reporting | preserved |
++| 10 | round-9 delivered-test defects: `expect_eq` silent pass, umask claim, Core-predicate wording | preserved |
++| **11** | **run-2 blocker fix D5: genuine Core readiness, bounded bootstrap retry, separate attribution, aborted-before-finalize postflight** | **current** |
+ 
+ **Probe.** The status probe component is independently approved **as a tool**
+ (`9178105a…`, durable handoff `fd217881…`). That is component approval only — not SAT-1
+@@ -220,6 +222,59 @@
+ 
+ ---
+ 
++## 0e. Round 11 — run-2 blocker fix D5
++
++Team1 run 2 produced the first real probe evidence (T0/T1 complete, untruncated
++loss maps) and then aborted: Core started and served its API, but the lab admin
++user bootstrap hit `database is locked`, and the harness reported that as
++`core_start FAIL (Core did not start)`.
++
++**D5.1 — genuine readiness.** `lifecycle_start_core` waits only for the API port
++to listen (`lifecycle_wait_api_ready` → `ss`). In
++`apps/hydra-core/src/app.rs` the port is bound at `:247`, while the
++startup-complete log `core management API ready` is emitted at `:304` — after
++`Database::open` migrations, every module open, `control.seed_snapshot` and the
++background task spawns. `sat_start_core` now also waits, bounded (20 s), for that
++source-verified marker (`sat_wait_core_startup_complete`), so "port listening"
++is no longer treated as "Core finished starting". There is **no** unauthenticated
++readiness endpoint: `/api/v1/system/proxy` (`api/mod.rs:187`) and
++`/api/v1/system/guard` (`:258`) both require a Bearer token, and no user exists
++before the bootstrap, so an endpoint cannot be the pre-bootstrap signal. The only
++true "DB quiescent" check is acquiring the write lock; that is deliberately not
++the readiness gate (after `:304` the capture consumer drains the spool and
++`resume_favorites` writes every 2 s), and is instead demanded exactly where it is
++needed — by the bounded retry below. The child-identity and lab-uid checks are
++kept.
++
++**D5.2 — bounded bootstrap retry.** `sat_bootstrap_user` retries the same
++reviewed `bootstrap_user.py` CLI on `SQLITE_BUSY`/`database is locked` only:
++**5 attempts**, backoff **1/2/4/8/16 s** (bounded total ≤ 31 s), then fails
++closed with the **real** error line in `BOOTSTRAP_ERROR`. A non-busy error is
++never retried. Core's `busy_timeout`, WAL mode and the user-creation path are
++untouched — no direct SQL, no pre-created user. The first attempt keeps the
++established `logs/bootstrap-user.log` path.
++
++**D5.3 — correct attribution.** Core start and user bootstrap are separate
++diagnostics: `core_start` (with a precise reason — "process did not start" vs
++"process is running but never logged startup-complete") and
++`bootstrap_user FAIL <real error> (Core is running)`. `SAT_ABORT_STAGE` records
++which stage aborted, and the saturation NOT RUN reason in `status.tsv` names it
++(`case aborted before finalize (stage: bootstrap_user)`), so the two failures are
++separable in the gate contract as well as in the report.
++
++**D5.4 — postflight semantics.** `artifacts_unchanged_after` is **NOT RUN** when
++the case aborted before finalize (the executed identity was legitimately never
++written; the stage is named), and still **FAIL** when a completed run lost its
++identity. The default keeps every other caller strict.
++
++Tests: `test_shell.sh` (readiness marker/completeness/bound, busy classification,
++retry bounds, error line, attribution, NOT RUN reason separation, postflight
++semantics) and `test_producer_integration.sh` (live bounded readiness wait,
++retry-then-succeed, permanently-busy fail-closed, non-busy not retried, password
++cleared, abort→NOT RUN, completed→FAIL).
++
++---
++
+ ## 1. Change history — round 2
+ 
+ | Finding | Resolution |
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round11/pre/guard-resilience-snapshot/saturation_lib.sh	2026-12-08 23:26:58.241643955 +0300
++++ tests/operator/guard-resilience/saturation_lib.sh	2026-12-09 00:04:45.099677603 +0300
+@@ -62,6 +62,14 @@
+ SAT_TRANSPORT="udp"
+ SAT_DIAG_FILE=""
+ SAT_PROBE_STAGED=0
++# Round 11 D5: case-abort bookkeeping, so postflight can distinguish "the case
++# aborted before finalize" (executed identity legitimately never written) from
++# "a completed run lost its identity" (a real FAIL).
++SAT_CASE_REACHED_FINALIZE=0
++SAT_ABORT_STAGE=""
++CORE_RUNNING=0
++# Round 11 D5: the real error text from the last failed bootstrap attempt.
++BOOTSTRAP_ERROR=""
+ 
+ # ---------------------------------------------------------------------------
+ # Diagnostics go to their own file, never to the contract status.
+@@ -204,12 +212,30 @@
+ # Pure: the `artifacts_unchanged_after` verdict and reason. A missing
+ # executed-identity.json is a distinct, honest reason (the specific artifact is
+ # named), not the generic "an artifact changed". Output: "<RESULT> <reason>".
+-#   sat_artifacts_verdict <artifacts_changed:0|1> <identity_path> <present:0|1> <ok:0|1>
++#   sat_artifacts_verdict <artifacts_changed:0|1> <identity_path> <present:0|1> \
++#                         <ok:0|1> [reached_finalize:0|1] [abort_stage]
++#
++# `executed-identity.json` is only written once a run has actually committed to
++# running (Core started AND the lab admin user exists). A case that aborts before
++# finalize therefore never wrote it, and FAIL ("missing") would be a false claim
++# about the run; that case is NOT RUN, naming the abort stage. A run that reached
++# finalize and still has no identity file is a real FAIL. The default
++# `reached_finalize=1` keeps every existing caller strict.
+ sat_artifacts_verdict() {
+   local changed="$1" identity_path="$2" present="$3" ok="$4"
++  local reached="${5:-1}" stage="${6:-}"
+   if [ "$changed" = "1" ]; then printf 'FAIL an artifact changed\n'; return 0; fi
+   if [ "$present" != "1" ]; then
+-    printf 'FAIL executed identity artifact is missing: %s\n' "$identity_path"; return 0
++    if [ "$reached" = "1" ]; then
++      printf 'FAIL executed identity artifact is missing: %s\n' "$identity_path"; return 0
++    fi
++    if [ -n "$stage" ]; then
++      printf 'NOT RUN case aborted before finalize (stage: %s); executed identity was never written\n' \
++        "$stage"
++    else
++      printf 'NOT RUN case aborted before finalize; executed identity was never written\n'
++    fi
++    return 0
+   fi
+   if [ "$ok" != "1" ]; then
+     printf 'FAIL executed identity does not match the executed binary\n'; return 0
+@@ -217,6 +243,48 @@
+   printf 'PASS executed binaries re-hashed and /proc identity matched\n'
+ }
+ 
++# Precise Core-start failure attribution: distinguish "the process never came up"
++# from "the process is up but never logged startup-complete". Never claims Core
++# did not start when it did (round-11 D5).
++sat_core_start_failure_reason() {
++  if [ -n "${CORE_PID:-}" ] && [ -d "/proc/$CORE_PID" ]; then
++    printf 'Core process is running (pid %s) but never logged startup-complete on the lab port\n' \
++      "$CORE_PID"
++  else
++    printf 'Core process did not start\n'
++  fi
++}
++
++# Pure: why the saturation gates have no producer result. When the case aborted,
++# the stage is named, so status.tsv distinguishes a Core start failure from a lab
++# admin user bootstrap failure instead of reporting one generic reason.
++sat_not_run_reason() {
++  if [ "${SAT_CASE_REACHED_FINALIZE:-0}" = "1" ]; then
++    printf 'the producer recorded no result for this gate\n'
++  elif [ -n "${SAT_ABORT_STAGE:-}" ]; then
++    printf 'case aborted before finalize (stage: %s); the producer recorded no result for this gate\n' \
++      "$SAT_ABORT_STAGE"
++  else
++    printf 'case aborted before finalize; the producer recorded no result for this gate\n'
++  fi
++}
++
++# Pure: which diagnostic owns a startup failure. A Core that is not running is a
++# `core_start` failure; a Core that is running (startup-complete) whose lab admin
++# user could not be created is a `bootstrap_user` failure. They are never merged
++# into one "Core did not start" message.
++#   sat_start_attribution <core_running:0|1> <stage>
++sat_start_attribution() {
++  local core_running="$1" stage="$2"
++  case "$stage" in
++    bootstrap_user)
++      [ "$core_running" = "1" ] && { printf 'bootstrap_user\n'; return 0; }
++      printf 'core_start\n'; return 0
++      ;;
++  esac
++  printf 'core_start\n'
++}
++
+ # ---------------------------------------------------------------------------
+ # Confirm, root, scope, bounds.
+ # ---------------------------------------------------------------------------
+@@ -794,15 +862,147 @@
+   wait_for_file "$SAT_LAB_ROOT/fixture/ready" 10
+ }
+ 
+-sat_bootstrap_user() {
+-  LAB_USER="lab-admin-$SAT_TOKEN"
+-  LAB_PASSWORD="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
++# ---------------------------------------------------------------------------
++# Core startup readiness (D5).
++#
++# Source evidence (apps/hydra-core/src/app.rs):
++#   :235  control.seed_snapshot(snapshot)          startup seeding
++#   :247  tokio::net::TcpListener::bind(listen)    the port `ss` sees
++#   :268  proxy::spawn_capture_consumer            background writer starts
++#   :285  guard_client::spawn_capture_consumer
++#   :304  tracing::info!(%listen, "core management API ready")
++#   :317  diagnostics.resume_favorites             periodic writer starts
++#   :353  axum_server::from_tcp(listener)          server actually serves
++#
++# The port listens at :247, BEFORE the :304 startup-complete log, so
++# `lifecycle_wait_api_ready` (an `ss` check) can return while Core has not yet
++# finished starting. The :304 line is emitted after `Database::open` migrations,
++# every module open, `control.seed_snapshot` and the background task spawns, so it
++# is a genuine "Core finished starting" signal.
++#
++# There is NO unauthenticated readiness endpoint: `/api/v1/system/proxy`
++# (api/mod.rs:187) and `/api/v1/system/guard` (:258) both require a Bearer token,
++# and no user exists before this bootstrap, so an endpoint cannot be the
++# pre-bootstrap readiness signal.
++#
++# The only true "database quiescent" check is acquiring the SQLite write lock.
++# That is deliberately NOT the readiness gate: after :304 the capture consumer
++# drains the spool and `resume_favorites` writes every 2 s, so quiescence is not a
++# stable state here. Quiescence is instead demanded exactly where it is needed —
++# by the bounded write-lock retry inside `sat_bootstrap_user`.
++readonly SAT_CORE_READY_MARKER="core management API ready"
++
++# Pure: the readiness marker string (single source of truth for the log check).
++sat_core_startup_marker() { printf '%s\n' "$SAT_CORE_READY_MARKER"; }
++
++# Pure: does this core.log show that Core finished starting?
++# sat_core_startup_complete <core.log> -> 0 ready, 1 not ready
++sat_core_startup_complete() {
++  local log="${1:-}"
++  [ -n "$log" ] && [ -f "$log" ] || return 1
++  grep -Fq -- "$SAT_CORE_READY_MARKER" "$log" 2>/dev/null
++}
++
++# Bounded wait for the startup-complete marker. Fails closed (never hangs) and
++# fails fast if the Core process has already exited.
++# sat_wait_core_startup_complete [core.log] [seconds]
++sat_wait_core_startup_complete() {
++  local log="${1:-${SAT_LAB_ROOT:-}/logs/core.log}" seconds="${2:-20}" waited=0
++  while [ "$waited" -lt $((seconds * 10)) ]; do
++    if sat_core_startup_complete "$log"; then return 0; fi
++    # A vanished /proc entry means Core died; waiting longer cannot help. This is
++    # a file test, not a signal to the process.
++    if [ -n "${CORE_PID:-}" ] && [ ! -d "/proc/$CORE_PID" ]; then return 1; fi
++    sleep 0.1
++    waited=$((waited + 1))
++  done
++  return 1
++}
++
++# ---------------------------------------------------------------------------
++# Lab admin user bootstrap (D5).
++#
++# `hydra-core create user` re-opens the same database and runs every migration
++# inside one write transaction (apps/hydra-core/src/app.rs:96-104 ->
++# infrastructure/db/mod.rs:28-60) with a per-connection `busy_timeout(3 s)`. While
++# the live Core drains the capture spool the write lock is contended, and that
++# single 3 s window can be exceeded. The harness therefore retries the SAME
++# reviewed CLI invocation a bounded number of times with real backoff. Core's busy
++# timeout, WAL mode and the user-creation path are untouched: no direct SQL, no
++# pre-created user.
++# ---------------------------------------------------------------------------
++
++# Bounded attempt count (finite, small).
++sat_bootstrap_attempts() { printf '5\n'; }
++
++# Real, growing backoff between attempts (seconds). Attempt 1 never sleeps.
++sat_bootstrap_backoff_seconds() {
++  local attempt="${1:-1}"
++  case "$attempt" in
++    1) printf '1\n' ;;
++    2) printf '2\n' ;;
++    3) printf '4\n' ;;
++    4) printf '8\n' ;;
++    *) printf '16\n' ;;
++  esac
++}
++
++# Pure: is this bootstrap output a lock-contention (retryable) error?
++# sat_is_busy_error <text> -> busy|not-busy
++sat_is_busy_error() {
++  local text="${1:-}"
++  case "$text" in
++    *"database is locked"*|*"database table is locked"*|*"SQLITE_BUSY"*|*"Error code 5"*)
++      printf 'busy\n' ;;
++    *) printf 'not-busy\n' ;;
++  esac
++}
++
++# The real error text from a bootstrap log: the last non-empty line, which is
++# what the CLI printed (e.g. `Error code 5: database is locked`).
++sat_bootstrap_error_line() {
++  local log="${1:-}"
++  [ -n "$log" ] && [ -f "$log" ] || { printf '\n'; return 0; }
++  awk 'NF { last = $0 } END { print last }' "$log" 2>/dev/null
++}
++
++# One bootstrap attempt. A seam so offline tests can exercise the retry loop
++# without a Core binary; production always calls the reviewed helper.
++sat_bootstrap_invoke() {
++  local log="$1"
+   printf '%s\n' "$LAB_PASSWORD" | python3 "$SAT_TEAM1_DIR/bootstrap_user.py" \
+     --core "$CORE_BIN" --database "$SAT_LAB_ROOT/core/core.sqlite3" \
+     --key "$SAT_LAB_ROOT/core/jwt.pem" --username "$LAB_USER" \
+-    > "$SAT_LAB_ROOT/logs/bootstrap-user.log" 2>&1
+-  local rc=$?
++    > "$log" 2>&1
++}
++
++# Create the lab admin user with a bounded retry on SQLITE_BUSY. Fails closed with
++# the real error text in BOOTSTRAP_ERROR; never retries unboundedly and never
++# retries a non-busy error.
++sat_bootstrap_user() {
++  LAB_USER="lab-admin-$SAT_TOKEN"
++  LAB_PASSWORD="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
++  BOOTSTRAP_ERROR=""
++  local attempts attempt=1 log rc=0 sleep_s
++  attempts="$(sat_bootstrap_attempts)"
++  while : ; do
++    if [ "$attempt" -eq 1 ]; then
++      log="$SAT_LAB_ROOT/logs/bootstrap-user.log"
++    else
++      log="$SAT_LAB_ROOT/logs/bootstrap-user-attempt-$attempt.log"
++    fi
++    sat_bootstrap_invoke "$log"; rc=$?
++    [ "$rc" -eq 0 ] && break
++    # Retry only genuine lock contention, and only within the bound.
++    [ "$(sat_is_busy_error "$(cat "$log" 2>/dev/null)")" = "busy" ] || break
++    [ "$attempt" -lt "$attempts" ] || break
++    sleep_s="${SAT_BOOTSTRAP_SLEEP:-$(sat_bootstrap_backoff_seconds "$attempt")}"
++    [ "$sleep_s" -gt 0 ] 2>/dev/null && sleep "$sleep_s"
++    attempt=$((attempt + 1))
++  done
+   if [ "$rc" -ne 0 ]; then
++    BOOTSTRAP_ERROR="$(sat_bootstrap_error_line "$log")"
++    [ -n "$BOOTSTRAP_ERROR" ] || BOOTSTRAP_ERROR="bootstrap failed (exit $rc)"
+     unset LAB_PASSWORD
+     LAB_PASSWORD=""
+   fi
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round11/pre/guard-resilience-snapshot/test_producer_integration.sh	2026-12-08 23:40:44.258342955 +0300
++++ tests/operator/guard-resilience/test_producer_integration.sh	2026-12-08 23:56:05.408933574 +0300
+@@ -83,8 +83,8 @@
+ # helpers (bounds + probe exec), and runs the real preflight functions.
+ # ---------------------------------------------------------------------------
+ run_child() {
+-  # run_child <script-file> ; prints child stdout, returns child rc
+-  bash "$1"
++  # run_child <script-file> [args...] ; prints child stdout, returns child rc
++  bash "$@"
+ }
+ 
+ # ---------------------------------------------------------------------------
+@@ -720,6 +720,127 @@
+ # (behavioural D4 coverage is in test_shell.sh via sat_artifacts_verdict)
+ 
+ # ---------------------------------------------------------------------------
++# Round 11 D5: genuine Core readiness, bounded bootstrap retry, correct
++# attribution, and aborted-before-finalize postflight semantics.
++# ---------------------------------------------------------------------------
++
++# D5-readiness: the real bounded wait must return as soon as a writer appends the
++# source-verified startup-complete line, and must not accept the pre-ready log.
++d5_ready="$tmp/d5-ready.sh"
++cat > "$d5_ready" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++log="$tmp/d5-live-core.log"
++printf '%s\n' '{"level":"WARN","fields":{"message":"proxy disconnected"}}' > "\$log"
++( sleep 0.4; printf '%s\n' '{"level":"INFO","fields":{"message":"core management API ready"}}' >> "\$log" ) &
++sat_wait_core_startup_complete "\$log" 5 && echo "READY_OK" || echo "READY_FAIL"
++wait
++# A log that never becomes ready must time out inside the bound.
++if sat_wait_core_startup_complete "$tmp/d5-never.log" 1; then echo "TIMEOUT_BAD"; else echo "TIMEOUT_OK"; fi
++EOF
++: > "$tmp/d5-never.log"
++out="$(run_child "$d5_ready")"
++if printf '%s' "$out" | grep -qx 'READY_OK' && printf '%s' "$out" | grep -qx 'TIMEOUT_OK'; then
++  ok "D5: the real readiness wait accepts the startup-complete line and fails closed otherwise"
++else
++  bad "D5: the real readiness wait misbehaved ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# D5-retry: a busy bootstrap is retried a bounded number of times and then
++# succeeds; a permanently busy bootstrap fails closed with the real error text.
++d5_retry="$tmp/d5-retry.sh"
++cat > "$d5_retry" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++SAT_LAB_ROOT="$tmp/d5-lab"; mkdir -p "\$SAT_LAB_ROOT"/logs; chmod 0700 "\$SAT_LAB_ROOT"
++SAT_TOKEN=deadbeef
++SAT_BOOTSTRAP_SLEEP=0          # no real sleeping in the test
++MODE="\$1"
++ATTEMPT_FILE="$tmp/d5-attempts"
++echo 0 > "\$ATTEMPT_FILE"
++sat_bootstrap_invoke() {
++  local log="\$1" n
++  n=\$(( \$(cat "\$ATTEMPT_FILE") + 1 )); echo "\$n" > "\$ATTEMPT_FILE"
++  case "\$MODE" in
++    busy-then-ok) if [ "\$n" -lt 3 ]; then printf 'Error code 5: database is locked\n' > "\$log"; return 1; fi
++                  printf 'user-42\n' > "\$log"; return 0 ;;
++    always-busy)  printf 'Error code 5: database is locked\n' > "\$log"; return 1 ;;
++    hard-fail)    printf 'Error code 1: no such table: users\n' > "\$log"; return 1 ;;
++  esac
++}
++if sat_bootstrap_user; then echo "BOOTSTRAP_OK"; else echo "BOOTSTRAP_FAIL"; fi
++echo "ATTEMPTS=\$(cat "\$ATTEMPT_FILE")"
++echo "ERROR=[\${BOOTSTRAP_ERROR:-}]"
++echo "PW_CLEARED=[\${LAB_PASSWORD:-}]"
++EOF
++out="$(run_child "$d5_retry" busy-then-ok)"
++if printf '%s' "$out" | grep -qx 'BOOTSTRAP_OK' && printf '%s' "$out" | grep -qx 'ATTEMPTS=3'; then
++  ok "D5: a transiently busy bootstrap is retried and then succeeds (3 attempts)"
++else
++  bad "D5: a transiently busy bootstrap was not retried ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++out="$(run_child "$d5_retry" always-busy)"
++bounded="$(printf '%s\n' "$out" | sed -n 's/^ATTEMPTS=//p')"
++if printf '%s' "$out" | grep -qx 'BOOTSTRAP_FAIL' \
++   && [ "$bounded" = "$(sat_bootstrap_attempts)" ] \
++   && printf '%s' "$out" | grep -qx 'ERROR=\[Error code 5: database is locked\]'; then
++  ok "D5: a permanently busy bootstrap fails closed after exactly $(sat_bootstrap_attempts) attempts with the real error"
++else
++  bad "D5: a permanently busy bootstrap was not bounded/fail-closed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++out="$(run_child "$d5_retry" hard-fail)"
++if printf '%s' "$out" | grep -qx 'BOOTSTRAP_FAIL' \
++   && printf '%s' "$out" | grep -qx 'ATTEMPTS=1'; then
++  ok "D5: a non-busy bootstrap error is not retried"
++else
++  bad "D5: a non-busy bootstrap error was retried ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++if printf '%s' "$out" | grep -qx 'PW_CLEARED=\[\]'; then
++  ok "D5: the lab password is cleared on a bootstrap failure"
++else
++  bad "D5: the lab password survived a bootstrap failure ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# D5-attribution + postflight semantics: Core started, bootstrap failed. The two
++# stages must be separate diagnostics, and the postflight artifact check must be
++# NOT RUN (aborted before finalize), never FAIL and never a false "Core did not
++# start". A completed run that lost its identity must still FAIL.
++d5_post="$tmp/d5-post.sh"
++cat > "$d5_post" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sha256_of() { echo deadbeef; }
++SAT_LAB_ROOT="$tmp/d5-post-lab"; mkdir -p "\$SAT_LAB_ROOT"/artifacts; chmod 0700 "\$SAT_LAB_ROOT"
++CORE_BIN="\$SAT_LAB_ROOT/core"
++run_postflight() {  # only the artifact gate matters here
++  local artifacts_changed=0 identity identity_present=0 identity_ok=0 verdict
++  [ "\$(sha256_of "\$CORE_BIN")" = deadbeef ] || artifacts_changed=1
++  identity="\$SAT_LAB_ROOT/artifacts/executed-identity.json"
++  [ -e "\$identity" ] && { identity_present=1; identity_ok=1; }
++  verdict="\$(sat_artifacts_verdict "\$artifacts_changed" "\$identity" "\$identity_present" "\$identity_ok" "\${SAT_CASE_REACHED_FINALIZE:-1}" "\${SAT_ABORT_STAGE:-}")"
++  printf 'ABORTED=%s %s %s\n' "\${SAT_CASE_REACHED_FINALIZE:-1}" "\${verdict%% *}" "\${verdict#* }"
++}
++echo "ATTRIB=\$(sat_start_attribution 1 bootstrap_user)"
++SAT_CASE_REACHED_FINALIZE=0; SAT_ABORT_STAGE=bootstrap_user
++run_postflight
++# Now the completed-run case: finalize reached, identity still absent -> FAIL.
++SAT_CASE_REACHED_FINALIZE=1; SAT_ABORT_STAGE=""
++run_postflight
++EOF
++out="$(run_child "$d5_post")"
++if printf '%s' "$out" | grep -qx 'ATTRIB=bootstrap_user' \
++   && printf '%s' "$out" | grep -q '^ABORTED=0 NOT RUN case aborted before finalize (stage: bootstrap_user)'; then
++  ok "D5: a bootstrap abort is NOT RUN (aborted before finalize), attributed to bootstrap_user"
++else
++  bad "D5: a bootstrap abort was misreported ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++if printf '%s' "$out" | grep -q '^ABORTED=1 FAIL executed identity artifact is missing'; then
++  ok "D5: a completed run missing its executed identity is still FAIL (strict kept)"
++else
++  bad "D5: the completed-run identity check was relaxed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# ---------------------------------------------------------------------------
+ # Loud-failure guards (round-10 defect 1): a missing helper or a skipped block
+ # must fail this suite, never let it report success.
+ # ---------------------------------------------------------------------------
+@@ -731,7 +852,7 @@
+ fi
+ # Structural floor: every assertion block must actually run. A future edit that
+ # silently skips a block drops the count below the floor and fails the suite.
+-MIN_CHECKS=43
++MIN_CHECKS=50
+ if [ "$CHECKS" -lt "$MIN_CHECKS" ]; then
+   printf 'FAIL only %s checks ran; at least %s are required (an assertion block was skipped)\n' \
+     "$CHECKS" "$MIN_CHECKS"
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round11/pre/guard-resilience-snapshot/test_shell.sh	2026-12-08 23:24:05.919029152 +0300
++++ tests/operator/guard-resilience/test_shell.sh	2026-12-09 00:01:15.766766034 +0300
+@@ -343,6 +343,171 @@
+   fi
+ done
+ 
++# ---------------------------------------------------------------------------
++# Round 11 D5: Core readiness, bounded bootstrap retry, correct attribution and
++# aborted-before-finalize postflight semantics.
++#
++# Readiness source evidence (apps/hydra-core/src/app.rs):
++#   :235  control.seed_snapshot(snapshot)        <- startup seeding
++#   :247  TcpListener::bind(listen)              <- what `ss` sees today
++#   :268  proxy::spawn_capture_consumer          <- background writer starts
++#   :285  guard_client::spawn_capture_consumer
++#   :304  tracing::info!("core management API ready")
++#   :317  diagnostics.resume_favorites           <- periodic writer starts
++#   :353  axum_server::from_tcp(listener)        <- server actually serves
++# The port is listening at :247, i.e. before the :304 startup-complete log, so
++# port-listening alone is not "Core finished starting". `/api/v1/system/proxy`
++# (api/mod.rs:187) and `/api/v1/system/guard` (:258) both require a Bearer token,
++# so no unauthenticated readiness endpoint exists, and we cannot authenticate
++# before the admin user exists.
++# ---------------------------------------------------------------------------
++expect_eq "$(sat_core_startup_marker)" "core management API ready" \
++  "D5: the readiness marker is the source-verified startup-complete log line"
++
++d5_ready_log="$tmp/d5-core-ready.log"
++d5_partial_log="$tmp/d5-core-partial.log"
++printf '%s\n' \
++  '{"timestamp":"t","level":"INFO","fields":{"message":"core management API ready","listen":"127.0.0.1:31029"}}' \
++  > "$d5_ready_log"
++printf '%s\n' \
++  '{"timestamp":"t","level":"WARN","fields":{"message":"proxy disconnected; retrying","error":"connect to Proxy UDS"}}' \
++  > "$d5_partial_log"
++: > "$tmp/d5-core-empty.log"
++if sat_core_startup_complete "$d5_ready_log"; then
++  ok "D5: a core.log with the startup-complete line is ready"
++else
++  bad "D5: a core.log with the startup-complete line was not ready"
++fi
++if sat_core_startup_complete "$d5_partial_log"; then
++  bad "D5: a core.log without the startup-complete line was accepted as ready"
++else
++  ok "D5: a core.log without the startup-complete line is not ready (port-listening alone is insufficient)"
++fi
++if sat_core_startup_complete "$tmp/d5-core-empty.log"; then
++  bad "D5: an empty core.log was accepted as ready"
++else
++  ok "D5: an empty core.log is not ready"
++fi
++if sat_core_startup_complete "$tmp/d5-no-such-core.log"; then
++  bad "D5: a missing core.log was accepted as ready"
++else
++  ok "D5: a missing core.log is not ready"
++fi
++
++# The bounded readiness wait must give up rather than hang.
++start_ns="$(date +%s%N)"
++if sat_wait_core_startup_complete "$d5_partial_log" 1; then
++  bad "D5: the bounded readiness wait accepted a log that never becomes ready"
++else
++  ok "D5: the bounded readiness wait fails closed when the marker never appears"
++fi
++elapsed_ms=$(( ($(date +%s%N) - start_ns) / 1000000 ))
++if [ "$elapsed_ms" -lt 5000 ]; then
++  ok "D5: the bounded readiness wait honours its window (${elapsed_ms} ms)"
++else
++  bad "D5: the bounded readiness wait overran its window (${elapsed_ms} ms)"
++fi
++if sat_wait_core_startup_complete "$d5_ready_log" 1; then
++  ok "D5: the bounded readiness wait returns immediately for a ready log"
++else
++  bad "D5: the bounded readiness wait did not accept an already-ready log"
++fi
++
++# Busy-error classification (drives the bounded retry).
++expect_eq "$(sat_is_busy_error 'Error code 5: database is locked')" "busy" \
++  "D5: 'Error code 5: database is locked' is a busy error"
++expect_eq "$(sat_is_busy_error 'database table is locked')" "busy" \
++  "D5: 'database table is locked' is a busy error"
++expect_eq "$(sat_is_busy_error 'SQLITE_BUSY: database is locked')" "busy" \
++  "D5: 'SQLITE_BUSY' is a busy error"
++expect_eq "$(sat_is_busy_error 'Error code 1: no such table')" "not-busy" \
++  "D5: a non-busy SQL error is not retried"
++expect_eq "$(sat_is_busy_error '')" "not-busy" \
++  "D5: empty output is not a busy error"
++
++# Bounded retry shape: a small finite attempt count and real, growing backoff.
++attempts="$(sat_bootstrap_attempts)"
++case "$attempts" in
++  ''|*[!0-9]*) bad "D5: the bootstrap attempt count is not a positive integer ($attempts)" ;;
++  *) if [ "$attempts" -ge 2 ] && [ "$attempts" -le 10 ]; then
++       ok "D5: the bootstrap retry is bounded ($attempts attempts)"
++     else
++       bad "D5: the bootstrap attempt count is not a sane bound ($attempts)"
++     fi ;;
++esac
++prev=0
++backoff_ok=1
++total_backoff=0
++n=1
++while [ "$n" -le "$attempts" ]; do
++  b="$(sat_bootstrap_backoff_seconds "$n")"
++  case "$b" in ''|*[!0-9]*) backoff_ok=0; break ;; esac
++  [ "$n" -gt 1 ] && [ "$b" -le "$prev" ] && backoff_ok=0
++  prev="$b"
++  total_backoff=$((total_backoff + b))
++  n=$((n + 1))
++done
++if [ "$backoff_ok" -eq 1 ] && [ "$total_backoff" -le 120 ]; then
++  ok "D5: the bootstrap backoff grows and the total wait is bounded (${total_backoff}s)"
++else
++  bad "D5: the bootstrap backoff is not bounded/growing (total=${total_backoff}s ok=$backoff_ok)"
++fi
++
++# The real error text is surfaced, never a generic message.
++d5_busy_log="$tmp/d5-busy.log"
++printf 'prompt noise\n\nError code 5: database is locked\n' > "$d5_busy_log"
++expect_eq "$(sat_bootstrap_error_line "$d5_busy_log")" "Error code 5: database is locked" \
++  "D5: the bootstrap failure surfaces the real error line"
++
++# Attribution: the two failures are separate diagnostics, never one message.
++expect_eq "$(sat_start_attribution 0 core_start)" "core_start" \
++  "D5: Core not running is attributed to core_start"
++expect_eq "$(sat_start_attribution 1 bootstrap_user)" "bootstrap_user" \
++  "D5: Core running but user creation failed is attributed to bootstrap_user, not core_start"
++expect_eq "$(sat_start_attribution 1 core_start)" "core_start" \
++  "D5: a Core-side failure while Core runs is still attributed to core_start"
++
++# Postflight semantics: an abort before finalize is NOT RUN, a completed run that
++# lost its identity is still a FAIL.
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 0 0 0 bootstrap_user)" \
++  "NOT RUN case aborted before finalize (stage: bootstrap_user); executed identity was never written" \
++  "D5: an abort before finalize is NOT RUN, not FAIL"
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 0 0 1 '')" \
++  "FAIL executed identity artifact is missing: /lab/artifacts/executed-identity.json" \
++  "D5: a completed run missing its identity is still FAIL"
++
++# The status.tsv NOT RUN reason names the abort stage, so a Core start failure and
++# a bootstrap failure are separable in the gate contract as well as in the report.
++d5_reason_stage="$(SAT_CASE_REACHED_FINALIZE=0 SAT_ABORT_STAGE=core_start sat_not_run_reason)"
++case "$d5_reason_stage" in
++  *"stage: core_start"*) ok "D5: status.tsv NOT RUN names the core_start abort stage" ;;
++  *) bad "D5: status.tsv NOT RUN did not name the core_start stage ($d5_reason_stage)" ;;
++esac
++d5_reason_boot="$(SAT_CASE_REACHED_FINALIZE=0 SAT_ABORT_STAGE=bootstrap_user sat_not_run_reason)"
++case "$d5_reason_boot" in
++  *"stage: bootstrap_user"*) ok "D5: status.tsv NOT RUN names the bootstrap_user abort stage" ;;
++  *) bad "D5: status.tsv NOT RUN did not name the bootstrap_user stage ($d5_reason_boot)" ;;
++esac
++expect_eq "$(SAT_CASE_REACHED_FINALIZE=1 SAT_ABORT_STAGE=core_start sat_not_run_reason)" \
++  "the producer recorded no result for this gate" \
++  "D5: a completed run keeps the original NOT RUN reason (no stage noise)"
++if [ "$d5_reason_stage" != "$d5_reason_boot" ]; then
++  ok "D5: the two abort stages produce different status.tsv reasons"
++else
++  bad "D5: the two abort stages share one status.tsv reason"
++fi
++
++# A Core-start failure never claims "did not start" when the process is up.
++d5_no_pid="$(CORE_PID= sat_core_start_failure_reason)"
++expect_eq "$d5_no_pid" "Core process did not start" \
++  "D5: a Core start failure with no process says Core did not start"
++d5_alive="$(CORE_PID=$$ sat_core_start_failure_reason)"
++case "$d5_alive" in
++  *"is running"*"never logged startup-complete"*)
++    ok "D5: a Core process that is up but not ready is not reported as 'did not start'" ;;
++  *) bad "D5: a live-but-unready Core was misreported ($d5_alive)" ;;
++esac
++
+ echo
+ if [ "$FAILS" -ne 0 ]; then
+   echo "$FAILS failure(s)"

@@ -1,0 +1,357 @@
+test_the_delivered_tool_is_the_approved_component (test_frozen_closure.ApprovedToolIdentity.test_the_delivered_tool_is_the_approved_component) ... ok
+test_a_missing_executable_is_refused (test_frozen_closure.ExecutablePin.test_a_missing_executable_is_refused) ... ok
+test_a_tampered_executable_is_refused (test_frozen_closure.ExecutablePin.test_a_tampered_executable_is_refused) ... ok
+test_the_executable_pin_is_present_and_matches (test_frozen_closure.ExecutablePin.test_the_executable_pin_is_present_and_matches) ... ok
+test_a_drifted_hard_helper_is_recorded_fail_closed (test_frozen_closure.PinsBeforeImport.test_a_drifted_hard_helper_is_recorded_fail_closed) ... ok
+test_production_rejects_a_repo_root_override (test_frozen_closure.PinsBeforeImport.test_production_rejects_a_repo_root_override) ... ok
+test_no_driver_or_team1_constant_import_exists (test_frozen_closure.ReuseClosure.test_no_driver_or_team1_constant_import_exists) ... ok
+test_the_closure_is_the_minimal_actual_import_closure (test_frozen_closure.ReuseClosure.test_the_closure_is_the_minimal_actual_import_closure) ... ok
+test_the_harness_never_imports_the_m2_driver (test_frozen_closure.ReuseClosure.test_the_harness_never_imports_the_m2_driver) ... ok
+test_the_six_reused_helpers_match_their_actual_content_pins (test_frozen_closure.ReuseClosure.test_the_six_reused_helpers_match_their_actual_content_pins) ... ok
+test_the_source_manifest_counts_actual_files_not_a_historical_number (test_frozen_closure.ReuseClosure.test_the_source_manifest_counts_actual_files_not_a_historical_number) ... ok
+test_a_historical_binding_is_a_fail (test_m3_acceptance.Acceptance.test_a_historical_binding_is_a_fail) ... ok
+test_a_missing_run_file_is_not_run (test_m3_acceptance.Acceptance.test_a_missing_run_file_is_not_run) ... ok
+test_a_non_production_root_is_not_run_even_when_shaped (test_m3_acceptance.Acceptance.test_a_non_production_root_is_not_run_even_when_shaped) ... ok
+test_a_synthetic_marker_is_never_a_pass (test_m3_acceptance.Acceptance.test_a_synthetic_marker_is_never_a_pass) ... ok
+test_a_tampered_sample_hash_is_a_fail (test_m3_acceptance.Acceptance.test_a_tampered_sample_hash_is_a_fail) ... ok
+test_the_summary_is_secret_free (test_m3_acceptance.Acceptance.test_the_summary_is_secret_free) ... ok
+test_a_realpath_duplicate_and_a_reused_sequence_are_detected (test_m3_bindings.Dedupe.test_a_realpath_duplicate_and_a_reused_sequence_are_detected) ... ok
+test_ascending_unique_sequences_are_required (test_m3_bindings.Dedupe.test_ascending_unique_sequences_are_required) ... ok
+test_reused_sequence_on_a_distinct_path_is_detected (test_m3_bindings.Dedupe.test_reused_sequence_on_a_distinct_path_is_detected) ... ok
+test_a_binding_derives_both_roots_from_the_same_token (test_m3_bindings.FreezeAndBinding.test_a_binding_derives_both_roots_from_the_same_token) ... ok
+test_a_cross_token_or_cross_run_binding_is_refused (test_m3_bindings.FreezeAndBinding.test_a_cross_token_or_cross_run_binding_is_refused) ... ok
+test_a_freeze_covers_exactly_the_four_cases (test_m3_bindings.FreezeAndBinding.test_a_freeze_covers_exactly_the_four_cases) ... ok
+test_a_missing_required_artifact_is_refused (test_m3_bindings.FreezeAndBinding.test_a_missing_required_artifact_is_refused) ... ok
+test_artifact_digests_must_match_the_actual_bytes (test_m3_bindings.FreezeAndBinding.test_artifact_digests_must_match_the_actual_bytes) ... ok
+test_actual_file_digests_are_bound_to_the_artifact_map (test_m3_bindings.HostAttestation.test_actual_file_digests_are_bound_to_the_artifact_map) ... ok
+test_attestation_requires_post_cleanup_and_never_a_raw_self_pass (test_m3_bindings.HostAttestation.test_attestation_requires_post_cleanup_and_never_a_raw_self_pass) ... ok
+test_a_duplicate_case_binding_is_refused (test_m3_bindings.RunSet.test_a_duplicate_case_binding_is_refused) ... ok
+test_each_case_may_have_a_fresh_uid_and_root_group (test_m3_bindings.RunSet.test_each_case_may_have_a_fresh_uid_and_root_group) ... ok
+test_four_cases_with_one_freeze_tuple_are_accepted (test_m3_bindings.RunSet.test_four_cases_with_one_freeze_tuple_are_accepted) ... ok
+test_three_cases_or_a_historical_mix_is_refused (test_m3_bindings.RunSet.test_three_cases_or_a_historical_mix_is_refused) ... ok
+test_the_paths_must_be_the_owned_lab_paths (test_m3_collector.ConfigProfile.test_the_paths_must_be_the_owned_lab_paths) ... ok
+test_the_profile_is_bounded_and_metadata_only (test_m3_collector.ConfigProfile.test_the_profile_is_bounded_and_metadata_only) ... ok
+test_the_three_paths_must_share_one_token (test_m3_collector.ConfigProfile.test_the_three_paths_must_share_one_token) ... ok
+test_a_wrong_peer_uid_is_closed_without_a_handshake (test_m3_collector.NoReadBehaviour.test_a_wrong_peer_uid_is_closed_without_a_handshake) ... ok
+test_an_invalid_handshake_is_recorded_and_not_forwarded (test_m3_collector.NoReadBehaviour.test_an_invalid_handshake_is_recorded_and_not_forwarded) ... ok
+test_only_one_connection_is_accepted (test_m3_collector.NoReadBehaviour.test_only_one_connection_is_accepted) ... ok
+test_release_is_through_the_owned_control_only (test_m3_collector.NoReadBehaviour.test_release_is_through_the_owned_control_only) ... ok
+test_the_handshake_is_read_once_and_no_frame_is_ever_read (test_m3_collector.NoReadBehaviour.test_the_handshake_is_read_once_and_no_frame_is_ever_read) ... ok
+test_the_release_poll_is_bounded_by_45_seconds (test_m3_collector.NoReadBehaviour.test_the_release_poll_is_bounded_by_45_seconds) ... ok
+test_the_run_never_sends_and_stops_on_operator_request (test_m3_collector.NoReadBehaviour.test_the_run_never_sends_and_stops_on_operator_request) ... ok
+test_the_stats_payload_is_metadata_only (test_m3_collector.NoReadBehaviour.test_the_stats_payload_is_metadata_only) ... ok
+test_both_profiles_together_are_refused (test_m3_collector_profile.ProfileCli.test_both_profiles_together_are_refused) ... usage: python3 -m unittest [-h] --socket SOCKET --stats STATS
+                           --release RELEASE
+                           [--expected-peer-uid EXPECTED_PEER_UID]
+                           [--rcvbuf-bytes RCVBUF_BYTES]
+                           [--max-seconds MAX_SECONDS] [--max-bytes MAX_BYTES]
+                           [--max-records MAX_RECORDS] (--metadata-only |
+                           --slow-reader | --no-read)
+                           [--read-delay-ms READ_DELAY_MS]
+python3 -m unittest: error: argument --no-read: not allowed with argument --metadata-only
+ok
+test_metadata_only_selects_a_reading_profile (test_m3_collector_profile.ProfileCli.test_metadata_only_selects_a_reading_profile) ... ok
+test_no_profile_is_refused (test_m3_collector_profile.ProfileCli.test_no_profile_is_refused) ... usage: python3 -m unittest [-h] --socket SOCKET --stats STATS
+                           --release RELEASE
+                           [--expected-peer-uid EXPECTED_PEER_UID]
+                           [--rcvbuf-bytes RCVBUF_BYTES]
+                           [--max-seconds MAX_SECONDS] [--max-bytes MAX_BYTES]
+                           [--max-records MAX_RECORDS] (--metadata-only |
+                           --slow-reader | --no-read)
+                           [--read-delay-ms READ_DELAY_MS]
+python3 -m unittest: error: one of the arguments --metadata-only --slow-reader --no-read is required
+ok
+test_no_read_selects_the_backpressure_profile (test_m3_collector_profile.ProfileCli.test_no_read_selects_the_backpressure_profile) ... ok
+test_the_metadata_profile_is_metadata_only (test_m3_collector_profile.ProfileCli.test_the_metadata_profile_is_metadata_only) ... ok
+test_the_snapshot_is_one_observe_guard_service (test_m3_config.CoreSnapshot.test_the_snapshot_is_one_observe_guard_service) ... ok
+test_the_approved_collector_destination_body_matches_the_dto (test_m3_config.DestinationBody.test_the_approved_collector_destination_body_matches_the_dto) ... ok
+test_a_non_allowlisted_service_is_refused (test_m3_config.GuardToml.test_a_non_allowlisted_service_is_refused) ... ok
+test_a_second_collector_can_be_rendered_for_the_asymmetry_case (test_m3_config.GuardToml.test_a_second_collector_can_be_rendered_for_the_asymmetry_case) ... ok
+test_an_unknown_collector_label_is_refused (test_m3_config.GuardToml.test_an_unknown_collector_label_is_refused) ... ok
+test_the_guard_trust_contains_only_the_approved_collectors (test_m3_config.GuardToml.test_the_guard_trust_contains_only_the_approved_collectors) ... ok
+test_the_rendered_config_parses_and_carries_the_tiny_queue (test_m3_config.GuardToml.test_the_rendered_config_parses_and_carries_the_tiny_queue) ... ok
+test_the_workers_bound_is_enforced (test_m3_config.GuardToml.test_the_workers_bound_is_enforced) ... ok
+test_the_approved_hash_is_exactly_the_review_hash (test_m3_contract.ApprovedProbeIdentity.test_the_approved_hash_is_exactly_the_review_hash) ... ok
+test_the_delivered_binary_matches_the_pinned_identity_when_present (test_m3_contract.ApprovedProbeIdentity.test_the_delivered_binary_matches_the_pinned_identity_when_present) ... ok
+test_counter_units_never_equate_queue_bytes_with_wire_bytes (test_m3_contract.CasesAndBounds.test_counter_units_never_equate_queue_bytes_with_wire_bytes) ... ok
+test_every_case_uses_only_the_owned_service_allowlist (test_m3_contract.CasesAndBounds.test_every_case_uses_only_the_owned_service_allowlist) ... ok
+test_exactly_four_cases_with_the_required_purposes (test_m3_contract.CasesAndBounds.test_exactly_four_cases_with_the_required_purposes) ... ok
+test_the_burst_plan_is_fixed_before_the_test_and_cannot_be_raised (test_m3_contract.CasesAndBounds.test_the_burst_plan_is_fixed_before_the_test_and_cannot_be_raised) ... ok
+test_the_hard_caps_are_the_assigned_caps (test_m3_contract.CasesAndBounds.test_the_hard_caps_are_the_assigned_caps) ... ok
+test_the_sampling_plan_is_bounded_and_never_loops_until_pass (test_m3_contract.CasesAndBounds.test_the_sampling_plan_is_bounded_and_never_loops_until_pass) ... ok
+test_tiny_queue_is_the_product_minimum_and_the_record_cap_binds_first (test_m3_contract.CasesAndBounds.test_tiny_queue_is_the_product_minimum_and_the_record_cap_binds_first) ... ok
+test_a_token_cannot_escape_or_be_a_dot_entry (test_m3_contract.TokenAndPathShape.test_a_token_cannot_escape_or_be_a_dot_entry) ... ok
+test_sequence_is_bounded_and_integer_only (test_m3_contract.TokenAndPathShape.test_sequence_is_bounded_and_integer_only) ... ok
+test_the_cli_is_the_approved_read_only_cli (test_m3_contract.TokenAndPathShape.test_the_cli_is_the_approved_read_only_cli) ... ok
+test_the_cli_refuses_an_out_of_range_deadline_and_too_many_pins (test_m3_contract.TokenAndPathShape.test_the_cli_refuses_an_out_of_range_deadline_and_too_many_pins) ... ok
+test_the_two_roots_are_strict_siblings_of_the_same_token (test_m3_contract.TokenAndPathShape.test_the_two_roots_are_strict_siblings_of_the_same_token) ... ok
+test_the_actor_is_the_jwt_uuid_not_the_username (test_m3_evidence.AuditActor.test_the_actor_is_the_jwt_uuid_not_the_username) ... ok
+test_a_private_column_or_unknown_table_is_refused (test_m3_evidence.BoundedExport.test_a_private_column_or_unknown_table_is_refused) ... ok
+test_a_query_or_fragment_in_the_database_path_is_refused (test_m3_evidence.BoundedExport.test_a_query_or_fragment_in_the_database_path_is_refused) ... ok
+test_only_allowlisted_columns_are_exported_for_one_actor (test_m3_evidence.BoundedExport.test_only_allowlisted_columns_are_exported_for_one_actor) ... ok
+test_secret_named_files_are_detected_before_export (test_m3_evidence.BoundedExport.test_secret_named_files_are_detected_before_export) ... ok
+test_the_row_limit_is_bounded (test_m3_evidence.BoundedExport.test_the_row_limit_is_bounded) ... ok
+test_a_failed_rm_preserves_private_evidence (test_m3_evidence.CleanupVerification.test_a_failed_rm_preserves_private_evidence) ... ok
+test_a_live_owned_child_and_marker_are_not_a_clean_host (test_m3_evidence.CleanupVerification.test_a_live_owned_child_and_marker_are_not_a_clean_host) ... ok
+test_a_raw_status_file_cannot_be_rewritten (test_m3_evidence.CleanupVerification.test_a_raw_status_file_cannot_be_rewritten) ... ok
+test_a_removed_marker_and_dead_child_are_clean (test_m3_evidence.CleanupVerification.test_a_removed_marker_and_dead_child_are_clean) ... ok
+test_a_symlink_or_traversal_is_refused (test_m3_evidence.CleanupVerification.test_a_symlink_or_traversal_is_refused) ... ok
+test_a_changed_normalized_set_is_not_run (test_m3_evidence.HostStatus.test_a_changed_normalized_set_is_not_run) ... ok
+test_a_nonzero_rc_is_typed_unavailable (test_m3_evidence.HostStatus.test_a_nonzero_rc_is_typed_unavailable) ... ok
+test_an_empty_rc_zero_set_is_valid_not_unavailable (test_m3_evidence.HostStatus.test_an_empty_rc_zero_set_is_valid_not_unavailable) ... ok
+test_comment_timestamps_and_counters_are_normalized (test_m3_evidence.HostStatus.test_comment_timestamps_and_counters_are_normalized) ... ok
+test_a_non_directory_fails_closed (test_m3_evidence.SanitizeFirst.test_a_non_directory_fails_closed) ... ok
+test_a_token_file_is_removed_and_a_log_is_redacted (test_m3_evidence.SanitizeFirst.test_a_token_file_is_removed_and_a_log_is_redacted) ... ok
+test_a_missing_cgroup_file_is_typed_not_a_fake_zero (test_m3_host.CgroupBounds.test_a_missing_cgroup_file_is_typed_not_a_fake_zero) ... ok
+test_max_values_are_reported_as_unbounded (test_m3_host.CgroupBounds.test_max_values_are_reported_as_unbounded) ... ok
+test_the_bounds_are_read_from_cgroup_v2_files (test_m3_host.CgroupBounds.test_the_bounds_are_read_from_cgroup_v2_files) ... ok
+test_a_running_docker_container_is_a_conflict (test_m3_host.DockerAndRoutes.test_a_running_docker_container_is_a_conflict) ... ok
+test_an_absent_docker_is_not_a_conflict (test_m3_host.DockerAndRoutes.test_an_absent_docker_is_not_a_conflict) ... ok
+test_the_route_digest_is_stable_for_equal_content (test_m3_host.DockerAndRoutes.test_the_route_digest_is_stable_for_equal_content) ... ok
+test_a_mismatched_pin_fails (test_m3_host.FrozenPins.test_a_mismatched_pin_fails) ... ok
+test_a_missing_probe_is_reported_as_none (test_m3_host.FrozenPins.test_a_missing_probe_is_reported_as_none) ... ok
+test_matching_pins_pass (test_m3_host.FrozenPins.test_matching_pins_pass) ... ok
+test_a_low_glibc_fails_the_preflight_gate (test_m3_host.Glibc.test_a_low_glibc_fails_the_preflight_gate) ... ok
+test_the_glibc_tuple_is_parsed_from_confstr (test_m3_host.Glibc.test_the_glibc_tuple_is_parsed_from_confstr) ... ok
+test_all_and_case_are_mutually_exclusive (test_m3_main.AllFlag.test_all_and_case_are_mutually_exclusive) ... usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: argument --case: not allowed with argument --all
+ok
+test_all_dry_run_lists_the_four_cases (test_m3_main.AllFlag.test_all_dry_run_lists_the_four_cases) ... ok
+test_dry_run_lists_the_four_cases (test_m3_main.DryRun.test_dry_run_lists_the_four_cases) ... ok
+test_dry_run_prints_the_plan_and_starts_nothing (test_m3_main.DryRun.test_dry_run_prints_the_plan_and_starts_nothing) ... ok
+test_a_repo_root_override_is_refused_in_production (test_m3_main.FreezeAndPins.test_a_repo_root_override_is_refused_in_production) ... ok
+test_the_freeze_uses_the_combined_source_manifest (test_m3_main.FreezeAndPins.test_the_freeze_uses_the_combined_source_manifest) ... ok
+test_a_bypass_flag_is_rejected_by_the_parser (test_m3_main.Refusals.test_a_bypass_flag_is_rejected_by_the_parser) ... usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --runtime x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --stub x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --probe-path x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --sha x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --bind x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --connect x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --endpoint x
+usage: python3 -m unittest [-h] --token TOKEN --run-id RUN_ID
+                           --job-root JOB_ROOT
+                           [--case {saturation-baseline,saturation-queue-full,saturation-collector-unavailable,saturation-limits-and-rejection} |
+                           --all] [--timeout TIMEOUT] [--dry-run] [--execute]
+                           [--accept ACCEPT]
+python3 -m unittest: error: unrecognized arguments: --url x
+ok
+test_execute_requires_root_and_an_operator_token (test_m3_main.Refusals.test_execute_requires_root_and_an_operator_token) ... ok
+test_execute_without_operator_token_is_refused (test_m3_main.Refusals.test_execute_without_operator_token_is_refused) ... ok
+test_no_mode_is_refused (test_m3_main.Refusals.test_no_mode_is_refused) ... ok
+test_a_non_0700_root_is_refused (test_m3_probe.RootChecks.test_a_non_0700_root_is_refused) ... ok
+test_a_symlinked_root_is_refused (test_m3_probe.RootChecks.test_a_symlinked_root_is_refused) ... ok
+test_private_roots_pass (test_m3_probe.RootChecks.test_private_roots_pass) ... ok
+test_a_dedupe_reuses_no_realpath_or_sequence (test_m3_probe.SampleRun.test_a_dedupe_reuses_no_realpath_or_sequence) ... ok
+test_a_nonzero_exit_is_a_typed_error_not_a_sample (test_m3_probe.SampleRun.test_a_nonzero_exit_is_a_typed_error_not_a_sample) ... ok
+test_a_successful_run_parses_the_actual_schema_and_hashes_bytes (test_m3_probe.SampleRun.test_a_successful_run_parses_the_actual_schema_and_hashes_bytes) ... ok
+test_a_wrong_sequence_filename_is_refused (test_m3_probe.SampleRun.test_a_wrong_sequence_filename_is_refused) ... ok
+test_a_symlink_or_bad_mode_is_refused (test_m3_probe.ToolPins.test_a_symlink_or_bad_mode_is_refused) ... ok
+test_a_wrong_hash_is_refused_before_launch (test_m3_probe.ToolPins.test_a_wrong_hash_is_refused_before_launch) ... ok
+test_a_wrong_owner_is_refused (test_m3_probe.ToolPins.test_a_wrong_owner_is_refused) ... ok
+test_a_result_carries_the_exact_argv_and_typed_fields (test_m3_process.CommandResultShape.test_a_result_carries_the_exact_argv_and_typed_fields) ... ok
+test_the_subprocess_runner_never_uses_a_shell (test_m3_process.CommandResultShape.test_the_subprocess_runner_never_uses_a_shell) ... ok
+test_an_owned_marker_must_be_a_regular_non_symlink_file (test_m3_process.OwnedPaths.test_an_owned_marker_must_be_a_regular_non_symlink_file) ... ok
+test_an_unsafe_netns_name_is_refused (test_m3_process.OwnedPaths.test_an_unsafe_netns_name_is_refused) ... ok
+test_the_netns_argv_is_exact (test_m3_process.OwnedPaths.test_the_netns_argv_is_exact) ... ok
+test_a_changed_identity_is_never_signalled (test_m3_process.ProcessIdentity.test_a_changed_identity_is_never_signalled) ... ok
+test_a_matching_identity_is_terminated_then_waited (test_m3_process.ProcessIdentity.test_a_matching_identity_is_terminated_then_waited) ... ok
+test_a_missing_identity_is_not_signalled (test_m3_process.ProcessIdentity.test_a_missing_identity_is_not_signalled) ... ok
+test_all_four_cases_pass_with_one_freeze_tuple (test_m3_runner.FourCaseAcceptance.test_all_four_cases_pass_with_one_freeze_tuple) ... ok
+test_the_cleanup_and_sanitize_run_before_attestation (test_m3_runner.FourCaseAcceptance.test_the_cleanup_and_sanitize_run_before_attestation) ... ok
+test_a_failure_hard_stops_before_more_load (test_m3_runner.GateFailures.test_a_failure_hard_stops_before_more_load) ... ok
+test_a_historical_binding_mix_fails_the_common_freeze_gate (test_m3_runner.GateFailures.test_a_historical_binding_mix_fails_the_common_freeze_gate) ... ok
+test_a_leaked_a_applied_after_rejection_is_refused (test_m3_runner.GateFailures.test_a_leaked_a_applied_after_rejection_is_refused) ... ok
+test_a_missing_host_gate_is_not_run_not_a_fake_pass (test_m3_runner.GateFailures.test_a_missing_host_gate_is_not_run_not_a_fake_pass) ... ok
+test_a_queue_below_the_bound_is_inconclusive (test_m3_runner.GateFailures.test_a_queue_below_the_bound_is_inconclusive) ... ok
+test_a_wrong_guard_error_code_is_not_accepted_as_allowlist_rejection (test_m3_runner.GateFailures.test_a_wrong_guard_error_code_is_not_accepted_as_allowlist_rejection) ... ok
+test_cleanup_failure_is_a_fail_not_a_clean_host_claim (test_m3_runner.GateFailures.test_cleanup_failure_is_a_fail_not_a_clean_host_claim) ... ok
+test_guard_trust_containing_b_is_refused (test_m3_runner.GateFailures.test_guard_trust_containing_b_is_refused) ... ok
+test_baseline_runs_the_real_call_chain (test_m3_runtime.RealBaseline.test_baseline_runs_the_real_call_chain) ... ok
+test_cleanup_removes_db_key_and_keeps_evidence (test_m3_runtime.RealBaseline.test_cleanup_removes_db_key_and_keeps_evidence) ... ok
+test_export_works_with_dead_core_cached_actor (test_m3_runtime.RealBaseline.test_export_works_with_dead_core_cached_actor) ... ok
+test_exhaustion_refuses (test_m3_runtime.SequenceBudget.test_exhaustion_refuses) ... ok
+test_unique_global_sequences (test_m3_runtime.SequenceBudget.test_unique_global_sequences) ... ok
+test_a_degraded_capture_is_ineligible_not_a_probe_failure (test_m3_samples.BaselineEligibility.test_a_degraded_capture_is_ineligible_not_a_probe_failure) ... ok
+test_an_ack_ahead_of_durable_blocks_baseline_eligibility (test_m3_samples.BaselineEligibility.test_an_ack_ahead_of_durable_blocks_baseline_eligibility) ... ok
+test_dropped_events_is_never_a_derived_loss_sum (test_m3_samples.BaselineEligibility.test_dropped_events_is_never_a_derived_loss_sum) ... ok
+test_no_engine_is_ineligible_even_when_m3_gate_says_capture_healthy (test_m3_samples.BaselineEligibility.test_no_engine_is_ineligible_even_when_m3_gate_says_capture_healthy) ... ok
+test_probe_success_is_not_a_health_verdict (test_m3_samples.BaselineEligibility.test_probe_success_is_not_a_health_verdict) ... ok
+test_the_policy_and_revision_pins_are_required (test_m3_samples.BaselineEligibility.test_the_policy_and_revision_pins_are_required) ... ok
+test_truncated_or_unknown_loss_is_not_run (test_m3_samples.BaselineEligibility.test_truncated_or_unknown_loss_is_not_run) ... ok
+test_a_queue_at_the_bound_makes_the_cause_ambiguous (test_m3_samples.CollectorErrorCase.test_a_queue_at_the_bound_makes_the_cause_ambiguous) ... ok
+test_sink_error_and_drop_are_labelled_not_overflow (test_m3_samples.CollectorErrorCase.test_sink_error_and_drop_are_labelled_not_overflow) ... ok
+test_a_same_revision_comparison_is_comparable (test_m3_samples.CounterResetSemantics.test_a_same_revision_comparison_is_comparable) ... ok
+test_an_accepted_apply_revision_is_a_reset_not_a_loss (test_m3_samples.CounterResetSemantics.test_an_accepted_apply_revision_is_a_reset_not_a_loss) ... ok
+test_a_nonzero_queue_below_the_record_bound_is_inconclusive (test_m3_samples.OverflowConjunction.test_a_nonzero_queue_below_the_record_bound_is_inconclusive) ... ok
+test_a_short_window_is_inconclusive (test_m3_samples.OverflowConjunction.test_a_short_window_is_inconclusive) ... ok
+test_a_sink_error_is_not_an_admission_pressure_proof (test_m3_samples.OverflowConjunction.test_a_sink_error_is_not_an_admission_pressure_proof) ... ok
+test_a_window_across_revisions_is_refused (test_m3_samples.OverflowConjunction.test_a_window_across_revisions_is_refused) ... ok
+test_all_four_parts_prove_the_record_bound_overflow (test_m3_samples.OverflowConjunction.test_all_four_parts_prove_the_record_bound_overflow) ... ok
+test_emitted_progress_breaks_the_flat_window (test_m3_samples.OverflowConjunction.test_emitted_progress_breaks_the_flat_window) ... ok
+test_queue_heap_bytes_are_not_wire_bytes (test_m3_samples.OverflowConjunction.test_queue_heap_bytes_are_not_wire_bytes) ... ok
+test_a_second_extra_error_key_is_refused (test_m3_samples.ShapeContract.test_a_second_extra_error_key_is_refused) ... ok
+test_an_invented_nested_key_is_refused (test_m3_samples.ShapeContract.test_an_invented_nested_key_is_refused) ... ok
+test_an_invented_top_level_key_is_refused (test_m3_samples.ShapeContract.test_an_invented_top_level_key_is_refused) ... ok
+test_an_unknown_loss_reason_without_a_digest_is_refused (test_m3_samples.ShapeContract.test_an_unknown_loss_reason_without_a_digest_is_refused) ... ok
+test_capture_health_loss_entries_is_capped (test_m3_samples.ShapeContract.test_capture_health_loss_entries_is_capped) ... ok
+test_every_unit_constant_is_checked (test_m3_samples.ShapeContract.test_every_unit_constant_is_checked) ... ok
+test_parse_binds_sequence_and_token_and_hashes_exact_bytes (test_m3_samples.ShapeContract.test_parse_binds_sequence_and_token_and_hashes_exact_bytes) ... ok
+test_the_actual_synthetic_examples_pass_the_shape (test_m3_samples.ShapeContract.test_the_actual_synthetic_examples_pass_the_shape) ... ok
+test_the_worker_liveness_field_does_not_exist_on_the_wire (test_m3_samples.ShapeContract.test_the_worker_liveness_field_does_not_exist_on_the_wire) ... ok
+test_only_the_owned_address_is_accepted (test_m3_traffic.AllowlistedAddress.test_only_the_owned_address_is_accepted) ... ok
+test_the_server_argv_is_exact_and_bounded (test_m3_traffic.AllowlistedAddress.test_the_server_argv_is_exact_and_bounded) ... ok
+test_a_payload_longer_than_the_plan_is_refused (test_m3_traffic.BoundedEcho.test_a_payload_longer_than_the_plan_is_refused) ... ok
+test_a_short_echo_breaks_byte_equality (test_m3_traffic.BoundedEcho.test_a_short_echo_breaks_byte_equality) ... ok
+test_a_small_plan_is_byte_exact (test_m3_traffic.BoundedEcho.test_a_small_plan_is_byte_exact) ... ok
+test_a_transport_error_stops_at_the_first_failure (test_m3_traffic.BoundedEcho.test_a_transport_error_stops_at_the_first_failure) ... ok
+test_the_plan_is_never_exceeded (test_m3_traffic.BoundedEcho.test_the_plan_is_never_exceeded) ... ok
+test_an_exception_before_a_lab_exists_is_not_run_not_a_fake_cleanup (test_prodpath_round1.C2Finalization.test_an_exception_before_a_lab_exists_is_not_run_not_a_fake_cleanup) ... ok
+test_an_ordinary_exception_still_finalizes_and_is_not_pass (test_prodpath_round1.C2Finalization.test_an_ordinary_exception_still_finalizes_and_is_not_pass) ... ok
+test_cleanup_is_attempted_after_a_finalize_sanitize_exception (test_prodpath_round1.C2Finalization.test_cleanup_is_attempted_after_a_finalize_sanitize_exception) ... ok
+test_run_all_finalizes_every_case_even_when_one_raises (test_prodpath_round1.C2Finalization.test_run_all_finalizes_every_case_even_when_one_raises) ... ok
+test_a_healthy_approved_window_passes_provenance (test_prodpath_round1.C5WindowProvenance.test_a_healthy_approved_window_passes_provenance) ... ok
+test_a_synthetic_window_sample_is_refused (test_prodpath_round1.C5WindowProvenance.test_a_synthetic_window_sample_is_refused) ... ok
+test_a_window_sample_with_an_invented_key_is_refused (test_prodpath_round1.C5WindowProvenance.test_a_window_sample_with_an_invented_key_is_refused) ... ok
+test_a_case_that_reuses_another_cases_sequence_is_refused (test_prodpath_round1.C6Sequence.test_a_case_that_reuses_another_cases_sequence_is_refused) ... ok
+test_sequence_base_is_consumed_and_passed_to_the_binding (test_prodpath_round1.C6Sequence.test_sequence_base_is_consumed_and_passed_to_the_binding) ... ok
+test_the_four_cases_have_globally_unique_sequences (test_prodpath_round1.C6Sequence.test_the_four_cases_have_globally_unique_sequences) ... ok
+test_a_prepared_service_outside_the_allowlist_is_refused (test_prodpath_round1.I4ServiceAllowlist.test_a_prepared_service_outside_the_allowlist_is_refused) ... ok
+test_the_allowlisted_service_passes (test_prodpath_round1.I4ServiceAllowlist.test_the_allowlisted_service_passes) ... ok
+test_a_missing_host_capability_is_not_run_and_cleanup_is_idempotent (test_prodpath_round1.I5PreflightNotRun.test_a_missing_host_capability_is_not_run_and_cleanup_is_idempotent) ... ok
+test_an_inconclusive_baseline_stops_before_queue_full_traffic (test_prodpath_round1.I6HardStopOnNotRun.test_an_inconclusive_baseline_stops_before_queue_full_traffic) ... ok
+test_the_runner_refuses_an_unshaped_sample_at_the_boundary (test_prodpath_round1.I9BoundaryShape.test_the_runner_refuses_an_unshaped_sample_at_the_boundary) ... ok
+test_the_launcher_argv_parses_through_the_real_collector_cli (test_prodpath_round2.C4CollectorArgv.test_the_launcher_argv_parses_through_the_real_collector_cli) ... ok
+test_an_unsafe_token_is_refused_before_any_argv (test_prodpath_round2.C5LabNet.test_an_unsafe_token_is_refused_before_any_argv) ... ok
+test_queue_full_hard_stops_before_traffic_without_netns (test_prodpath_round2.C5LabNet.test_queue_full_hard_stops_before_traffic_without_netns) ... ok
+test_setup_argv_is_bounded_and_never_touches_routes_qdisc (test_prodpath_round2.C5LabNet.test_setup_argv_is_bounded_and_never_touches_routes_qdisc) ... ok
+test_core_is_stopped_during_the_burst_and_derived (test_prodpath_round2.C8MidBurstStop.test_core_is_stopped_during_the_burst_and_derived) ... ok
+test_counters_unchanged_is_derived_not_constant (test_prodpath_round2.C8MidBurstStop.test_counters_unchanged_is_derived_not_constant) ... ok
+test_guard_connections_to_b_none_is_accepted_by_the_gate (test_prodpath_round2.C8MidBurstStop.test_guard_connections_to_b_none_is_accepted_by_the_gate) ... ok
+test_the_runtime_probe_path_is_the_lab_owned_stage (test_prodpath_round2.I1StagedProbe.test_the_runtime_probe_path_is_the_lab_owned_stage) ... ok
+test_attestation_cleaned_is_derived_from_cleanup (test_prodpath_round2.I3HostAttestation.test_attestation_cleaned_is_derived_from_cleanup) ... ok
+test_finalize_run_writes_a_no_clobber_run_json (test_prodpath_round2.I6RunRecord.test_finalize_run_writes_a_no_clobber_run_json) ... ok
+test_every_owned_pid_is_joined_before_traffic (test_round3_production.I1CgroupJoin.test_every_owned_pid_is_joined_before_traffic) ... ok
+test_a_failed_prepare_tears_down_the_owned_namespace (test_round3_production.I2PartialPrepareCleanup.test_a_failed_prepare_tears_down_the_owned_namespace) ... ok
+test_stop_is_recorded_with_client_liveness_overlap (test_round3_production.I3ContinuousStop.test_stop_is_recorded_with_client_liveness_overlap) ... ok
+test_recovery_reports_a_real_echo_result (test_round3_production.I4RecoveryEcho.test_recovery_reports_a_real_echo_result) ... ok
+test_a_missing_before_capture_fails_closed (test_round3_production.I6AttestationNoFallback.test_a_missing_before_capture_fails_closed) ... ok
+test_cleanup_removes_staged_probe_and_controls (test_round3_production.I7CleanupRemovesStaged.test_cleanup_removes_staged_probe_and_controls) ... ok
+test_the_binding_includes_recovery_sequences (test_round3_production.I8BindingRecoverySequences.test_the_binding_includes_recovery_sequences) ... ok
+test_exhaustion_is_not_run_not_fail (test_round3_production.I9ExhaustionNotRun.test_exhaustion_is_not_run_not_fail) ... ok
+test_all_four_cases_pass_run_case_entry (test_round3_production.R2C1SamplingBudget.test_all_four_cases_pass_run_case_entry) ... ok
+test_sampling_plan_accepts_the_prepared_value_for_every_case (test_round3_production.R2C1SamplingBudget.test_sampling_plan_accepts_the_prepared_value_for_every_case) ... ok
+test_the_cap_and_recovery_bound_are_consistent (test_round3_production.R2C1SamplingBudget.test_the_cap_and_recovery_bound_are_consistent) ... ok
+test_the_global_sequence_budget_covers_the_worst_case (test_round3_production.R2C1SamplingBudget.test_the_global_sequence_budget_covers_the_worst_case) ... ok
+test_the_executed_probe_is_the_staged_lab_path (test_round3_production.R2C2StagedProbe.test_the_executed_probe_is_the_staged_lab_path) ... ok
+test_window_is_captured_before_release_and_recovery (test_round3_production.R2C3WindowDuringBackpressure.test_window_is_captured_before_release_and_recovery) ... ok
+test_both_addresses_are_hosts_not_network_or_broadcast (test_round3_production.R2C4AddressPlan.test_both_addresses_are_hosts_not_network_or_broadcast) ... ok
+test_the_full_host_snapshot_is_used (test_round3_production.R2C5HostProof.test_the_full_host_snapshot_is_used) ... ok
+test_the_host_snapshot_script_is_pinned (test_round3_production.R2C5HostProof.test_the_host_snapshot_script_is_pinned) ... ok
+test_a_mismatched_sample_is_refused (test_round4_production.C1RealAckPins.test_a_mismatched_sample_is_refused) ... ok
+test_baseline_uses_the_real_ack_id_and_revision (test_round4_production.C1RealAckPins.test_baseline_uses_the_real_ack_id_and_revision) ... ok
+test_a_four_sample_case_is_accepted (test_round4_production.C2PerPathSequence.test_a_four_sample_case_is_accepted) ... ok
+test_a_wrong_sequence_file_is_refused (test_round4_production.C2PerPathSequence.test_a_wrong_sequence_file_is_refused) ... ok
+test_host_snapshot_is_the_14_entry_capture (test_round4_production.I10OrderingAndHost.test_host_snapshot_is_the_14_entry_capture) ... ok
+test_window_is_sampled_before_collector_release (test_round4_production.I10OrderingAndHost.test_window_is_sampled_before_collector_release) ... ok
+test_lab_root_precedes_positionals (test_round4_production.I3CompareArgOrder.test_lab_root_precedes_positionals) ... ok
+test_partial_cgroup_failure_is_removed (test_round4_production.I4PartialCgroupCleanup.test_partial_cgroup_failure_is_removed) ... ok
+test_state_is_kept_when_children_are_alive (test_round4_production.I5NoRemovalWhilePidsAlive.test_state_is_kept_when_children_are_alive) ... ok
+test_guard_result_fields_are_derived_from_history (test_round4_production.I6DerivedFields.test_guard_result_fields_are_derived_from_history) ... ok
+test_guard_result_fields_derive_from_history (test_round4_production.I6DerivedFields.test_guard_result_fields_derive_from_history) ... ok
+test_collector_observation_has_no_reconnect_bounded_duplicate (test_round4_production.I7NoDuplicateGate.test_collector_observation_has_no_reconnect_bounded_duplicate) ... ok
+test_a_sample_without_the_pinned_object_hash_is_ineligible (test_round4_production.I8ObjectAndNetns.test_a_sample_without_the_pinned_object_hash_is_ineligible) ... ok
+test_labnet_reports_a_real_freshness_flag (test_round4_production.I8ObjectAndNetns.test_labnet_reports_a_real_freshness_flag) ... ok
+test_burst_seconds_is_the_client_runtime (test_round4_production.I9BurstSeconds.test_burst_seconds_is_the_client_runtime) ... ok
+test_a_typed_probe_refusal_is_not_run (test_round4_production.NonBlocking.test_a_typed_probe_refusal_is_not_run) ... ok
+test_limits_samples_are_schema_validated (test_round4_production.NonBlocking.test_limits_samples_are_schema_validated) ... ok
+test_an_unapproved_collector_toggle_is_refused (test_round5_production.C1CoreOperations.test_an_unapproved_collector_toggle_is_refused) ... ok
+test_core_argv_carries_operations (test_round5_production.C1CoreOperations.test_core_argv_carries_operations) ... ok
+test_operations_file_matches_the_product_shape (test_round5_production.C1CoreOperations.test_operations_file_matches_the_product_shape) ... ok
+test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale (test_round5_production.C2TwoPhase.test_case4_phase1_rejects_b_phase2_guard_rejects_wholesale) ... ok
+test_phase1_desired_and_applied_are_from_real_state (test_round5_production.C2TwoPhase.test_phase1_desired_and_applied_are_from_real_state) ... ok
+test_the_client_is_in_flight_when_core_stops (test_round5_production.Case2InFlight.test_the_client_is_in_flight_when_core_stops) ... ok
+test_acceptance_root_prefix_requires_a_separator (test_round5_production.HostAndFixtures.test_acceptance_root_prefix_requires_a_separator) ... ok
+test_fixture_paths_are_labelled (test_round5_production.HostAndFixtures.test_fixture_paths_are_labelled) ... ok
+test_netns_flag_is_named_honestly (test_round5_production.HostAndFixtures.test_netns_flag_is_named_honestly) ... ok
+test_limits_has_no_literal_readonly_or_vacuous_conjunct (test_round5_production.I6Residue.test_limits_has_no_literal_readonly_or_vacuous_conjunct) ... ok
+test_burst_seconds_is_client_runtime_with_a_lower_bound (test_round5_production.I9BurstVolume.test_burst_seconds_is_client_runtime_with_a_lower_bound) ... ok
+test_harness_contract_violations_fail (test_round5_production.ProbeRefusalMapping.test_harness_contract_violations_fail) ... ok
+test_measurement_ineligibility_is_not_run (test_round5_production.ProbeRefusalMapping.test_measurement_ineligibility_is_not_run) ... ok
+test_no_policy_a_fallback (test_round5_production.ResidualPins.test_no_policy_a_fallback) ... ok
+test_overflow_proof_without_a_pin_is_not_run (test_round5_production.ResidualPins.test_overflow_proof_without_a_pin_is_not_run) ... ok
+test_empty_pins_are_not_run (test_round5_production.WaitApplied.test_empty_pins_are_not_run) ... ok
+test_the_fake_core_rejects_a_global_revision_with_409 (test_round6_production.CA_TogglePerPolicyRevision.test_the_fake_core_rejects_a_global_revision_with_409) ... ok
+test_toggle_sends_the_per_policy_desired_revision (test_round6_production.CA_TogglePerPolicyRevision.test_toggle_sends_the_per_policy_desired_revision) ... ok
+test_an_empty_pin_set_is_not_run (test_round6_production.CB_PerPolicyApplied.test_an_empty_pin_set_is_not_run) ... ok
+test_pins_use_per_policy_applied_not_the_global (test_round6_production.CB_PerPolicyApplied.test_pins_use_per_policy_applied_not_the_global) ... ok
+test_case4_phase1_uses_a_before_toggle_snapshot (test_round6_production.CC_Phase1DoesNotRequireGlobalEquality.test_case4_phase1_uses_a_before_toggle_snapshot) ... ok
+test_unrelated_creates_do_not_fail_the_phase1_gate (test_round6_production.CC_Phase1DoesNotRequireGlobalEquality.test_unrelated_creates_do_not_fail_the_phase1_gate) ... ok
+test_a_no_overlap_run_is_not_run_not_pass (test_round6_production.IA_PacedInFlight.test_a_no_overlap_run_is_not_run_not_pass) ... ok
+test_the_client_is_provably_in_flight_when_core_stops (test_round6_production.IA_PacedInFlight.test_the_client_is_provably_in_flight_when_core_stops) ... ok
+test_phase1_has_no_self_comparison (test_round6_production.IB_NoVacuousCounters.test_phase1_has_no_self_comparison) ... ok
+test_the_note_does_not_claim_a_is_unapplied (test_round6_production.IC_AppliedWording.test_the_note_does_not_claim_a_is_unapplied) ... ok
+test_a_long_token_is_refused_before_any_command (test_round6_production.ID_PathBounds.test_a_long_token_is_refused_before_any_command) ... ok
+test_a_normal_token_passes (test_round6_production.ID_PathBounds.test_a_normal_token_passes) ... ok
+test_common_gates_match_the_emitted_flags (test_round6_production.IF_StaleNames.test_common_gates_match_the_emitted_flags) ... ok
+test_no_collector_a_literal_fallback (test_round6_production.IF_StaleNames.test_no_collector_a_literal_fallback) ... ok
+test_case2_proves_the_record_bound_overflow (test_round7_production.C1QueueFullOverflow.test_case2_proves_the_record_bound_overflow) ... ok
+test_case2_uses_the_slow_reader_profile_not_no_read (test_round7_production.C1QueueFullOverflow.test_case2_uses_the_slow_reader_profile_not_no_read) ... ok
+test_last_error_never_clears (test_round7_production.C1QueueFullOverflow.test_last_error_never_clears) ... ok
+test_the_window_is_sampled_while_the_client_is_in_flight (test_round7_production.C1QueueFullOverflow.test_the_window_is_sampled_while_the_client_is_in_flight) ... ok
+test_case3_cause_is_distinct_from_queue_admission (test_round7_production.C2CollectorUnavailable.test_case3_cause_is_distinct_from_queue_admission) ... ok
+test_case3_observes_the_sink_drop_burst_while_traffic_runs (test_round7_production.C2CollectorUnavailable.test_case3_observes_the_sink_drop_burst_while_traffic_runs) ... ok
+test_a_pending_desired_becomes_applied_after_a_tick (test_round7_production.FakeFidelity.test_a_pending_desired_becomes_applied_after_a_tick) ... ok
+test_create_rejects_more_than_queue_records_15 (test_round7_production.FakeFidelity.test_create_rejects_more_than_queue_records_15) ... ok
+test_status_lists_disabled_policies_as_the_exact_set (test_round7_production.FakeFidelity.test_status_lists_disabled_policies_as_the_exact_set) ... ok
+test_phase2_compares_to_the_phase2_baseline (test_round7_production.I1Phase2AppliedReference.test_phase2_compares_to_the_phase2_baseline) ... ok
+test_phase1_quiesces_before_the_before_toggle_snapshot (test_round7_production.I2Phase1Quiescence.test_phase1_quiesces_before_the_before_toggle_snapshot) ... ok
+test_guard_sun_path_refuses_108_bytes_including_nul (test_round7_production.I5PathBounds.test_guard_sun_path_refuses_108_bytes_including_nul) ... ok
+test_token_53_is_the_largest_accepted (test_round7_production.I5PathBounds.test_token_53_is_the_largest_accepted) ... ok
+test_a_missing_artifact_fails_closed_with_a_reason (test_round7_production.Portability.test_a_missing_artifact_fails_closed_with_a_reason) ... ok
+test_a_wrong_hash_fails_closed (test_round7_production.Portability.test_a_wrong_hash_fails_closed) ... ok
+test_frozen_artifacts_resolve_from_the_source_dir (test_round7_production.Portability.test_frozen_artifacts_resolve_from_the_source_dir) ... ok
+test_staging_verifies_and_copies_the_pinned_bytes (test_round7_production.Portability.test_staging_verifies_and_copies_the_pinned_bytes) ... ok
+
+----------------------------------------------------------------------
+Ran 280 tests in 1.323s
+
+OK

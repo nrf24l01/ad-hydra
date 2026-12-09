@@ -1,0 +1,23 @@
+ok   selftest: the entrypoint passes
+ok   selftest: the entrypoint is labeled SIMULATED
+ok   contract: every required gate is present
+ok   contract: no stray gate
+ok   contract: internal attestation is PASS
+ok   public acceptance rejects synthetic evidence by default
+ok   fault holes: sat_no_semantic_hole is not PASS
+ok   fault holes: the case is not accepted
+ok   fault unknown_loss: sat_no_semantic_hole is not PASS
+ok   fault unknown_loss: the case is not accepted
+ok   fault oom: sat_no_oom is not PASS
+ok   fault oom: the case is not accepted
+ok   fault no_peak: sat_spool_bytes_bounded is not PASS
+ok   fault no_peak: the case is not accepted
+ok   fault no_probe: sat_loss_counters_monotonic is not PASS
+ok   fault no_probe: the case is not accepted
+ok   probe: a decreasing counter fails monotonicity
+ok   probe: a wrong epoch fails monotonicity
+ok   host: an incomplete snapshot is NOT RUN
+ok   host: the finalize exit code is 3 (NOT RUN)
+
+all self-test harness tests passed (SIMULATED)
+EXIT=0

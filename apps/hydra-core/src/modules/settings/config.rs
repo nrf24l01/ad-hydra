@@ -64,6 +64,11 @@ pub struct EditableConfig {
 impl EditableConfig {
     pub fn redacted(settings: &operations::Settings) -> anyhow::Result<Self> {
         let mut value = serde_json::to_value(settings)?;
+        // The collector allowlist is operator-file configuration, never part of the HTTP-editable
+        // surface. Strip it so it cannot be set or reset through the settings API.
+        if let Some(object) = value.as_object_mut() {
+            object.remove("mirror_allowlist");
+        }
         if let Some(checker) = value.get_mut("checker").and_then(|v| v.as_object_mut()) {
             let field = if checker.contains_key("bearer") {
                 "bearer"
@@ -108,7 +113,10 @@ impl EditableConfig {
             };
             checker.insert(field.into(), secret);
         }
-        Ok(serde_json::from_value(value)?)
+        let mut resolved: operations::Settings = serde_json::from_value(value)?;
+        // The HTTP-editable surface never carries the operator collector allowlist; preserve it.
+        resolved.mirror_allowlist = previous.mirror_allowlist.clone();
+        Ok(resolved)
     }
 }
 

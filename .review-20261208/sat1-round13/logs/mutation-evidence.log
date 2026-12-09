@@ -1,0 +1,10 @@
+MUTATION-PASS  M1 the fixed 8-page cap makes the production shape incomplete (the D6 bug)
+MUTATION-PASS  M2 the global page bound is still enforced
+MUTATION-PASS  M3 a short scan can never claim completeness
+MUTATION-PASS  M4 an out-of-scope flow port is still detected
+MUTATION-PASS  M5 the marker detection is still enforced
+MUTATION-PASS  M6 the wall-clock budget really bounds the scan (its failure names the budget)
+MUTATION-PASS  M7 the observed durable sequence is really forwarded to the scan
+MUTATION-PASS  M8 no durable sequence is ever invented
+
+mutation checks: 8 passed, 0 failed

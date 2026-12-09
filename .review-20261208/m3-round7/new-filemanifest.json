@@ -1,0 +1,261 @@
+{
+  "date_utc": "2026-12-08",
+  "decision_responded": "REQUEST_CHANGES (round-6 review, .review-20261208/m3-round6/review.md)",
+  "files": [
+    {
+      "path": "tests/operator/guard-mirror-saturation/README.md",
+      "sha256": "619913d5e996c4c7a87a1fb1471422883aa71a98d7ac10e4a41fdf9c82e2104f",
+      "size": 36576,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_acceptance.py",
+      "sha256": "7791aeee86bb90a022f0fe8593929fbb5977398f2bb8668e7c746a7ab2663083",
+      "size": 9986,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_bindings.py",
+      "sha256": "e612e9071f18af6ca29f6f9327e75f0daaa2909bc06c7a0acf8dc96ceccd5cb4",
+      "size": 18013,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_collector.py",
+      "sha256": "8e1895b1f50aeec0ddb9e523f75ae91879d47a76e7663854de730fd02a345a3f",
+      "size": 23382,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_config.py",
+      "sha256": "5a313908bad919b054fec3285dffde1173e93c17246ab80174951384b879cd0d",
+      "size": 7798,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_contract.py",
+      "sha256": "f3697e10c8e65789009c13a8f93a5539dad360af83cf92ad1e9c35e6ca40c6fa",
+      "size": 23891,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_evidence.py",
+      "sha256": "06d1afbf7952fe069b4b09e83cccc5634432b3fa07817655b65d4e754283cc85",
+      "size": 15812,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_frozen.py",
+      "sha256": "ca7bc66c0c5bc30445e9bb1597fc998e8c649acde0115be93a61c9e4ed627411",
+      "size": 7365,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_host.py",
+      "sha256": "cba7ce8521a5e9b297baedf35c9afbcf1950b85d54e665ebe3c653f3bacc567e",
+      "size": 6323,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_labnet.py",
+      "sha256": "0d8bbbc14a32fc26d259d97cee7a6c1a3bef152abe05d92403d15bb552dbd413",
+      "size": 8246,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_main.py",
+      "sha256": "dee2044c89059f9ff6b539fcf048eba902fd3bddc4595911a85b6e08ae5ef4cb",
+      "size": 7778,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_probe.py",
+      "sha256": "fddf8d49e45eb73f5723dada90bfa0fe318a6f88607809f9685b35541c6a4fcb",
+      "size": 7967,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_process.py",
+      "sha256": "482354997cadf0c993f457ba569e7c6ed57d73030b68be612f7f54a003fb3e65",
+      "size": 6441,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_runner.py",
+      "sha256": "39824ed4aa9999b08e406050fe8cc95554633ddb2c0e95dc264ea4e77b7cee7c",
+      "size": 44005,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_runtime.py",
+      "sha256": "ef84a396018086490e824ee9e0216a5d74fb33af53fd1013f6e81206bd2b7ae7",
+      "size": 84206,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_samples.py",
+      "sha256": "91be30d7a0d86c09727c7d68591e84097dc549c31602fe0bdee76458dd578a25",
+      "size": 41056,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_sequencer.py",
+      "sha256": "c21f24f1d80758ecd75679b74b83f6971b39d6300d34d38162af569d728e891c",
+      "size": 1922,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/m3_traffic.py",
+      "sha256": "9bdd344f9889a0f891177c48e5ec09a561c1468709b045335ba4a1cacab1904c",
+      "size": 8766,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/run_tests.sh",
+      "sha256": "a5b9012f3a02fe7c8d05b6fa4a999b63a95940ecd69cfbf0fd66c92c36f91b98",
+      "size": 261,
+      "mode": "0o755"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_frozen_closure.py",
+      "sha256": "75fee44d4740dd9bad384ec70c2beb7cd45db975137b18ac52a99c4478658327",
+      "size": 6253,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_acceptance.py",
+      "sha256": "102a4074971219ceac68c16710b242bead76e66412f0bc075a5def104e2a021f",
+      "size": 6582,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_bindings.py",
+      "sha256": "dcfc97ea13bf3a242a95f1533665e8cca6173346a50bfe6d0c0e61bcdd27eeb0",
+      "size": 9911,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_collector.py",
+      "sha256": "acd00e07db61c7fe69810f6d8aae33059741571085163a356d42a4aaea38beb6",
+      "size": 8398,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_collector_profile.py",
+      "sha256": "6f77ebe189cd511f9bfc6aaa7db392784320a58ec26c12c8b790fb2acd1943b0",
+      "size": 1624,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_config.py",
+      "sha256": "2599897dd0b67221231972d0c5074e34244941c84a2039f7c6aede0e9571da48",
+      "size": 4388,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_contract.py",
+      "sha256": "401436b20f3e5c0576da2a78595d06a3fbcd5a5339a0c4f470692074b68f620e",
+      "size": 8828,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_evidence.py",
+      "sha256": "ec959e80c8d7255330a1c76815d62e629fd6bdc619a32125f4e5e892238c5bf3",
+      "size": 11125,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_host.py",
+      "sha256": "ae1e8366b54e5958b57fa26a4efc8fcb1fe2d67c586976e48492bff2927a60ef",
+      "size": 5693,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_main.py",
+      "sha256": "2d35c95e69cdaa2e14cdffc48d32e4607affaba1f4246acb9349335672a4c70f",
+      "size": 4084,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_probe.py",
+      "sha256": "d045c681938589c27d2c82a6bb56275791ddfa16c364b337d18d08acae6dbc14",
+      "size": 8239,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_process.py",
+      "sha256": "5790e9e087a691932195a5e0c092fff4e800f451f11bfc4f5c43f75da386eb54",
+      "size": 5321,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_runner.py",
+      "sha256": "32e118479c478207373fa70ac7af2ad89dca9200cd9d010a6f559784638c50a9",
+      "size": 20447,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_runtime.py",
+      "sha256": "c890a0cd7f580bc31ffa679de85b80f6c61ba18b638e63d58accbb0071e37899",
+      "size": 3419,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_samples.py",
+      "sha256": "570be1e2d536574e1c998143988ac3d57ff26d2d85f6c52aa0a2e0ecd42522bf",
+      "size": 14325,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_m3_traffic.py",
+      "sha256": "57144b6d1119a61a7ee39e4605b3659a01d4354c9f7df429c4824149140b4ad8",
+      "size": 3938,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_prodpath_round1.py",
+      "sha256": "13c2c9d4985e270e416f6a26bdf2d7e73d6a2e9e5cbd075da110488046851717",
+      "size": 24696,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_prodpath_round2.py",
+      "sha256": "d83010ad6a5639d7be492fae2727c2b32cb6db8687bcde58dfc3da63c46febff",
+      "size": 10850,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_round3_production.py",
+      "sha256": "202896419c9b3ed29873cddd843bb57996391a66351700fa67b8e0edde7351ec",
+      "size": 38102,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_round4_production.py",
+      "sha256": "2ed29d177b106cc15590d37bad5349bf4de4c86ae9b0390f982a37b777a0c2e9",
+      "size": 17300,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_round5_production.py",
+      "sha256": "b2129cb1975bf04ffabc486aa4c7d11d1e7fcee72af165609bce94ec01400090",
+      "size": 11389,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_round6_production.py",
+      "sha256": "aea842f9b81898acd1c9d827bb7a8774fcf4089ad3495d359ed45ae78abd94e1",
+      "size": 9749,
+      "mode": "0o644"
+    },
+    {
+      "path": "tests/operator/guard-mirror-saturation/test_round7_production.py",
+      "sha256": "7f4e41347f7c924d103b8d9ff34c6e98e5875c0ec8d6ef9c9ed8bd23db21012b",
+      "size": 13881,
+      "mode": "0o644"
+    }
+  ],
+  "counts": {
+    "harness_source_files": 42
+  }
+}

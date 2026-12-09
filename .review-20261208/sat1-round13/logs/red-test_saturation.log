@@ -1,0 +1,149 @@
+ok   config: rendered shape is valid
+ok   config: spool_quota_bytes is the 8 MiB minimum
+ok   config: history_bytes is the 1 MiB minimum
+ok   config: max_flows is 256
+ok   config: preview_bytes is 128
+ok   config: mirror is disabled
+ok   config: same-uid lab uses 0600
+ok   config: allowed_core_uid is the lab uid
+ok   config: allowed_core_uid matches the lab uid explicitly
+ok   config: a different lab uid is refused
+ok   config: a non-minimum quota is rejected
+ok   snapshot: the Core snapshot is valid
+ok   snapshot: revision is 1
+ok   snapshot: service id
+ok   snapshot: transport udp
+ok   snapshot: backend kind guard
+ok   snapshot: service port
+ok   snapshot: observe mode
+ok   snapshot: no proxy listener
+ok   snapshot: no proxy upstream
+ok   snapshot: a proxy backend is rejected
+ok   snapshot: a different port is rejected
+ok   I-6: an unknown service key is rejected
+ok   I-6: an unknown backend key is rejected
+ok   caps: 20MiB parses
+ok   caps: 1MiB parses
+ok   caps: plain bytes parse
+ok   caps: garbage size refused
+ok   caps: negative size refused
+ok   caps: the SAT-1 caps are accepted
+ok   caps: over-cap max_packets refused
+ok   caps: missing max_packets refused
+ok   caps: over-cap payload refused
+ok   caps: missing payload refused
+ok   caps: over-cap max_rate refused
+ok   caps: missing max_rate refused
+ok   caps: over-cap max_seconds refused
+ok   caps: missing max_seconds refused
+ok   caps: over-cap max_bytes refused
+ok   caps: missing max_bytes refused
+ok   caps: an unbounded zero rate is refused
+ok   argv: interpreter and script
+ok   argv: send mode
+ok   argv: --max-packets is 30000
+ok   argv: --payload is 512
+ok   argv: --max-rate is 750
+ok   argv: --max-seconds is 60
+ok   argv: --max-bytes is 20971520
+ok   target: the lab server is allowed
+ok   target: the lab client is allowed
+ok   target: an arbitrary host is refused
+ok   target: a neighbouring subnet is refused
+ok   digest: aggregate is order independent
+ok   digest: payload sensitive
+ok   crc32c: standard check vector
+ok   crc32c: empty input is 0
+ok   spool: durable_seq is read from the nested state
+ok   spool: holes_complete is read
+ok   spool: epoch is read
+ok   spool: a wrong CRC32C is refused
+ok   spool: a tampered state is refused
+ok   spool: bool durable_seq is refused
+ok   spool: wrong envelope version refused
+ok   spool: missing state object refused
+ok   spool: oversized state refused
+ok   spool: acked_floor above resolved refused
+ok   spool: an inverted hole range refused
+ok   I-7: an unknown state field is rejected
+ok   I-7: a non-UUID epoch is rejected
+ok   loss: quota classified
+ok   loss: queue classified
+ok   loss: no admission loss
+ok   loss: quota preferred over queue
+ok   ack: below durable is within
+ok   ack: equal durable
+ok   ack: above durable is a violation
+ok   ack: missing ack is not within
+ok   pressure: quota_full observes pressure
+ok   pressure: 90 percent observes pressure
+ok   pressure: low bytes is not pressure
+ok   monotonic: two measured points are provable
+ok   monotonic: one point is unprovable
+ok   monotonic: a decrease fails
+ok   monotonic: boolean refused
+ok   cgroup: three clean points pass
+ok   cgroup: a post-burst OOM fails
+ok   cgroup: a missing post sample is not a pass
+ok   cgroup: no sample is not a pass
+ok   cgroup: a string counter fails
+ok   case: every required SAT-1 gate is emitted
+ok   case: a green evidence set passes every gate
+ok   case: queue-full diagnostic is NOT RUN when only quota pressure occurred
+ok   case: channel backpressure is never claimed
+ok   I-8: diagnostics are NOT in the required rows
+ok   case: the probe-backed reset diagnostic is PASS when the probe is present
+ok   case: no quota exhaustion is NOT RUN
+ok   case: no quota exhaustion is INCONCLUSIVE
+ok   C8: non-empty holes fail the no-semantic-hole gate
+ok   C8: an unknown loss reason fails
+ok   C8: a cross-epoch loss row fails
+ok   C8: a spool_gap row fails
+ok   C4: a missing post cgroup sample fails
+ok   C6: a pre-drain peak above the bound fails
+ok   C6: no pre-drain peak sample is NOT RUN
+ok   C3: a missing Core snapshot fails the config gate
+ok   I1: readiness without attachment evidence is NOT RUN
+ok   I1: a detached ingress fails readiness
+ok   I5: an incomplete scan is NOT RUN
+ok   identity: a foreign instance_id fails
+ok   recovery: an unobserved increase is NOT RUN
+ok   ack: a missing ack is NOT RUN
+ok   C5: without the probe the monotonic gate is NOT RUN
+ok   C5: without the probe the case is INCONCLUSIVE
+ok   C5: a decreasing probe counter fails
+ok   C5: a wrong-epoch probe fails
+ok   C5: a T0 sample after the burst fails
+ok   I-2: a changed cgroup identity fails
+ok   I-2: a missing cgroup identity fails
+ok   I-2: swap enabled at T2 fails
+ok   I-7: a loss row for another service fails
+ok   pagination: 101 flows complete
+ok   pagination: all 101 flows are read
+ok   pagination: a second-page out-of-scope flow is seen
+ok   pagination: every next page uses `after`
+ok   pagination: `cursor=` is never used
+ok   pagination: an endless page stream is incomplete
+ok   pagination: an incomplete scan makes no capture claim
+ok   C2: the production-shaped peak (started before burst) passes
+ok   C2: a pre-burst start reports complete_window coverage
+ok   C2: a post-burst sampler is reported as partial, not a bound
+ok   C2: a late sampler that misses the load window is refused
+ok   C2: a pre-burst start with no pre-burst sample is refused
+ok   C2: missing sample-coverage counters are refused
+ok   C2: an inverted sampler window is refused
+ok   C2: a burst start after the sampler end is refused
+ok   C2: no sample during the burst is refused
+ok   C2: the green evidence passes the bound with the production shape
+Traceback (most recent call last):
+  File "/home/Technik12345/vscodeprojects/ad-hydra/tests/operator/guard-resilience/test_saturation.py", line 2273, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/home/Technik12345/vscodeprojects/ad-hydra/tests/operator/guard-resilience/test_saturation.py", line 2242, in main
+    test_out_of_scope_production_shape()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/home/Technik12345/vscodeprojects/ad-hydra/tests/operator/guard-resilience/test_saturation.py", line 787, in test_out_of_scope_production_shape
+    allowance = vs.message_page_allowance(durable)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'verify_saturation' has no attribute 'message_page_allowance'
+EXIT=1

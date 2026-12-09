@@ -1,0 +1,15 @@
+plan (dry-run; nothing is created, started or signalled)
+  case:      spool_cap
+  phases:    preflight saturation postflight
+  caps:      max_packets=30000 payload=512 max_rate=750 max_seconds=60 max_bytes=20971520
+  transport: udp (service guard-udp:21090)
+  executed:  core=/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/bin/hydra-core guard=/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/bin/hydra-guard (same path is the identity)
+  artifacts: object=/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/guard-ebpf.o probe=/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/bin/guard-load-only config=/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/config/guard.example.toml
+  identity:  /var/tmp/hydra-pinned-20261208/artifacts/identity-list.json (bytes pinned to e73ff88197ba6039c90bf64d7777024283778c7c02196688077079442a2f4903)
+  review:    /var/tmp/hydra-pinned-20261208/reviews/guard-baseline-identity-review.md (bytes pinned to 813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989)
+  probe:     absent (sat_loss_counters_monotonic will be NOT RUN)
+  preflight: sat_case_id sat_artifacts_unchanged sat_scope_attestation sat_bounds_scope sat_network_isolated 
+  saturation: sat_case_transport_udp sat_config_tiny_budget sat_config_check_ok sat_guard_ready sat_core_not_consuming_during_burst sat_fixture_bounded sat_service_bytes_unchanged sat_guard_capturing_without_core sat_spool_pressure_observed sat_loss_reported sat_spool_bytes_bounded sat_no_oom sat_core_drains_after_burst sat_ack_within_durable sat_no_semantic_hole sat_no_duplicate_rows sat_capture_source_identity sat_loss_counters_monotonic sat_recovery_capture sat_out_of_scope_untouched sat_no_forward_loss_in_observe 
+  postflight: owned_resources_released netns_dir_cleanup artifacts_unchanged_after no_bpf_pin_created no_stale_lab_mount host_attestation_operator 
+  would run under: systemd-run --scope -p MemoryMax=2G -p MemorySwapMax=0 -p CPUQuota=200%
+EXIT=0

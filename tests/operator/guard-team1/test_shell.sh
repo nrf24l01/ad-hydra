@@ -1,0 +1,1055 @@
+#!/usr/bin/env bash
+# Pure shell tests for the team1 Guard acceptance driver helpers.
+#
+# No network, no mount, no BPF, no signal is sent to a real process, and the
+# driver is never executed. Every function under test is a pure decision helper
+# sourced from lib.sh, plus static assertions on the driver source.
+#
+# Run: bash tests/operator/guard-team1/test_shell.sh
+
+set -uo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
+
+FAILS=0
+ok() { printf 'ok   %s\n' "$1"; }
+bad() { printf 'FAIL %s\n' "$1"; FAILS=$((FAILS + 1)); }
+expect_eq() {
+  if [ "$1" = "$2" ]; then ok "$3"; else bad "$3 (got '$1', want '$2')"; fi
+}
+
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+# ---------------------------------------------------------------------------
+# I2 — a preflight failure must block every phase (fail closed).
+# ---------------------------------------------------------------------------
+
+printf 'core_binary\tFAIL\n' > "$tmp/wrong-core"
+expect_eq "$(preflight_verdict "$tmp/wrong-core")" fail \
+  "I2 wrong core hash is a fail verdict"
+
+printf 'guard_binary\tFAIL\n' > "$tmp/wrong-guard"
+expect_eq "$(preflight_verdict "$tmp/wrong-guard")" fail \
+  "I2 wrong guard hash is a fail verdict"
+
+printf 'glibc_2_39_or_newer\tFAIL\n' > "$tmp/old-glibc"
+expect_eq "$(preflight_verdict "$tmp/old-glibc")" fail \
+  "I2 old glibc is a fail verdict"
+
+printf 'kernel_6_6_or_newer\tFAIL\n' > "$tmp/old-kernel"
+expect_eq "$(preflight_verdict "$tmp/old-kernel")" fail \
+  "I2 old kernel is a fail verdict"
+
+printf 'lab_subnet_free\tFAIL\n' > "$tmp/route"
+expect_eq "$(preflight_verdict "$tmp/route")" fail \
+  "I2 route conflict is a fail verdict"
+
+printf 'bpftool_present\tNOT RUN\n' > "$tmp/no-bpftool"
+expect_eq "$(preflight_verdict "$tmp/no-bpftool")" incomplete \
+  "I2 missing bpftool is an incomplete verdict"
+
+printf 'core_binary\tPASS\nguard_binary\tPASS\n' > "$tmp/all-pass"
+expect_eq "$(preflight_verdict "$tmp/all-pass")" ok \
+  "I2 all preflight gates pass"
+
+marker="$tmp/phase-ran"
+phase_cb() { : > "$marker"; }
+
+rm -f -- "$marker"
+run_phases fail phase_cb load-only capture-chain >/dev/null 2>&1
+if [ -e "$marker" ]; then bad "I2 a fail verdict executed a phase"; else
+  ok "I2 a fail verdict never executes a phase"; fi
+
+rm -f -- "$marker"
+run_phases incomplete phase_cb load-only >/dev/null 2>&1
+if [ -e "$marker" ]; then bad "I2 an incomplete verdict executed a phase"; else
+  ok "I2 an incomplete verdict never executes a phase"; fi
+
+rm -f -- "$marker"
+run_phases ok phase_cb load-only >/dev/null 2>&1
+if [ -e "$marker" ]; then ok "I2 an ok verdict executes the phase"; else
+  bad "I2 an ok verdict did not execute the phase"; fi
+
+# ---------------------------------------------------------------------------
+# I2 — the version parsers are the same decision the preflight records.
+# ---------------------------------------------------------------------------
+
+if glibc_version_ok "glibc 2.35"; then bad "I2 glibc 2.35 was accepted"; else
+  ok "I2 glibc 2.35 is refused"; fi
+if glibc_version_ok "glibc 2.39"; then ok "I2 glibc 2.39 is accepted"; else
+  bad "I2 glibc 2.39 was refused"; fi
+if glibc_version_ok "glibc 3.0"; then ok "I2 glibc 3.0 is accepted"; else
+  bad "I2 glibc 3.0 was refused"; fi
+if kernel_version_ok "6.5.0-1"; then bad "I2 kernel 6.5 was accepted"; else
+  ok "I2 kernel 6.5 is refused"; fi
+if kernel_version_ok "6.8.0-149-generic"; then ok "I2 kernel 6.8 is accepted"; else
+  bad "I2 kernel 6.8 was refused"; fi
+
+# ---------------------------------------------------------------------------
+# I3 — PID reuse protection.
+# ---------------------------------------------------------------------------
+
+expect_eq "$(decide_signal 100 100)" send "I3 matching start time sends"
+expect_eq "$(decide_signal 100 200)" refuse "I3 reused pid refuses"
+expect_eq "$(decide_signal unknown 200)" refuse "I3 unknown start time refuses"
+expect_eq "$(decide_signal '' 200)" refuse "I3 empty start time refuses"
+
+if identity_matches 42 100 /usr/bin/x 100 /usr/bin/x; then
+  ok "I3 identical identity matches"
+else
+  bad "I3 identical identity did not match"
+fi
+if identity_matches 42 100 /usr/bin/x 100 /usr/bin/y; then
+  bad "I3 an executable change was accepted"
+else
+  ok "I3 an executable change refuses"
+fi
+if identity_matches 42 100 /usr/bin/x 200 /usr/bin/x; then
+  bad "I3 a start-time change was accepted"
+else
+  ok "I3 a start-time change refuses"
+fi
+
+# An unowned PID is refused before any signal is sent.
+if signal_pid_checked 999999 TERM 2>/dev/null; then
+  bad "I3 an unowned pid was signalled"
+else
+  ok "I3 an unowned pid is refused"
+fi
+
+# ---------------------------------------------------------------------------
+# iptables normalisation: only documented volatile fields are discarded.
+# ---------------------------------------------------------------------------
+
+cat > "$tmp/ip.before" <<'EOF'
+# Generated by iptables-save v1.8.7 on Wed Dec  4 15:14:00 2026
+*nat
+:PREROUTING ACCEPT [120:8000]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [33:2400]
+:POSTROUTING ACCEPT [45:3000]
+-A PREROUTING -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.0.0.1:80
+-A POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE
+COMMIT
+# Completed on Wed Dec  4 15:14:00 2026
+EOF
+cat > "$tmp/ip.after" <<'EOF'
+# Generated by iptables-save v1.8.7 on Wed Dec  4 15:20:11 2026
+*nat
+:PREROUTING ACCEPT [999:999999]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [777:88888]
+:POSTROUTING ACCEPT [1234:987654]
+-A PREROUTING -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.0.0.1:80
+-A POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE
+COMMIT
+# Completed on Wed Dec  4 15:20:11 2026
+EOF
+
+expect_eq "$(normalize_iptables < "$tmp/ip.before" | sha256sum | cut -d' ' -f1)" \
+          "$(normalize_iptables < "$tmp/ip.after" | sha256sum | cut -d' ' -f1)" \
+  "iptables: timestamp+counters alone compare equal"
+
+# On a ruleset with no bracketed rule payloads this must reproduce the existing
+# prodcheck counter-free identity byte for byte (the documented 77bcbfdc… form).
+expect_eq "$(normalize_iptables < "$tmp/ip.before" | sha256sum | cut -d' ' -f1)" \
+          "$(grep -v '^#' "$tmp/ip.before" | sed -E 's/\[[0-9]+:[0-9]+\]//g' | sha256sum | cut -d' ' -f1)" \
+  "iptables: normalisation matches the documented prodcheck identity"
+
+sed 's/--dport 80/--dport 8080/' "$tmp/ip.before" > "$tmp/ip.rule"
+if [ "$(normalize_iptables < "$tmp/ip.before" | sha256sum)" = \
+     "$(normalize_iptables < "$tmp/ip.rule" | sha256sum)" ]; then
+  bad "iptables: a rule change compared equal"
+else
+  ok "iptables: a rule change compares different"
+fi
+
+sed 's/^:INPUT ACCEPT/:INPUT DROP/' "$tmp/ip.before" > "$tmp/ip.policy"
+if [ "$(normalize_iptables < "$tmp/ip.before" | sha256sum)" = \
+     "$(normalize_iptables < "$tmp/ip.policy" | sha256sum)" ]; then
+  bad "iptables: a policy change compared equal"
+else
+  ok "iptables: a policy change compares different"
+fi
+
+# Order change: swap the two -A lines.
+awk '/^-A PREROUTING/ {a=$0; next} /^-A POSTROUTING/ {b=$0; next} {print} END {print b; print a}' \
+  "$tmp/ip.before" > "$tmp/ip.order"
+if [ "$(normalize_iptables < "$tmp/ip.before" | sha256sum)" = \
+     "$(normalize_iptables < "$tmp/ip.order" | sha256sum)" ]; then
+  bad "iptables: an order change compared equal"
+else
+  ok "iptables: an order change compares different"
+fi
+
+# A bracketed payload inside a rule comment is meaningful content, not a counter.
+cat > "$tmp/ip.comment" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -m comment --comment "keep [5:6]" -j ACCEPT
+COMMIT
+EOF
+if normalize_iptables < "$tmp/ip.comment" | grep -Fq -- 'keep [5:6]'; then
+  ok "iptables: a bracketed rule comment is preserved"
+else
+  bad "iptables: a bracketed rule comment was stripped"
+fi
+sed 's/keep \[5:6\]/keep [7:8]/' "$tmp/ip.comment" > "$tmp/ip.comment2"
+if [ "$(normalize_iptables < "$tmp/ip.comment" | sha256sum)" = \
+     "$(normalize_iptables < "$tmp/ip.comment2" | sha256sum)" ]; then
+  bad "iptables: a comment payload change compared equal"
+else
+  ok "iptables: a comment payload change compares different"
+fi
+
+printf 'iptables-save unavailable\n' > "$tmp/ip.missing"
+expect_eq "$(normalize_iptables < "$tmp/ip.missing")" 'iptables-save unavailable' \
+  "iptables: an unavailable sentinel is preserved"
+
+# ---------------------------------------------------------------------------
+# Load-only failure classification: loader vs verifier.
+# ---------------------------------------------------------------------------
+
+printf "libbpf: elf: legacy map definitions in 'maps' section are not supported by libbpf v1.0+\nError: failed to open object file\n" > "$tmp/load-legacy"
+expect_eq "$(classify_load_failure "$tmp/load-legacy")" loader_open_refused \
+  "load: legacy map definitions classify as loader_open_refused"
+
+printf "libbpf: prog 'guard_ingress': BPF program load failed: Permission denied\nprocessed 12 insns (limit 1000000) max_states_per_insn 0\n" > "$tmp/load-verifier"
+expect_eq "$(classify_load_failure "$tmp/load-verifier")" verifier_rejected \
+  "load: a verifier rejection classifies as verifier_rejected"
+
+: > "$tmp/load-empty"
+expect_eq "$(classify_load_failure "$tmp/load-empty")" unknown \
+  "load: an empty log classifies as unknown"
+
+# The driver must actually use these helpers, and must not claim a verifier
+# rejection for a loader-stage failure.
+# A load failure is classified by stage; a bare "verifier refused" label is a
+# misattribution, because libbpf can fail before the verifier ever runs.
+if grep -q 'classify_load_failure' "$HERE/driver.sh"; then
+  ok "load: the driver classifies the load failure stage"
+else
+  bad "load: the driver does not classify the load failure stage"
+fi
+if grep -q 'verifier refused' "$HERE/driver.sh"; then
+  bad "load: the driver still claims a blanket verifier refusal"
+else
+  ok "load: the driver no longer claims a blanket verifier refusal"
+fi
+if grep -q 'loader_opens_both_programs' "$HERE/driver.sh"; then
+  ok "load: the driver records a separate loader gate"
+else
+  bad "load: the driver has no separate loader gate"
+fi
+if grep -q 'iptables:iptables.normalized.txt' "$HERE/lib.sh"; then
+  ok "iptables: the baseline hashes the normalised text"
+else
+  bad "iptables: the baseline does not hash the normalised text"
+fi
+if grep -q 'iptables-save > "$dir/iptables.txt"' "$HERE/lib.sh"; then
+  ok "iptables: the raw text is still kept for audit"
+else
+  bad "iptables: the raw text is not kept for audit"
+fi
+printf "operation not permitted\n" > "$tmp/load-cap"
+expect_eq "$(classify_load_failure "$tmp/load-cap")" capability_denied \
+  "load: a capability failure is not a verifier rejection"
+
+
+# ---------------------------------------------------------------------------
+# nft normalisation: only the runtime `counter packets N bytes M` expression is
+# discarded. Everything else (table/chain/policy/rule/order/match/action, and
+# any quoted comment text, including a literal "counter packets .." inside a
+# comment) is preserved and still contributes to the digest.
+# ---------------------------------------------------------------------------
+
+cat > "$tmp/nft.before" <<'EOF'
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		ct state established,related counter packets 120 bytes 8000 accept
+		fib daddr type local counter packets 683730 bytes 42075940 jump DOCKER
+		tcp dport 22 counter packets 9 bytes 540 accept comment "ssh allow counter packets 1 bytes 2"
+	}
+	chain DOCKER {
+		counter packets 44 bytes 3300 jump RETURN
+	}
+}
+EOF
+# Same ruleset, different runtime counters only.
+cat > "$tmp/nft.after" <<'EOF'
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		ct state established,related counter packets 999 bytes 77777 accept
+		fib daddr type local counter packets 683733 bytes 42076120 jump DOCKER
+		tcp dport 22 counter packets 11 bytes 660 accept comment "ssh allow counter packets 1 bytes 2"
+	}
+	chain DOCKER {
+		counter packets 46 bytes 3450 jump RETURN
+	}
+}
+EOF
+
+# Non-vacuity: the normaliser must emit the ruleset, not an empty stream.
+nft_lines="$(normalize_nft < "$tmp/nft.before" | wc -l)"
+expect_eq "$nft_lines" "11" "nft: normalisation preserves every line"
+if normalize_nft < "$tmp/nft.before" | grep -Fq 'table inet filter {'; then
+  ok "nft: the table declaration survives"
+else
+  bad "nft: the table declaration was lost"
+fi
+
+expect_eq "$(normalize_nft < "$tmp/nft.before" | sha256sum | cut -d' ' -f1)" \
+          "$(normalize_nft < "$tmp/nft.after" | sha256sum | cut -d' ' -f1)" \
+  "nft: counter-only differences compare equal"
+
+if normalize_nft < "$tmp/nft.before" | grep -Fq -- 'comment "ssh allow counter packets 1 bytes 2"'; then
+  ok "nft: a quoted comment containing counter text is preserved verbatim"
+else
+  bad "nft: a quoted comment containing counter text was altered"
+fi
+if normalize_nft < "$tmp/nft.before" | grep -Fq -- 'counter packets 0 bytes 0 accept'; then
+  ok "nft: the runtime counter expression is normalised"
+else
+  bad "nft: the runtime counter expression was not normalised"
+fi
+
+sed 's/--dport 22/x/; s/tcp dport 22/tcp dport 2222/' "$tmp/nft.before" > "$tmp/nft.port"
+if [ "$(normalize_nft < "$tmp/nft.before" | sha256sum)" = \
+     "$(normalize_nft < "$tmp/nft.port" | sha256sum)" ]; then
+  bad "nft: a port/match change compared equal"
+else
+  ok "nft: a port/match change compares different"
+fi
+
+sed 's/policy accept/policy drop/' "$tmp/nft.before" > "$tmp/nft.policy"
+if [ "$(normalize_nft < "$tmp/nft.before" | sha256sum)" = \
+     "$(normalize_nft < "$tmp/nft.policy" | sha256sum)" ]; then
+  bad "nft: a chain policy change compared equal"
+else
+  ok "nft: a chain policy change compares different"
+fi
+
+sed 's/jump DOCKER/jump OTHER/' "$tmp/nft.before" > "$tmp/nft.action"
+if [ "$(normalize_nft < "$tmp/nft.before" | sha256sum)" = \
+     "$(normalize_nft < "$tmp/nft.action" | sha256sum)" ]; then
+  bad "nft: an action change compared equal"
+else
+  ok "nft: an action change compares different"
+fi
+
+# Order change inside a chain.
+awk 'BEGIN{d=0} /^\t\tct state/{a=$0;next} /^\t\tfib daddr/{b=$0;next} {print} END{}' \
+  "$tmp/nft.before" > /dev/null
+python3 - "$tmp/nft.before" "$tmp/nft.order" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+lines = open(src, encoding="utf-8").read().splitlines(True)
+a = next(i for i, l in enumerate(lines) if "ct state established" in l)
+b = next(i for i, l in enumerate(lines) if "fib daddr type local" in l)
+lines[a], lines[b] = lines[b], lines[a]
+open(dst, "w", encoding="utf-8").writelines(lines)
+PY
+if [ "$(normalize_nft < "$tmp/nft.before" | sha256sum)" = \
+     "$(normalize_nft < "$tmp/nft.order" | sha256sum)" ]; then
+  bad "nft: a rule order change compared equal"
+else
+  ok "nft: a rule order change compares different"
+fi
+
+# A change inside the quoted counter text of a comment is a real change.
+sed 's/comment "ssh allow counter packets 1 bytes 2"/comment "ssh allow counter packets 5 bytes 6"/' \
+  "$tmp/nft.before" > "$tmp/nft.comment"
+if [ "$(normalize_nft < "$tmp/nft.before" | sha256sum)" = \
+     "$(normalize_nft < "$tmp/nft.comment" | sha256sum)" ]; then
+  bad "nft: a quoted-comment counter-text change compared equal"
+else
+  ok "nft: a quoted-comment counter-text change compares different"
+fi
+
+# An escaped quote inside a comment must not end the quoted region early, so the
+# counter text after it is still treated as comment content.
+printf '%s\n' '  tcp dport 22 counter packets 5 bytes 500 accept comment "a \"quoted\" counter packets 9 bytes 9"' \
+  > "$tmp/nft.escaped"
+if normalize_nft < "$tmp/nft.escaped" | grep -Fq 'counter packets 9 bytes 9'; then
+  ok "nft: an escaped quote keeps the comment quoted (counter text preserved)"
+else
+  bad "nft: an escaped quote ended the quoted region early"
+fi
+if normalize_nft < "$tmp/nft.escaped" | grep -Fq 'counter packets 0 bytes 0 accept'; then
+  ok "nft: the real counter before the comment is still normalised"
+else
+  bad "nft: the real counter before the comment was missed"
+fi
+
+printf 'nft unavailable\n' > "$tmp/nft.missing"
+expect_eq "$(normalize_nft < "$tmp/nft.missing")" 'nft unavailable' \
+  "nft: an unavailable sentinel is preserved"
+
+if grep -q 'nft:nft.normalized.txt' "$HERE/lib.sh"; then
+  ok "nft: the baseline hashes the normalised text"
+else
+  bad "nft: the baseline does not hash the normalised text"
+fi
+if grep -q 'nft list ruleset > "$dir/nft.txt"' "$HERE/lib.sh"; then
+  ok "nft: the raw text is still kept for audit"
+else
+  bad "nft: the raw text is not kept for audit"
+fi
+if grep -q 'iptables:iptables.normalized.txt' "$HERE/lib.sh"; then
+  ok "iptables: normalisation is still wired (unchanged)"
+else
+  bad "iptables: normalisation was broken"
+fi
+
+# ---------------------------------------------------------------------------
+# Snapshot manifest <-> comparison key agreement, driven through the REAL
+# capture_snapshot -> digests.txt -> compare_baseline pipeline.
+#
+# These cases stub the read-only collector commands (nft, iptables-save, ss,
+# bpftool, tc, pgrep) with fixture text on PATH, then call the production
+# functions. They do not call normalize_nft directly and do not grep source:
+# a digest hashed under one filename and looked up under another is exactly the
+# defect under test, and only the real pipeline can catch it.
+# ---------------------------------------------------------------------------
+
+mkdir -p "$tmp/stub-bin" "$tmp/stub-data"
+cat > "$tmp/stub-bin/nft" <<'STUB'
+#!/bin/sh
+cat "$FAKE_NFT"
+STUB
+cat > "$tmp/stub-bin/iptables-save" <<'STUB'
+#!/bin/sh
+cat "$FAKE_IPTABLES"
+STUB
+cat > "$tmp/stub-bin/ss" <<'STUB'
+#!/bin/sh
+echo "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*"
+STUB
+cat > "$tmp/stub-bin/bpftool" <<'STUB'
+#!/bin/sh
+echo "[]"
+STUB
+cat > "$tmp/stub-bin/tc" <<'STUB'
+#!/bin/sh
+echo "qdisc noqueue 0: dev lo root refcnt 2"
+STUB
+cat > "$tmp/stub-bin/pgrep" <<'STUB'
+#!/bin/sh
+exit 1
+STUB
+chmod +x "$tmp/stub-bin"/*
+
+cat > "$tmp/stub-data/nft.a" <<'EOF'
+table ip nat {
+	chain DOCKER {
+		fib daddr type local counter packets 683730 bytes 42075940 jump DOCKER
+		tcp dport 22 counter packets 9 bytes 540 accept comment "keep counter packets 1 bytes 2"
+	}
+}
+EOF
+# Identical ruleset, only the runtime counters moved.
+cat > "$tmp/stub-data/nft.b" <<'EOF'
+table ip nat {
+	chain DOCKER {
+		fib daddr type local counter packets 683733 bytes 42076120 jump DOCKER
+		tcp dport 22 counter packets 11 bytes 660 accept comment "keep counter packets 1 bytes 2"
+	}
+}
+EOF
+# A real rule change.
+sed 's/tcp dport 22/tcp dport 2222/' "$tmp/stub-data/nft.a" > "$tmp/stub-data/nft.c"
+cat > "$tmp/stub-data/iptables.a" <<'EOF'
+*nat
+:PREROUTING ACCEPT [10:1000]
+-A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.0.0.1:80
+COMMIT
+EOF
+
+# Run the production pipeline with the stubbed collectors.
+# $1 baseline nft fixture, $2 postflight nft fixture, $3 tag
+run_snapshot_pair() {
+  LAB_ROOT="$tmp/lab-$3"
+  RESULTS_FILE="$tmp/snap-$3.tsv"
+  mkdir -p "$LAB_ROOT"
+  printf 'phase\tgate\tresult\treason\n' > "$RESULTS_FILE"
+  export PATH="$tmp/stub-bin:$ORIG_PATH"
+  export FAKE_NFT="$1" FAKE_IPTABLES="$tmp/stub-data/iptables.a"
+  capture_baseline >/dev/null
+  export FAKE_NFT="$2"
+  compare_baseline >/dev/null 2>&1
+  export PATH="$ORIG_PATH"
+}
+ORIG_PATH="$PATH"
+
+# --- counter-only difference: the gate must PASS with a non-empty digest -----
+run_snapshot_pair "$tmp/stub-data/nft.a" "$tmp/stub-data/nft.b" counter
+expect_eq "$(awk -F'\t' '$2=="production_nft_unchanged"{print $3}' "$tmp/snap-counter.tsv")" \
+  "PASS" "snapshot: counter-only nft difference passes the production gate"
+if grep -q "  nft.normalized.txt$" "$tmp/lab-counter/preflight/baseline/digests.txt"; then
+  ok "snapshot: the manifest names the normalised nft file"
+else
+  bad "snapshot: the manifest does not name the normalised nft file"
+fi
+nft_digest="$(grep "  nft.normalized.txt$" "$tmp/lab-counter/preflight/baseline/digests.txt" | cut -d' ' -f1)"
+if [ -n "$nft_digest" ]; then
+  ok "snapshot: the nft digest is non-empty"
+else
+  bad "snapshot: the nft digest is empty"
+fi
+if [ -s "$tmp/lab-counter/preflight/baseline/nft.txt" ]; then
+  ok "snapshot: the raw nft text is retained for audit"
+else
+  bad "snapshot: the raw nft text was not retained"
+fi
+if [ -s "$tmp/lab-counter/preflight/postflight/nft.normalized.txt" ]; then
+  ok "snapshot: the postflight normalised nft file exists"
+else
+  bad "snapshot: the postflight normalised nft file is missing"
+fi
+
+# --- a real rule change must FAIL -------------------------------------------
+run_snapshot_pair "$tmp/stub-data/nft.a" "$tmp/stub-data/nft.c" rulechange
+expect_eq "$(awk -F'\t' '$2=="production_nft_unchanged"{print $3}' "$tmp/snap-rulechange.tsv")" \
+  "FAIL" "snapshot: a real nft rule change fails the production gate"
+
+# --- a missing manifest entry must be explicit, never empty==empty PASS ------
+run_snapshot_pair "$tmp/stub-data/nft.a" "$tmp/stub-data/nft.b" missing
+grep -v "  nft.normalized.txt$" "$tmp/lab-missing/preflight/baseline/digests.txt" \
+  > "$tmp/lab-missing/preflight/baseline/digests.tmp"
+mv "$tmp/lab-missing/preflight/baseline/digests.tmp" \
+   "$tmp/lab-missing/preflight/baseline/digests.txt"
+LAB_ROOT="$tmp/lab-missing"
+RESULTS_FILE="$tmp/snap-missing2.tsv"
+printf 'phase\tgate\tresult\treason\n' > "$RESULTS_FILE"
+export PATH="$tmp/stub-bin:$ORIG_PATH"
+export FAKE_NFT="$tmp/stub-data/nft.b" FAKE_IPTABLES="$tmp/stub-data/iptables.a"
+compare_baseline >/dev/null 2>&1
+export PATH="$ORIG_PATH"
+missing_result="$(awk -F'\t' '$2=="production_nft_unchanged"{print $3}' "$tmp/snap-missing2.tsv")"
+if [ "$missing_result" = "PASS" ]; then
+  bad "snapshot: a missing manifest entry passed (empty==empty)"
+else
+  ok "snapshot: a missing manifest entry does not pass ($missing_result)"
+fi
+if [ "$missing_result" = "NOT RUN" ] || [ "$missing_result" = "FAIL" ]; then
+  ok "snapshot: a missing manifest entry is recorded explicitly"
+else
+  bad "snapshot: a missing manifest entry has no explicit result"
+fi
+
+# --- iptables uses the same key on both sides (analog audit) -----------------
+if grep -q "  iptables.normalized.txt$" "$tmp/lab-counter/preflight/baseline/digests.txt"; then
+  ok "snapshot: the manifest names the normalised iptables file"
+else
+  bad "snapshot: the manifest does not name the normalised iptables file"
+fi
+expect_eq "$(awk -F'\t' '$2=="production_iptables_unchanged"{print $3}' "$tmp/snap-counter.tsv")" \
+  "PASS" "snapshot: iptables comparison key agrees (gate passes)"
+
+# ---------------------------------------------------------------------------
+# Load-only sequencing, driven through the REAL status TSV.
+#
+# `record()` writes phase, gate, result, reason. These cases write rows with the
+# production `record()` and ask the production gating functions whether the
+# capture chain may start. They do not hand-write TSV text and do not grep the
+# driver source: a FAILed or unproven load must never reach capture dispatch.
+# ---------------------------------------------------------------------------
+
+LOAD_SHA="013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410"
+
+# Stub helper results (the helper report is the injected input; the TSV is real).
+cat > "$tmp/report-ok.json" <<EOF
+{"protocol":"guard-load-only/1","object_sha256":"$LOAD_SHA","expected_sha256":"$LOAD_SHA",
+ "stage":"ok","maps_created":4,
+ "programs":[{"name":"guard_ingress","loaded":true,"error":null},
+             {"name":"guard_egress","loaded":true,"error":null}],
+ "attached":false,"pinned":false}
+EOF
+cat > "$tmp/report-object-load.json" <<EOF
+{"protocol":"guard-load-only/1","object_sha256":"$LOAD_SHA","expected_sha256":"$LOAD_SHA",
+ "stage":"object_load","maps_created":0,
+ "programs":[{"name":"guard_ingress","loaded":false,"error":"not an eBPF ELF object"},
+             {"name":"guard_egress","loaded":false,"error":"not an eBPF ELF object"}],
+ "attached":false,"pinned":false}
+EOF
+cat > "$tmp/report-program-load.json" <<EOF
+{"protocol":"guard-load-only/1","object_sha256":"$LOAD_SHA","expected_sha256":"$LOAD_SHA",
+ "stage":"program_load","maps_created":4,
+ "programs":[{"name":"guard_ingress","loaded":true,"error":null},
+             {"name":"guard_egress","loaded":false,"error":"verifier: R1 invalid"}],
+ "attached":false,"pinned":false}
+EOF
+: > "$tmp/report-empty.json"
+
+# Capture dispatch stub: the callback the driver would run.
+capture_called=0
+capture_stub() { capture_called=1; }
+
+# Exactly the production decision the driver makes before capture.
+dispatch_capture_if_allowed() {
+  capture_called=0
+  if phase_may_run_after_load "$(load_phase_verdict)"; then
+    capture_stub
+  fi
+}
+
+# Record one full load-only phase the way run_load_only does, from a stub report.
+record_stub_load() {           # $1 report  $2 helper_rc  $3 residual result  $4 tag
+  RESULTS_FILE="$tmp/status-$4.tsv"
+  printf 'phase\tgate\tresult\treason\n' > "$RESULTS_FILE"
+  record load-only embedded_object_identity PASS "sha256=$LOAD_SHA"
+  record_load_report_gates "$HERE/load_report.py" "$1" "$LOAD_SHA" "$2"
+  record load-only load_only_no_residual_programs "$3" "stub residual"
+  record load-only load_only_no_residual_maps "$3" "stub residual"
+}
+
+# --- real helper success: both programs loaded -> capture allowed -----------
+record_stub_load "$tmp/report-ok.json" 0 PASS ok
+expect_eq "$(load_phase_verdict)" pass "load gating: a real success passes"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 1 "load gating: success reaches capture dispatch"
+
+# --- real helper loader failure -> capture never dispatched ----------------
+record_stub_load "$tmp/report-object-load.json" 1 PASS loader-fail
+expect_eq "$(load_phase_verdict)" fail "load gating: a loader failure is fail"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 0 "load gating: loader failure never dispatches capture"
+
+# --- real helper verifier failure -> capture never dispatched --------------
+record_stub_load "$tmp/report-program-load.json" 1 PASS verifier-fail
+expect_eq "$(load_phase_verdict)" fail "load gating: a verifier failure is fail"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 0 "load gating: verifier failure never dispatches capture"
+
+# --- helper produced no report (NOT RUN) -> capture never dispatched -------
+record_stub_load "$tmp/report-empty.json" 2 PASS no-report
+expect_eq "$(load_phase_verdict)" notrun "load gating: a missing report is NOT RUN"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 0 "load gating: NOT RUN never dispatches capture"
+
+# --- a failed pipe produced ZERO load rows -> must not pass ----------------
+RESULTS_FILE="$tmp/status-zero-rows.tsv"
+printf 'phase\tgate\tresult\treason\n' > "$RESULTS_FILE"
+record load-only embedded_object_identity PASS "sha256=$LOAD_SHA"
+record load-only load_only_no_residual_programs PASS "stub residual"
+record load-only load_only_no_residual_maps PASS "stub residual"
+expect_eq "$(load_phase_verdict)" missing "load gating: zero report rows is missing"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 0 "load gating: zero report rows never dispatches capture"
+expect_eq "$(phase_verdict_record "$(load_phase_verdict)" | cut -f1)" FAIL \
+  "load gating: zero report rows record a FAIL, not a pass"
+
+# --- an unrelated phase PASS cannot stand in for the load gates ------------
+RESULTS_FILE="$tmp/status-unrelated-pass.tsv"
+printf 'phase\tgate\tresult\treason\n' > "$RESULTS_FILE"
+record postflight production_pids_unchanged PASS "digest matched"
+record preflight glibc_2_39_or_newer PASS "glibc 2.39"
+expect_eq "$(load_phase_verdict)" missing \
+  "load gating: an unrelated phase PASS does not satisfy the load gates"
+dispatch_capture_if_allowed
+expect_eq "$capture_called" 0 \
+  "load gating: an unrelated phase PASS never dispatches capture"
+
+# --- an unrelated phase FAIL is not a load-gate failure, but still fails ----
+record_stub_load "$tmp/report-ok.json" 0 PASS unrelated-fail
+record postflight production_iptables_unchanged FAIL "digest changed"
+expect_eq "$(load_phase_verdict)" pass \
+  "load gating: an unrelated FAIL is not misclassified as a load-gate failure"
+expect_eq "$(result_count FAIL)" 1 \
+  "load gating: the unrelated FAIL still drives the final non-zero exit"
+
+# --- phase verdict -> recorded result mapping ------------------------------
+expect_eq "$(phase_verdict_record pass | cut -f1)" PASS "load gating: pass maps to PASS"
+expect_eq "$(phase_verdict_record fail | cut -f1)" FAIL "load gating: fail maps to FAIL"
+expect_eq "$(phase_verdict_record notrun | cut -f1)" "NOT RUN" \
+  "load gating: notrun maps to NOT RUN"
+expect_eq "$(phase_verdict_record missing | cut -f1)" FAIL \
+  "load gating: a missing record maps to FAIL"
+
+# ---------------------------------------------------------------------------
+# Artifact pin consistency.
+#
+# One reviewed kernel object, one approved Guard build and one approved helper
+# hash are referenced from several operator files. They must not drift: a pin
+# that silently rolls back to a rejected object, or a helper report fixture that
+# is checked against a different object, has to fail here. These are static
+# source checks only — no binary is executed and no artifact is required.
+# ---------------------------------------------------------------------------
+
+# Kernel delta review #5 approved this object for a bounded load test only.
+REVIEWED_OBJECT_SHA="013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410"
+# The review-#4 object: valid for its own bounded load test (run 4 PASS) but
+# SUPERSEDED by review #5. It was never verifier-rejected, so it must be refused
+# as "not the current pin", not labelled DO NOT LOAD.
+SUPERSEDED_VALID_OBJECT_SHA="ff02c40cd75917720ccc6d08aa2ccb334282710d837f7dc439357a8349fcc94d"
+# Objects the review process marked DO NOT LOAD.
+DO_NOT_LOAD_SHAS=(
+  673fcf7bbda238f6caea4db50b16c1dff592dea8ddf87270842e3885bc158a57
+  ffd0ba2a610b53fdd4c4221819bb629b5c53952b0fd7b9b1a83666c577fb9c34
+  732a71ce9dd9264eadf697754fc6151b640c263fd891708f417e4203c356e792
+  56585906e244a03209a4579652ad156abae6ef948adacad85734566076c3967f
+)
+# The superseded release Guard build: it embeds the rejected 56585906… object.
+OBSOLETE_GUARD_SHA="16ca775f1c53d211d95c835a7b57abe45fbda92ada3c8679707e6d0b92ca7503"
+PROBE_DIR="$HERE/../guard-load-only"
+
+sha_of() { grep -o '[0-9a-f]\{64\}' | head -1; }
+
+driver_object_pin="$(sed -n 's/^readonly APPROVED_OBJECT_SHA="\([0-9a-f]\{64\}\)"$/\1/p' "$HERE/driver.sh")"
+driver_guard_pin="$(sed -n 's/^readonly APPROVED_GUARD_SHA="\([0-9a-f]\{64\}\)"$/\1/p' "$HERE/driver.sh")"
+helper_pin="$(grep -A1 '^pub const APPROVED_OBJECT_SHA256' "$PROBE_DIR/src/lib.rs" | sha_of)"
+probe_usage_pin="$(sha_of < "$PROBE_DIR/src/main.rs")"
+report_test_pin="$(sed -n 's/^OBJECT_SHA = "\([0-9a-f]\{64\}\)"$/\1/p' "$HERE/test_load_report.py")"
+
+expect_eq "$driver_object_pin" "$REVIEWED_OBJECT_SHA" \
+  "pin: the driver pins the reviewed object"
+expect_eq "$LOAD_SHA" "$REVIEWED_OBJECT_SHA" \
+  "pin: the load-report fixtures use the reviewed object"
+expect_eq "$helper_pin" "$REVIEWED_OBJECT_SHA" \
+  "pin: the Aya helper compile pin is the reviewed object"
+expect_eq "$probe_usage_pin" "$REVIEWED_OBJECT_SHA" \
+  "pin: the helper usage text names the reviewed object"
+expect_eq "$report_test_pin" "$REVIEWED_OBJECT_SHA" \
+  "pin: the report-protocol tests use the reviewed object"
+
+# The superseded object is refused as "not the current pin" but is NOT on the
+# verifier-rejected list; the two classifications must not be conflated.
+for superseded in "$SUPERSEDED_VALID_OBJECT_SHA"; do
+  if [ "$driver_object_pin" = "$superseded" ]; then
+    bad "pin: the driver still pins the superseded review-#4 object"
+  else
+    ok "pin: the driver does not pin the superseded review-#4 object"
+  fi
+  if [ "$helper_pin" = "$superseded" ]; then
+    bad "pin: the Aya helper still pins the superseded review-#4 object"
+  else
+    ok "pin: the Aya helper does not pin the superseded review-#4 object"
+  fi
+  for rejected in "${DO_NOT_LOAD_SHAS[@]}"; do
+    if [ "$rejected" = "$superseded" ]; then
+      bad "pin: the superseded object is mislabelled DO-NOT-LOAD"
+    fi
+  done
+done
+
+if [ "${#driver_guard_pin}" -eq 64 ]; then
+  ok "pin: the driver pins a well-formed Guard SHA-256"
+else
+  bad "pin: the driver Guard pin is not a 64-hex digest ('$driver_guard_pin')"
+fi
+if [ "$driver_guard_pin" = "$OBSOLETE_GUARD_SHA" ]; then
+  bad "pin: the driver still pins the Guard build that embeds the rejected object"
+else
+  ok "pin: the driver does not pin the obsolete Guard build"
+fi
+for rejected in "${DO_NOT_LOAD_SHAS[@]}"; do
+  if [ "$driver_object_pin" = "$rejected" ]; then
+    bad "pin: the driver pins a DO-NOT-LOAD object ($rejected)"
+  else
+    ok "pin: the driver does not pin DO-NOT-LOAD ${rejected:0:8}…"
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# Approved-scope file permissions.
+# ---------------------------------------------------------------------------
+
+if scope_file_permissions_ok 600 0; then ok "scope 0600 root is accepted"; else
+  bad "scope 0600 root was refused"; fi
+if scope_file_permissions_ok 644 0; then bad "scope 0644 was accepted"; else
+  ok "scope 0644 is refused"; fi
+if scope_file_permissions_ok 660 0; then bad "scope 0660 was accepted"; else
+  ok "scope 0660 is refused"; fi
+if scope_file_permissions_ok 600 1000; then bad "scope non-root owner was accepted"; else
+  ok "scope non-root owner is refused"; fi
+
+# ---------------------------------------------------------------------------
+# --remove-lab semantics: evidence is preserved by default.
+# ---------------------------------------------------------------------------
+
+expect_eq "$(should_remove_lab 0 0 0 yes)" no "remove-lab default keeps evidence"
+expect_eq "$(should_remove_lab 1 0 0 yes)" yes "explicit remove-lab removes on green"
+expect_eq "$(should_remove_lab 1 0 1 yes)" no "remove-lab never removes on failure"
+expect_eq "$(should_remove_lab 1 1 0 yes)" no "keep-lab overrides remove-lab"
+expect_eq "$(should_remove_lab 1 0 0 no)" no "remove-lab requires the lab marker"
+
+# ---------------------------------------------------------------------------
+# F3 — /run/netns mount ownership. These are pure decisions: no mount, no
+# netns and no host path is touched. A pre-existing/shared mount is never
+# removed; an owned mount is removed only when every ownership check passes.
+# ---------------------------------------------------------------------------
+
+expect_eq "$(netns_mount_action 1 1 0 0 1 tmpfs 1)" leave \
+  "F3 a pre-existing /run/netns mount is left untouched"
+expect_eq "$(netns_mount_action 1 0 0 0 0 unknown 0)" leave \
+  "F3 a baseline mount that is already gone is left alone"
+expect_eq "$(netns_mount_action 0 0 0 0 0 unknown 0)" leave \
+  "F3 absent before and after is a no-op"
+expect_eq "$(netns_mount_action 0 1 1 0 1 tmpfs 1)" fail \
+  "F3 a surviving tracked netns blocks unmount"
+expect_eq "$(netns_mount_action 0 1 0 1 1 tmpfs 1)" fail \
+  "F3 another netns entry blocks unmount"
+expect_eq "$(netns_mount_action 0 1 0 0 1 tmpfs 1)" unmount \
+  "F3 an empty owned tmpfs mount is unmounted"
+expect_eq "$(netns_mount_action 0 1 0 0 0 tmpfs 1)" fail \
+  "F3 a changed mount id blocks unmount"
+expect_eq "$(netns_mount_action 0 1 0 0 1 ext4 1)" fail \
+  "F3 an unexpected fstype blocks unmount"
+expect_eq "$(netns_mount_action 0 1 0 0 1 tmpfs 0)" fail \
+  "F3 a non-empty directory blocks unmount"
+
+expect_eq "$(netns_rmdir_action 0 1 1)" rmdir \
+  "F3 an owned, empty directory is removed after unmount"
+expect_eq "$(netns_rmdir_action 1 1 1)" leave \
+  "F3 a pre-existing directory is never removed"
+expect_eq "$(netns_rmdir_action 0 0 1)" leave \
+  "F3 the directory is not removed when the mount is still present"
+expect_eq "$(netns_rmdir_action 0 1 0)" leave \
+  "F3 a non-empty directory is never removed"
+
+expect_eq "$(mountns_reexec_action 1 0)" proceed \
+  "F3 an already-private mount namespace proceeds"
+expect_eq "$(mountns_reexec_action 0 0)" reexec \
+  "F3 a host mount namespace re-execs under unshare"
+expect_eq "$(mountns_reexec_action 0 1)" fail \
+  "F3 a marker without a private namespace fails closed (no env bypass)"
+
+# ---------------------------------------------------------------------------
+# I2 — ownership branches must be truthful. A pre-existing /run/netns is a
+# valid branch, but it is not "owned", and an empty mount id is never a PASS.
+# ---------------------------------------------------------------------------
+
+expect_eq "$(netns_ownership_outcome 1 7 tmpfs 1)" preexisting \
+  "I2 a pre-existing /run/netns mount is its own branch"
+expect_eq "$(netns_ownership_outcome 1 '' unknown 1)" fail \
+  "I2 a pre-existing mount without a readable id fails closed"
+expect_eq "$(netns_ownership_outcome 0 42 tmpfs 0)" owned \
+  "I2 a driver-created tmpfs mount is owned"
+expect_eq "$(netns_ownership_outcome 0 '' tmpfs 0)" fail \
+  "I2 a created mount without an id is never a PASS"
+expect_eq "$(netns_ownership_outcome 0 42 ext4 0)" fail \
+  "I2 a created mount with an unexpected fstype fails closed"
+
+expect_eq "$(netns_preexisting_intact 7 tmpfs 7 tmpfs)" intact \
+  "I2 an untouched pre-existing mount is intact"
+expect_eq "$(netns_preexisting_intact 7 tmpfs 8 tmpfs)" changed \
+  "I2 a replaced pre-existing mount is not intact"
+expect_eq "$(netns_preexisting_intact 7 tmpfs 7 ext4)" changed \
+  "I2 a changed fstype is not intact"
+expect_eq "$(netns_preexisting_intact '' unknown '' unknown)" changed \
+  "I2 an unreadable baseline is never intact"
+
+if grep -q 'netns_mount_preexisting' "$HERE/lib.sh"; then
+  ok "I2 a distinct pre-existing ownership gate exists"
+else
+  bad "I2 there is no distinct pre-existing ownership gate"
+fi
+if grep -q 'record_netns_ownership_gates' "$HERE/driver.sh"; then
+  ok "I2 the driver delegates ownership recording to the tested helper"
+else
+  bad "I2 the driver does not use the tested ownership recorder"
+fi
+ownership_fn="$(sed -n '/^record_netns_ownership_gates()/,/^}/p' "$HERE/lib.sh")"
+if printf '%s\n' "$ownership_fn" | grep -q '^ *preexisting)'; then
+  ok "I2 the pre-existing branch is explicit in the recorder"
+else
+  bad "I2 the recorder has no explicit pre-existing branch"
+fi
+preexisting_arm="$(printf '%s\n' "$ownership_fn" | sed -n '/^ *preexisting)/,/;;/p')"
+if [ -n "$preexisting_arm" ] && printf '%s\n' "$preexisting_arm" | grep -q 'netns_mount_owned'; then
+  bad "I2 the pre-existing branch still records netns_mount_owned"
+else
+  ok "I2 the pre-existing branch never records netns_mount_owned"
+fi
+if grep -q 'netns_preexisting_intact' "$HERE/lib.sh"; then
+  ok "I2 the pre-existing mount invariant is verified at cleanup"
+else
+  bad "I2 the pre-existing mount invariant is not verified"
+fi
+
+# ---------------------------------------------------------------------------
+# I3 — docs must not claim the driver measured host mount invariance. The
+# measured digest is inside the private mount namespace; host invariance is
+# structural, and the operator measures the host separately.
+# ---------------------------------------------------------------------------
+
+if grep -q 'inside the private mount namespace' "$HERE/README.md"; then
+  ok "I3 the README states where the mount digest is measured"
+else
+  bad "I3 the README does not say the mount digest is measured in the namespace"
+fi
+if grep -qi 'structural' "$HERE/README.md"; then
+  ok "I3 the README states host invariance is structural"
+else
+  bad "I3 the README does not state host invariance is structural"
+fi
+if grep -q 'host-mounts-before' "$HERE/../../../docs/team1-guard-runtime-run5.md"; then
+  ok "I3 the run-5 contract requires an operator host-side mount measurement"
+else
+  bad "I3 the run-5 contract has no operator host-side mount measurement"
+fi
+
+# Static source assertions for the private-namespace contract.
+if grep -q 'exec unshare --mount --propagation private -- "\$0" "\$@"' "$HERE/driver.sh"; then
+  ok "F3 the driver re-execs under a private mount namespace with the original argv"
+else
+  bad "F3 the private mount namespace re-exec is missing"
+fi
+reexec_line="$(grep -n 'exec unshare --mount --propagation private' "$HERE/driver.sh" | head -1 | cut -d: -f1)"
+netns_line="$(grep -nE '^[[:space:]]*ip netns add' "$HERE/driver.sh" | head -1 | cut -d: -f1)"
+if [ -n "$reexec_line" ] && [ -n "$netns_line" ] && [ "$reexec_line" -lt "$netns_line" ]; then
+  ok "F3 the re-exec precedes the first ip netns add"
+else
+  bad "F3 the re-exec does not precede the first ip netns add"
+fi
+if grep -q 'mount_namespace_is_private' "$HERE/driver.sh"; then
+  ok "F3 the driver checks that the mount namespace is private"
+else
+  bad "F3 the driver does not verify the private mount namespace"
+fi
+if grep -q 'ensure_private_mount_namespace' "$HERE/driver.sh"; then
+  ok "F3 the fail-closed namespace gate is wired into main"
+else
+  bad "F3 the fail-closed namespace gate is not wired"
+fi
+if grep -q 'netns_dir_cleanup' "$HERE/lib.sh"; then
+  ok "F3 the netns mount cleanup is recorded as a gate"
+else
+  bad "F3 the netns mount cleanup gate is missing"
+fi
+if grep -q 'cleanup_netns_mount || rc=1' "$HERE/lib.sh"; then
+  ok "F3 netns cleanup is wired into the owned-resource cleanup"
+else
+  bad "F3 netns cleanup is not wired into cleanup_owned"
+fi
+if grep -q 'mounts:mounts.txt' "$HERE/lib.sh"; then
+  ok "F3 the mounts integrity gate is still in the snapshot manifest"
+else
+  bad "F3 the mounts integrity gate was dropped"
+fi
+if grep -Fq "awk '{print \$2}' /proc/self/mounts" "$HERE/lib.sh"; then
+  ok "F3 /run/netns is not filtered out of the mount baseline"
+else
+  bad "F3 the mount baseline no longer records every mount point"
+fi
+if grep -q 'umount -l' "$HERE/driver.sh" "$HERE/lib.sh" 2>/dev/null; then
+  bad "F3 a lazy umount is present"
+else
+  ok "F3 no lazy umount is used"
+fi
+if grep -q 'umount /run/netns' "$HERE/driver.sh" "$HERE/lib.sh" 2>/dev/null; then
+  bad "F3 an unconditional umount /run/netns is present"
+else
+  ok "F3 /run/netns is not unmounted unconditionally"
+fi
+if grep -q 'rm -rf /run/netns' "$HERE/driver.sh" "$HERE/lib.sh" 2>/dev/null; then
+  bad "F3 a recursive removal of /run/netns is present"
+else
+  ok "F3 /run/netns is never removed recursively"
+fi
+
+# ---------------------------------------------------------------------------
+# F1 — one-service case config and both-case acceptance.
+# ---------------------------------------------------------------------------
+
+if python3 "$HERE/test_case_config.py" > "$tmp/case-config.out" 2>&1; then
+  ok "F1 the single-service case-config tests pass"
+else
+  bad "F1 the single-service case-config tests failed"
+  sed -n '1,20p' "$tmp/case-config.out"
+fi
+if grep -q 'guard_config_single_service' "$HERE/driver.sh"; then
+  ok "F1 the driver runs a one-service self-check before Guard starts"
+else
+  bad "F1 the driver has no one-service self-check"
+fi
+if grep -q 'case_config.py' "$HERE/driver.sh"; then
+  ok "F1 the driver renders configs through the tested helper"
+else
+  bad "F1 the driver does not use the tested config helper"
+fi
+if grep -q -- '--transport "\$CASE_TRANSPORT"' "$HERE/driver.sh"; then
+  ok "F1 the driver passes the case transport to the fixture and verifiers"
+else
+  bad "F1 the case transport is not passed to the fixture/verifiers"
+fi
+if grep -q -- '--service "\$SERVICE_TCP" --service "\$SERVICE_UDP"' "$HERE/driver.sh"; then
+  bad "F1 the capture path still requests both services at once"
+else
+  ok "F1 the capture path requests exactly one case service"
+fi
+
+
+# ---------------------------------------------------------------------------
+# I4 / loader: the load-only gate uses the Aya helper, not bpftool, and touches
+# no mount, no pin and no attachment.
+# ---------------------------------------------------------------------------
+
+if grep -q 'bpftool prog loadall' "$HERE/driver.sh" "$HERE/load_only_inner.sh" 2>/dev/null; then
+  bad "loader: a legacy bpftool load command is still present"
+else
+  ok "loader: no legacy bpftool load command remains"
+fi
+if grep -qE '^[[:space:]]*mount -t bpf' "$HERE/driver.sh" "$HERE/load_only_inner.sh" 2>/dev/null; then
+  bad "loader: the load phase still mounts bpffs"
+else
+  ok "loader: the load phase never mounts bpffs"
+fi
+if grep -q 'unshare -n' "$HERE/driver.sh"; then
+  ok "loader: the helper runs in a private network namespace"
+else
+  bad "loader: the helper does not run in a private network namespace"
+fi
+if grep -q 'guard-load-only' "$HERE/driver.sh"; then
+  ok "loader: the driver names the approved helper"
+else
+  bad "loader: the driver does not reference the approved helper"
+fi
+if grep -q '"$helper"' "$HERE/load_only_inner.sh"; then
+  ok "loader: the inner script executes the helper"
+else
+  bad "loader: the inner script does not execute the helper"
+fi
+if grep -vE '^[[:space:]]*#' "$HERE/load_only_inner.sh" | grep -qE '\bmount\b|\bumount\b'; then
+  bad "loader: the inner script still mounts or unmounts"
+else
+  ok "loader: the inner script has no mount/umount"
+fi
+if grep -q 'load_only_no_residual_programs' "$HERE/driver.sh"; then
+  ok "loader: residual programs are checked after the helper exits"
+else
+  bad "loader: residual programs are not checked"
+fi
+if grep -q 'load_only_no_residual_maps' "$HERE/driver.sh"; then
+  ok "loader: residual maps are checked after the helper exits"
+else
+  bad "loader: residual maps are not checked"
+fi
+if grep -q 'helper_hash_verdict' "$HERE/driver.sh"; then
+  ok "loader: the helper hash is verified before execution"
+else
+  bad "loader: the helper hash is not verified"
+fi
+
+# ---------------------------------------------------------------------------
+# Secrets: the password must never be printed or written.
+# ---------------------------------------------------------------------------
+
+if grep -qE 'print\(password|password\s*\)|log.*password|password.*write' \
+     "$HERE/bootstrap_user.py"; then
+  bad "secret: bootstrap_user.py may expose the password"
+else
+  ok "secret: bootstrap_user.py never prints the password"
+fi
+
+if [ "$FAILS" -eq 0 ]; then
+  printf 'shell tests: all pass\n'
+  exit 0
+fi
+printf 'shell tests: %s failed\n' "$FAILS"
+exit 1

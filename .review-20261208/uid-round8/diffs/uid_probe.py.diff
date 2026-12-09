@@ -1,0 +1,178 @@
+--- pre/uid_probe.py	2026-12-06 00:12:42.608543912 +0300
++++ post/uid_probe.py	2026-12-08 22:16:45.125448638 +0300
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import errno
+ import hashlib
+ import json
+ import os
+@@ -230,6 +231,30 @@
+     return problems
+ 
+ 
++def drop_cap_problems(caps_int: dict | None) -> list[str]:
++    """An in-process privilege drop must leave no exec-capable credential.
++
++    ``capabilities(7)``: a uid transition away from 0 clears the permitted and
++    effective sets unless ``SECBIT_KEEP_CAPS`` is set.  Nothing in this harness
++    sets that securebit, so a non-empty permitted/effective set means the drop
++    did not take effect the way the gate assumes.  The caller must abort rather
++    than report an access/denial result computed with those credentials.
++    """
++    if not isinstance(caps_int, dict):
++        return ["the drop did not report its capability vectors"]
++    problems: list[str] = []
++    for key in ("CapPrm", "CapEff"):
++        value = caps_int.get(key)
++        if not isinstance(value, int):
++            problems.append(f"{key} was not measured")
++        elif value != 0:
++            problems.append(
++                f"{key}={value:#x} ({','.join(cap_names(value)) or 'none'}) "
++                "survived the privilege drop"
++            )
++    return problems
++
++
+ def authorize(peer_uid: int | None, allowed: int | None, process_uid: int) -> str:
+     """Mirror the product's explicit uid comparison (no root exception).
+ 
+@@ -956,6 +981,14 @@
+     ("wrong-uid", "client", "allowed"),
+ )
+ 
++# Every exec-stage role is a dropped-privilege role, so the exec decision must be
++# made with an empty permitted/effective set -- the exact property that Team2 run
++# 6 failed (uid 61003 executed a 0750 root:61000 stage because setpriv restored
++# the effective set it captured while root).
++EXEC_STAGE_CAP_MASK = 0
++# A filesystem refusal, not a timeout, a signal or a harness error.
++EXEC_STAGE_DENIED_ERRNOS = (errno.EACCES, errno.EPERM)
++
+ _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ 
+@@ -1026,11 +1059,55 @@
+ def _is_sha256(value: object) -> bool:
+     return isinstance(value, str) and bool(_SHA256_RE.match(value))
+ 
++def pre_exec_problems(row: dict) -> list[str]:
++    """The exec decision must be proven capless by the shim's own record.
++
++    The record is written by ``uid_exec.py drop-exec`` *before* its execve and
++    after it re-read its own ``/proc/self/status``, so it describes the exact
++    credentials the kernel used for the exec permission check.  A missing or
++    unverified record is a failure: the gate never falls back to trusting the
++    argv, and never turns an unverifiable mechanism into a permission.
++    """
++    label = f"{row.get('role')}/{row.get('stage')}"
++    record = row.get("pre_exec")
++    if not isinstance(record, dict):
++        return [f"{label} has no verified pre-exec capability record"]
++    problems: list[str] = []
++    if record.get("mode") != "drop-exec":
++        problems.append(f"{label} pre-exec record was not produced by drop-exec")
++    if record.get("ok") is not True or record.get("verified") is not True:
++        detail = "; ".join(record.get("problems") or ["not verified"])
++        problems.append(f"{label} pre-exec capability verification failed: {detail}")
++    caps = record.get("caps_int")
++    if not isinstance(caps, dict):
++        problems.append(f"{label} pre-exec record carries no capability vectors")
++    else:
++        for key in CAP_KEYS:
++            if key not in caps:
++                problems.append(f"{label} pre-exec record is missing {key}")
++            elif caps[key] != EXEC_STAGE_CAP_MASK:
++                problems.append(
++                    f"{label} pre-exec {key}={caps[key]:#x} "
++                    f"({','.join(cap_names(caps[key])) or 'none'}) is not empty"
++                )
++    for key in ("uid", "gid"):
++        want = row.get(key)
++        measured = record.get(key)
++        if (not isinstance(measured, list) or len(measured) != 4
++                or any(value != want for value in measured)):
++            problems.append(
++                f"{label} pre-exec {key} {measured!r} != [{want}, {want}, {want}, {want}]"
++            )
++    return problems
++
++
+ def exec_stage_verdict(spec: dict) -> dict:
+     """Judge the measured per-role exec results, never the expected argv.
+ 
+-    `allowed` means the child exec'd and exited 0.  `denied` means the child was
+-    refused by the filesystem; a timeout (124) is not a denial and is a failure.
++    `allowed` means the child exec'd and exited 0.  `denied` means the shim's
++    execve was refused by the filesystem (rc 126 with ``EACCES``/``EPERM``); a
++    timeout (124), a signal, a verification failure (125) or a missing
++    pre-exec record is a failure, never a denial.
+     """
+     problems: list[str] = []
+     if not isinstance(spec, dict):
+@@ -1082,15 +1159,28 @@
+             problems.append(f"duplicate exec role {key[0]!r}/{key[1]!r}")
+             continue
+         seen.add(key)
++        label = f"{key[0]}/{key[1]}"
+         rc = row.get("rc")
+         if not isinstance(rc, int) or isinstance(rc, bool):
+-            problems.append(f"{key[0]}/{key[1]} has no integer rc")
++            problems.append(f"{label} has no integer rc")
+             continue
++        problems.extend(pre_exec_problems(row))
+         outcome = expected[key]
+-        if outcome == "allowed" and rc != 0:
+-            problems.append(f"{key[0]}/{key[1]} was expected to execute but rc={rc}")
+-        elif outcome == "denied" and (rc == 0 or rc == 124):
+-            problems.append(f"{key[0]}/{key[1]} was expected to be denied but rc={rc}")
++        if outcome == "allowed":
++            if rc != 0:
++                problems.append(f"{label} was expected to execute but rc={rc}")
++        else:
++            if rc != 126:
++                problems.append(
++                    f"{label} was expected to be denied by the filesystem "
++                    f"(rc=126) but rc={rc}"
++                )
++            record = row.get("pre_exec")
++            exec_errno = record.get("exec_errno") if isinstance(record, dict) else None
++            if exec_errno not in EXEC_STAGE_DENIED_ERRNOS:
++                problems.append(
++                    f"{label} denial errno {exec_errno!r} is not EACCES/EPERM"
++                )
+     for key in expected:
+         if key not in seen:
+             problems.append(f"missing exec role {key[0]}/{key[1]}")
+@@ -1190,10 +1280,29 @@
+             os.setgroups(sorted(set(groups)))
+             os.setresgid(args.drop_gid, args.drop_gid, args.drop_gid)
+             os.setresuid(args.drop_uid, args.drop_uid, args.drop_uid)
++            # The uid transition away from 0 clears permitted+effective.  Read
++            # the result instead of assuming it: an unverified capability state
++            # must not be turned into an access result.
++            caps = {}
++            try:
++                for line in Path("/proc/self/status").read_text(
++                        encoding="utf-8").splitlines():
++                    key, sep, rest = line.partition(":")
++                    if sep and key in CAP_KEYS:
++                        caps[key] = int(rest.strip(), 16)
++            except (OSError, ValueError) as error:
++                raise SystemExit(f"cannot read the capability vectors: {error}")
++            drop_problems = drop_cap_problems(caps)
++            if drop_problems:
++                raise SystemExit(
++                    "refusing to report an access result from an unverified "
++                    f"drop: {'; '.join(drop_problems)}"
++                )
+             identity = {
+                 "uid": os.getuid(), "euid": os.geteuid(),
+                 "gid": os.getgid(), "egid": os.getegid(),
+                 "groups": list(os.getgroups()), "via": "in-process setresuid",
++                "caps_int": caps, "caps_source": "/proc/self/status",
+             }
+         data = access_report(args.key)
+         if identity is not None:

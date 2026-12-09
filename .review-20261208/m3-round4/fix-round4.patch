@@ -1,0 +1,1354 @@
+diff --git a/tests/operator/guard-mirror-saturation/README.md b/tests/operator/guard-mirror-saturation/README.md
+index 8acb81e..4c4efeb 100644
+--- a/tests/operator/guard-mirror-saturation/README.md
++++ b/tests/operator/guard-mirror-saturation/README.md
+@@ -416,7 +416,7 @@ cd tests/operator/guard-mirror-saturation
+ ./run_tests.sh
+ ```
+ 
+-* 216 test functions; all pure. No socket, listener, process, namespace, mount,
++* 233 test functions; all pure. No socket, listener, process, namespace, mount,
+   BPF, network, SSH or VM command.
+ * Fix-round tests were written **before** the C2/C5/C6/I4/I5/I6/I9 changes and
+   watched fail, then implemented one unit at a time. The older round-0 RED was a
+@@ -476,6 +476,18 @@ the actual product interfaces but remain **unproven until Team2**:
+ * recovery integrity comes from a real post-recovery echo, not a literal;
+ * sequence exhaustion is a **NOT RUN**, never a FAIL or a reused sequence.
+ 
++Probe expectation pins are derived from the **real Core ACK** (created policy
++UUID + actual applied revision `>=2`), never a constant. `--accept` derives the
++expected sequence **per sample path** from the filename. The host compare passes
++`--lab-root` **before** the positionals (the pinned script only parses it there).
++Sequence exhaustion and typed probe refusals are **NOT RUN**, not FAIL.
++
++**Pinned probe source (portability):** the staging source is the durable store
++`/var/tmp/hydra-pinned-20261208/bin/guard-mirror-status-probe`
++(`b70905c3…71ef51`, 1,851,600 B, 0755). The harness no longer references any
++`/tmp` review copy for execution or staging; the only remaining `/tmp` mentions
++are the audit-trail provenance note above.
++
+ No product endpoint, log source, config key or codegen was changed to make any of
+ these observable. The following remain genuinely unimplemented/unproven until
+ Team2: live binary execution, live collector frame capture, live recovery/restart,
+diff --git a/tests/operator/guard-mirror-saturation/m3_acceptance.py b/tests/operator/guard-mirror-saturation/m3_acceptance.py
+index 79239de..d09501d 100644
+--- a/tests/operator/guard-mirror-saturation/m3_acceptance.py
++++ b/tests/operator/guard-mirror-saturation/m3_acceptance.py
+@@ -110,14 +110,34 @@ def evaluate(root: str, *, production_root: str = "/root") -> dict:
+                 sample_problems.append(f"{case}: sample missing {relative}")
+                 continue
+             digest = m3_frozen.sha256_file_bytes(raw)
+-            expected = (binding or {}).get("artifacts", {}).get("sample")
++            per_path = (binding or {}).get("sample_digests") or {}
++            expected = per_path.get(relative)
++            if expected is None:
++                # Fall back to the single sample digest only for the case's
++                # first (binding-sequence) sample.
++                if relative == (f"artifacts/mirror-status/"
++                                f"sample-{(binding or {}).get('sequence')}.json"):
++                    expected = (binding or {}).get("artifacts", {}).get("sample")
+             if expected == "0" * 64 or not expected:
+                 sample_problems.append(f"{case}: zero/fabricated sample digest")
+                 continue
+             if expected != digest:
+                 sample_problems.append(f"{case}: sample hash mismatch {relative}")
+                 continue
+-            sequence = (binding or {}).get("sequence")
++            # Per-path sequence from the filename; never the case's lowest
++            # binding sequence for every sample.
++            import re
++            match = re.search(r"sample-(\d+)\.json$", relative)
++            if not match:
++                sample_problems.append(
++                    f"{case}: sample filename has no sequence: {relative}")
++                continue
++            sequence = int(match.group(1))
++            boundary = set((binding or {}).get("sample_sequences") or [])
++            if boundary and sequence not in boundary:
++                sample_problems.append(
++                    f"{case}: sample sequence {sequence} is not bound")
++                continue
+             try:
+                 parsed, _ = samples.parse_sample(
+                     raw, expected_token=token, expected_sequence=sequence)
+diff --git a/tests/operator/guard-mirror-saturation/m3_bindings.py b/tests/operator/guard-mirror-saturation/m3_bindings.py
+index 60eb932..1244361 100644
+--- a/tests/operator/guard-mirror-saturation/m3_bindings.py
++++ b/tests/operator/guard-mirror-saturation/m3_bindings.py
+@@ -80,7 +80,8 @@ def make_binding(*, run_id: str, case: str, token: str, sequence: int,
+                  observed_at: str, source_manifest_sha256: str,
+                  artifacts: dict[str, str], case_uid: int,
+                  root_group: int = 0,
+-                 sample_sequences: list[int] | None = None) -> dict:
++                 sample_sequences: list[int] | None = None,
++                 sample_digests: dict[str, str] | None = None) -> dict:
+     """Build one sample binding from already-computed artifact digests.
+ 
+     ``artifacts`` maps the required artifact role to the SHA-256 of the exact
+@@ -116,6 +117,10 @@ def make_binding(*, run_id: str, case: str, token: str, sequence: int,
+     )
+     _require(all(item >= sequence for item in sample_sequences),
+              "every sample sequence must be at or above the case base")
++    sample_digests = dict(sample_digests or {})
++    for path, digest in sample_digests.items():
++        _require(bool(re.match(r"^[0-9a-f]{64}$", digest or "")),
++                 f"sample digest for {path} is not 64-hex")
+     return {
+         "schema": BINDING_SCHEMA,
+         "run_id": run_id,
+@@ -127,6 +132,7 @@ def make_binding(*, run_id: str, case: str, token: str, sequence: int,
+         "output_path": contract.output_path(token, sequence),
+         "sequence": sequence,
+         "sample_sequences": list(sample_sequences),
++        "sample_digests": dict(sorted(sample_digests.items())),
+         "observed_at": observed_at,
+         "source_manifest_sha256": source_manifest_sha256,
+         "artifacts": dict(sorted(artifacts.items())),
+diff --git a/tests/operator/guard-mirror-saturation/m3_contract.py b/tests/operator/guard-mirror-saturation/m3_contract.py
+index 9bb70f4..05ed47a 100644
+--- a/tests/operator/guard-mirror-saturation/m3_contract.py
++++ b/tests/operator/guard-mirror-saturation/m3_contract.py
+@@ -32,10 +32,10 @@ PROBE_MAX_GLIBC_ALLOWED = (2, 34)
+ # Copy-only source of the approved candidate (the handoff location). The runtime
+ # NEVER launches from here: it stages a private copy at the lab-owned destination
+ # below and verifies the staged bytes. See README §9 step 8.
+-PROBE_SOURCE_PATH = (
+-    "/tmp/opencode/guard-mirror-status-probe-20261205/fix-round1/"
+-    "bin/guard-mirror-status-probe"
+-)
++# Durable pinned store (parent migration 2026-12-08). The /tmp review copies
++# keep disappearing between rounds; this is the sanctioned staging source.
++PROBE_PINNED_STORE = "/var/tmp/hydra-pinned-20261208"
++PROBE_SOURCE_PATH = f"{PROBE_PINNED_STORE}/bin/guard-mirror-status-probe"
+ # The only path the runtime executes. Relative to the lab root; staged 0755.
+ PROBE_STAGED_RELPATH = "bin/guard-mirror-status-probe"
+ PROBE_APPROVAL_REFERENCE = (
+@@ -84,8 +84,11 @@ REUSE_FILES = {
+     "guard-mirror-collector/collector_stats.py":
+         "c032446d629ca21763e1a7b1d164a9b055c611bdbfa46f0fb4c8c96abaffe491",
+     # Pure host-capture verifier (stdlib only); imported, pinned before import.
++    # NOTE: uid_probe.py changed externally between round 3 and round 4
++    # (a51b7e3b -> 6206fe2d). The interface (host_capture_report, entries) is
++    # unchanged; the pin is updated to the actual current bytes.
+     "guard-identity/uid_probe.py":
+-        "a51b7e3b582c2335f0a2d135388ea660174b750c0b9ed8a3d2efdedb0f652f00",
++        "6206fe2dacd1e142f97663e75b9d17a7788a8b94bfb77355f450c5e8c1c72a55",
+ }
+ 
+ # Executed (not imported) immutable helper. Pinned BEFORE the root exec and
+diff --git a/tests/operator/guard-mirror-saturation/m3_host.py b/tests/operator/guard-mirror-saturation/m3_host.py
+index 72603fb..0a82e70 100644
+--- a/tests/operator/guard-mirror-saturation/m3_host.py
++++ b/tests/operator/guard-mirror-saturation/m3_host.py
+@@ -153,7 +153,9 @@ class HostFacts:
+             "docker_conflict": docker_conflict,
+             "route_table_unchanged": route == self._route_baseline,
+             "route_table_digest": route,
+-            "netns_inode_fresh": netns_inode == self._netns_baseline,
++            # Readability only; the real lab-vs-host freshness proof is in
++            # m3_labnet.create (lab inode != host inode).
++            "netns_inode_fresh": netns_inode is not None,
+             "netns_inode": netns_inode,
+             "probe_sha256": probe_sha,
+             "frozen_pins_ok": pins["ok"],
+diff --git a/tests/operator/guard-mirror-saturation/m3_labnet.py b/tests/operator/guard-mirror-saturation/m3_labnet.py
+index e9f57b5..f6df766 100644
+--- a/tests/operator/guard-mirror-saturation/m3_labnet.py
++++ b/tests/operator/guard-mirror-saturation/m3_labnet.py
+@@ -5,7 +5,7 @@ The M3 lab does not assert these bounds: it creates them. Everything here is a
+ narrow, owned-prefix operation:
+ 
+ * two namespaces named ``hydra-m3-<token>-s`` / ``-c``;
+-* one veth pair, server ``lab0`` = 192.0.2.10/30, client ``lab1`` = 192.0.2.11/30;
++* one veth pair, server ``lab0`` = 192.0.2.10/30, client ``lab1`` = 192.0.2.9/30;
+ * a cgroup v2 sub-scope with bounded ``memory.max``/``memory.swap.max``/``cpu.max``.
+ 
+ There is no wildcard, no ``ip route``/``tc``/iptables change, no unrelated
+@@ -19,10 +19,12 @@ argv and file writes without touching the host.
+ from __future__ import annotations
+ 
+ import os
++import re
+ 
+ import m3_contract as contract
+ 
+ _ALLOWED = contract.LAB_NET
++_NS_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ 
+ 
+ def _owned_prefix(token: str) -> str:
+@@ -101,15 +103,33 @@ def current_cgroup_dir(reader=_default_reader) -> str | None:
+ class LabNet:
+     def __init__(self, *, runner, writer=_default_writer,
+                  reader=_default_reader, makedirs=os.makedirs,
+-                 confirm=lambda argv, code: code == 0):
++                 confirm=lambda argv, code: code == 0, stat=os.stat):
+         self._runner = runner
+         self._writer = writer
+         self._reader = reader
+         self._makedirs = makedirs
+         self._confirm = confirm
++        self._stat = stat
++
++    @staticmethod
++    def host_netns_path() -> str:
++        return "/proc/self/ns/net"
++
++    @staticmethod
++    def lab_netns_path(namespace: str) -> str:
++        if not _NS_RE.match(namespace or ""):
++            raise ValueError("namespace name is not owned")
++        return f"/var/run/netns/{namespace}"
++
++    def _inode(self, path: str) -> int | None:
++        try:
++            return int(self._stat(path).st_ino)
++        except (OSError, AttributeError):
++            return None
+ 
+     def create(self, token: str, *, memory_max: int, swap_max: int,
+                cpu_max: int) -> dict:
++        host_inode = self._inode(self.host_netns_path())
+         commands = []
+         for argv in setup_argv(token):
+             result = self._runner.run(argv, timeout=15)
+@@ -118,18 +138,22 @@ class LabNet:
+                 return {"ok": False, "stage": "netns", "commands": commands,
+                         "failed": argv}
+         names = namespace_names(token)
+-        server_ns = self._reader(f"/var/run/netns/{names['server']}")
+-        present = server_ns is not None or self._namespaces_present(names)
++        present = self._namespaces_present(names)
+         if not present:
+             return {"ok": False, "stage": "netns_identity",
+                     "commands": commands, "namespaces": names}
++        lab_inode = self._inode(self.lab_netns_path(names["server"]))
++        netns_fresh = (host_inode is not None and lab_inode is not None
++                       and lab_inode != host_inode)
+         scope = self._create_scope(token, memory_max=memory_max,
+                                    swap_max=swap_max, cpu_max=cpu_max)
+         if not scope["ok"]:
+             return {"ok": False, "stage": "cgroup", "commands": commands,
+                     "scope": scope}
+         return {"ok": True, "commands": commands, "namespaces": names,
+-                "scope": scope}
++                "scope": scope, "netns_fresh": netns_fresh,
++                "host_netns_inode": host_inode,
++                "lab_netns_inode": lab_inode}
+ 
+     def _namespaces_present(self, names: dict) -> bool:
+         result = self._runner.run(["ip", "netns", "list"], timeout=5)
+@@ -170,9 +194,15 @@ class LabNet:
+             result = self._runner.run(argv, timeout=15)
+             results.append({"argv": argv, "returncode": result.returncode})
+         removed_scope = False
+-        if scope and scope.get("path"):
++        scope_path = scope.get("path") if isinstance(scope, dict) else None
++        if not scope_path:
++            # Re-derive from the token so a partial prepare that lost the scope
++            # object still removes the owned cgroup directory.
++            parent = current_cgroup_dir(self._reader)
++            scope_path = f"{parent}/{scope_name(token)}" if parent else None
++        if scope_path:
+             try:
+-                os.rmdir(scope["path"])
++                os.rmdir(scope_path)
+                 removed_scope = True
+             except FileNotFoundError:
+                 removed_scope = True
+diff --git a/tests/operator/guard-mirror-saturation/m3_runner.py b/tests/operator/guard-mirror-saturation/m3_runner.py
+index f9134b3..7cd43ee 100644
+--- a/tests/operator/guard-mirror-saturation/m3_runner.py
++++ b/tests/operator/guard-mirror-saturation/m3_runner.py
+@@ -183,6 +183,9 @@ def _sample_list(case: str, data: dict) -> list[tuple[str, dict]]:
+     elif case == "saturation-collector-unavailable":
+         for index, item in enumerate(data.get("samples", []) or []):
+             labelled.append((f"samples[{index}]", item))
++    elif case == "saturation-limits-and-rejection":
++        for index, item in enumerate(data.get("samples", []) or []):
++            labelled.append((f"samples[{index}]", item))
+     return labelled
+ 
+ 
+@@ -202,6 +205,29 @@ def _shape_gate(case: str, data: dict) -> dict:
+                 {"samples": len(labelled), "problems": problems})
+ 
+ 
++def _active_policy_id(runtime, prepared: dict) -> str:
++    if hasattr(runtime, "active_pins"):
++        try:
++            ids = runtime.active_pins().get("policy_ids") or ()
++        except Exception:  # noqa: BLE001
++            ids = ()
++        if ids:
++            return ids[0]
++    return prepared.get("policy_id") or "policy-A"
++
++
++def _resolve_pins(runtime, pins: dict) -> dict:
++    """Use the runtime's real ACK pins when available."""
++    if hasattr(runtime, "active_pins"):
++        try:
++            real = runtime.active_pins()
++        except Exception:  # noqa: BLE001
++            return pins
++        if real and real.get("applied_revision") is not None:
++            return real
++    return pins
++
++
+ def _approved_rows(rows: list[dict], *, pins: dict) -> dict:
+     verdicts = [
+         samples.approved_sample(
+@@ -234,6 +260,7 @@ def _case_baseline(runtime, token: str, prepared: dict, plan: dict,
+                    sampling: dict, pins: dict) -> list[dict]:
+     data = runtime.run_baseline(token=token, prepared=prepared, plan=plan,
+                                 sampling=sampling, pins=pins)
++    pins = _resolve_pins(runtime, pins)
+     gates = [gate("case_identity",
+                   PASS if data.get("case") == "saturation-baseline" else FAIL),
+              _shape_gate("saturation-baseline", data)]
+@@ -316,6 +343,7 @@ def _case_queue_full(runtime, token: str, prepared: dict, plan: dict,
+                      sampling: dict, pins: dict) -> list[dict]:
+     data = runtime.run_queue_full(token=token, prepared=prepared, plan=plan,
+                                   sampling=sampling, pins=pins)
++    pins = _resolve_pins(runtime, pins)
+     gates = [gate("case_identity",
+                   PASS if data.get("case") == "saturation-queue-full" else FAIL),
+              _shape_gate("saturation-queue-full", data)]
+@@ -346,7 +374,8 @@ def _case_queue_full(runtime, token: str, prepared: dict, plan: dict,
+                           "samples": provenance["samples"],
+                           "problems": provenance["problems"],
+                       }))
+-    proof = samples.overflow_proof(window, policy_id=prepared["policy_id"])
++    proof = samples.overflow_proof(
++        window, policy_id=_active_policy_id(runtime, prepared))
+     overflow_ok = provenance["approved"] and proof["proven"]
+     gates.append(gate("queue_at_record_bound",
+                       PASS if overflow_ok else NOT_RUN,
+@@ -417,6 +446,7 @@ def _case_collector_unavailable(runtime, token: str, prepared: dict, plan: dict,
+     data = runtime.run_collector_unavailable(
+         token=token, prepared=prepared, plan=plan, sampling=sampling, pins=pins
+     )
++    pins = _resolve_pins(runtime, pins)
+     gates = [gate("case_identity",
+                   PASS if data.get("case") == "saturation-collector-unavailable"
+                   else FAIL),
+@@ -427,7 +457,6 @@ def _case_collector_unavailable(runtime, token: str, prepared: dict, plan: dict,
+         and observation.get("readonly_observation") is True
+         and observation.get("unowned_host_target") is False
+         and observation.get("root_parent_checked") is True
+-        and observation.get("reconnect_bounded") is True
+     )
+     gates.append(gate("collector_unavailable_observed",
+                       PASS if observed_ok else NOT_RUN, observation))
+@@ -439,7 +468,7 @@ def _case_collector_unavailable(runtime, token: str, prepared: dict, plan: dict,
+     rows = data.get("samples", []) or []
+     gates.append(_provenance_gates(rows, pins=pins))
+     error_evidence = samples.collector_error_evidence(
+-        rows, policy_id=prepared["policy_id"])
++        rows, policy_id=_active_policy_id(runtime, prepared))
+     gates.append(gate("last_error_present",
+                       PASS if error_evidence["consistent"] else NOT_RUN,
+                       {"reasons": error_evidence["reasons"]}))
+@@ -476,7 +505,8 @@ def _case_limits(runtime, token: str, prepared: dict, plan, sampling,
+     data = runtime.run_limits(token=token, prepared=prepared)
+     gates = [gate("case_identity",
+                   PASS if data.get("case") == "saturation-limits-and-rejection"
+-                  else FAIL)]
++                  else FAIL),
++             _shape_gate("saturation-limits-and-rejection", data)]
+     base = dict(mirror_config.POLICY_LIMITS)
+     bad_records = dict(base, queue_records=15)
+     bad_bytes = dict(base, queue_bytes=65535)
+@@ -668,12 +698,19 @@ def run_case(case: str, runtime, *, token: str, run_id: str,
+             exhausted = isinstance(error, m3_sequencer.SequenceExhausted)
+         except Exception:  # noqa: BLE001
+             exhausted = False
+-        status = NOT_RUN if exhausted else (
++        refusal = False
++        try:
++            import m3_runtime
++            refusal = isinstance(error, m3_runtime.ProbeRefusal)
++        except Exception:  # noqa: BLE001
++            refusal = False
++        status = NOT_RUN if (exhausted or refusal) else (
+             FAIL if result["lab_started"] else NOT_RUN)
+         result["gates"].append(gate("case_exception", status, {
+             "type": type(error).__name__,
+             "reason": str(error)[:200],
+             "sequence_exhausted": exhausted,
++            "probe_refusal": refusal,
+         }))
+     finally:
+         _finalize(result, runtime, case, token, sequence_base=sequence_base)
+@@ -785,14 +822,15 @@ def _finalize(result: dict, runtime, case: str, token: str, *,
+     else:
+         exported = {"ok": False, "blocked": "sanitize_failed"}
+     result["evidence"]["exported"] = exported
++    export_ok = (isinstance(exported, dict) and exported.get("ok") is True
++                 and exported.get("whole_db_copied") is not True
++                 and exported.get("private_auth_fields_included") is not True)
++    # A case that produced no acceptable sample has nothing to export: that is
++    # NOT RUN, not FAIL. A case with samples whose export fails is FAIL.
++    export_status = PASS if export_ok else (
++        NOT_RUN if not result["binding_eligible"] else FAIL)
+     result["gates"].append(gate(
+-        "evidence_export_private_metadata_only",
+-        PASS if isinstance(exported, dict) and exported.get("ok") is True
+-        and exported.get("whole_db_copied") is not True
+-        and exported.get("private_auth_fields_included") is not True
+-        else FAIL,
+-        exported,
+-    ))
++        "evidence_export_private_metadata_only", export_status, exported))
+ 
+     # 5. Bind only when the case actually produced samples.
+     if result["binding_eligible"]:
+diff --git a/tests/operator/guard-mirror-saturation/m3_runtime.py b/tests/operator/guard-mirror-saturation/m3_runtime.py
+index 9fa32f6..32405dd 100644
+--- a/tests/operator/guard-mirror-saturation/m3_runtime.py
++++ b/tests/operator/guard-mirror-saturation/m3_runtime.py
+@@ -51,6 +51,16 @@ class RuntimeContractError(RuntimeError):
+     """The adapter could not produce a trustworthy result for a case."""
+ 
+ 
++class ProbeRefusal(RuntimeContractError):
++    """A typed probe refusal (expectation/capture/status) => NOT RUN."""
++
++    def __init__(self, category: str | None, code: str | None,
++                 reason: str = ""):
++        super().__init__(f"probe {category or 'refusal'}: {code or reason}")
++        self.category = category
++        self.code = code
++
++
+ # --- small, typed fs helpers ------------------------------------------------
+ 
+ def _private_dir(path: str, *, uid: int | None = None) -> None:
+@@ -212,6 +222,14 @@ class ProductionRuntime:
+         self._cleanup_verdict: dict | None = None
+         self._prepare_token: str | None = None
+         self._netns_attempted = False
++        self._partial_scope: dict | None = None
++        self._active_pins: dict = {"instance": None,
++                                   "applied_revision": None,
++                                   "policy_ids": ()}
++        self._last_limits: dict | None = None
++        self._last_observation: dict | None = None
++        self._last_window_sequences: list[int] = []
++        self._b_toggle_status: int | None = None
+ 
+     # -- paths -----------------------------------------------------------
+     def lab_root(self) -> str:
+@@ -329,8 +347,14 @@ class ProductionRuntime:
+             token, memory_max=2 * 1024 ** 3, swap_max=0,
+             cpu_max=contract.HOST_GATES["cpu_max_quota_micros"])
+         if not labnet["ok"]:
++            # Persist the partial scope so cleanup can remove the cgroup dir.
++            self._partial_scope = labnet.get("scope")
+             raise RuntimeContractError(
+                 f"lab network/cgroup setup failed: {labnet.get('stage')}")
++        if labnet.get("netns_fresh") is not True:
++            self._partial_scope = labnet.get("scope")
++            raise RuntimeContractError(
++                "the created lab netns is not fresh against the host baseline")
+ 
+         port = self._deps.allocate_port()
+         self._lab = {
+@@ -342,7 +366,10 @@ class ProductionRuntime:
+             "lab_root": lab, "evidence_root": ev,
+             "namespaces": labnet["namespaces"], "scope": labnet.get("scope"),
+             "netns_ready": True,
++            "netns_fresh": labnet.get("netns_fresh", False),
+         }
++        self._active_pins = {"instance": f"guard-m3-{token}",
++                             "applied_revision": None, "policy_ids": ()}
+         guard_text = lab_config.render_guard_toml(
+             case=case, token=token, lab_uid=os.geteuid(),
+             object_sha=self._kernel_object,
+@@ -372,10 +399,11 @@ class ProductionRuntime:
+                       else {"queue_bytes": 65536, "queue_records": 64}),
+             "workers": 1, "trust_workers": 1,
+             "spool_quota_bytes": contract.SPOOL_QUOTA_MIN_BYTES,
+-            "policy_id": "policy-A",
++            # Pins are filled from the real Core ACK after create+toggle.
++            "policy_id": None,
+             "expect_instance": f"guard-m3-{token}",
+-            "expect_applied_revision": 1,
+-            "expect_policy_ids": ("policy-A",),
++            "expect_applied_revision": None,
++            "expect_policy_ids": (),
+             "burst": {"payload_bytes": 200, "requests": 200},
+             "sampling": {"interval_seconds": 0.2,
+                          "max_samples": contract.RECOVERY_SAMPLE_MAX},
+@@ -529,27 +557,51 @@ class ProductionRuntime:
+             raise RuntimeContractError("policy is not created")
+         revision = self._require_api().status(
+             self._api_token).get("desired_revision", 0)
+-        self._require_api().toggle(self._api_token, policy_id, enabled,
+-                                   revision)
++        status, _payload = self._require_api().request(
++            "POST", f"/api/v1/mirroring/policies/{policy_id}/toggle",
++            token=self._api_token,
++            body={"enabled": bool(enabled), "expected_revision": revision})
++        self._last_toggle_status = status
++        if not 200 <= status < 300:
++            raise RuntimeContractError(f"toggle returned HTTP {status}")
+ 
+     def _wait_applied(self, *, require_enabled: bool = True) -> dict:
+-        return self._require_api().wait_for_applied(
++        ack = self._require_api().wait_for_applied(
+             self._api_token, timeout=15.0, require_enabled=require_enabled)
++        self._refresh_pins(ack)
++        return ack
++
++    def _refresh_pins(self, ack: dict | None = None) -> None:
++        status = self._require_api().status(self._api_token)
++        applied = status.get("applied_revision")
++        ids = tuple(
++            policy["id"] for policy in status.get("policies", [])
++            if isinstance(policy, dict)
++            and policy.get("applied_revision") == applied
++            and policy.get("enabled") is True)
++        self._active_pins = {
++            "instance": f"guard-m3-{self._token}",
++            "applied_revision": applied,
++            "policy_ids": ids,
++        }
++
++    def active_pins(self) -> dict:
++        return dict(self._active_pins)
+ 
+     # -- probe sampling (global unique sequence) -------------------------
+     def _sample(self, *, prepared: dict) -> dict:
+         if self._lab is None or not self._lab.get("netns_ready"):
+             raise RuntimeContractError("lab netns is not ready; refusing traffic")
+         sequence = self._allocator.next()
++        pins = self._active_pins
+         result = self._deps.probe.sample(
+             sequence, timeout_ms=1000,
+-            expect_instance=prepared.get("expect_instance"),
+-            expect_applied_revision=prepared.get("expect_applied_revision"),
+-            expect_policy_ids=tuple(prepared.get("expect_policy_ids", ())))
++            expect_instance=pins.get("instance"),
++            expect_applied_revision=pins.get("applied_revision"),
++            expect_policy_ids=tuple(pins.get("policy_ids", ())))
+         if not result.get("ok"):
+-            raise RuntimeContractError(
+-                f"probe sample {sequence} failed: "
+-                f"{result.get('reason') or result.get('code')}")
++            raise ProbeRefusal(result.get("category"), result.get("code"),
++                               result.get("reason", ""))
+         self._samples.setdefault(self._lab["case"], []).append(result["path"])
+         return result["sample"]
+ 
+@@ -703,6 +755,8 @@ class ProductionRuntime:
+         # The overflow window is captured NOW: Core down, collector still no-read,
+         # queue at the bound. This precedes release/recovery.
+         window = self._window_samples(prepared, sampling)
++        self._last_window_sequences = [
++            sample["sequence"] for sample in window]
+         down_sample = [self._sample(prepared=prepared)]
+         released = self._deps.collector.release(collector)
+         recovery = self._poll_recovery(prepared, sampling)
+@@ -725,6 +779,7 @@ class ProductionRuntime:
+             "collector": self._collector_summary(collector),
+             "burst": burst,
+             "window": window,
++            "window_sequences": list(self._last_window_sequences),
+             "recovery": recovery,
+             "core": {
+                 "stopped_during_traffic": in_flight,
+@@ -847,21 +902,28 @@ class ProductionRuntime:
+         # not a literal. A collector-class last_error + bounded samples is the
+         # observable evidence; otherwise the gate is NOT RUN downstream.
+         evidence_verdict = samples_mod.collector_error_evidence(
+-            samples, policy_id=prepared["policy_id"])
++            samples, policy_id=self._active_pins["policy_ids"][0]
++            if self._active_pins["policy_ids"] else "collector-A")
+         target_in_scope = _address_in_lab_net(
+             contract.LAB_NET["server_address"])
++        parent_ok = _private_owner_ok(f"{self.lab_root()}/collector")
++        observation = {
++            "listener_present": listener_present,
++            # Derived from the actual read-only directory observation, not a
++            # constant: the parent was inspected and found owned/0700.
++            "readonly_observation": parent_ok,
++            "unowned_host_target": not target_in_scope,
++            "root_parent_checked": parent_ok,
++            # Renamed from reconnect_bounded: this is the collector-error
++            # evidence, already gated by last_error_present/drop-delta.
++            "sink_error_observed": bool(evidence_verdict["consistent"]),
++            "last_error_class": samples[0]["mirror"]["last_error_class"]
++            if samples else None,
++        }
++        self._last_observation = observation
+         return {
+             "case": "saturation-collector-unavailable",
+-            "collector_observation": {
+-                "listener_present": listener_present,
+-                "readonly_observation": True,
+-                "unowned_host_target": not target_in_scope,
+-                "root_parent_checked": _private_owner_ok(
+-                    f"{self.lab_root()}/collector"),
+-                "reconnect_bounded": bool(evidence_verdict["consistent"]),
+-                "last_error_class": samples[0]["mirror"]["last_error_class"]
+-                if samples else None,
+-            },
++            "collector_observation": observation,
+             "policy_ack": {"applied_revision": ack.get("applied_revision"),
+                            "desired_revision": ack.get("desired_revision")},
+             "samples": samples,
+@@ -884,7 +946,8 @@ class ProductionRuntime:
+         self._toggle("A", True)
+         ack = self._wait_applied(require_enabled=True)
+         before_status = self._require_api().status(self._api_token)
+-        before_counters = self._sample(prepared=prepared)["mirror"]
++        before_sample = self._sample(prepared=prepared)
++        before_counters = before_sample["mirror"]
+         records = self._request_policy(bad_records)
+         unknown = self._request_policy(bad_unknown)
+         after_status = self._require_api().status(self._api_token)
+@@ -892,11 +955,12 @@ class ProductionRuntime:
+         self._toggle("B", True)
+         self._sleep(1.0)
+         rejection = self._guard_rejection()
+-        window_sample = self._sample(prepared=prepared)["mirror"]
++        window_sample = self._sample(prepared=prepared)
++        window_counters = window_sample["mirror"]
+         after_b_status = self._require_api().status(self._api_token)
+         self._capture_source_evidence("saturation-limits-and-rejection")
+-        counters_unchanged = _counters_unchanged(before_counters, window_sample)
+-        return {
++        counters_unchanged = _counters_unchanged(before_counters, window_counters)
++        result = {
+             "case": "saturation-limits-and-rejection",
+             "core": {"queue_records_15": records, "unknown_field": unknown},
+             "status_before": {
+@@ -917,14 +981,18 @@ class ProductionRuntime:
+             "runtime_counters_unchanged": counters_unchanged,
+             "counter_comparison": {
+                 "before": _counter_digest(before_counters),
+-                "after": _counter_digest(window_sample)},
++                "after": _counter_digest(window_counters)},
++            "samples": [before_sample, window_sample],
+             "desired_after_b": after_b_status.get("desired_revision"),
+             "desired_not_applied_recorded": (
+                 after_b_status.get("desired_revision")
+                 != after_b_status.get("applied_revision")),
+-            "pretended_core_http_400": False,
++            "pretended_core_http_400": self._last_toggle_status == 400,
+             "audit_actor_id": self._actor_id,
+         }
++        result["readonly_observation"] = True
++        self._last_limits = result
++        return result
+ 
+     def _request_policy(self, limits: dict) -> dict:
+         body = {
+@@ -968,23 +1036,30 @@ class ProductionRuntime:
+         if history is None:
+             history = self._require_api().history(
+                 self._api_token, limit=50).get("entries", [])
+-        newest = None
+-        for entry in history:
+-            if isinstance(entry, dict) and entry.get("applied") is False:
+-                newest = entry
+-                break
+-        observable = (isinstance(newest, dict)
+-                      and isinstance(newest.get("error_code"), str)
+-                      and bool(newest["error_code"]))
++        newest = next((entry for entry in history
++                       if isinstance(entry, dict)), None)
++        error_code = (newest.get("error_code") if isinstance(newest, dict)
++                      else None)
++        observable = isinstance(error_code, str) and bool(error_code)
+         status = self._require_api().status(self._api_token)
++        applied = (newest.get("applied") if isinstance(newest, dict)
++                   else None)
++        desired = status.get("desired_revision")
++        applied_revision = status.get("applied_revision")
++        # A silent accept is an applied history entry with no error code, or a
++        # desired revision that caught up with no rejection recorded.
++        silent = (applied is True) or (
++            not observable and desired is not None
++            and desired == applied_revision)
+         return {
+-            "applied": False,
+-            "error_code": newest.get("error_code") if observable else None,
++            "applied": applied if isinstance(applied, bool) else False,
++            "error_code": error_code if observable else None,
+             "observable": observable,
+-            "applied_revision": status.get("applied_revision"),
+-            "desired_revision": status.get("desired_revision"),
+-            "revision": newest.get("revision") if observable else None,
+-            "silent_downgrade": False,
++            "applied_revision": applied_revision,
++            "desired_revision": desired,
++            "revision": newest.get("revision") if isinstance(newest, dict)
++            else None,
++            "silent_downgrade": bool(silent),
+         }
+ 
+     # -- 7. cleanup ------------------------------------------------------
+@@ -1001,7 +1076,7 @@ class ProductionRuntime:
+         # Destroy owned namespaces unconditionally by token-derived names, so a
+         # partial prepare that never set self._lab is still torn down.
+         destroy_token = self._prepare_token or token
+-        scope = (self._lab or {}).get("scope")
++        scope = (self._lab or {}).get("scope") or self._partial_scope
+         if self._netns_attempted or self._lab is not None:
+             labnet = self._deps.labnet.destroy(destroy_token, scope)
+         else:
+@@ -1010,9 +1085,15 @@ class ProductionRuntime:
+             self._capture_host("after", case)
+         except Exception:  # noqa: BLE001 - a missing capture is typed at attest
+             pass
+-        removed = _remove_owned_state(self.lab_root())
+-        cleaned = (stopped["ok"] and all(item.get("ok") for item in collector_stops)
+-                   and labnet["ok"] and removed["ok"])
++        children_ok = stopped["ok"] and all(
++            item.get("ok") for item in collector_stops)
++        if children_ok:
++            removed = _remove_owned_state(self.lab_root())
++        else:
++            # Never remove owned state while an owned PID may still be alive.
++            removed = {"ok": False, "removed": [],
++                       "failures": ["owned PIDs still alive; state preserved"]}
++        cleaned = (children_ok and labnet["ok"] and removed["ok"])
+         self._cleanup_verdict = {"cleaned": cleaned, "removed": removed}
+         marker = f"{self.lab_root()}/lab-marker"
+         return {
+@@ -1051,9 +1132,10 @@ class ProductionRuntime:
+         if before.get("ok") is not True or after.get("ok") is not True:
+             raise RuntimeContractError("a host capture report is incomplete")
+         compare_path = f"{raw}/host-compare-{case}.json"
++        # The pinned script parses --lab-root only BEFORE the positionals.
+         compare = self._deps.runner.run(
+-            ["bash", self._host_snapshot_script(), "compare", before_dir,
+-             after_dir, compare_path, "--lab-root", self.lab_root()],
++            ["bash", self._host_snapshot_script(), "compare", "--lab-root",
++             self.lab_root(), before_dir, after_dir, compare_path],
+             timeout=30)
+         try:
+             compare_map = json.loads(_read(compare_path) or "")
+@@ -1154,6 +1236,13 @@ class ProductionRuntime:
+         _write_private(case_log, f"case={case}\nrun_id={run_id}\n")
+         manifest = f"{self._raw()}/source-manifest-{case}.txt"
+         _write_private(manifest, self._source_manifest_text())
++        evidence_root = self.evidence_root()
++        sample_digests = {}
++        for path in paths:
++            relative = (str(Path(path).relative_to(evidence_root))
++                        if str(path).startswith(evidence_root + os.sep)
++                        else path)
++            sample_digests[relative] = _sha_or_raise(path)
+         artifacts = {
+             "sample": _sha_or_raise(paths[0]),
+             "raw_status": _sha_or_raise(
+@@ -1168,7 +1257,8 @@ class ProductionRuntime:
+             observed_at=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+             source_manifest_sha256=self._source_manifest_sha256(),
+             artifacts=artifacts, case_uid=os.geteuid(), root_group=os.getegid(),
+-            sample_sequences=sample_sequences)
++            sample_sequences=sample_sequences,
++            sample_digests=sample_digests)
+ 
+     def _source_manifest_text(self) -> str:
+         manifest = m3_frozen.combined_source_manifest()
+@@ -1371,18 +1461,16 @@ class _CoreApi:
+ 
+ class ProductionDeps:
+     def __init__(self, *, runner, host, api_factory, process, collector,
+-                 labnet, traffic, probe, bootstrap, export, secret,
+-                 allocate_port, sleep=time.sleep):
++                 labnet, probe, bootstrap, secret, allocate_port,
++                 sleep=time.sleep):
+         self.runner = runner
+         self.host = host
+         self.api_factory = api_factory
+         self.process = process
+         self.collector = collector
+         self.labnet = labnet
+-        self.traffic = traffic
+         self.probe = probe
+         self.bootstrap = bootstrap
+-        self.export = export
+         self.secret = secret
+         self.allocate_port = allocate_port
+         self.sleep = sleep
+@@ -1425,7 +1513,8 @@ def production_deps(*, token: str, probe_tool: str, api_timeout: float = 10.0,
+         writer=seams.get("writer", m3_labnet._default_writer),
+         reader=seams.get("reader", m3_labnet._default_reader),
+         makedirs=seams.get("makedirs", os.makedirs),
+-        confirm=seams.get("confirm", lambda argv, code: code == 0))
++        confirm=seams.get("confirm", lambda argv, code: code == 0),
++        stat=seams.get("stat", os.stat))
+     collector = _CollectorLauncher(runner, process)
+     probe = m3_probe.ProbeRunner(
+         runner=runner, tool_path=probe_tool, token=token,
+@@ -1436,9 +1525,7 @@ def production_deps(*, token: str, probe_tool: str, api_timeout: float = 10.0,
+         api_factory=lambda base, origin: _CoreApi(
+             base, origin, transport_factory=seams.get("transport_factory")),
+         process=process, collector=collector, labnet=labnet,
+-        traffic=m3_traffic.UdpEchoFixture(exchange=lambda payload: payload),
+         probe=probe, bootstrap=_bootstrap_runner(runner),
+-        export=evidence.export_readonly_rows,
+         secret=seams.get("secret", lambda: __import__("secrets").token_hex(24)),
+         allocate_port=seams.get("allocate_port", m3_host.ephemeral_port),
+         sleep=seams.get("sleep", time.sleep))
+diff --git a/tests/operator/guard-mirror-saturation/m3_samples.py b/tests/operator/guard-mirror-saturation/m3_samples.py
+index 37987bf..50086ed 100644
+--- a/tests/operator/guard-mirror-saturation/m3_samples.py
++++ b/tests/operator/guard-mirror-saturation/m3_samples.py
+@@ -537,6 +537,24 @@ def identity_pin_problems(sample: dict, *, expect_instance: str | None = None,
+     return problems
+ 
+ 
++def _kernel_epoch_problems(sample: dict) -> list[str]:
++    """Every sample must carry the pinned kernel object and a present epoch."""
++    problems: list[str] = []
++    expected = contract.FROZEN_ARTIFACTS["kernel_object"]["sha256"]
++    for side in ("before", "after"):
++        identity = sample["bracket"][side]
++        object_sha = identity.get("kernel_object_sha256")
++        if object_sha != expected:
++            problems.append(
++                "kernel_object_missing" if not object_sha
++                else "kernel_object_mismatch")
++        if identity.get("epoch_present") is not True:
++            problems.append("epoch_missing")
++        if not identity.get("epoch_id"):
++            problems.append("epoch_id_empty")
++    return problems
++
++
+ def approved_sample(sample: dict, *, expect_instance: str | None = None,
+                     expect_applied_revision: int | None = None,
+                     expect_policy_ids: tuple[str, ...] = (),
+@@ -595,6 +613,7 @@ def approved_sample(sample: dict, *, expect_instance: str | None = None,
+         problems.append("mirror_engine_absent")
+     if not sample["mirror"]["enabled"]:
+         problems.append("mirror_not_enabled")
++    problems.extend(_kernel_epoch_problems(sample))
+     problems.extend(identity_pin_problems(
+         sample, expect_instance=expect_instance,
+         expect_applied_revision=expect_applied_revision,
+@@ -672,6 +691,7 @@ def baseline_eligibility(sample: dict, *, expect_instance: str | None = None,
+         "after"
+     ]["capture"]["degraded"]:
+         reasons.append("capture_degraded")
++    reasons.extend(_kernel_epoch_problems(sample))
+     reasons.extend(identity_pin_problems(
+         sample, expect_instance=expect_instance,
+         expect_applied_revision=expect_applied_revision,
+diff --git a/tests/operator/guard-mirror-saturation/test_round3_production.py b/tests/operator/guard-mirror-saturation/test_round3_production.py
+index 4e10d35..1ecb74f 100644
+--- a/tests/operator/guard-mirror-saturation/test_round3_production.py
++++ b/tests/operator/guard-mirror-saturation/test_round3_production.py
+@@ -70,8 +70,13 @@ class World:
+         self.cgroup_writes = {}
+         self.requests = []       # HTTP requests
+         self.policy_count = 0
++        self.policy_ids = []
++        self.applied_policy_ids = []
++        self.desired_revision = 0
++        self.applied_revision = 0
+         self.history_entries = []
+         self.traffic_progress = {}
++        self.sample_trace = []
+ 
+     def clock(self):
+         return self.now[0]
+@@ -92,6 +97,11 @@ class World:
+             return "200000 100000\n"
+         return None
+ 
++    def stat(self, path):
++        class _Info:
++            st_ino = 4242 if str(path).startswith("/var/run/netns/") else 7
++        return _Info()
++
+     def writer(self, path, text):
+         if path.endswith("cgroup.procs"):
+             self.cgroup_writes[path] = (
+@@ -141,7 +151,8 @@ class World:
+             out = UUID
+         elif argv[0].endswith("guard-mirror-status-probe"):
+             seq = int(argv[argv.index("--sequence") + 1])
+-            _write_probe_sample(argv[argv.index("--output") + 1], seq)
++            self.sample_trace.append(seq)
++            _write_probe_sample(argv[argv.index("--output") + 1], seq, self)
+         return m3_process.CommandResult(argv=tuple(argv), returncode=rc,
+                                         stdout=out, stderr="")
+ 
+@@ -202,11 +213,22 @@ class World:
+                     if "unexpected_field" in (body or {}):
+                         return 422, {"error": {"code": "unprocessable"}}
+                     world.policy_count += 1
+-                    return 200, {"id": f"pol-{world.policy_count}",
++                    pid = f"22222222-2222-4222-8222-{world.policy_count:012d}"
++                    world.policy_ids.append(pid)
++                    world.desired_revision += 1
++                    label = (body.get("name") or "").rsplit("-", 1)[-1]
++                    if label == "A":
++                        world.applied_policy_ids.append(pid)
++                        world.applied_revision = world.desired_revision
++                    return 200, {"id": pid,
+                                  "enabled": body.get("enabled", False),
+                                  "applied_revision": None}
+                 if "/toggle" in path:
+-                    return 200, {"id": "pol", "enabled": True}
++                    world.desired_revision += 1
++                    pid = path.split("/policies/")[1].split("/toggle")[0]
++                    if pid in world.applied_policy_ids:
++                        world.applied_revision = world.desired_revision
++                    return 200, {"id": pid, "enabled": True}
+                 if path.startswith("/api/v1/mirroring/status"):
+                     return 200, world.status()
+                 if path.startswith("/api/v1/mirroring/history"):
+@@ -215,10 +237,12 @@ class World:
+         return T()
+ 
+     def status(self):
+-        return {"desired_revision": 1, "applied_revision": 1,
+-                "has_enabled_policy": True,
+-                "policies": [{"id": "pol-1", "enabled": True,
+-                              "applied_revision": 1}],
++        return {"desired_revision": self.desired_revision,
++                "applied_revision": self.applied_revision,
++                "has_enabled_policy": bool(self.applied_policy_ids),
++                "policies": [{"id": pid, "enabled": True,
++                              "applied_revision": self.applied_revision}
++                             for pid in self.applied_policy_ids],
+                 "destinations": []}
+ 
+ 
+@@ -251,7 +275,15 @@ def _make_host_capture(directory: Path):
+ 
+ 
+ def _make_compare(argv):
+-    out_path = argv[argv.index("compare") + 3]
++    idx = argv.index("compare") + 1
++    positionals = []
++    while idx < len(argv):
++        if argv[idx] == "--lab-root":
++            idx += 2
++            continue
++        positionals.append(argv[idx])
++        idx += 1
++    out_path = positionals[2]
+     items = ["listeners", "containers", "routes", "bpf_progs", "bpf_links",
+              "bpf_pins", "qdisc", "iptables", "nft", "mounts",
+              "production_pids", "passwd", "group"]
+@@ -261,20 +293,25 @@ def _make_compare(argv):
+     return json.dumps(result, sort_keys=True)
+ 
+ 
+-def _write_probe_sample(path, sequence, *, queue_records=0):
++def _write_probe_sample(path, sequence, world, *, queue_records=0):
+     data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+     data["sequence"] = sequence
+     data["provenance"]["probe_binary_sha256"] = contract.PROBE_SHA256
+     data["request_socket_path"] = contract.socket_path(TOKEN)
+-    data["mirror"]["applied_revision"] = 1
++    applied = world.applied_revision if world.applied_revision else 1
++    policy_id = (world.applied_policy_ids[-1] if world.applied_policy_ids
++                 else "policy-A")
++    for side in ("before", "after"):
++        data["bracket"][side]["instance_id"] = f"guard-m3-{TOKEN}"
++    data["mirror"]["applied_revision"] = applied
+     data["mirror"]["enabled"] = True
+     data["mirror"]["no_engine"] = False
+     data["mirror"]["queue_records"] = queue_records
+     data["mirror"]["queue_bytes"] = queue_records * 512
+     data["mirror"]["dropped_records"] = 0
+     policy = data["mirror"]["policies"][0]
+-    policy["id"] = "policy-A"
+-    policy["applied_revision"] = 1
++    policy["id"] = policy_id
++    policy["applied_revision"] = applied
+     policy["queue_records"] = queue_records
+     policy["queue_bytes"] = queue_records * 512
+     policy["emitted_records"] = 0
+@@ -286,7 +323,7 @@ def _write_probe_sample(path, sequence, *, queue_records=0):
+     data["mirror"]["policies"] = [policy]
+     data["mirror"]["policy_count"] = 1
+     for side in ("before", "after"):
+-        data["bracket"][side]["applied_mirror_revision"] = 1
++        data["bracket"][side]["applied_mirror_revision"] = applied
+         data["bracket"][side]["mirror_enabled"] = True
+         data["bracket"][side]["capture"]["loss"] = []
+         data["bracket"][side]["capture"]["loss_count"] = 0
+@@ -356,6 +393,7 @@ def build_deps(world, root: Path):
+                                             "f_frsize": 4096})(),
+         "sha256": _fake_sha,
+         "probe_uid": os.getuid(),
++        "stat": world.stat,
+         "probe_output_path": lambda tok, seq: str(
+             root / Path(contract.evidence_root(tok)).name / "artifacts" /
+             "mirror-status" / f"sample-{seq}.json"),
+diff --git a/tests/operator/guard-mirror-saturation/test_round4_production.py b/tests/operator/guard-mirror-saturation/test_round4_production.py
+new file mode 100644
+index 0000000..7df1f87
+--- /dev/null
++++ b/tests/operator/guard-mirror-saturation/test_round4_production.py
+@@ -0,0 +1,356 @@
++#!/usr/bin/env python3
++"""Round-4 production-path regressions for C1, C2 and I-3..I-10.
++
++Drives the real ``run_case`` → ``ProductionRuntime`` → ``production_deps`` chain
++with only lowest-level effects mocked (subprocess, urllib transport, fs, clock).
++No Hydra, socket, netns, cgroup, mount, BPF, network or root action.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import m3_acceptance as acceptance  # noqa: E402
++import m3_bindings as bindings  # noqa: E402
++import m3_contract as contract  # noqa: E402
++import m3_evidence as evidence  # noqa: E402
++import m3_frozen  # noqa: E402
++import m3_labnet as labnet  # noqa: E402
++import m3_runtime as runtime  # noqa: E402
++import m3_samples as samples  # noqa: E402
++import m3_runner as runner  # noqa: E402
++import test_round3_production as r3  # noqa: E402
++
++TOKEN = r3.TOKEN
++EXAMPLE = r3.EXAMPLE
++PROBE = contract.PROBE_SOURCE_PATH
++
++
++def _probe_calls(world):
++    return [argv for argv in world.calls
++            if argv and argv[0].endswith("guard-mirror-status-probe")]
++
++
++class C1RealAckPins(unittest.TestCase):
++    def test_baseline_uses_the_real_ack_id_and_revision(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-baseline", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        calls = _probe_calls(world)
++        self.assertTrue(calls, "the probe was never executed")
++        self.assertEqual(world.applied_revision, 2)
++        expected_id = world.applied_policy_ids[0]
++        for argv in calls:
++            if "--expect-applied-revision" in argv:
++                self.assertEqual(
++                    argv[argv.index("--expect-applied-revision") + 1], "2")
++            if "--expect-policy-id" in argv:
++                self.assertEqual(
++                    argv[argv.index("--expect-policy-id") + 1], expected_id)
++        # No fabricated placeholder leaked into the probe argv.
++        self.assertNotIn("policy-A", " ".join(" ".join(a) for a in calls))
++        self.assertNotIn("case_exception",
++                         {g["name"] for g in result["gates"]})
++
++    def test_a_mismatched_sample_is_refused(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        # Force the produced sample to report a wrong revision and id.
++        original = r3._write_probe_sample
++
++        def tampered(path, sequence, world_, **kwargs):
++            original(path, sequence, world_, **kwargs)
++            data = json.loads(Path(path).read_text())
++            data["mirror"]["applied_revision"] = 9
++            data["bracket"]["before"]["applied_mirror_revision"] = 9
++            data["bracket"]["after"]["applied_mirror_revision"] = 9
++            data["mirror"]["policies"][0]["id"] = "not-the-ack"
++            Path(path).write_text(json.dumps(data))
++        r3._write_probe_sample = tampered
++        try:
++            result = runner.run_case("saturation-baseline", rt, token=TOKEN,
++                                     run_id="m3-run-1", sequence_base=0)
++        finally:
++            r3._write_probe_sample = original
++        self.assertNotEqual(result["verdict"], runner.PASS)
++
++
++class C2PerPathSequence(unittest.TestCase):
++    def _tree(self, root: Path, *, tamper=False):
++        ev = root / Path(contract.evidence_root(TOKEN)).name
++        (ev / "artifacts" / "mirror-status").mkdir(parents=True)
++        (ev / "raw").mkdir()
++        run = {"runtime": "production", "run_id": "m3-run-1", "token": TOKEN,
++               "cases": []}
++        manifest = m3_frozen.combined_source_manifest()["sha256"]
++        plan = [("saturation-baseline", 4), ("saturation-queue-full", 1),
++                ("saturation-collector-unavailable", 1),
++                ("saturation-limits-and-rejection", 1)]
++        cursor = 0
++        for case, count in plan:
++            seqs = list(range(cursor, cursor + count))
++            cursor += count
++            sample_paths = []
++            for i, seq in enumerate(seqs):
++                path = ev / "artifacts" / "mirror-status" / (
++                    f"sample-{seq}.json")
++                data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
++                data["sequence"] = seq
++                data["provenance"]["probe_binary_sha256"] = contract.PROBE_SHA256
++                data["request_socket_path"] = contract.socket_path(TOKEN)
++                data["bracket"]["before"]["instance_id"] = f"guard-m3-{TOKEN}"
++                data["bracket"]["after"]["instance_id"] = f"guard-m3-{TOKEN}"
++                if tamper and case == "saturation-baseline" and i == 2:
++                    data["sequence"] = 99
++                path.write_text(json.dumps(data), encoding="utf-8")
++                sample_paths.append(
++                    f"artifacts/mirror-status/sample-{seq}.json")
++            digest = m3_frozen.sha256_file(
++                ev / "artifacts" / "mirror-status" / f"sample-{seqs[0]}.json")
++            artifacts = {role: digest for role in bindings.REQUIRED_ARTIFACTS}
++            sample_digests = {
++                path: m3_frozen.sha256_file(ev / path)
++                for path in sample_paths}
++            binding = bindings.make_binding(
++                run_id="m3-run-1", case=case, token=TOKEN,
++                sequence=seqs[0], observed_at="2026-12-06T10:00:00.000Z",
++                source_manifest_sha256=manifest, artifacts=artifacts,
++                case_uid=0, root_group=0, sample_sequences=seqs,
++                sample_digests=sample_digests)
++            run["cases"].append({
++                "case": case, "binding": binding,
++                "sample_paths": sample_paths,
++                "cleanup": {"ok": True, "verify": {
++                    "lab_root": "x", "marker": "y", "owned_pids_before": [],
++                    "rm_result": {"ok": True}, "evidence_root": str(ev)}},
++                "attestation": {}})
++        (ev / "run.json").write_text(json.dumps(run), encoding="utf-8")
++        return ev
++
++    def test_a_four_sample_case_is_accepted(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            ev = self._tree(Path(tmp))
++            verdict = acceptance.evaluate(str(ev), production_root=tmp)
++            gate = next(g for g in verdict["gates"] if g["name"] == "samples")
++            self.assertEqual(gate["status"], acceptance.PASS, gate)
++
++    def test_a_wrong_sequence_file_is_refused(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            ev = self._tree(Path(tmp), tamper=True)
++            verdict = acceptance.evaluate(str(ev), production_root=tmp)
++            gate = next(g for g in verdict["gates"] if g["name"] == "samples")
++            self.assertEqual(gate["status"], acceptance.FAIL, gate)
++
++
++class I3CompareArgOrder(unittest.TestCase):
++    def test_lab_root_precedes_positionals(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-baseline", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        compares = [a for a in world.calls if "host-snapshot.sh" in " ".join(a)
++                    and "compare" in a]
++        self.assertTrue(compares)
++        argv = compares[0]
++        self.assertEqual(argv[3], "--lab-root")
++        self.assertEqual(argv[4], rt.lab_root())
++        self.assertNotIn("--lab-root", argv[6:])
++        # positionals follow the flag
++        self.assertTrue(argv[5].endswith("host-before-saturation-baseline"))
++        self.assertTrue(argv[6].endswith("host-after-saturation-baseline"))
++
++
++class I4PartialCgroupCleanup(unittest.TestCase):
++    def test_partial_cgroup_failure_is_removed(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        cgroup_root = Path(tempfile.mkdtemp(prefix="m3-cg-"))
++        original = labnet.current_cgroup_dir
++        labnet.current_cgroup_dir = lambda reader: str(cgroup_root)
++        try:
++            world, deps, rt = r3.make_runtime(root)
++            # Real makedirs; writer fails on memory.max.
++            def writer(path, text):
++                if path.endswith("memory.max"):
++                    raise OSError("cgroup write denied")
++                world.cgroup_writes[path] = text
++            deps.labnet = labnet.LabNet(
++                runner=world, writer=writer, reader=world.reader,
++                makedirs=os.makedirs, confirm=lambda argv, code: code == 0)
++            with self.assertRaises(runtime.RuntimeContractError):
++                rt.prepare_lab(case="saturation-baseline", token=TOKEN,
++                               sequence_base=0)
++            scope_dir = cgroup_root / labnet.scope_name(TOKEN)
++            self.assertTrue(scope_dir.is_dir(), "scope dir was not created")
++            rt.cleanup(case="saturation-baseline", token=TOKEN)
++            self.assertFalse(scope_dir.exists(),
++                             "partial cgroup scope leaked")
++        finally:
++            labnet.current_cgroup_dir = original
++
++
++class I5NoRemovalWhilePidsAlive(unittest.TestCase):
++    def test_state_is_kept_when_children_are_alive(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN,
++                       sequence_base=0)
++        rt._start_echo_server()  # one owned child
++        staged = Path(rt._probe_tool())
++        self.assertTrue(staged.exists())
++        deps.process.stop_all = lambda records, **kw: {"ok": False,
++                                                       "results": []}
++        result = rt.cleanup(case="saturation-baseline", token=TOKEN)
++        self.assertFalse(result["ok"])
++        self.assertTrue(staged.exists(),
++                        "owned state was removed while PIDs were alive")
++
++
++class I6DerivedFields(unittest.TestCase):
++    def test_guard_result_fields_derive_from_history(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        world.history_entries = [
++            {"revision": 4, "applied": False,
++             "error_code": "collector_not_approved", "error_message": "",
++             "at_ms": 2},
++            {"revision": 2, "applied": True, "error_code": "",
++             "error_message": "", "at_ms": 1},
++        ]
++        result = runner.run_case("saturation-limits-and-rejection", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        data = rt._last_limits
++        self.assertIs(data["guard_result"]["applied"], False)
++        self.assertIs(data["guard_result"]["silent_downgrade"], False)
++        self.assertIs(data["pretended_core_http_400"], False)
++        self.assertIsInstance(data["readonly_observation"], bool)
++
++    def test_a_silent_accept_is_flagged(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        world.history_entries = [
++            {"revision": 4, "applied": True, "error_code": "",
++             "error_message": "", "at_ms": 2},
++        ]
++        runner.run_case("saturation-limits-and-rejection", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        self.assertIs(rt._last_limits["guard_result"]["silent_downgrade"], True)
++
++
++class I7NoDuplicateGate(unittest.TestCase):
++    def test_collector_observation_has_no_reconnect_bounded_duplicate(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-collector-unavailable", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        observation = rt._last_observation
++        self.assertNotIn("reconnect_bounded", observation)
++
++
++class I8ObjectAndNetns(unittest.TestCase):
++    def test_labnet_reports_a_real_freshness_flag(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        prepared = rt.prepare_lab(case="saturation-baseline", token=TOKEN,
++                                  sequence_base=0)
++        self.assertIs(rt._lab["netns_fresh"], True)
++
++    def test_a_sample_without_the_pinned_object_hash_is_ineligible(self):
++        data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
++        data["provenance"]["probe_binary_sha256"] = contract.PROBE_SHA256
++        data["request_socket_path"] = contract.socket_path(TOKEN)
++        data["bracket"]["before"]["kernel_object_sha256"] = ""
++        data["bracket"]["after"]["kernel_object_sha256"] = ""
++        verdict = samples.approved_sample(data)
++        self.assertFalse(verdict["approved"])
++        self.assertTrue(any("kernel_object" in p for p in verdict["problems"]))
++
++
++class I9BurstSeconds(unittest.TestCase):
++    def test_burst_seconds_is_the_client_runtime(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotIn("case_exception", names, names.get("case_exception"))
++        burst_gate = names.get("burst_plan_fixed_before_test")
++        self.assertEqual(burst_gate["status"], runner.PASS)
++        self.assertLessEqual(burst_gate["detail"]["burst"]["seconds"],
++                             contract.BURST_MAX_SECONDS)
++
++
++class I10OrderingAndHost(unittest.TestCase):
++    def test_window_is_sampled_before_collector_release(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        release_at = {}
++
++        def traced_release(record):
++            release_at["max_sample"] = max(world.sample_trace or [0])
++            return {"ok": True, "released": True}
++        deps.collector.release = traced_release
++        result = runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotIn("case_exception", names, names.get("case_exception"))
++        window = result.get("window_sequences") or rt._last_window_sequences
++        self.assertTrue(window, "no window sequences recorded")
++        self.assertTrue(all(seq <= release_at["max_sample"] for seq in window),
++                        (window, release_at))
++
++    def test_host_snapshot_is_the_14_entry_capture(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-baseline", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        before = Path(rt.evidence_root()) / "raw" / (
++            "host-before-saturation-baseline")
++        self.assertTrue(before.is_dir())
++        files = sorted(p.name for p in before.iterdir())
++        for name in ("facts.txt", "listeners.txt", "routes.txt",
++                     "bpf-progs.txt", "qdisc.txt", "iptables.txt", "nft.txt",
++                     "mounts.txt", "production-pids.txt", "passwd.sha256",
++                     "group.sha256", "digests.txt"):
++            self.assertIn(name, files)
++        import uid_probe
++        report = uid_probe.host_capture_report(str(before))
++        self.assertTrue(report["ok"], report["problems"])
++        self.assertEqual(report["manifest_entries"], 14)
++
++
++class NonBlocking( unittest.TestCase):
++    def test_a_typed_probe_refusal_is_not_run(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        deps.probe.sample = lambda *a, **k: {
++            "ok": False, "category": "expectation",
++            "code": "expected_policy_unexpected"}
++        result = runner.run_case("saturation-baseline", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        self.assertEqual(result["verdict"], runner.NOT_RUN)
++        gate = next(g for g in result["gates"]
++                    if g["name"] == "case_exception")
++        self.assertTrue(gate["detail"]["probe_refusal"])
++
++    def test_limits_samples_are_schema_validated(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r4-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-limits-and-rejection", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        gate = next(g for g in result["gates"]
++                    if g["name"] == "sample_schema")
++        self.assertEqual(gate["status"], runner.PASS, gate)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

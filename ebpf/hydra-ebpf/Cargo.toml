@@ -1,0 +1,25 @@
+# Cargo workspace markers
+[workspace]
+
+[package]
+name = "hydra-ebpf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Hydra Guard TCX observation programs (standalone bpfel build)"
+
+[[bin]]
+name = "hydra-ebpf"
+path = "src/main.rs"
+
+[dependencies]
+aya-ebpf = "0.3.0"
+hydra-ebpf-common = { path = "../../crates/hydra-ebpf-common" }
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 1
+debug = 2
+panic = "abort"

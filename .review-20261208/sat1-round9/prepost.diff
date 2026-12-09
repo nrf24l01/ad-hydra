@@ -1,0 +1,566 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/driver.sh	2026-12-08 21:17:08.486754689 +0300
++++ tests/operator/guard-resilience/driver.sh	2026-12-08 23:25:50.903013999 +0300
+@@ -538,14 +538,18 @@
+ }
+ 
+ sat_postflight() {
+-  local ok=1
++  local artifacts_changed=0 identity identity_present=0 identity_ok=0
++  local verdict
+   # Re-hash the *executed* files and re-check the recorded proc identity.
+-  [ "$(sha256_of "$(realpath -- "$CORE_BIN")" 2>/dev/null || echo "")" = "$SAT_CORE_SHA" ] || ok=0
+-  [ "$(sha256_of "$(realpath -- "$GUARD_BIN")" 2>/dev/null || echo "")" = "$SAT_GUARD_SHA" ] || ok=0
+-  [ "$(sha256_of "$OBJECT" 2>/dev/null || echo "")" = "$SAT_OBJECT_SHA" ] || ok=0
+-  [ "$(sha256_of "$PROBE" 2>/dev/null || echo "")" = "$SAT_PROBE_SHA" ] || ok=0
+-  [ "$(sha256_of "$GUARD_CONFIG_FILE" 2>/dev/null || echo "")" = "$SAT_CONFIG_SHA" ] || ok=0
+-  if python3 - "$SAT_LAB_ROOT/artifacts/executed-identity.json" <<'PYEOF'
++  [ "$(sha256_of "$(realpath -- "$CORE_BIN")" 2>/dev/null || echo "")" = "$SAT_CORE_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$(realpath -- "$GUARD_BIN")" 2>/dev/null || echo "")" = "$SAT_GUARD_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$OBJECT" 2>/dev/null || echo "")" = "$SAT_OBJECT_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$PROBE" 2>/dev/null || echo "")" = "$SAT_PROBE_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$GUARD_CONFIG_FILE" 2>/dev/null || echo "")" = "$SAT_CONFIG_SHA" ] || artifacts_changed=1
++  identity="$SAT_LAB_ROOT/artifacts/executed-identity.json"
++  if [ -e "$identity" ]; then
++    identity_present=1
++    if python3 - "$identity" <<'PYEOF'
+ import json, sys
+ try:
+     data = json.load(open(sys.argv[1]))
+@@ -553,17 +557,14 @@
+     raise SystemExit(1)
+ raise SystemExit(0 if data.get("exe_matches") is True else 1)
+ PYEOF
+-  then
+-    :
+-  else
+-    ok=0
+-  fi
+-  if [ "$ok" -eq 1 ]; then
+-    record postflight "artifacts_unchanged_after" PASS \
+-      "executed binaries re-hashed and /proc identity matched"
+-  else
+-    record postflight "artifacts_unchanged_after" FAIL "an artifact or executed identity changed"
++    then
++      identity_ok=1
++    fi
+   fi
++  # A missing executed-identity.json is reported as the specific missing artifact,
++  # not as the generic "an artifact changed".
++  verdict="$(sat_artifacts_verdict "$artifacts_changed" "$identity" "$identity_present" "$identity_ok")"
++  record postflight "artifacts_unchanged_after" "${verdict%% *}" "${verdict#* }"
+   local pins
+   pins="$(find /sys/fs/bpf -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+   if [ "${SAT_BPF_PINS_BEFORE:-0}" = "$pins" ]; then
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/README.md	2026-12-08 21:18:57.525026746 +0300
++++ tests/operator/guard-resilience/README.md	2026-12-08 23:27:44.287074033 +0300
+@@ -1,8 +1,9 @@
+ # Guard resilience harness — TB-04 SAT-1 `spool_cap` (SAT-2 and TB-RES UNAVAILABLE)
+ 
+-**Current status: round 6 (full-join preflight/peak/HTTP/host fixes). SAT-1
+-runtime is NOT approved and was NOT run.** The VM route is down; no saturation,
+-loss, monotonicity or resource PASS is claimed.
++**Current status: round 9 (run-1 blocker fixes: Core data dir, netns ownership,
++probe staging/exec, missing-identity reporting). SAT-1 runtime is NOT approved
++and was NOT run by this round.** No saturation, loss, monotonicity or resource
++PASS is claimed.
+ 
+ | Round | Scope | State |
+ |---|---|---|
+@@ -13,7 +14,8 @@
+ | 5 | baseline identity record `e73ff881` replaces the missing pair manifest | preserved |
+ | 6 | executable-join fixes C1/C2 + I1–I4 | preserved |
+ | 7 | strict peak coverage (I-C2) + strict API base/port (I-I2) + cleanup/persist/TOC hardening | preserved |
+-| **8** | **durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes** | **current** |
++| 8 | durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes | preserved |
++| **9** | **run-1 blocker fixes: D1 Core `core/` 0700, D2 netns ownership at creation, D3 probe staging/exec, D4 missing-identity reporting** | **current** |
+ 
+ **Probe.** The status probe component is independently approved **as a tool**
+ (`9178105a…`, durable handoff `fd217881…`). That is component approval only — not SAT-1
+@@ -169,6 +171,55 @@
+ 
+ ---
+ 
++## 0d. Round 9 — run-1 blocker fixes (D1–D4)
++
++Team1 run 1 reached real measurements (preflight 5/5, Guard ingress+egress
++attached, 30,000×512 B UDP, spool peak 8,388,751 B against an 8,388,608 B quota,
++T1 `durable_seq=15446`, ACK 0, holes complete) and then aborted on four
++deterministic harness defects. This round fixes them without weakening any gate.
++
++**D1 — Core's database parent is now an owned private 0700.** `sat_prepare_lab_root`
++previously left `core/` at `0755`, so Core failed every time with
++`database parent must be an owned private directory (0700)`
++(`apps/hydra-core/src/infrastructure/db/mod.rs` `protect_storage`: `uid == euid`
++and `mode & 0o077 == 0`). The new `sat_apply_lab_layout` creates the lab and
++`chmod 0700` the root, `run/`, `guard/`, `core/` and `artifacts/`, then asserts
++`core/` is owned by the running uid at `0700`. Core's requirement is unchanged;
++there is no runtime chmod workaround.
++
++**D2 — `/run/netns` ownership is recorded at creation.** `sat_create_netns` now
++calls `record_netns_ownership` immediately after the first `ip netns add`, so a
++mount created on a host without a baseline `/run/netns` is attributed to this
++run (`NETNS_CREATED_MOUNT_ID` set). `cleanup_netns_mount` then removes exactly
++that mount (id+fstype match, no tracked netns, empty dir) and `rmdir`s the
++directory only when it did not exist at baseline. A pre-existing foreign mount
++is classified `preexisting` and is never unmounted.
++
++**D3 — probe staging and exec diagnostics.** The operator-supplied probe source
++may be staged at any safe mode; the harness copies it into the private lab
++(`run/guard-status-probe`) with `chmod 0700` (`sat_stage_probe`) and executes
++that copy, so a `0400` source can no longer cause `Permission denied`.
++`sat_staged_file_decision` now returns `not-executable` for a staged file without
++an execute bit (the source check passes `require_exec=0`; the executed copy is
++checked with `require_exec=1`). `sat_probe_call` captures the real exit status
++before any negation, so a failed exec is reported as `exit N`, never `exit 0`.
++
++**D4 — missing executed identity is named.** `sat_artifacts_verdict` (used by
++`sat_postflight`) reports `executed identity artifact is missing: <path>` instead
++of the misleading `an artifact or executed identity changed`.
++
++**Observation preserved, not "fixed".** Run 1's spool peak exceeded the quota by
++143 bytes (8,388,751 vs 8,388,608). That is within the peak-sampler window and is
++recorded as observed pressure; the quota threshold was not moved and
++`sat_spool_bytes_bounded` still requires `coverage == complete_window`.
++
++New tests: `test_shell.sh` (staged-file exec-bit decisions, `sat_artifacts_verdict`)
++and `test_producer_integration.sh` (real `sat_apply_lab_layout` 0700 + Core
++predicate, `sat_create_netns` ownership attribution, foreign-mount never removed,
++`sat_stage_probe` 0700 from `0400`, `sat_probe_call` real exit code).
++
++---
++
+ ## 1. Change history — round 2
+ 
+ | Finding | Resolution |
+@@ -409,10 +460,11 @@
+   (15,725 B) and the external review report
+   `813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989` staged with it.
+ - The approved pre-Consumer probe binary (SHA-256 `9178105a…`, size 1,767,072)
+-  staged root-owned `0700`, plus the approved-tool handoff JSON
+-  (`fd217881…`, 4,226 B, durable store). Component approval only; SAT-1 runtime stays blocked
+-  until this join is reviewed. The original pair manifest `3e1a6c0f…` is absent
+-  and is not a fallback.
++  staged root-owned and not writable (any safe mode; the harness copies it into
++  the private lab at `0700` and executes that copy), plus the approved-tool
++  handoff JSON (`fd217881…`, 4,226 B, durable store). Component approval only;
++  SAT-1 runtime stays blocked until this join is reviewed. The original pair
++  manifest `3e1a6c0f…` is absent and is not a fallback.
+ - `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`.
+ 
+ ---
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/saturation_lib.sh	2026-12-06 13:25:50.474677293 +0300
++++ tests/operator/guard-resilience/saturation_lib.sh	2026-12-08 23:26:58.241643955 +0300
+@@ -61,6 +61,7 @@
+ SAT_TOKEN=""
+ SAT_TRANSPORT="udp"
+ SAT_DIAG_FILE=""
++SAT_PROBE_STAGED=0
+ 
+ # ---------------------------------------------------------------------------
+ # Diagnostics go to their own file, never to the contract status.
+@@ -180,21 +181,42 @@
+ }
+ 
+ # Pure: the executed binary must be a regular file, not a symlink, and (when the
+-# run is root) root-owned and not group/world writable. Output: ok|symlink|missing|
+-# not-root-owned|group-writable|world-writable.
++# run is root) root-owned and not group/world writable. When `require_exec` is 1
++# (the default, used for the file that is actually executed) it must also have an
++# execute bit. A 0400 staged file is refused as `not-executable`. Output:
++# ok|symlink|missing|bad-mode|not-executable|not-root-owned|group-writable|world-writable.
+ sat_staged_file_decision() {
+-  local regular="$1" symlink="$2" owner_uid="$3" mode="$4" current_uid="$5"
++  local regular="$1" symlink="$2" owner_uid="$3" mode="$4" current_uid="$5" require_exec="${6:-1}"
+   [ "$symlink" = "1" ] && { printf 'symlink\n'; return 0; }
+   [ "$regular" = "1" ] || { printf 'missing\n'; return 0; }
++  case "$mode" in ''|*[!0-7]*) printf 'bad-mode\n'; return 0 ;; esac
++  if [ "$require_exec" = "1" ]; then
++    [ $(( 0$mode & 0111 )) -ne 0 ] || { printf 'not-executable\n'; return 0; }
++  fi
+   if [ "$current_uid" = "0" ]; then
+     [ "$owner_uid" = "0" ] || { printf 'not-root-owned\n'; return 0; }
+-    case "$mode" in ''|*[!0-7]*) printf 'bad-mode\n'; return 0 ;; esac
+     [ $(( 0$mode & 020 )) -eq 0 ] || { printf 'group-writable\n'; return 0; }
+     [ $(( 0$mode & 002 )) -eq 0 ] || { printf 'world-writable\n'; return 0; }
+   fi
+   printf 'ok\n'
+ }
+ 
++# Pure: the `artifacts_unchanged_after` verdict and reason. A missing
++# executed-identity.json is a distinct, honest reason (the specific artifact is
++# named), not the generic "an artifact changed". Output: "<RESULT> <reason>".
++#   sat_artifacts_verdict <artifacts_changed:0|1> <identity_path> <present:0|1> <ok:0|1>
++sat_artifacts_verdict() {
++  local changed="$1" identity_path="$2" present="$3" ok="$4"
++  if [ "$changed" = "1" ]; then printf 'FAIL an artifact changed\n'; return 0; fi
++  if [ "$present" != "1" ]; then
++    printf 'FAIL executed identity artifact is missing: %s\n' "$identity_path"; return 0
++  fi
++  if [ "$ok" != "1" ]; then
++    printf 'FAIL executed identity does not match the executed binary\n'; return 0
++  fi
++  printf 'PASS executed binaries re-hashed and /proc identity matched\n'
++}
++
+ # ---------------------------------------------------------------------------
+ # Confirm, root, scope, bounds.
+ # ---------------------------------------------------------------------------
+@@ -582,9 +604,8 @@
+   [ "$decision" = "ok" ] || die "lab root must be a strict direct child of $SAT_LAB_PATTERN_PREFIX (got $decision)"
+   [ ! -L "$SAT_LAB_ROOT" ] || die "lab root must not be a symlink"
+   [ ! -e "$SAT_LAB_ROOT" ] || die "lab root already exists: $SAT_LAB_ROOT"
+-  mkdir -p -- "$SAT_LAB_ROOT"/{run,guard,core,logs,fixture,artifacts,preflight/baseline,preflight/postflight} || \
+-    die "cannot create the lab root"
+-  chmod 0700 -- "$SAT_LAB_ROOT" || die "cannot chmod the lab root"
++  sat_apply_lab_layout "$SAT_LAB_ROOT" || \
++    die "cannot create the lab layout (Core needs an owned private 0700 core/)"
+   printf '%s %s pid=%s\n' "$SAT_MARKER_VALUE" "$(now_utc)" "$$" > "$SAT_LAB_ROOT/$SAT_MARKER_NAME"
+   OWNED_LAB_CREATED=1
+   LAB_ROOT="$SAT_LAB_ROOT"
+@@ -593,6 +614,26 @@
+   say "lab:       $SAT_LAB_ROOT"
+ }
+ 
++# Create the lab subdirectories and set the private modes their children require.
++# Core refuses a database parent that it does not own or that has any group/world
++# bit (apps/hydra-core/src/infrastructure/db/mod.rs protect_storage: uid == euid
++# and mode & 0o077 == 0). The Guard socket parent (`run/`) and `artifacts/` are
++# 0700 for the probe. `mkdir` creates each directory owned by the running uid;
++# the explicit chmod makes the mode independent of the ambient umask, so a
++# too-permissive default umask can never leave `core/` at 0755.
++sat_apply_lab_layout() {
++  local root="$1" uid
++  [ -n "$root" ] || return 1
++  mkdir -p -- "$root"/{run,guard,core,logs,fixture,artifacts,preflight/baseline,preflight/postflight} || \
++    return 1
++  chmod 0700 -- "$root" "$root/run" "$root/guard" "$root/core" "$root/artifacts" || return 1
++  uid="$(id -u)"
++  # Core's exact predicate: owned by the running uid and no group/world bits.
++  [ "$(stat -c '%u' -- "$root/core" 2>/dev/null)" = "$uid" ] || return 1
++  [ "$(stat -c '%a' -- "$root/core" 2>/dev/null)" = "700" ] || return 1
++  return 0
++}
++
+ sat_create_netns() {
+   local gate="$1"
+   capture_netns_baseline
+@@ -601,6 +642,14 @@
+     return 1
+   fi
+   track_netns "$NS_SRV"
++  # `ip netns add` mounts a tmpfs at /run/netns when no mount existed. Record
++  # exactly what this run created (including the absent-baseline case) so
++  # cleanup_netns_mount can prove ownership and remove only our mount.
++  if ! record_netns_ownership; then
++    record preflight "$gate" FAIL \
++      "cannot attribute the $NETNS_DIR mount created by ip netns add"
++    return 1
++  fi
+   if ! ip netns add "$NS_CLI" 2>/dev/null; then
+     record preflight "$gate" FAIL "client netns add failed"
+     return 1
+@@ -795,9 +844,14 @@
+     sat_diag sat_probe_tool FAIL "probe tool is missing or not a regular file"
+     return 1
+   fi
++  # The operator-supplied source need not be executable: the harness stages a
++  # 0700 copy into the private lab and executes that copy (sat_probe_stage_tool).
++  # The staged copy is what must be executable (sat_probe_tool_reverify). The
++  # source is still refused if it is a symlink, foreign-owned or group/world
++  # writable.
+   verdict="$(sat_staged_file_decision 1 0 \
+     "$(stat -c '%u' -- "$tool" 2>/dev/null || echo unknown)" \
+-    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)")"
++    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)" 0)"
+   if [ "$verdict" != "ok" ]; then
+     sat_diag sat_probe_tool FAIL "probe tool is not a safe staged file ($verdict)"
+     return 1
+@@ -832,29 +886,62 @@
+ }
+ 
+ # The probe requires the immediate socket parent to be 0700 and the lab root to
+-# be private; the driver owns that layout.
++# be private; the driver owns that layout. It also stages the verified probe into
++# the private lab at 0700 so the executed file's mode never depends on how the
++# operator staged the source.
+ sat_probe_prepare_layout() {
+   mkdir -p -- "$SAT_LAB_ROOT/artifacts" "$SAT_LAB_ROOT/run" "$SAT_LAB_ROOT/guard" || return 1
+   # The probe requires the immediate socket parent (run/) and artifacts/ to be
+   # root-owned 0700. mkdir -p uses the ambient umask, so set it explicitly.
+   chmod 0700 -- "$SAT_LAB_ROOT" "$SAT_LAB_ROOT/run" "$SAT_LAB_ROOT/artifacts" \
+     "$SAT_LAB_ROOT/guard" || return 1
++  sat_probe_stage_tool || return 1
++  return 0
++}
++
++# Copy a source file to <dest> and force mode 0700, independent of the ambient
++# umask and of the source mode. This is the harness staging step: a 0400 source
++# still yields a 0700 executable. Returns 0 only when the copy exists at 0700.
++sat_stage_probe() {
++  local src="$1" dest="$2"
++  [ -n "$src" ] && [ -n "$dest" ] || return 1
++  [ -f "$src" ] && [ ! -L "$src" ] || return 1
++  cp -f -- "$src" "$dest" || return 1
++  chmod 0700 -- "$dest" || return 1
++  [ "$(stat -c '%a' -- "$dest" 2>/dev/null)" = "700" ] || return 1
++  return 0
++}
++
++# Stage the verified probe into the private lab (run/) at 0700 and switch
++# PROBE_TOOL to that copy. Staged once per run. A no-op when no verified probe is
++# configured, so the layout step still works for runs without a probe.
++sat_probe_stage_tool() {
++  [ "${SAT_PROBE_TOOL_OK:-0}" -eq 1 ] || return 0
++  [ -n "${PROBE_TOOL:-}" ] || return 0
++  [ "${SAT_PROBE_STAGED:-0}" -eq 1 ] && return 0
++  local dest="$SAT_LAB_ROOT/run/guard-status-probe"
++  sat_stage_probe "$PROBE_TOOL" "$dest" || return 1
++  # The staged copy must still be the pinned, executable probe bytes.
++  sat_probe_tool_reverify "$dest" || return 1
++  PROBE_TOOL="$dest"
++  SAT_PROBE_STAGED=1
+   return 0
+ }
+ 
+ # Re-verify the staged probe tool immediately before each execution (M-TOC):
+-# still a regular, non-symlink, root-owned, non-group/world-writable file with the
+-# pinned size and SHA-256. A mutated tool must never be executed. This is a
+-# root-controlled directory, so this narrows the race window; it is not an
+-# adversarial TOCTOU proof.
++# still a regular, non-symlink, root-owned, non-group/world-writable, executable
++# file with the pinned size and SHA-256. A mutated or non-executable tool must
++# never be executed. This is a root-controlled directory, so this narrows the
++# race window; it is not an adversarial TOCTOU proof.
++# sat_probe_tool_reverify [tool-path] -> 0 ok, 1 refuse
+ sat_probe_tool_reverify() {
+-  local tool="${PROBE_TOOL:-}" verdict sha size
++  local tool="${1:-${PROBE_TOOL:-}}" verdict sha size
+   [ -n "$tool" ] || return 1
+   [ -L "$tool" ] && return 1
+   [ -f "$tool" ] || return 1
+   verdict="$(sat_staged_file_decision 1 0 \
+     "$(stat -c '%u' -- "$tool" 2>/dev/null || echo unknown)" \
+-    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)")"
++    "$(stat -c '%a' -- "$tool" 2>/dev/null || echo unknown)" "$(id -u)" 1)"
+   [ "$verdict" = "ok" ] || return 1
+   sha="$(sha256_of "$tool")"
+   size="$(stat -c '%s' -- "$tool" 2>/dev/null || echo 0)"
+@@ -900,9 +987,15 @@
+     sat_diag "sat_probe_$point" FAIL "refusing to overwrite an existing output file"
+     return 1
+   fi
+-  if ! timeout "$SAT_PROBE_WRAPPER_SECONDS" "$PROBE_TOOL" "${args[@]}" \
+-       > "$SAT_LAB_ROOT/logs/probe-$point.stdout" 2> "$SAT_LAB_ROOT/logs/probe-$point.stderr"; then
+-    sat_diag "sat_probe_$point" FAIL "probe invocation failed (exit $?)"
++  # Capture the real exit status before any `if`/`!` negation: `$?` after `if !`
++  # is the status of the negation (0 on failure), which previously masked a real
++  # exec failure as "exit 0".
++  local probe_rc=0
++  timeout "$SAT_PROBE_WRAPPER_SECONDS" "$PROBE_TOOL" "${args[@]}" \
++       > "$SAT_LAB_ROOT/logs/probe-$point.stdout" 2> "$SAT_LAB_ROOT/logs/probe-$point.stderr" \
++    || probe_rc=$?
++  if [ "$probe_rc" -ne 0 ]; then
++    sat_diag "sat_probe_$point" FAIL "probe invocation failed (exit $probe_rc)"
+     return 1
+   fi
+   if [ ! -s "$out" ]; then
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/test_producer_integration.sh	2026-12-08 21:17:08.522528560 +0300
++++ tests/operator/guard-resilience/test_producer_integration.sh	2026-12-08 23:23:55.924935204 +0300
+@@ -445,6 +445,157 @@
+   bad "I4: a timed-out ps was masked (complete=$complete)"
+ fi
+ 
++# ---------------------------------------------------------------------------
++# Round 9 D1: the lab layout makes Core's database parent an owned private 0700.
++# Core refuses a database parent with any group/world bits (db/mod.rs
++# protect_storage: uid == euid and mode & 0o077 == 0). The lab previously left
++# core/ at 0755, so Core never started.
++# ---------------------------------------------------------------------------
++d1_lab="$tmp/d1-lab"
++d1_script="$tmp/d1.sh"
++cat > "$d1_script" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_apply_lab_layout "$d1_lab"
++echo "RC=\$?"
++for d in core run guard artifacts; do
++  printf '%s=%s\n' "\$d" "\$(stat -c '%a:%u' -- "$d1_lab/\$d" 2>/dev/null)"
++done
++mode="\$(stat -c '%a' -- "$d1_lab/core" 2>/dev/null)"
++owner="\$(stat -c '%u' -- "$d1_lab/core" 2>/dev/null)"
++uid="\$(id -u)"
++if [ "\$owner" = "\$uid" ] && [ \$(( 0\$mode & 077 )) -eq 0 ]; then echo "CORE_OK"; else echo "CORE_BAD"; fi
++EOF
++out="$(run_child "$d1_script")"
++if printf '%s' "$out" | grep -qx 'RC=0' && printf '%s' "$out" | grep -qx 'CORE_OK'; then
++  ok "D1: the lab core/ directory is an owned private 0700 directory"
++else
++  bad "D1: the lab core/ directory is not an owned private 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++for d in core run guard artifacts; do
++  if printf '%s' "$out" | grep -Eq "^$d=700:"; then
++    ok "D1: the lab $d/ directory is 0700"
++  else
++    bad "D1: the lab $d/ directory is not 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++  fi
++done
++
++# ---------------------------------------------------------------------------
++# Round 9 D2: sat_create_netns records /run/netns ownership at creation, so a
++# mount created by `ip netns add` on a host without a baseline mount is
++# attributed to this run and cleanup can remove exactly what it created.
++# ---------------------------------------------------------------------------
++d2_absent="$tmp/d2-absent.sh"
++cat > "$d2_absent" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_diag() { :; }
++RESULTS_FILE="$tmp/d2-absent.tsv"; : > "\$RESULTS_FILE"
++NS_SRV=vrsrv; NS_CLI=vrcli; VETH_SRV=vrs; VETH_CLI=vrc; SUBNET=10.213.77
++NETNS_MOUNT_CREATED=0
++ip() { if [ "\$1" = "netns" ] && [ "\$2" = "add" ]; then NETNS_MOUNT_CREATED=1; fi; return 0; }
++capture_netns_baseline() { NETNS_BASELINE_PRESENT=0; NETNS_BASELINE_DIR_PRESENT=0; NETNS_BASELINE_MOUNT_ID=""; NETNS_BASELINE_FSTYPE=""; }
++netns_mount_present() { [ "\$NETNS_MOUNT_CREATED" = "1" ]; }
++netns_mount_id() { echo 4242; }
++netns_mount_fstype() { echo tmpfs; }
++if sat_create_netns sat_network_isolated; then echo "CREATE_OK"; else echo "CREATE_FAIL"; fi
++echo "OWNERSHIP=\${NETNS_OWNERSHIP:-unset}"
++echo "CREATED_ID=\${NETNS_CREATED_MOUNT_ID:-unset}"
++EOF
++out="$(run_child "$d2_absent")"
++if printf '%s' "$out" | grep -qx 'OWNERSHIP=owned' && printf '%s' "$out" | grep -qx 'CREATED_ID=4242'; then
++  ok "D2: a mount created on a host without /run/netns is attributed as owned"
++else
++  bad "D2: the created /run/netns mount was not attributed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# The pre-existing (baseline-present) state is classified `preexisting` and the
++# created-mount id stays empty; a foreign mount is never removed.
++source "$HERE/saturation_lib.sh"
++expect_eq "$(netns_ownership_outcome 1 999 tmpfs 1)" "preexisting" \
++  "D2: a pre-existing /run/netns mount is classified preexisting"
++expect_eq "$(netns_ownership_outcome 0 4242 tmpfs 0)" "owned" \
++  "D2: a mount created on an absent baseline is classified owned"
++d2_pre="$tmp/d2-pre.sh"
++cat > "$d2_pre" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++sat_diag() { :; }
++RESULTS_FILE="$tmp/d2-pre.tsv"; : > "\$RESULTS_FILE"
++NETNS_BASELINE_PRESENT=1; NETNS_BASELINE_MOUNT_ID=999; NETNS_BASELINE_FSTYPE=tmpfs; NETNS_BASELINE_DIR_PRESENT=1
++netns_mount_present() { return 0; }
++netns_mount_id() { echo 999; }
++netns_mount_fstype() { echo tmpfs; }
++UMOUNT_CALLED=0
++umount() { UMOUNT_CALLED=1; return 0; }
++OWNED_NETNS=()
++if cleanup_netns_mount; then echo "CLEANUP_OK"; else echo "CLEANUP_FAIL"; fi
++echo "UMOUNT_CALLED=\$UMOUNT_CALLED"
++grep -q 'netns_dir_cleanup.PASS' "\$RESULTS_FILE" && echo "LEFT_UNTOUCHED" || echo "NOT_PASS"
++EOF
++out="$(run_child "$d2_pre")"
++if printf '%s' "$out" | grep -qx 'CLEANUP_OK' \
++   && printf '%s' "$out" | grep -qx 'UMOUNT_CALLED=0' \
++   && printf '%s' "$out" | grep -qx 'LEFT_UNTOUCHED'; then
++  ok "D2: a pre-existing foreign /run/netns mount is verified untouched, never unmounted"
++else
++  bad "D2: a pre-existing foreign /run/netns mount was disturbed ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# ---------------------------------------------------------------------------
++# Round 9 D3: the staging step sets the executed probe to 0700 (from any safe
++# source mode), and sat_probe_call surfaces a real exec failure, never exit 0.
++# ---------------------------------------------------------------------------
++d3_src="$tmp/d3-src-probe"; printf '#!/bin/sh\nexit 0\n' > "$d3_src"; chmod 0400 "$d3_src"
++d3_dest="$tmp/d3-dest-probe"
++d3_stage="$tmp/d3-stage.sh"
++cat > "$d3_stage" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++if sat_stage_probe "$d3_src" "$d3_dest"; then echo "STAGE_OK"; else echo "STAGE_FAIL"; fi
++echo "MODE=\$(stat -c '%a' -- "$d3_dest" 2>/dev/null)"
++echo "BYTES=\$(cmp -s "$d3_src" "$d3_dest" && echo same || echo differ)"
++EOF
++out="$(run_child "$d3_stage")"
++if printf '%s' "$out" | grep -qx 'STAGE_OK' \
++   && printf '%s' "$out" | grep -qx 'MODE=700' \
++   && printf '%s' "$out" | grep -qx 'BYTES=same'; then
++  ok "D3: the staging step sets the executed probe to 0700 from a 0400 source"
++else
++  bad "D3: the staging step did not set 0700 ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++d3_mock="$tmp/d3-exit7"; printf '#!/bin/sh\nexit 7\n' > "$d3_mock"; chmod 0700 "$d3_mock"
++d3_exec="$tmp/d3-exec.sh"
++cat > "$d3_exec" <<EOF
++set -uo pipefail
++source "$HERE/saturation_lib.sh"
++SAT_LAB_ROOT="$tmp/d3-lab"; mkdir -p "\$SAT_LAB_ROOT"/{run,artifacts,logs}; chmod 0700 "\$SAT_LAB_ROOT"/{run,artifacts}
++SAT_DIAG_FILE="$tmp/d3-diag.tsv"; : > "\$SAT_DIAG_FILE"
++PROBE_TOOL="$d3_mock"; SAT_PROBE_TOOL_OK=1
++sat_probe_tool_reverify() { return 0; }
++if sat_probe_call t0 "$tmp/d3-out.json" >/dev/null 2>&1; then echo "CALL_OK"; else echo "CALL_REFUSED"; fi
++grep -q 'exit 7' "\$SAT_DIAG_FILE" && echo "REAL_EXIT" || echo "WRONG_EXIT"
++grep -q 'exit 0' "\$SAT_DIAG_FILE" && echo "SAW_EXIT0" || echo "NO_EXIT0"
++EOF
++out="$(run_child "$d3_exec")"
++if printf '%s' "$out" | grep -qx 'CALL_REFUSED' \
++   && printf '%s' "$out" | grep -qx 'REAL_EXIT' \
++   && printf '%s' "$out" | grep -qx 'NO_EXIT0'; then
++  ok "D3: sat_probe_call surfaces the real exec failure (exit 7), never success"
++else
++  bad "D3: sat_probe_call masked the real exec failure ($(printf '%s' "$out" | tr '\n' ' '))"
++fi
++
++# ---------------------------------------------------------------------------
++# Round 9 D4: a missing executed-identity.json is reported as a missing
++# artifact, not as "an artifact or executed identity changed". This is the pure
++# verdict helper `sat_postflight` uses; tested here because `sat_postflight`
++# itself lives in driver.sh (not sourceable) and the artifact SHA pins are
++# readonly.
++# ---------------------------------------------------------------------------
++# (behavioural D4 coverage is in test_shell.sh via sat_artifacts_verdict)
++
+ echo
+ if [ "$FAILS" -ne 0 ]; then
+   echo "$FAILS failure(s)"
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/test_shell.sh	2026-12-06 12:33:53.675081562 +0300
++++ tests/operator/guard-resilience/test_shell.sh	2026-12-08 23:24:05.919029152 +0300
+@@ -160,6 +160,37 @@
+   "staged: a group-writable file is refused when root"
+ expect_eq "$(sat_staged_file_decision 1 0 0 0757 0)" "world-writable" \
+   "staged: a world-writable file is refused when root"
++# Round 9 D3: the checker must reject a staged file without the execute bit.
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0)" "not-executable" \
++  "staged: a root-owned 0400 non-executable file is refused"
++expect_eq "$(sat_staged_file_decision 1 0 0 0644 0)" "not-executable" \
++  "staged: a 0644 non-executable file is refused"
++expect_eq "$(sat_staged_file_decision 1 0 0 0700 0)" "ok" \
++  "staged: a root-owned 0700 executable is ok"
++# The operator-supplied source need not be executable: the harness stages a 0700
++# copy and the staged copy is what must be executable. `require_exec=0` is the
++# source check only.
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0 0)" "ok" \
++  "staged: a source is accepted without the exec bit (harness stages 0700)"
++expect_eq "$(sat_staged_file_decision 1 0 0 0400 0 1)" "not-executable" \
++  "staged: a staged file is refused without the exec bit"
++
++# ---------------------------------------------------------------------------
++# Round 9 D4: a missing executed-identity.json must be reported as a missing
++# artifact, not as "an artifact or executed identity changed".
++# ---------------------------------------------------------------------------
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 0 0)" \
++  "FAIL executed identity artifact is missing: /lab/artifacts/executed-identity.json" \
++  "D4: a missing executed-identity.json is reported as missing (not changed)"
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 1 1)" \
++  "PASS executed binaries re-hashed and /proc identity matched" \
++  "D4: a present, matching identity is a PASS"
++expect_eq "$(sat_artifacts_verdict 0 /lab/artifacts/executed-identity.json 1 0)" \
++  "FAIL executed identity does not match the executed binary" \
++  "D4: a present, mismatching identity is a FAIL"
++expect_eq "$(sat_artifacts_verdict 1 /lab/artifacts/executed-identity.json 1 1)" \
++  "FAIL an artifact changed" \
++  "D4: a changed artifact is still reported as changed"
+ 
+ # ---------------------------------------------------------------------------
+ # Default caps are present and finite.

@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "guard-status-probe/1/measurement",
+  "title": "Hydra Guard read-only GetStatus measurement",
+  "description": "One successful transient GetStatus sample. Synthetic examples are named examples/synthetic-*.json and are not measurements.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "probe_protocol_version",
+    "observed_at",
+    "monotonic_elapsed_ms",
+    "request_socket_path",
+    "peer_euid",
+    "point",
+    "success",
+    "rpc",
+    "provenance",
+    "instance_id",
+    "expected_instance_id",
+    "instance_match",
+    "epoch_id",
+    "expected_epoch_id",
+    "epoch_match",
+    "mode",
+    "supported_inspection_modes",
+    "capability",
+    "capture",
+    "units"
+  ],
+  "properties": {
+    "probe_protocol_version": { "const": "guard-status-probe/1" },
+    "observed_at": {
+      "type": "string",
+      "description": "UTC RFC 3339 timestamp with millisecond precision.",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "monotonic_elapsed_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic elapsed time of the GetStatus RPC, in milliseconds."
+    },
+    "request_socket_path": {
+      "type": "string",
+      "description": "The approved Guard Unix socket path that was contacted."
+    },
+    "peer_euid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Effective uid of the probe (caller) process. This is the identity the Guard's own SO_PEERCRED check compares against allowed_core_uid; it is not an independent SO_PEERCRED measurement and not a server-side peer value."
+    },
+    "point": { "enum": ["t0", "t1", "t2"] },
+    "success": { "const": true },
+    "rpc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "code", "category"],
+      "properties": {
+        "status": { "const": "ok" },
+        "code": { "const": 0 },
+        "category": { "const": "ok" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job", "source", "probe_binary_sha256", "guard_build_version"],
+      "properties": {
+        "job": { "const": "guard-status-probe/1" },
+        "source": { "const": "sat1-guard-status-readonly" },
+        "probe_binary_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "guard_build_version": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._/+:-]*$"
+        }
+      }
+    },
+    "instance_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "description": "Guard instance id. The probe accepts only the identifier alphabet, matching the projection."
+    },
+    "expected_instance_id": {
+      "type": ["string", "null"],
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "instance_match": { "type": ["boolean", "null"] },
+    "epoch_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "description": "Spool epoch UUID as accepted by the probe's 8-4-4-4-12 hex check."
+    },
+    "expected_epoch_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "epoch_match": { "type": ["boolean", "null"] },
+    "mode": {
+      "enum": ["observe", "shadow", "fast", "strict_response", "unspecified", "none", "multiple"]
+    },
+    "supported_inspection_modes": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "enum": ["observe", "shadow", "fast", "strict_response", "unspecified"]
+      }
+    },
+    "capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kernel_available", "kernel_object_sha256", "abi_version", "tcx_probe"],
+      "properties": {
+        "kernel_available": { "type": "boolean" },
+        "kernel_object_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{64})?$",
+          "description": "Loaded object SHA-256, or empty when the kernel is unavailable. A Guard 'rejected:<code>' or 'load_failed:<error>' state is a measurement failure (status_kernel_rejected / status_kernel_load_failed) and is never emitted as a digest."
+        },
+        "abi_version": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "tcx_probe": { "enum": ["unspecified", "unsupported", "failed", "ok"] }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spool_epoch_id",
+        "durable",
+        "durable_sequence",
+        "acked_floor",
+        "spool_bytes",
+        "halted",
+        "degraded",
+        "dropped_events",
+        "loss",
+        "loss_truncated",
+        "loss_omitted_count"
+      ],
+      "properties": {
+        "spool_epoch_id": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "durable": { "type": "boolean" },
+        "durable_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "acked_floor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "spool_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "halted": { "type": "boolean" },
+        "degraded": { "type": "boolean" },
+        "dropped_events": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "loss": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_]{1,64}$" },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        },
+        "loss_truncated": { "type": "boolean" },
+        "loss_omitted_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["monotonic_elapsed_ms", "capture"],
+      "properties": {
+        "monotonic_elapsed_ms": { "const": "milliseconds" },
+        "capture": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["durable_sequence", "acked_floor", "spool_bytes", "dropped_events", "loss"],
+          "properties": {
+            "durable_sequence": { "const": "records" },
+            "acked_floor": { "const": "records" },
+            "spool_bytes": { "const": "bytes" },
+            "dropped_events": { "const": "events" },
+            "loss": { "const": "events" }
+          }
+        }
+      }
+    }
+  }
+}

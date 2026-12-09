@@ -1,0 +1,182 @@
+test_a_mismatched_sample_is_refused (test_round4_production.C1RealAckPins.test_a_mismatched_sample_is_refused) ... ok
+test_baseline_uses_the_real_ack_id_and_revision (test_round4_production.C1RealAckPins.test_baseline_uses_the_real_ack_id_and_revision) ... FAIL
+test_a_four_sample_case_is_accepted (test_round4_production.C2PerPathSequence.test_a_four_sample_case_is_accepted) ... ERROR
+test_a_wrong_sequence_file_is_refused (test_round4_production.C2PerPathSequence.test_a_wrong_sequence_file_is_refused) ... ERROR
+test_host_snapshot_is_the_14_entry_capture (test_round4_production.I10OrderingAndHost.test_host_snapshot_is_the_14_entry_capture) ... ok
+test_window_is_sampled_before_collector_release (test_round4_production.I10OrderingAndHost.test_window_is_sampled_before_collector_release) ... FAIL
+test_lab_root_precedes_positionals (test_round4_production.I3CompareArgOrder.test_lab_root_precedes_positionals) ... FAIL
+test_partial_cgroup_failure_is_removed (test_round4_production.I4PartialCgroupCleanup.test_partial_cgroup_failure_is_removed) ... FAIL
+test_state_is_kept_when_children_are_alive (test_round4_production.I5NoRemovalWhilePidsAlive.test_state_is_kept_when_children_are_alive) ... FAIL
+test_a_silent_accept_is_flagged (test_round4_production.I6DerivedFields.test_a_silent_accept_is_flagged) ... ERROR
+test_guard_result_fields_derive_from_history (test_round4_production.I6DerivedFields.test_guard_result_fields_derive_from_history) ... ERROR
+test_collector_observation_has_no_reconnect_bounded_duplicate (test_round4_production.I7NoDuplicateGate.test_collector_observation_has_no_reconnect_bounded_duplicate) ... ERROR
+test_a_sample_without_the_pinned_object_hash_is_ineligible (test_round4_production.I8ObjectAndNetns.test_a_sample_without_the_pinned_object_hash_is_ineligible) ... FAIL
+test_labnet_reports_a_real_freshness_flag (test_round4_production.I8ObjectAndNetns.test_labnet_reports_a_real_freshness_flag) ... ERROR
+test_burst_seconds_is_the_client_runtime (test_round4_production.I9BurstSeconds.test_burst_seconds_is_the_client_runtime) ... FAIL
+test_a_typed_probe_refusal_is_not_run (test_round4_production.NonBlocking.test_a_typed_probe_refusal_is_not_run) ... FAIL
+test_limits_samples_are_schema_validated (test_round4_production.NonBlocking.test_limits_samples_are_schema_validated) ... ERROR
+
+======================================================================
+ERROR: test_a_four_sample_case_is_accepted (test_round4_production.C2PerPathSequence.test_a_four_sample_case_is_accepted)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 140, in test_a_four_sample_case_is_accepted
+    ev = self._tree(Path(tmp))
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 122, in _tree
+    binding = bindings.make_binding(
+        run_id="m3-run-1", case=case, token=TOKEN,
+    ...<2 lines>...
+        case_uid=0, root_group=0, sample_sequences=seqs,
+        sample_digests=sample_digests)
+TypeError: make_binding() got an unexpected keyword argument 'sample_digests'
+
+======================================================================
+ERROR: test_a_wrong_sequence_file_is_refused (test_round4_production.C2PerPathSequence.test_a_wrong_sequence_file_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 147, in test_a_wrong_sequence_file_is_refused
+    ev = self._tree(Path(tmp), tamper=True)
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 122, in _tree
+    binding = bindings.make_binding(
+        run_id="m3-run-1", case=case, token=TOKEN,
+    ...<2 lines>...
+        case_uid=0, root_group=0, sample_sequences=seqs,
+        sample_digests=sample_digests)
+TypeError: make_binding() got an unexpected keyword argument 'sample_digests'
+
+======================================================================
+ERROR: test_a_silent_accept_is_flagged (test_round4_production.I6DerivedFields.test_a_silent_accept_is_flagged)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 245, in test_a_silent_accept_is_flagged
+    self.assertIs(rt._last_limits["guard_result"]["silent_downgrade"], True)
+                  ^^^^^^^^^^^^^^^
+AttributeError: 'ProductionRuntime' object has no attribute '_last_limits'
+
+======================================================================
+ERROR: test_guard_result_fields_derive_from_history (test_round4_production.I6DerivedFields.test_guard_result_fields_derive_from_history)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 230, in test_guard_result_fields_derive_from_history
+    data = rt._last_limits
+           ^^^^^^^^^^^^^^^
+AttributeError: 'ProductionRuntime' object has no attribute '_last_limits'
+
+======================================================================
+ERROR: test_collector_observation_has_no_reconnect_bounded_duplicate (test_round4_production.I7NoDuplicateGate.test_collector_observation_has_no_reconnect_bounded_duplicate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 254, in test_collector_observation_has_no_reconnect_bounded_duplicate
+    observation = rt._last_observation
+                  ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'ProductionRuntime' object has no attribute '_last_observation'
+
+======================================================================
+ERROR: test_labnet_reports_a_real_freshness_flag (test_round4_production.I8ObjectAndNetns.test_labnet_reports_a_real_freshness_flag)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 264, in test_labnet_reports_a_real_freshness_flag
+    self.assertIs(rt._lab["netns_fresh"], True)
+                  ~~~~~~~^^^^^^^^^^^^^^^
+KeyError: 'netns_fresh'
+
+======================================================================
+ERROR: test_limits_samples_are_schema_validated (test_round4_production.NonBlocking.test_limits_samples_are_schema_validated)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 350, in test_limits_samples_are_schema_validated
+    gate = next(g for g in result["gates"]
+                if g["name"] == "sample_schema")
+StopIteration
+
+======================================================================
+FAIL: test_baseline_uses_the_real_ack_id_and_revision (test_round4_production.C1RealAckPins.test_baseline_uses_the_real_ack_id_and_revision)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 53, in test_baseline_uses_the_real_ack_id_and_revision
+    self.assertEqual(
+    ~~~~~~~~~~~~~~~~^
+        argv[argv.index("--expect-applied-revision") + 1], "2")
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '1' != '2'
+- 1
++ 2
+
+
+======================================================================
+FAIL: test_window_is_sampled_before_collector_release (test_round4_production.I10OrderingAndHost.test_window_is_sampled_before_collector_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 304, in test_window_is_sampled_before_collector_release
+    self.assertNotIn("case_exception", names, names.get("case_exception"))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'case_exception' unexpectedly found in {'host_root': {'name': 'host_root', 'status': 'PASS', 'detail': {}}, 'host_glibc': {'name': 'host_glibc', 'status': 'PASS', 'detail': {}}, 'host_cgroup_v2': {'name': 'host_cgroup_v2', 'status': 'PASS', 'detail': {}}, 'host_memory_bound': {'name': 'host_memory_bound', 'status': 'PASS', 'detail': {}}, 'host_swap_zero': {'name': 'host_swap_zero', 'status': 'PASS', 'detail': {}}, 'host_cpu_bound': {'name': 'host_cpu_bound', 'status': 'PASS', 'detail': {}}, 'host_headroom': {'name': 'host_headroom', 'status': 'PASS', 'detail': {}}, 'host_no_docker_conflict': {'name': 'host_no_docker_conflict', 'status': 'PASS', 'detail': {}}, 'host_route_table_unchanged': {'name': 'host_route_table_unchanged', 'status': 'PASS', 'detail': {}}, 'host_netns_fresh': {'name': 'host_netns_fresh', 'status': 'PASS', 'detail': {}}, 'host_probe_identity': {'name': 'host_probe_identity', 'status': 'PASS', 'detail': {}}, 'host_frozen_pins': {'name': 'host_frozen_pins', 'status': 'PASS', 'detail': {}}, 'service_allowlist': {'name': 'service_allowlist', 'status': 'PASS', 'detail': {'problems': [], 'service': {'interface': 'lab0', 'address': '192.0.2.10', 'transport': 'udp', 'port': 21090, 'service_id': 'guard-udp'}}}, 'sequence_allocation': {'name': 'sequence_allocation', 'status': 'PASS', 'detail': {'expected': 0, 'actual': 0}}, 'tiny_queue_config': {'name': 'tiny_queue_config', 'status': 'PASS', 'detail': {'queue': {'queue_bytes': 65536, 'queue_records': 16}, 'expected': {'queue_bytes': 65536, 'queue_records': 16}}}, 'mirror_worker_profile': {'name': 'mirror_worker_profile', 'status': 'PASS', 'detail': {'workers': 1, 'mirror_trust_workers': 1, 'note': 'mirror_trust.workers is validated but unused by the engine; it is not a worker-liveness or hard-ceiling claim'}}, 'capture_spool_quota': {'name': 'capture_spool_quota', 'status': 'PASS', 'detail': {'spool_quota_bytes': 67108864}}, 'case_exception': {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'SampleError', 'reason': "policy 'policy-A' is not in the sample", 'sequence_exhausted': False}}, 'cleanup_verified': {'name': 'cleanup_verified', 'status': 'PASS', 'detail': {'schema': 'guard-mirror-saturation-cleanup-v1', 'ok': True, 'problems': [], 'checked_after_children_stopped': True, 'symlink_or_traversal_refused': True, 'rm_failure_preserves_private_evidence': False, 'sigkill_crash_cleanup_guarantee': False, 'independently_verified': True, 'cleanup': {'ok': True, 'cleanup_attempted': True, 'children_stopped': {'ok': True, 'results': [{'ok': True, 'reason': 'terminated', 'pid': 3001}, {'ok': True, 'reason': 'terminated', 'pid': 3003}, {'ok': True, 'reason': 'already_gone', 'pid': 3004}, {'ok': True, 'reason': 'already_gone', 'pid': 3005}, {'ok': True, 'reason': 'terminated', 'pid': 3006}]}, 'collector_stops': [{'ok': True, 'reason': 'terminated', 'pid': 3002}], 'labnet': {'ok': True, 'commands': [{'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-s'], 'returncode': 0}, {'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-c'], 'returncode': 0}], 'scope_removed': True}, 'removed': {'ok': True, 'removed': ['/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/core/core.sqlite3', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/core/jwt.pem', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/core/snapshot.json', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/guard/guard.toml', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/guard/last-good.json', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/lab-marker', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/bin/guard-mirror-status-probe', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/A.sock', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/B.sock', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/stats.json', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/release', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/echo-ready', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/traffic-progress', '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/collector/traffic-result'], 'failures': []}, 'markers_removed': True, 'evidence_preserved': True, 'verify': {'lab_root': '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206', 'marker': '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-run-20261206/lab-marker', 'owned_pids_before': [{'pid': 3001, 'starttime': '3001', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3003, 'starttime': '3003', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3004, 'starttime': '3004', 'exe': '/frozen/core', 'netns_inode': 7}, {'pid': 3005, 'starttime': '3005', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3006, 'starttime': '3006', 'exe': '/frozen/core', 'netns_inode': 7}], 'rm_result': {'ok': True}, 'evidence_root': '/tmp/m3-r4-e5_qahml/hydra-mirror-saturation-evidence-run-20261206'}}}}, 'evidence_sanitized_before_export': {'name': 'evidence_sanitized_before_export', 'status': 'PASS', 'detail': {'ok': True, 'removed': [], 'redacted': [], 'errors': [], 'fail_closed': True, 'ran_before_export': True}}, 'host_attested_after_cleanup': {'name': 'host_attested_after_cleanup', 'status': 'PASS', 'detail': {'problems': [], 'ok': True}}, 'evidence_export_private_metadata_only': {'name': 'evidence_export_private_metadata_only', 'status': 'PASS', 'detail': {'ok': True, 'rows': 1, 'whole_db_copied': False, 'private_auth_fields_included': False, 'source': 'captured_while_core_alive'}}, 'binding_recorded': {'name': 'binding_recorded', 'status': 'NOT RUN', 'detail': {'reason': 'case produced no acceptable samples'}}} : {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'SampleError', 'reason': "policy 'policy-A' is not in the sample", 'sequence_exhausted': False}}
+
+======================================================================
+FAIL: test_lab_root_precedes_positionals (test_round4_production.I3CompareArgOrder.test_lab_root_precedes_positionals)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 163, in test_lab_root_precedes_positionals
+    self.assertEqual(argv[3], "--lab-root")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '/tmp/m3-r4-173843oz/hydra-mirror-saturati[56 chars]line' != '--lab-root'
+- /tmp/m3-r4-173843oz/hydra-mirror-saturation-evidence-run-20261206/raw/host-before-saturation-baseline
++ --lab-root
+
+
+======================================================================
+FAIL: test_partial_cgroup_failure_is_removed (test_round4_production.I4PartialCgroupCleanup.test_partial_cgroup_failure_is_removed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 193, in test_partial_cgroup_failure_is_removed
+    self.assertFalse(scope_dir.exists(),
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+                     "partial cgroup scope leaked")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false : partial cgroup scope leaked
+
+======================================================================
+FAIL: test_state_is_kept_when_children_are_alive (test_round4_production.I5NoRemovalWhilePidsAlive.test_state_is_kept_when_children_are_alive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 212, in test_state_is_kept_when_children_are_alive
+    self.assertTrue(staged.exists(),
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+                    "owned state was removed while PIDs were alive")
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : owned state was removed while PIDs were alive
+
+======================================================================
+FAIL: test_a_sample_without_the_pinned_object_hash_is_ineligible (test_round4_production.I8ObjectAndNetns.test_a_sample_without_the_pinned_object_hash_is_ineligible)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 273, in test_a_sample_without_the_pinned_object_hash_is_ineligible
+    self.assertFalse(verdict["approved"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_burst_seconds_is_the_client_runtime (test_round4_production.I9BurstSeconds.test_burst_seconds_is_the_client_runtime)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 284, in test_burst_seconds_is_the_client_runtime
+    self.assertNotIn("case_exception", names, names.get("case_exception"))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'case_exception' unexpectedly found in {'host_root': {'name': 'host_root', 'status': 'PASS', 'detail': {}}, 'host_glibc': {'name': 'host_glibc', 'status': 'PASS', 'detail': {}}, 'host_cgroup_v2': {'name': 'host_cgroup_v2', 'status': 'PASS', 'detail': {}}, 'host_memory_bound': {'name': 'host_memory_bound', 'status': 'PASS', 'detail': {}}, 'host_swap_zero': {'name': 'host_swap_zero', 'status': 'PASS', 'detail': {}}, 'host_cpu_bound': {'name': 'host_cpu_bound', 'status': 'PASS', 'detail': {}}, 'host_headroom': {'name': 'host_headroom', 'status': 'PASS', 'detail': {}}, 'host_no_docker_conflict': {'name': 'host_no_docker_conflict', 'status': 'PASS', 'detail': {}}, 'host_route_table_unchanged': {'name': 'host_route_table_unchanged', 'status': 'PASS', 'detail': {}}, 'host_netns_fresh': {'name': 'host_netns_fresh', 'status': 'PASS', 'detail': {}}, 'host_probe_identity': {'name': 'host_probe_identity', 'status': 'PASS', 'detail': {}}, 'host_frozen_pins': {'name': 'host_frozen_pins', 'status': 'PASS', 'detail': {}}, 'service_allowlist': {'name': 'service_allowlist', 'status': 'PASS', 'detail': {'problems': [], 'service': {'interface': 'lab0', 'address': '192.0.2.10', 'transport': 'udp', 'port': 21090, 'service_id': 'guard-udp'}}}, 'sequence_allocation': {'name': 'sequence_allocation', 'status': 'PASS', 'detail': {'expected': 0, 'actual': 0}}, 'tiny_queue_config': {'name': 'tiny_queue_config', 'status': 'PASS', 'detail': {'queue': {'queue_bytes': 65536, 'queue_records': 16}, 'expected': {'queue_bytes': 65536, 'queue_records': 16}}}, 'mirror_worker_profile': {'name': 'mirror_worker_profile', 'status': 'PASS', 'detail': {'workers': 1, 'mirror_trust_workers': 1, 'note': 'mirror_trust.workers is validated but unused by the engine; it is not a worker-liveness or hard-ceiling claim'}}, 'capture_spool_quota': {'name': 'capture_spool_quota', 'status': 'PASS', 'detail': {'spool_quota_bytes': 67108864}}, 'case_exception': {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'SampleError', 'reason': "policy 'policy-A' is not in the sample", 'sequence_exhausted': False}}, 'cleanup_verified': {'name': 'cleanup_verified', 'status': 'PASS', 'detail': {'schema': 'guard-mirror-saturation-cleanup-v1', 'ok': True, 'problems': [], 'checked_after_children_stopped': True, 'symlink_or_traversal_refused': True, 'rm_failure_preserves_private_evidence': False, 'sigkill_crash_cleanup_guarantee': False, 'independently_verified': True, 'cleanup': {'ok': True, 'cleanup_attempted': True, 'children_stopped': {'ok': True, 'results': [{'ok': True, 'reason': 'terminated', 'pid': 3001}, {'ok': True, 'reason': 'terminated', 'pid': 3003}, {'ok': True, 'reason': 'already_gone', 'pid': 3004}, {'ok': True, 'reason': 'already_gone', 'pid': 3005}, {'ok': True, 'reason': 'terminated', 'pid': 3006}]}, 'collector_stops': [{'ok': True, 'reason': 'terminated', 'pid': 3002}], 'labnet': {'ok': True, 'commands': [{'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-s'], 'returncode': 0}, {'argv': ['ip', 'netns', 'del', 'hydra-m3-run-20261206-c'], 'returncode': 0}], 'scope_removed': True}, 'removed': {'ok': True, 'removed': ['/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/core/core.sqlite3', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/core/jwt.pem', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/core/snapshot.json', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/guard/guard.toml', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/guard/last-good.json', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/lab-marker', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/bin/guard-mirror-status-probe', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/A.sock', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/B.sock', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/stats.json', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/release', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/echo-ready', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/traffic-progress', '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/collector/traffic-result'], 'failures': []}, 'markers_removed': True, 'evidence_preserved': True, 'verify': {'lab_root': '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206', 'marker': '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-run-20261206/lab-marker', 'owned_pids_before': [{'pid': 3001, 'starttime': '3001', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3003, 'starttime': '3003', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3004, 'starttime': '3004', 'exe': '/frozen/core', 'netns_inode': 7}, {'pid': 3005, 'starttime': '3005', 'exe': 'ip', 'netns_inode': 7}, {'pid': 3006, 'starttime': '3006', 'exe': '/frozen/core', 'netns_inode': 7}], 'rm_result': {'ok': True}, 'evidence_root': '/tmp/m3-r4-2olu6p4z/hydra-mirror-saturation-evidence-run-20261206'}}}}, 'evidence_sanitized_before_export': {'name': 'evidence_sanitized_before_export', 'status': 'PASS', 'detail': {'ok': True, 'removed': [], 'redacted': [], 'errors': [], 'fail_closed': True, 'ran_before_export': True}}, 'host_attested_after_cleanup': {'name': 'host_attested_after_cleanup', 'status': 'PASS', 'detail': {'problems': [], 'ok': True}}, 'evidence_export_private_metadata_only': {'name': 'evidence_export_private_metadata_only', 'status': 'PASS', 'detail': {'ok': True, 'rows': 1, 'whole_db_copied': False, 'private_auth_fields_included': False, 'source': 'captured_while_core_alive'}}, 'binding_recorded': {'name': 'binding_recorded', 'status': 'NOT RUN', 'detail': {'reason': 'case produced no acceptable samples'}}} : {'name': 'case_exception', 'status': 'FAIL', 'detail': {'type': 'SampleError', 'reason': "policy 'policy-A' is not in the sample", 'sequence_exhausted': False}}
+
+======================================================================
+FAIL: test_a_typed_probe_refusal_is_not_run (test_round4_production.NonBlocking.test_a_typed_probe_refusal_is_not_run)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round4/r4-prefix-replay/test_round4_production.py", line 339, in test_a_typed_probe_refusal_is_not_run
+    self.assertEqual(result["verdict"], runner.NOT_RUN)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'NOT RUN'
+- FAIL
++ NOT RUN
+
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.178s
+
+FAILED (failures=8, errors=7)

@@ -1,5 +1,19 @@
 # CTF sandbox worklog — Streams workspace, team1 capture, telemetry loss
 
+> **Current-state notice — 2026-12-01.** The code baseline is now **`ff6a2ae`** (`ff6a2aeadea747b3d0e141eedb7eabe2fad5242e`, local `HEAD` equals `origin/main`), verified in [multi-backend-baseline.md](multi-backend-baseline.md). This ledger's snapshot below is 2026-11-28 at `c253b7b` and stays as written.
+>
+> **Corrections to retained entries** (history is not rewritten):
+> 1. The UI workspace fix and the UTF-8 density fix, listed in §1 and §8 as "uncommitted, unbuilt, unverified", are **committed in `c080b70`**; `utf8_density.rs`, `workspaceState.ts`, `workspace-state.test.ts` and `utf8_dense_telemetry.py` are tracked.
+> 2. §7's "no GREEN evidence exists for either fix" is superseded **only for the Rust unit half**: `cargo test -p hydra-protocol-runtime --test utf8_density` ran 9/9 green in the baseline pass (§4.2 of that report). The e2e half (`utf8_dense_telemetry.py`) remains **NOT RUN**.
+> 3. Nothing in §5 or §9 is retracted: production telemetry loss is still not proven fixed, and the 128-flow D5/D7 failure is not resolved. A 2026-11-29 capture-gate run at `ff6a2ae` passed at 128 flows, but the same harness also recorded a 36-error failure at 128 flows, so the behaviour is **intermittent and unproven**, not fixed (Appendix A). That gate is `visible_traffic`, not `utf8_dense_telemetry`, so it says nothing about the telemetry-loss fix.
+> 4. §2's "two permanent processes only" describes the pre-amendment product. ADR-041 now allows an optional `hydra-guard` data plane, with Core plus exactly one data plane as the default; no Guard code exists yet.
+>
+> **Evidence actually produced by the baseline pass** (its host: 8 CPUs / 31 GiB, not the 2 vCPU / 2 GiB target): `fmt` clean, architecture and contract checks pass, `cargo check --workspace --all-targets` pass with warnings, **clippy fails at `ff6a2ae`** on two dead-code helpers from `38dc63b`, selected non-network unit modules 829 passed / 1 ignored / 1 flaky, frontend typecheck and 224 unit tests pass. Every e2e, browser, performance and 128-flow run was **NOT RUN** by the baseline pass. CI for `ff6a2ae` is run 46489194045, red at clippy; the last green is 45287978955 (`c253b7b`), with no run between them, so no e2e gate in `74c2797..ff6a2ae` has CI evidence. A separate 2026-11-29 agent-reported gate did run `visible_traffic` and the release e2e on release binaries rebuilt from `ff6a2ae`; its durable numbers are in Appendix A. It is historical, not freshly reproduced, not CI-provenance and not a 2 GiB-constrained whole-machine result.
+>
+> **Runtime verification: team1-only under a dated operator restriction, and NOT RUN.** The current operator instruction (2026-12-01, recorded in [multi-backend-progress.md](multi-backend-progress.md) §1) forbids local Hydra/capture/e2e runs for this work window and allows runtime/network verification only on the team1 VM `10.58.57.1`; it is a session execution constraint, not permanent architecture. [multi-backend-team1-preflight.md](multi-backend-team1-preflight.md) records `10.58.57.1` reachable with a verified ED25519 host key, three public-key rejections, and no password auth because the only password-capable channel (`ssh-mcp`) does not verify host keys. No remote command or write occurred, so every runtime gate remains **NOT RUN**.
+>
+> **Amendment context:** [ADR-041](adr/ADR-041-multi-backend-network-plane.md) (DECISIONS041) and [multi-backend-progress.md](multi-backend-progress.md). No Guard, eBPF or mirroring code exists yet.
+
 Snapshot date: **2026-11-28** (documentation-only pass). Repository: `/home/Technik12345/vscodeprojects/ad-hydra`,
 branch `main`, `HEAD` = `c253b7b6a6897e70db5d16f012bd9a33d2445e83` (2026-11-24T02:20:33+03:00).
 
@@ -306,3 +320,64 @@ authoritative on its own — the inline figures above are the durable record.
 Procedural memory (not project code): the default-profile `hydra-capture-verification` skill now references
 telemetry-loss, framing-regression tests and Streams workspace verification; `vue-frontend` references
 test-environment isolation. These are notes for future sessions, not repository commits.
+
+## Appendix A — 2026-11-29 capture gate report (agent-reported, outside the repository)
+
+**Provenance and status of this appendix.** On 2026-12-01 a later documentation pass read an external gate
+report and its machine artifacts and copied only aggregate, non-secret findings here, because the report lives
+outside version control and may be pruned. Source paths at the time of reading:
+
+- Summary: `/tmp/opencode/gate-reason-set-and-latency.md` (11,079 bytes, mtime 2026-11-29 20:17).
+- Mixed capture matrix: `/tmp/opencode/fh-logs/perf.json/report.json` (`status: pass`, `kind:
+  capture-performance-matrix`, `profile: release`, elapsed 133.598 s, started 2026-11-29T17:13:39Z).
+- Release e2e: `/tmp/opencode/visible-traffic/20261129T171544Z-e2e-release/report.json` (`status: pass`,
+  76.891 s, 22/22 checks, `failed_names: []`).
+- Prior failing attempt: `/tmp/opencode/rs-logs/perf.json/report.json` (`status: failed`, 36 errors).
+
+This is **historical agent-reported evidence**. It was **not** produced by the multi-backend baseline pass, was
+**not** re-run by the documentation pass that copied it, has **no CI run** behind it, and is **not an immutable
+frozen-release gate**. The JSON provenance records a fresh release build from `/tmp/opencode/final-head` with
+`newest_source = apps/hydra-core/src/main.rs`, but it carries **no commit field and no binary hash**; the commit
+mapping (`BASE 38dc63b` → parent `186511e` → `HEAD ff6a2ae`) and the binary hashes come from the markdown
+summary alone.
+
+**Commit context (as reported).** `BASE = 38dc63bba0d6e95919b9a127b9ccd85c55aab0db`,
+parent `186511e71dfc49fd143352b8e8d154e1f6f2b8d8`, `HEAD = ff6a2aeadea747b3d0e141eedb7eabe2fad5242e`.
+Only `tests/performance/visible_traffic.py` was committed (+276/−62); no product source, fixture, config or
+contract was changed by that commit. Reported binary SHA256 (markdown only):
+`hydra-core 57976866da147670a6377e1df1fa792e8b8b125013a2cff437104e41733b7c8c`,
+`hydra-proxy ed329338de0930524a71100e8f097306b3caf6ca4c0b5a00a32b2d8f4cfd48f2`.
+
+**Resource bound actually applied.** The harness pinned each child to CPUs `[0,1]` and set a per-child
+`RLIMIT_AS` of 2 GiB, but the session cgroup was `memory_max=max`, `cpu_max=max`. The report's own condition
+block states that **no global 2 GiB / 2 vCPU bound is claimed**, and that the two-process fixture therefore had a
+4 vCPU / 4 GiB ceiling in total. Do not cite these numbers as 2 vCPU / 2 GiB target evidence.
+
+| Result (passing run at `ff6a2ae`) | Value |
+| --- | --- |
+| Mixed requests / errors | **54,721 / 0** |
+| Relayed bytes in the mixed phase | 2,740,647,877 |
+| Matrix | **15/15 cells**, 0 failures |
+| Release e2e | **22/22 checks**, 76.9 s |
+| Peak combined RSS | 375,099,392 B ≈ **357.7 MiB** (harness bound 2,048 MiB, per-child `RLIMIT_AS`) |
+| Arrival latency, 1 / 16 / 64 / 128 flows | 4.281 / 10.609 / 12.048 / **13.139 s** |
+| Asserted latency bounds | median ≤ 15 s (observed 11.33 s), per-level ceiling ≤ 60 s (worst 13.14 s), 90 s wait budget |
+| Coverage of 120 probe messages | visible 8, explicitly unavailable 112 (`store_evicted`), silently empty **0**, legitimately empty 0, flows without rows **0**, unknown reasons `[]` |
+| Reason set | 55 enumerated reasons, each with `file:line` provenance |
+| Retention depth | 9,041 messages, 268,239,590 B of 268,435,456 (99.93 %), 4.987 s of load |
+| Segment integrity | 4/4 verified (row `prefix_len` equals exact relayed byte count) |
+
+**Prior failing attempt (same harness, reported at `BASE 38dc63b`).** `status: failed`, 57,388 requests,
+**36 client errors** in 135.032 s, all reported at `workers=128`:
+`backend_record/MissingRecord 22`, `exchange/ConnectionResetError 10`, `receive_timeout/TimeoutError 3`,
+`verify/PayloadMismatch 1`. Coverage in that attempt still reported `silently_empty 0`, `flows_without_rows 0`,
+`unknown_reasons []`. The summary states an immediate retry on identical binaries passed, and a third run at
+`ff6a2ae` passed, and attributes the errors to a pre-existing 128-concurrency fixture/relay flake rather than to
+the committed harness change. That attribution is **the report's**, not independently verified here.
+
+**What this appendix does not establish.** It does not prove the UTF-8 telemetry-loss fix (the gate is
+`visible_traffic`, not `utf8_dense_telemetry`); it does not prove sustained-load or 1 h soak behaviour
+(`soak_1h`, `queue_full`, `store_full`, `tmpfs_disk_full` are listed as not measured); it does not make
+128-flow zero-error behaviour deterministic; it does not replace a CI or team1 run; and it does not prove
+anything about the multi-backend amendment, Guard, eBPF or mirroring, none of which existed at that commit.
+

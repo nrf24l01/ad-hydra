@@ -1,0 +1,383 @@
+ok   config: rendered shape is valid
+ok   config: spool_quota_bytes is the 8 MiB minimum
+ok   config: history_bytes is the 1 MiB minimum
+ok   config: max_flows is 256
+ok   config: preview_bytes is 128
+ok   config: mirror is disabled
+ok   config: same-uid lab uses 0600
+ok   config: allowed_core_uid is the lab uid
+ok   config: allowed_core_uid matches the lab uid explicitly
+ok   config: a different lab uid is refused
+ok   config: a non-minimum quota is rejected
+ok   snapshot: the Core snapshot is valid
+ok   snapshot: revision is 1
+ok   snapshot: service id
+ok   snapshot: transport udp
+ok   snapshot: backend kind guard
+ok   snapshot: service port
+ok   snapshot: observe mode
+ok   snapshot: no proxy listener
+ok   snapshot: no proxy upstream
+ok   snapshot: a proxy backend is rejected
+ok   snapshot: a different port is rejected
+ok   I-6: an unknown service key is rejected
+ok   I-6: an unknown backend key is rejected
+ok   caps: 20MiB parses
+ok   caps: 1MiB parses
+ok   caps: plain bytes parse
+ok   caps: garbage size refused
+ok   caps: negative size refused
+ok   caps: the SAT-1 caps are accepted
+ok   caps: over-cap max_packets refused
+ok   caps: missing max_packets refused
+ok   caps: over-cap payload refused
+ok   caps: missing payload refused
+ok   caps: over-cap max_rate refused
+ok   caps: missing max_rate refused
+ok   caps: over-cap max_seconds refused
+ok   caps: missing max_seconds refused
+ok   caps: over-cap max_bytes refused
+ok   caps: missing max_bytes refused
+ok   caps: an unbounded zero rate is refused
+ok   argv: interpreter and script
+ok   argv: send mode
+ok   argv: --max-packets is 30000
+ok   argv: --payload is 512
+ok   argv: --max-rate is 750
+ok   argv: --max-seconds is 60
+ok   argv: --max-bytes is 20971520
+ok   target: the lab server is allowed
+ok   target: the lab client is allowed
+ok   target: an arbitrary host is refused
+ok   target: a neighbouring subnet is refused
+ok   digest: aggregate is order independent
+ok   digest: payload sensitive
+ok   crc32c: standard check vector
+ok   crc32c: empty input is 0
+ok   spool: durable_seq is read from the nested state
+ok   spool: holes_complete is read
+ok   spool: epoch is read
+ok   spool: a wrong CRC32C is refused
+ok   spool: a tampered state is refused
+ok   spool: bool durable_seq is refused
+ok   spool: wrong envelope version refused
+ok   spool: missing state object refused
+ok   spool: oversized state refused
+ok   spool: acked_floor above resolved refused
+ok   spool: an inverted hole range refused
+ok   I-7: an unknown state field is rejected
+ok   I-7: a non-UUID epoch is rejected
+ok   loss: quota classified
+ok   loss: queue classified
+ok   loss: no admission loss
+ok   loss: quota preferred over queue
+ok   ack: below durable is within
+ok   ack: equal durable
+ok   ack: above durable is a violation
+ok   ack: missing ack is not within
+ok   pressure: quota_full observes pressure
+ok   pressure: 90 percent observes pressure
+ok   pressure: low bytes is not pressure
+ok   monotonic: two measured points are provable
+ok   monotonic: one point is unprovable
+ok   monotonic: a decrease fails
+ok   monotonic: boolean refused
+ok   cgroup: three clean points pass
+ok   cgroup: a post-burst OOM fails
+ok   cgroup: a missing post sample is not a pass
+ok   cgroup: no sample is not a pass
+ok   cgroup: a string counter fails
+ok   case: every required SAT-1 gate is emitted
+ok   case: a green evidence set passes every gate
+ok   case: queue-full diagnostic is NOT RUN when only quota pressure occurred
+ok   case: channel backpressure is never claimed
+ok   I-8: diagnostics are NOT in the required rows
+ok   case: the probe-backed reset diagnostic is PASS when the probe is present
+ok   case: no quota exhaustion is NOT RUN
+ok   case: no quota exhaustion is INCONCLUSIVE
+ok   C8: non-empty holes fail the no-semantic-hole gate
+ok   C8: an unknown loss reason fails
+ok   C8: a cross-epoch loss row fails
+ok   C8: a spool_gap row fails
+ok   C4: a missing post cgroup sample fails
+ok   C6: a pre-drain peak above the bound fails
+ok   C6: no pre-drain peak sample is NOT RUN
+ok   C3: a missing Core snapshot fails the config gate
+ok   I1: readiness without attachment evidence is NOT RUN
+ok   I1: a detached ingress fails readiness
+ok   I5: an incomplete scan is NOT RUN
+ok   identity: a foreign instance_id fails
+ok   recovery: an unobserved increase is NOT RUN
+ok   ack: a missing ack is NOT RUN
+ok   C5: without the probe the monotonic gate is NOT RUN
+ok   C5: without the probe the case is INCONCLUSIVE
+ok   C5: a decreasing probe counter fails
+ok   C5: a wrong-epoch probe fails
+ok   C5: a T0 sample after the burst fails
+ok   I-2: a changed cgroup identity fails
+ok   I-2: a missing cgroup identity fails
+ok   I-2: swap enabled at T2 fails
+ok   I-7: a loss row for another service fails
+ok   pagination: 101 flows complete
+ok   pagination: all 101 flows are read
+ok   pagination: a second-page out-of-scope flow is seen
+ok   pagination: every next page uses `after`
+ok   pagination: `cursor=` is never used
+ok   pagination: an endless page stream is incomplete
+ok   pagination: an incomplete scan makes no capture claim
+ok   C2: the production-shaped peak (started before burst) passes
+ok   C2: a pre-burst start reports complete_window coverage
+ok   C2: a post-burst sampler is reported as partial, not a bound
+ok   C2: a late sampler that misses the load window is refused
+ok   C2: a pre-burst start with no pre-burst sample is refused
+ok   C2: missing sample-coverage counters are refused
+ok   C2: an inverted sampler window is refused
+ok   C2: a burst start after the sampler end is refused
+ok   C2: no sample during the burst is refused
+ok   C2: the green evidence passes the bound with the production shape
+ok   D6: the derived per-flow allowance covers a 15,429-message flow
+ok   D6: the derived allowance never exceeds the global page bound
+ok   D6: without an observed sequence the conservative floor applies (fail-closed)
+ok   D6: the production-shaped scope completes
+ok   D6: every message of the production-shaped scope is scanned
+ok   D6: no flow is left unscanned on the production shape
+ok   D6: nothing out of scope was captured in the production shape
+ok   D6: the summary records the derived allowance it used
+ok   D6: sat_out_of_scope_untouched can PASS on a complete production scan
+ok   D6: a flow beyond the derived allowance is incomplete, not a short-scan PASS
+ok   D6: the over-allowance flow is reported unscanned
+ok   D6: an incomplete scan makes no capture claim
+ok   D6: an incomplete scan keeps the gate NOT RUN
+ok   D6: an enormous durable sequence is capped by MAX_TOTAL_MESSAGE_PAGES
+ok   D6: the global page bound still fails closed
+ok   D6: an out-of-scope flow port is still detected
+ok   D6: a captured out-of-scope flow still FAILs the gate
+ok   D6: the marker in a message preview is still detected
+ok   D6: an empty scope completes with captured=False
+ok   D6: an exceeded wall-clock budget fails closed
+ok   D6: the budget failure names the budget
+ok   I-C2: a late sampler ending before the burst end is refused
+ok   I-C2: the late sampler is not labelled complete_window
+ok   I-C2: a post-burst start is never labelled complete_window
+ok   I-C2: a pre-burst start that ends before the burst end is refused
+ok   I-C2: a complete window covering the real burst end passes
+ok   I-C2: without a real burst end the bound cannot be proven
+ok   I-C2: the bounded gate is NOT RUN for a partial-coverage sampler
+ok   I-C2: the bounded-gate reason states the coverage limitation
+ok   I-C2: a partial-coverage peak makes the case INCONCLUSIVE
+ok   I-C2: a complete-window peak passes the bound
+ok   I-C2: the bounded-gate reason names complete_window coverage
+ok   I3: a correct sub-second ordering passes
+ok   I3: a t1 after core_start in the same second fails
+ok   I3: a reversed burst window fails
+ok   I3: missing event times is NOT RUN
+ok   I-I2: the exact owned base is accepted
+ok   I-I2: a trailing slash is canonicalised away
+ok   I-I2: base with localhost DNS is refused
+ok   I-I2: base with the wrong (default) port is refused
+ok   I-I2: base with a different loopback port is refused
+ok   I-I2: base with a fragment is refused
+ok   I-I2: base with a non-empty base path is refused
+ok   I-I2: base with a query is refused
+ok   I-I2: base with embedded credentials is refused
+ok   I-I2: base with https is refused
+ok   I-I2: base with IPv6 is refused
+ok   I-I2: base with a missing port is refused
+ok   I-I2: base with traversal is refused
+ok   I-I2: the legitimate request path /api/v1/auth/login is allowed
+ok   I-I2: the legitimate request path /api/v1/system/guard is allowed
+ok   I-I2: the legitimate request path /api/v1/traffic/flows?limit=100&after=7 is allowed
+ok   I-I2: the legitimate request path /api/v1/traffic/flows/abc/messages?limit=100 is allowed
+ok   I-I2: request URL with a wrong port is refused
+ok   I-I2: request URL with localhost is refused
+ok   I-I2: request URL with a non-API path is refused
+ok   I-I2: request URL with a fragment is refused
+ok   I-I2: request URL with a foreign host is refused
+ok   I-I2: a request on a different port than the owned port is refused
+ok   I-I2: a refused request never reaches the opener
+ok   I-I2: an owned-port request succeeds through the opener
+ok   I-I2: the opener saw exactly the validated URL
+ok   I2: the opener ignores every environment proxy (no active proxy handler)
+ok   I2: the environment really did set a proxy (test precondition)
+ok   I2: a redirect to an attacker URL is refused
+ok   I2: a non-http scheme is refused
+ok   I2: a non-loopback host is refused
+ok   I2: embedded credentials is refused
+ok   I2: a loopback http URL on the owned port is accepted
+ok   I2: a refused URL never reaches the opener
+ok   I2: the opener was not called for a refused URL
+ok   I2: an opener error becomes a typed ApiError
+ok   probe: t0 round-trips through the validator
+ok   probe: t1 round-trips through the validator
+ok   probe: t2 round-trips through the validator
+ok   probe: the tool's synthetic t0 example validates
+ok   probe: the merged series carries the pinned candidate hash
+ok   probe: the merged series has all three points
+ok   probe: a flat `schema` field is rejected
+ok   probe: a missing nested capture is rejected
+ok   probe: an unknown top-level field is rejected
+ok   probe: a bad self-hash is rejected
+ok   probe: a wrong job attribution is rejected
+ok   probe: success=false is rejected
+ok   probe: a non-zero rpc code is rejected
+ok   probe: a non-UUID spool epoch is rejected
+ok   probe: a malformed loss key is rejected
+ok   probe: a boolean dropped_events is rejected
+ok   probe: a wrong unit is rejected
+ok   probe: a non-approved kernel object is rejected
+ok   probe: a failed tcx probe is rejected
+ok   probe: a non-OBSERVE mode is rejected
+ok   probe: t1 with a truncated loss map is rejected
+ok   probe: t2 with a truncated loss map is rejected
+ok   probe: t0 must not carry expectation pins
+ok   probe: t1 with instance_match=false is rejected
+ok   probe: a different instance across points is rejected
+ok   probe: a superseded binary hash is rejected
+ok   probe: a truncated point breaks the series
+ok   probe: a loss reason that disappears at t2 fails
+ok   probe pin: the active candidate is the newly approved 9178105a binary
+ok   probe pin: the size is 1,767,072
+ok   probe pin: the approval report is the rebuild review
+ok   probe pin: the handoff digest is the durable fd217881 record
+ok   probe pin: the durable handoff size is 4,226
+ok   probe pin: the handoff lives in the durable store
+ok   probe pin: the missing prior handoff is recorded, not accepted
+ok   probe pin: the missing prior handoff is not the accepted handoff
+ok   probe pin: the source manifest is the frozen 4cc9bed6 value
+ok   probe pin: f8169a921bb0 is classified superseded/unapproved
+ok   probe pin: ed9a7d783ef0 is classified superseded/unapproved
+ok   probe pin: the cleared d691 handoff is classified superseded
+ok   probe approval: the relayed handoff approves the 917 binary
+ok   probe approval: the superseded ed9 binary is refused even with a valid handoff
+ok   probe approval: an unpinned handoff file is refused
+ok   probe approval: a missing handoff is refused
+ok   handoff: a pinned, well-formed handoff approves the 917 binary
+ok   handoff: the superseded ed9 binary is still refused
+ok   handoff: a handoff naming a superseded binary is refused
+ok   handoff: a handoff claiming SAT-1 approval is refused
+ok   handoff: a handoff naming the wrong component size is refused
+ok   handoff: a wrong handoff size pin is refused
+ok   probe: a well-ordered series passes
+ok   probe: a shifted t1 is evaluated by observed_at ordering
+ok   probe: t2 before core start violates the order
+ok   probe: missing burst/core timestamps is NOT RUN
+ok   probe: an unexpected socket path is refused
+ok   identity: the trusted manifest is the approved e73ff881 record
+ok   identity: the trusted size is 15,725
+ok   identity: the trusted schema is the measured identity schema
+ok   identity: the external review digest is the approved 813db99a report
+ok   identity: the external review verdict is the bounded-staging approval
+ok   identity: the missing pair manifest 3e1a is classified superseded (no fallback)
+ok   identity verdict: the exact record is accepted
+ok   identity verdict: the old 3e1a manifest is refused as superseded
+ok   identity verdict: an arbitrary manifest hash is refused
+ok   identity verdict: a wrong size is refused
+ok   identity verdict: a wrong schema is refused
+ok   identity verdict: a missing schema is refused
+ok   identity record: the actual file hashes to the trusted constant
+ok   identity record: the actual file size matches the trusted constant
+ok   identity record: the actual schema is the measured identity schema
+ok   identity record: record_kind is IDENTITY_MEASUREMENT
+ok   identity record: the historical measurement status is preserved unchanged
+ok   identity record: not_runtime_evidence is true
+ok   identity record: not_a_release_approval is true
+ok   identity record: not_a_pair_approval is true
+ok   identity record: self_approval is false
+ok   identity record: no self-asserted `verdict` field
+ok   identity record: no self-asserted `approved` field
+ok   identity record: no self-asserted `signature` field
+ok   identity record: no self-asserted `reviewer` field
+ok   identity record: exactly the five expected roles
+ok   identity record: the five role hashes bind to APPROVED
+ok   identity record: the five local files match APPROVED
+ok   identity record: guard sha matches the record
+ok   identity record: guard size matches the record
+ok   identity record: core sha matches the record
+ok   identity record: core size matches the record
+ok   identity record: probe sha matches the record
+ok   identity record: probe size matches the record
+ok   identity record: object sha matches the record
+ok   identity record: object size matches the record
+ok   identity record: config sha matches the record
+ok   identity record: config size matches the record
+ok   identity record: probe_v4 is the load-only tool, not the status probe
+ok   identity record: probe_v4 is not substituted by the 9178 status probe
+ok   identity trust: the exact record path is trusted
+ok   identity trust: identical bytes at another path are accepted
+ok   identity trust: a missing record fails closed
+ok   identity trust: mutated bytes are refused
+ok   identity trust: no caller-supplied manifest-hash flag exists
+ok   identity trust: no acceptance bypass flag exists
+ok   identity review: the actual approved report binds the exact record
+ok   identity review: a forged report with the right text is refused
+ok   identity review: a missing report is refused
+ok   identity review: a wrong pinned report digest is refused
+ok   durable: a missing identity record is not trusted
+ok   durable: the missing-record reason names the requirement
+ok   durable: a missing identity review is refused
+ok   durable: a wrong review digest is refused
+ok   durable: a missing handoff is refused
+ok   durable: the superseded pair manifest is refused, not reconstructed
+ok   durable: the five product artifact hashes still verify directly
+ok   durable: all five labels are observed
+ok   durable store: manifest schema is hydra-pinned-inputs/1
+ok   durable store: manifest root matches the harness constant
+ok   durable store: manifest is explicitly not a runtime approval
+ok   durable store: manifest lists role probe_binary
+ok   durable store: manifest lists role identity_record
+ok   durable store: manifest lists role probe_review
+ok   durable store: manifest lists role identity_review
+ok   durable store: manifest lists role probe_handoff
+ok   durable store: every listed file matches sha/size/mode
+ok   durable store: the probe binary pin matches the manifest
+ok   durable store: the probe binary size pin matches the manifest
+ok   durable store: the handoff pin matches the manifest
+ok   durable store: the handoff size pin matches the manifest
+ok   durable store: the identity-record pin matches the manifest
+ok   durable store: the identity-record size pin matches the manifest
+ok   durable store: the probe-review pin matches the manifest
+ok   durable store: the identity-review pin matches the manifest
+ok   kernel: little-endian decode
+ok   kernel: slot 5 sums per-CPU values
+ok   kernel: a global same-name map is not chosen without ownership
+ok   kernel: the Guard-owned COUNTERS map is chosen
+ok   kernel: wrong map type is refused
+ok   kernel: malformed dump refused
+ok   kernel: non-list dump refused
+ok   artifacts: the approved hash matches
+ok   artifacts: a different hash is a mismatch
+ok   artifacts: empty is unpinned
+ok   artifacts: a matching manifest binds
+ok   artifacts: an arbitrary SHA override is refused
+ok   manifest: an unpinned manifest file is refused
+ok   manifest: the actual sha is reported
+ok   manifest: an explicitly pinned file is accepted
+ok   artifacts: five wrong files are all rejected
+ok   artifacts: every label is observed
+ok   artifacts: missing paths are rejected
+ok   finalize: a green status + bound host state attests
+ok   acceptance: the synthetic contract is internally accepted
+ok   acceptance: the public path rejects synthetic evidence by default
+ok   C1: an after snapshot that does not bind the status is FAIL
+ok   C1: a changed host state is FAIL
+ok   C1: an out-of-order snapshot pair is FAIL
+ok   finalize: a missing source manifest is refused
+ok   finalize: a partial source manifest is refused
+ok   C2: missing gate is rejected
+ok   C2: duplicate gate is rejected
+ok   C2: stray gate is rejected
+ok   C2: FAIL row is rejected
+ok   C2: self-claimed host gate is rejected
+ok   finalize: a missing after measurement is NOT RUN
+ok   finalize: a NOT RUN attestation cannot pass
+ok   C7: an untrusted manifest is recorded as untrusted
+ok   host: an unavailable host item is NOT RUN, never PASS
+ok   db: capture_ack is read
+ok   db: capture_source is read
+ok   db: message totals/distincts
+ok   db: loss is epoch-scoped
+ok   db: cross-epoch loss is reported separately
+ok   db: row count
+
+all pure saturation tests passed
+EXIT=0

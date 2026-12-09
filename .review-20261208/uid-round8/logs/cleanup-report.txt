@@ -1,0 +1,15 @@
+Cleanup report (round 8)
+
+Removed (my own superseded scratch only):
+  /tmp/opencode/guard-identity-harness-20261205/fix-round8/**/__pycache__
+  (and the transient red/newtests-vs-old/__pycache__)
+
+Never touched:
+  fix-round7/                              (byte-identical; pre/ == fix-round7/post/)
+  INDEX.md, newfile-manifest.txt, new-files.patch, ledger.tsv   (shared, parent-owned)
+  /tmp/opencode/team2-identity-run6-20261208-w66ibh6u/           (raw run-6 evidence)
+  /var/tmp/hydra-pinned-20261208/                                (never accessed)
+  every other agent's directory under /tmp/opencode
+
+du -sh before cleanup: 4.0M total (fix-round8 2.6M)
+du -sh after  cleanup: 3.6M total (fix-round7 844K, fix-round8 2.2M)

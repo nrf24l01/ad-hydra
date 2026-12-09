@@ -1,0 +1,256 @@
+--- pre/uid_lib.sh	2026-12-06 11:18:06.780882021 +0300
++++ post/uid_lib.sh	2026-12-08 22:16:45.124253011 +0300
+@@ -260,88 +260,123 @@
+   esac
+ }
+ 
+-# One bounded child per role.  Exactly one of --groups/--clear-groups, every
+-# capability set dropped, no capability added.  The probe binary is the already
+-# staged trusted helper copy; this function never chooses a path.
++# One bounded child per role.  The child is the reviewed `uid_exec.py drop-exec`
++# shim: it runs as root, empties the capability bounding set, clears the ambient
++# set and only then drops groups/gid/uid.  The kernel clears the permitted and
++# effective sets on that uid transition, so the `execve` of the staged helper is
++# decided with no capability at all, and the shim re-reads its own
++# /proc/self/status and refuses to exec unless every vector is zero.
++#
++# The previous shape (`setpriv --bounding-set=-all --inh-caps=-all
++# --ambient-caps=-all --nnp`) could not prove that: setpriv keeps the permitted
++# set alive across the uid change and restores the effective set it captured
++# while root, so Team2 run 6 measured uid 61003 executing a `0700 root:root`
++# file with rc=0.  Dropping bounding/inheritable/ambient is therefore not enough.
++#
++# The probe binary is the already staged trusted helper copy; this function
++# never chooses a path.
+ exec_stage_argv() {
+-  local uid="$1" gid="$2" groups="$3" binary="$4"
+-  local -a argv=(setpriv --reuid "$uid" --regid "$gid")
+-  if [ -n "$groups" ]; then
+-    argv+=(--groups "$groups")
+-  else
+-    argv+=(--clear-groups)
+-  fi
+-  argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-  argv+=("$binary")
++  local uid="$1" gid="$2" groups="$3" binary="$4" record="${5:-}"
++  [ -n "${EXEC_SHIM:-}" ] || return 1
++  local -a argv=(python3 "$EXEC_SHIM" drop-exec
++    --uid "$uid" --gid "$gid" --groups "$groups")
++  [ -n "$record" ] && argv+=(--record "$record")
++  argv+=(-- "$binary")
+   printf '%s\0' "${argv[@]}"
+ }
+ 
+-# Production runner: writes the measured return code as JSON and returns 0.
+-# A denied exec is data (rc 126), not a runner failure, so the gate can judge
+-# the whole matrix instead of aborting on the first expected denial.
++# Production runner: writes the measured return code and the shim's pre-exec
++# capability record as JSON and returns 0.  A denied exec is data (rc 126), not
++# a runner failure, so the gate can judge the whole matrix instead of aborting
++# on the first expected denial.
+ exec_stage_runner() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5"
+   local -a argv=()
+-  mapfile -d '' -t argv < <(exec_stage_argv "$uid" "$gid" "$groups" "$binary")
++  local record="${out%.json}-exec.json"
++  rm -f -- "$record"
++  mapfile -d '' -t argv < <(exec_stage_argv "$uid" "$gid" "$groups" "$binary" "$record")
+   [ "${#argv[@]}" -gt 0 ] || return 2
+   rm -f -- "$out"
+   timeout --kill-after=1s "${EXEC_STAGE_TIMEOUT_SECONDS}s" \
+     "${argv[@]}" >"${out%.json}.stdout" 2>"${out%.json}.stderr"
+   local rc=$?
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  python3 - "$out" "$record" "$uid" "$gid" "$groups" "$rc" <<'PY'
++import json
++import sys
++
++out, record_path, uid, gid, groups, rc = sys.argv[1:]
++try:
++    pre_exec = json.load(open(record_path, encoding="utf-8"))
++except Exception:
++    # A missing record is not a pass: the verdict requires the measured
++    # pre-exec state for every role.
++    pre_exec = None
++row = {
++    "rc": int(rc),
++    "uid": int(uid),
++    "gid": int(gid),
++    "groups": [int(group) for group in groups.split(",") if group],
++    "pre_exec": pre_exec,
++}
++with open(out, "w", encoding="utf-8") as handle:
++    json.dump(row, handle, sort_keys=True, indent=2)
++    handle.write("\n")
++PY
+   return 0
+ }
+ 
++# Run one reviewed role row through the supplied runner and append the merged
++# row (role/stage/expected plus the runner's measurement) to "$out.rows".
++exec_stage_row() {
++  local role="$1" stage="$2" uid="$3" gid="$4" groups="$5" binary="$6"
++  local runner="$7" out="$8" expected tmp
++  expected="$(exec_stage_expectation "$role" "$stage")"
++  tmp="${out%.json}-$role-$stage.json"
++  if ! "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp"; then
++    printf '{"role":"%s","stage":"%s","expected":"%s","uid":%s,"gid":%s,"rc":null,"pre_exec":null,"error":"runner"}\n' \
++      "$role" "$stage" "$expected" "$uid" "$gid"
++    return 0
++  fi
++  python3 - "$tmp" "$role" "$stage" "$expected" "$uid" "$gid" <<'PY'
++import json
++import sys
++
++path, role, stage, expected, uid, gid = sys.argv[1:]
++try:
++    row = json.load(open(path, encoding="utf-8"))
++except Exception:
++    row = {}
++if not isinstance(row, dict):
++    row = {}
++row.update({"role": role, "stage": stage, "expected": expected,
++            "uid": int(uid), "gid": int(gid)})
++print(json.dumps(row, sort_keys=True))
++PY
++}
++
+ # Run the five reviewed role checks against an already-created stage pair.
+ # Writes a JSON array of measured rows; the caller adds mount/helper/cleanup and
+ # asks uid_probe.exec_stage_verdict for the decision.  No mount change, no
+ # socket, no Guard/Core runtime: only the supplied fixed helper copy is exec'd.
+ exec_stage_run_probe() {
+   local exec_root="$1" client_root="$2" runner="$3" out="$4"
+-  local role stage expected ids uid gid groups binary tmp rc rc_json row
+-  local -a rows=()
++  local role stage ids uid gid groups binary
++  : > "$out.rows"
+   for role in root guard core wrong-uid; do
+     stage="main"
+-    expected="$(exec_stage_expectation "$role" "$stage")"
+-    [ "$expected" = "invalid" ] && continue
++    [ "$(exec_stage_expectation "$role" "$stage")" = "invalid" ] && continue
+     ids="$(exec_stage_role_ids "$role")" || continue
+     IFS=: read -r uid gid groups <<<"$ids"
+     binary="$exec_root/exec-probe"
+-    tmp="${out%.json}-$role-$stage.json"
+-    "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp" || {
+-      printf '{"role":"%s","stage":"%s","expected":"%s","rc":null,"error":"runner"}\n' \
+-        "$role" "$stage" "$expected"
+-      continue
+-    }
+-    rc_json="$(cat -- "$tmp" 2>/dev/null || true)"
+-    rc="$(python3 -c 'import json,sys
+-try:
+-    print(int(json.loads(sys.argv[1]).get("rc")))
+-except Exception:
+-    print("null")' "$rc_json" 2>/dev/null || echo null)"
+-    printf '{"role":"%s","stage":"%s","expected":"%s","rc":%s}\n' \
+-      "$role" "$stage" "$expected" "$rc"
+-  done > "$out.rows"
++    exec_stage_row "$role" "$stage" "$uid" "$gid" "$groups" "$binary" \
++      "$runner" "$out" >> "$out.rows"
++  done
+ 
+   # The client copy is the only exec path 61003 may use.
+-  role="wrong-uid"; stage="client"
+-  expected="$(exec_stage_expectation "$role" "$stage")"
+-  ids="$(exec_stage_role_ids "$role")"
++  ids="$(exec_stage_role_ids wrong-uid)"
+   IFS=: read -r uid gid groups <<<"$ids"
+-  binary="$client_root/exec-probe"
+-  tmp="${out%.json}-$role-$stage.json"
+-  if "$runner" "$uid" "$gid" "$groups" "$binary" "$tmp"; then
+-    rc_json="$(cat -- "$tmp" 2>/dev/null || true)"
+-    rc="$(python3 -c 'import json,sys
+-try:
+-    print(int(json.loads(sys.argv[1]).get("rc")))
+-except Exception:
+-    print("null")' "$rc_json" 2>/dev/null || echo null)"
+-  else
+-    rc=null
+-  fi
+-  printf '{"role":"%s","stage":"%s","expected":"%s","rc":%s}\n' \
+-    "$role" "$stage" "$expected" "$rc" >> "$out.rows"
++  exec_stage_row wrong-uid client "$uid" "$gid" "$groups" \
++    "$client_root/exec-probe" "$runner" "$out" >> "$out.rows"
+ 
+   python3 - "$out.rows" "$out" <<'PY'
+ import json, sys
+@@ -860,6 +895,9 @@
+   wait_for_file "$pidfile" 10 || return 1
+   STARTED_PID="$(cat "$pidfile")"
+   track_pid "$STARTED_PID"
++  # Do not report a started process until the reviewed shim has exec'd the
++  # target: a caller that measured /proc now would describe the root shim.
++  wait_for_exec_shim_done "$STARTED_PID" 10 || return 1
+   return 0
+ }
+ 
+@@ -872,6 +910,9 @@
+   wait_for_file "$pidfile" 10 || return 1
+   STARTED_PID="$(cat "$pidfile")"
+   track_pid "$STARTED_PID"
++  # Do not report a started process until the reviewed shim has exec'd the
++  # target: a caller that measured /proc now would describe the root shim.
++  wait_for_exec_shim_done "$STARTED_PID" 10 || return 1
+   return 0
+ }
+ 
+@@ -884,6 +925,34 @@
+   [ -e "$path" ]
+ }
+ 
++# Every dropped role is started by the reviewed `python3 uid_exec.py …` shim.
++# Until that shim execs the target, `/proc/<pid>/cmdline` still names the shim
++# and the process's capabilities are still being lowered.  Measuring identity or
++# capability vectors inside that window would describe the root shim, not the
++# dropped process, so every observation first waits for the exec to have
++# happened.  The wait is bounded and a timeout is a failure — never a silent
++# measurement of the shim.  cmdline is used rather than the interpreter name
++# because some roles legitimately exec `python3` as their target.
++wait_for_exec_shim_done() {
++  local pid="$1" seconds="${2:-10}" waited=0 line
++  [ -n "$pid" ] || return 1
++  while [ "$waited" -lt $((seconds * 10)) ]; do
++    [ -d "/proc/$pid" ] || return 1
++    line="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
++    # An unreadable or empty cmdline is "still starting", never "the shim
++    # already exec'd": the wait stays fail-closed rather than assuming.
++    if [ -n "$line" ]; then
++      case "$line" in
++        *"uid_exec.py"*) ;;
++        *) return 0 ;;
++      esac
++    fi
++    sleep 0.1
++    waited=$((waited + 1))
++  done
++  return 1
++}
++
+ wait_for_socket() {
+   local path="$1" seconds="${2:-15}" waited=0
+   while [ ! -S "$path" ] && [ "$waited" -lt $((seconds * 10)) ]; do
+@@ -1057,14 +1126,13 @@
+     argv=(python3 "$SCRIPT_DIR/uid_probe.py" access --out - \
+       --drop-uid "$uid" --drop-gid "$gid" --drop-groups "")
+   else
+-    argv=(setpriv --reuid "$uid" --regid "$gid")
+-    if [ -n "$groups" ]; then
+-      argv+=(--groups "$groups")
+-    else
+-      argv+=(--clear-groups)
+-    fi
+-    argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-    argv+=(python3 "$LAB_ROOT/tools/uid_probe.py" access --out -)
++    # The reviewed exec shim drops groups/gid/uid in-process, so the kernel
++    # clears the permitted/effective sets and the probe reads the target as a
++    # genuinely capless process.  No capability survives to the read.
++    [ -n "${EXEC_SHIM:-}" ] || return 1
++    argv=(python3 "$EXEC_SHIM" drop-exec
++      --uid "$uid" --gid "$gid" --groups "$groups" --
++      python3 "$LAB_ROOT/tools/uid_probe.py" access --out -)
+   fi
+   local spec
+   for spec in "$@"; do

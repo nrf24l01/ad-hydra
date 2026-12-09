@@ -1,0 +1,59 @@
+# Review — M3 harness fix-round14 (persisted verbatim by parent; reviewer sandbox cannot write)
+
+Reviewer session: ses_da6186cf5ffeXcnBSbyHAVFWQR (wf-reviewer). Verdict APPROVE_WITH_NOTES
+(no blocking defect). Parent disposition: APPROVED for the bounded Team2 run 5. Note 1 is
+expectation-setting (the digest EQUALITY against Guard's embedded object is first exercised
+at attach in run 5 — a mismatch lands fail-closed as kernel_object_mismatch → NOT RUN, which
+would be an honest result, not a harness defect). Note 3 is a README runbook nit. Notes
+recorded; run-5 instruction carries the expectation-setting.
+
+---
+
+## Independent review — M3 harness fix-round14 (guard-mirror-saturation)
+
+**Reviewed revision:** HEAD `11cb3d6`, on-disk harness `/home/Technik12345/vscodeprojects/ad-hydra/tests/operator/guard-mirror-saturation/` (untracked). Read-only; this session has **no shell** and `/tmp/opencode/.../fix-round14/` is `external_directory`-denied, so I reviewed the resulting on-disk tree (round-14 bytes) against the round-12/13 reviews, the round-13 test file, and the product sources, not the delta directory itself. I did not run the suite.
+
+# Verdict: **APPROVE_WITH_NOTES** — no blocking defect
+
+Exact task ID: `M3 harness fix-round14` · revision HEAD `11cb3d6` (harness untracked). Parent may map this to APPROVED.
+
+The run-4 D1 defect (a filesystem path rendered into `[kernel].expected_object_sha256`) is fixed at the correct site, the rendered value is provably the pin-verified staged object's digest on a real run, validation runs before any `guard --check` and on every case render, and the tests are discriminating without coupling to the real pin.
+
+---
+
+## Answers to the priority questions
+
+**Q1 — Digest source and ordering: correct, no stale-digest window.**
+`prepare_lab` order is exactly: `_stage_frozen_artifacts()` (:462) → `self._kernel_object = frozen["paths"]["kernel_object"]` (:467) → probe stage (:471-479) → labnet create (:489-507) → `self._kernel_object_sha256 = self._kernel_object_digest(self._kernel_object)` (:527-528) → `render_guard_toml(..., object_sha=self._kernel_object_sha256)` (:529-531) → `_validate_rendered_object_sha` (:541) → `_write_reset(self._guard_toml(), guard_text)` (:549). There is **no** re-stage after the render: `_stage_frozen_artifacts` has exactly one call site (grep: def :625, call :462), and its only writer is `_write_reset_bytes` inside itself (:655). The returned path is `f"{staged_dir}/{spec['relname']}"` where `spec` is the same pin entry used for verification, so "verified file" and "hashed path" are the same path by construction (:654-660).
+The pin-verify helper and the digest helper are the **same function**: staging re-verifies with `contract.sha256_file(target)` (:657) and `_kernel_object_digest` calls `contract.sha256_file(path)` (:673); `m3_contract.sha256_file` (:119-125) is byte-identical in behaviour to `m3_frozen.sha256_file` (:84-89). In production `_frozen_pins is None`, so `pins = contract.FROZEN_ARTIFACTS` (:639) and `kernel_object.sha256 == 013e95e4…b410` (m3_contract.py:68), therefore rendered == pin on a real run. The only way it could differ is an external write between :657 and :673 — the file is root-owned in a `0700` root dir, there is no second writer, and nothing re-stages. Note the `kernel_object=` **constructor** argument is *not* the digest source (it is overwritten at :467; `m3_main.py:180` passes a source path there), which is vestigial but harmless.
+
+**Q2 — Double-check semantics: the question is moot in the good direction.** The rendered Guard TOML has **no kernel object path field at all** — `[kernel]` renders only `expected_object_sha256 = "{object_sha}"` (m3_config.py:122-123; `KernelConfig` is `deny_unknown_fields` with exactly one optional field, `apps/hydra-guard/src/config/mod.rs:147-154`). Guard does not hash any path: it hashes its **embedded** object (`sha256_hex(EMBEDDED_OBJECT)`, `capture/kernel/aya.rs:83`) and compares it to `expected_object_sha256` in `AyaKernel::new` (:81-93) via `verify_digest` (`capture/kernel.rs:192`). So there is no path/digest mismatch surface to get wrong; the only consistency requirement is "staged `guard-ebpf.o` bytes == object embedded in the pinned `hydra-guard`", which is a mutual pin invariant of `FROZEN_ARTIFACTS`, and the same digest is independently asserted on observed samples (`m3_samples.py:543-550`, `kernel_object_mismatch` when the observed digest differs). Guard's `--check` itself goes through `Config::load` → `KernelConfig::validate` (64-hex shape only, config/mod.rs:157-165) and returns before any attach (`apps/hydra-guard/src/main.rs:50-56`), which is exactly the run-4 rc=1 symptom.
+
+**Q3 — Validator placement: before `--check`, and per case.** `_start_guard` is the only producer of `guard --check` (m3_runtime.py:707-712; grep for `--check` shows no other site in the runtime), and it is reached only from case bodies after `prepare_lab`. `prepare_lab` is called once per case from `run_case` (m3_runner.py:862), and `run_all` iterates every case (m3_runner.py:1081-1082, `contract.CASES` = 4), so every case re-stages, re-renders and re-validates — no "validated only once" hole. A `RuntimeContractError` from prep becomes a `case_exception` gate in `run_case`'s `try` (m3_runner.py:847-919), not a crash.
+
+**Q4 — Error discipline: consistent inside the validator; one non-validator leak.** The validator is shape-not-value throughout: missing field (:204-207), bad shape via `_value_shape` (:209-213, which reports `filesystem path (N chars)` / `empty` / `N chars, not 64 hex` / `64 chars but not lowercase hex`), and mismatch (:214-217) with no value at all. The **unreadable-object** branch is the exception: m3_runtime.py:674-677 embeds `{path!r}` in the message ("cannot compute … for kernel_object '<staged path>': FileNotFoundError"). Paths are not secrets and this mirrors the pre-existing staging messages (`:649`, `:652` include `{source}`), so it is not a defect — but it is not shape-only (Note 2). The test only asserts the field name is present (:115-116), so a shape-only rewrite would not break it.
+
+**Q5 — Test quality: good, and correctly decoupled from the real pin.** `test_round14_production.py` has **9 test methods**; one contains a 5-value subTest loop (:166-178). The RED arithmetic is self-consistent: 5 failure methods (rendered-digest ×2, other-fields, unreadable, non-hex-render) + 2 AttributeError methods (`_validate_rendered_object_sha` absent) + 5 subTest errors = 12 outcomes = the claimed 5F+7E; the 9th test (full case, :182-194) stays green on round-13 bytes because the r3 mock treats `--check` as unconditional rc=0 (`test_round3_production.py:167-168`) — correct as a regression guard.
+The run-4 shape is pinned verbatim-in-shape: `"/root/m3r4-stage/guard-ebpf.o"` (:152). The full-case argv test keeps the unchanged shape (`argv[1]=="--config"`, `argv[2]` endswith `guard.toml`, `argv[3]=="--check"`, :190-194). **No test asserts the real `013e95e4…` pin**: test 1 compares against `rt._frozen_pins["kernel_object"]["sha256"]`, which is the per-test fake pin built by `_fake_artifacts` (`test_round3_production.py:622-636`, fresh dict per `make_runtime`, so test 2's mutation at :75 cannot leak to other tests); test 2 uses freshly written bytes. The guards that protect against an over-fix are meaningful: accept-a-valid-digest (:137-147), uppercase/short/empty rejection (:166-178), every-other-rendered-field equality (:80-95), and the full-case end-to-end (:182-194).
+
+**Q6 — Invariance: verified by anchor, with an exact +71 offset proof.** Round-13's `m3_runtime.py` anchors all land at **exactly +71**: `stop` 966→1037 (:1037), `identity_problem` 973→1044 (:1044), R1 guard 975→1046 (:1046-1054), `_window_samples` 988→1059 (:1059), `_await_traffic_result` 991→1062 (:1062), restart 998→1069 (:1069), `_start_core` def/calls 912/947/998/1153/1228/1287 → 983/1018/1069/1224/1299/1358, case-4 guard 1274-1282→1345-1353 (:1345-1358). Identical constant shift across all six `_start_core` sites and both R1 guards ⇒ the only added lines are the four blocks (:179-218, :312-315, :523-541, :664-677); nothing below changed line count, and the R1 text is unchanged. `O_EXCL`/`0600` writes intact (:116, :128, :606), `0700` dirs intact (:448-451). Spot-checked claimed-untouched files at the requested anchors and they match round 12/13 text exactly: `m3_host.py:239-258` (`_observe_docker`, executable-missing vs unavailable), `m3_main.py:166-174` (`_deps_factory` debug guard + factory call), `m3_labnet.py:157` and `:194-216` (`/run/netns` preexisting/foreign-ownership teardown), `m3_frozen.py:84-89` (`sha256_file`). `m3_probe.py` has no kernel/guard-config coupling (grep: no `check`/`object`/`toml` surface), so nothing there belongs to this round. `run_tests.sh` uses `unittest discover -p 'test_*.py'` so the new file is picked up without an edit. README §9 count (403 + 9 = 412, README:641-645) is accurate.
+
+---
+
+## Findings
+
+None blocking.
+
+## Notes (non-blocking, optional)
+
+1. **Evidence-scope caveat for the next run (important for expectation-setting, not a defect).** Run-4's "digest-substituted bytes → rc=0" proves only the 64-hex **shape** check, because `--check` returns after `Config::load` and never constructs `AyaKernel` (`apps/hydra-guard/src/main.rs:50-56`); the digest **equality** against the embedded object runs only at attach (`capture/kernel/aya.rs:81-93`). So round-14 makes the config shape-valid, but whether the pinned `guard-ebpf.o` (`013e95e4…`) equals the object embedded in the pinned `hydra-guard` (`6f835ffa…`) is first exercised in run 5 at attach. If they disagree, the result is Guard's own rejected-attach / capture-unavailable path and the harness's `kernel_object_mismatch` → NOT RUN (`m3_samples.py:540-550`), i.e. fail-closed and correctly labelled — not a config opacity. The harness's choice of the pin as the digest source is the only sound one, so no change is requested.
+2. **`m3_runtime.py:674-677` prints the offending value** (`{path!r}`), the only value-bearing message in the new digest path; `_value_shape`/the validator itself are shape-only. Suggest a shape ("staged kernel object is missing or unreadable") if the discipline is meant to be uniform; harmless as-is (paths are not secrets; the test only requires the field name).
+3. **`README.md:493` says `hydra-guard --config-check`**; the binary exposes `--config <path>` plus `--check` only (`apps/hydra-guard/src/main.rs:19-23`). This is the operator's manual validation step (item 7, which also carries the round-14 text), so the runbook should read `hydra-guard --config <toml> --check`. Documentation-only; the harness and tests use the correct argv.
+4. **Test-strength nit:** `test_the_digest_is_recomputed_from_the_staged_bytes` (:67-78) moves the pin and the staged bytes together, so it cannot distinguish "hash the file" from "read the pin"; that distinction is unobservable anyway because staging enforces file == pin before render, so the property holds by construction and the test still catches "uses the source path / hard-codes the real contract pin". Naming overstates slightly. Likewise `:189` comments "binary, --config, path, --check" but `argv[0]` is never asserted.
+
+---
+
+## Evidence limits (explicit)
+
+- **Not run:** the suite, the RED/GREEN proofs, or `run_tests.sh` — shell is permission-denied here. RED/GREEN (5F+7E of 9 on round-13 bytes; GREEN 412) are taken as parent-given and my reconstruction reproduces their arithmetic exactly.
+- **Not byte-diffed:** `fix-round14/` is `external_directory`-denied, so I could not hash the tree against round 13; my invariance evidence is the exact +71 anchor mapping in `m3_runtime.py`, the exact anchor text in the four spot-checked untouched files, and the parent's `cmp` of the six files. `m3_probe.py` identity is structural only (no relevant surface), not hash-verified.

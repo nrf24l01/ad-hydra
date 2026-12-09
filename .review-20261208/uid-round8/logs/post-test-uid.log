@@ -1,0 +1,42 @@
+uid_exec: exec /opt/staged/probe refused: [Errno 13] Permission denied
+uid_exec: exec /opt/staged/probe refused: [Errno 13] Permission denied
+uid_exec: exec /opt/staged/probe refused: [Errno 13] Permission denied
+uid_exec: CapPrm=0x1ffffffffff (CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_DAC_READ_SEARCH,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_SETGID,CAP_SETUID,CAP_SETPCAP,CAP_LINUX_IMMUTABLE,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_ADMIN,CAP_NET_RAW,CAP_IPC_LOCK,CAP_IPC_OWNER,CAP_SYS_MODULE,CAP_SYS_RAWIO,CAP_SYS_CHROOT,CAP_SYS_PTRACE,CAP_SYS_PACCT,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_NICE,CAP_SYS_RESOURCE,CAP_SYS_TIME,CAP_SYS_TTY_CONFIG,CAP_MKNOD,CAP_LEASE,CAP_AUDIT_WRITE,CAP_AUDIT_CONTROL,CAP_SETFCAP,CAP_MAC_OVERRIDE,CAP_MAC_ADMIN,CAP_SYSLOG,CAP_WAKE_ALARM,CAP_BLOCK_SUSPEND,CAP_AUDIT_READ,CAP_PERFMON,CAP_BPF,CAP_CHECKPOINT_RESTORE) != required 0x0 (none)
+uid_exec: CapEff=0x1ffffffffff (CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_DAC_READ_SEARCH,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_SETGID,CAP_SETUID,CAP_SETPCAP,CAP_LINUX_IMMUTABLE,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_ADMIN,CAP_NET_RAW,CAP_IPC_LOCK,CAP_IPC_OWNER,CAP_SYS_MODULE,CAP_SYS_RAWIO,CAP_SYS_CHROOT,CAP_SYS_PTRACE,CAP_SYS_PACCT,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_NICE,CAP_SYS_RESOURCE,CAP_SYS_TIME,CAP_SYS_TTY_CONFIG,CAP_MKNOD,CAP_LEASE,CAP_AUDIT_WRITE,CAP_AUDIT_CONTROL,CAP_SETFCAP,CAP_MAC_OVERRIDE,CAP_MAC_ADMIN,CAP_SYSLOG,CAP_WAKE_ALARM,CAP_BLOCK_SUSPEND,CAP_AUDIT_READ,CAP_PERFMON,CAP_BPF,CAP_CHECKPOINT_RESTORE) != required 0x0 (none)
+uid_exec: CapPrm carries CAP_DAC_OVERRIDE
+uid_exec: CapPrm carries CAP_DAC_READ_SEARCH
+uid_exec: CapPrm carries CAP_SETGID
+uid_exec: CapPrm carries CAP_SETUID
+uid_exec: CapPrm carries CAP_SETPCAP
+uid_exec: CapPrm carries CAP_SYS_PTRACE
+uid_exec: CapPrm carries CAP_SYS_ADMIN
+uid_exec: CapEff carries CAP_DAC_OVERRIDE
+uid_exec: CapEff carries CAP_DAC_READ_SEARCH
+uid_exec: CapEff carries CAP_SETGID
+uid_exec: CapEff carries CAP_SETUID
+uid_exec: CapEff carries CAP_SETPCAP
+uid_exec: CapEff carries CAP_SYS_PTRACE
+uid_exec: CapEff carries CAP_SYS_ADMIN
+uid_exec: drop-exec requires euid 0
+uid_exec: refusing to drop to 1000:1000; only the reviewed lab ids are allowed
+uid_exec: refusing to drop to 61007:61007; only the reviewed lab ids are allowed
+uid_exec: refusing to drop to 61003:1234; only the reviewed lab ids are allowed
+uid_exec: cannot open the record /tmp/x: [Errno 13] Permission denied
+uid_exec: CapInh=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapEff=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapAmb=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapBnd=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapInh=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapEff=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm carries CAP_SYS_ADMIN
+uid_exec: CapEff carries CAP_SYS_ADMIN
+PASS distinct-uid acceptance
+FAIL bindings transport 'udp' does not match the status transport 'tcp': /tmp/tmpydfcney2/swapped-bindings.json
+FAIL duplicate bindings transport: udp
+FAIL bindings artifact hash mismatch: access/core-guard.json
+FAIL /tmp/tmpydfcney2/tampered/lab/status.tsv
+FAIL bindings carry no artifact hashes: /tmp/tmpi7e99ik7/tcp/lab/artifacts/run-bindings.json
+
+382 checks, 0 failed

@@ -3,8 +3,8 @@
 use crate::rules::{value_from_wire, value_to_wire};
 use crate::v1;
 use hydra_domain::capture::{
-    CaptureBodyRef, CaptureCounters, CaptureDirection, CaptureMessage, CapturePlacement,
-    CaptureState, HeaderField, MAX_MESSAGE_BYTES, PreviewMode,
+    CaptureBodyRef, CaptureCounters, CaptureCoverage, CaptureCoverageState, CaptureDirection,
+    CaptureMessage, CapturePlacement, CaptureState, HeaderField, MAX_MESSAGE_BYTES, PreviewMode,
 };
 use std::collections::BTreeMap;
 
@@ -38,6 +38,7 @@ pub enum CaptureConversionError {
         prefix_len: u64,
     },
     InvalidFieldValue(String),
+    UnknownCoverageState(i32),
 }
 
 impl std::fmt::Display for CaptureConversionError {
@@ -71,6 +72,9 @@ impl std::fmt::Display for CaptureConversionError {
             } => write!(f, "capture {field} {value} exceeds prefix {prefix_len}"),
             Self::InvalidFieldValue(reason) => {
                 write!(f, "invalid capture typed field: {reason}")
+            }
+            Self::UnknownCoverageState(code) => {
+                write!(f, "unknown capture coverage state code {code}")
             }
         }
     }
@@ -126,7 +130,57 @@ pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
         entire_parse_supported: message.entire_parse_supported,
         durable_prefix: Some(message.counters.durable_prefix),
         parsed_through: Some(message.counters.parsed_through),
+        coverage: message.coverage.as_ref().map(to_proto_coverage),
     }
+}
+
+/// Convert a bounded coverage observation into its wire shape.
+///
+/// An absent `state` is emitted as `UNSPECIFIED`, never as `complete_for_scope`: a producer that
+/// did not determine coverage must not be read as complete.
+pub fn to_proto_coverage(coverage: &CaptureCoverage) -> v1::CaptureCoverage {
+    v1::CaptureCoverage {
+        state: coverage
+            .state
+            .map_or(
+                v1::CaptureCoverageState::Unspecified as i32,
+                |state| match state {
+                    CaptureCoverageState::CompleteForScope => {
+                        v1::CaptureCoverageState::CompleteForScope as i32
+                    }
+                    CaptureCoverageState::Partial => v1::CaptureCoverageState::Partial as i32,
+                    CaptureCoverageState::Gap => v1::CaptureCoverageState::Gap as i32,
+                    CaptureCoverageState::Opaque => v1::CaptureCoverageState::Opaque as i32,
+                    CaptureCoverageState::Unknown => v1::CaptureCoverageState::Unknown as i32,
+                },
+            ),
+        truncated_bytes: coverage.truncated_bytes,
+        records_truncated: coverage.records_truncated,
+        reason: coverage.reason.clone(),
+    }
+}
+
+/// Convert a wire coverage observation, rejecting an unknown state code.
+fn from_proto_coverage(
+    proto: &v1::CaptureCoverage,
+) -> Result<CaptureCoverage, CaptureConversionError> {
+    let state = match v1::CaptureCoverageState::try_from(proto.state) {
+        Ok(v1::CaptureCoverageState::Unspecified) => None,
+        Ok(v1::CaptureCoverageState::CompleteForScope) => {
+            Some(CaptureCoverageState::CompleteForScope)
+        }
+        Ok(v1::CaptureCoverageState::Partial) => Some(CaptureCoverageState::Partial),
+        Ok(v1::CaptureCoverageState::Gap) => Some(CaptureCoverageState::Gap),
+        Ok(v1::CaptureCoverageState::Opaque) => Some(CaptureCoverageState::Opaque),
+        Ok(v1::CaptureCoverageState::Unknown) => Some(CaptureCoverageState::Unknown),
+        Err(_) => return Err(CaptureConversionError::UnknownCoverageState(proto.state)),
+    };
+    Ok(CaptureCoverage {
+        state,
+        truncated_bytes: proto.truncated_bytes,
+        records_truncated: proto.records_truncated,
+        reason: proto.reason.clone(),
+    })
 }
 
 /// Convert a wire capture message, rejecting values that cannot be trusted.
@@ -232,6 +286,11 @@ pub fn from_proto(proto: &v1::CaptureMessage) -> Result<CaptureMessage, CaptureC
         },
         placement,
         body_ref,
+        coverage: proto
+            .coverage
+            .as_ref()
+            .map(from_proto_coverage)
+            .transpose()?,
     })
 }
 
@@ -354,6 +413,7 @@ mod tests {
                 prefix_len,
                 placement: CapturePlacement::Ram,
             }),
+            coverage: None,
         }
     }
 
@@ -716,5 +776,68 @@ mod tests {
         let proto = to_proto(&message);
         assert!(proto.fields.is_none());
         assert!(from_proto(&proto).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn coverage_round_trips_and_absent_means_unspecified() {
+        let mut message = sample_capture(CaptureState::Partial, 8192);
+        message.coverage = Some(CaptureCoverage {
+            state: Some(CaptureCoverageState::Partial),
+            truncated_bytes: 4096,
+            records_truncated: 2,
+            reason: "preview bound".into(),
+        });
+        let proto = to_proto(&message);
+        let wire = proto.coverage.as_ref().expect("coverage is carried");
+        assert_eq!(wire.state, v1::CaptureCoverageState::Partial as i32);
+        assert_eq!(wire.truncated_bytes, 4096);
+        assert_eq!(wire.records_truncated, 2);
+        assert_eq!(from_proto(&proto).unwrap().coverage, message.coverage);
+
+        // A producer that never measured coverage must not be read as complete.
+        let legacy = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        assert!(legacy.coverage.is_none());
+        assert_eq!(from_proto(&legacy).unwrap().coverage, None);
+    }
+
+    #[test]
+    fn coverage_absent_state_is_unspecified_not_complete() {
+        let message = CaptureMessage {
+            coverage: Some(CaptureCoverage::default()),
+            ..sample_capture(CaptureState::Partial, 8192)
+        };
+        let proto = to_proto(&message);
+        let wire = proto.coverage.as_ref().unwrap();
+        assert_eq!(wire.state, v1::CaptureCoverageState::Unspecified as i32);
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back.coverage.unwrap().state, None);
+    }
+
+    #[test]
+    fn coverage_rejects_unknown_state_code() {
+        let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
+        proto.coverage = Some(v1::CaptureCoverage {
+            state: 99,
+            ..Default::default()
+        });
+        assert_eq!(
+            from_proto(&proto),
+            Err(CaptureConversionError::UnknownCoverageState(99))
+        );
+    }
+
+    #[test]
+    fn coverage_complete_round_trips_independently_of_parse_state() {
+        // A complete observed payload may still be opaque to the parser; the two facts are
+        // separate and both survive the wire.
+        let mut message = sample_capture(CaptureState::Opaque, 512);
+        message.coverage = Some(CaptureCoverage::complete());
+        let proto = to_proto(&message);
+        let back = from_proto(&proto).unwrap();
+        assert_eq!(back.state, CaptureState::Opaque);
+        assert_eq!(
+            back.coverage.unwrap().state,
+            Some(CaptureCoverageState::CompleteForScope)
+        );
     }
 }

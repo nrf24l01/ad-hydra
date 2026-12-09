@@ -1,6 +1,10 @@
 # Hydra documentation
 
-Start with the [product README](../README.md) for installation and architecture. To resume development, read [START_HERE](../START_HERE.md), the [current handoff](HANDOFF.md), and the [developer guide](DEVELOPMENT.md).
+Start with the [product README](../README.md) for installation and architecture. To resume development, read [START_HERE](../START_HERE.md), the [current delivery status](DELIVERY_STATUS.md), the [current handoff](HANDOFF.md), and the [developer guide](DEVELOPMENT.md).
+
+> **Current status entry point:** [DELIVERY_STATUS.md](DELIVERY_STATUS.md) is the authoritative
+> snapshot of where the Guard delivery stands (scope, frozen baseline identities, gate matrix,
+> blockers, non-claims). The handoff and progress documents carry the dated history behind it.
 
 ## Product and engineering authority
 
@@ -11,6 +15,7 @@ Start with the [product README](../README.md) for installation and architecture.
 | [Repository structure](../REPOSITORY_STRUCTURE.md) | Ownership and dependency boundaries |
 | [Decisions](../DECISIONS.md) | Design choices and compatibility notes |
 | [Implementation plan](../IMPLEMENTATION_PLAN.md) | Original phase order and acceptance criteria |
+| [Delivery status](DELIVERY_STATUS.md) | **Current** delivery snapshot: scope, frozen pins, gate matrix, blockers, non-claims |
 | [Progress](../PROGRESS.md) | Historical milestone evidence; newest handoff takes precedence over old status descriptions |
 
 ## Install and operate

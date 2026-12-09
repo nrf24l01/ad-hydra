@@ -1,0 +1,221 @@
+--- pre/driver.sh	2026-12-06 11:29:32.913419612 +0300
++++ post/driver.sh	2026-12-08 22:16:45.123653395 +0300
+@@ -87,6 +87,10 @@
+ PROBE_61003_ROOT=""
+ EXEC_STAGE_ROOT=""
+ EXEC_CLIENT_ROOT=""
++# The reviewed `uid_exec.py` shim, staged per phase: the preflight uses the
++# world-private copy under /run/hydra-guard-uid-probe-<token>, the case uses
++# <lab>/tools/uid_exec.py.  It is never read from the source tree at runtime.
++EXEC_SHIM=""
+ PROBE_61003_CORE=""
+ OPT_RESIDUE_BEFORE=""
+ 
+@@ -273,7 +277,9 @@
+   say "would refuse unless the /opt mount permits exec and /opt is root-owned, not a symlink"
+   say "would create one private mount namespace, netns $NS_SRV/$NS_CLI and veth $VETH_SRV/$VETH_CLI on ${SUBNET}.0/30"
+   say "would launch the numeric UID/GID preflight probe for 6 roles as bare numeric ids"
+-  say "           (fixed trusted helper, /proc/self/status read back; no passwd/NSS lookup)"
++  say "           (verified uid_exec.py drop-exec: kernel clears permitted/effective at the"
++  say "            uid transition, then the shim re-reads /proc/self/status before exec;"
++  say "            no passwd/NSS lookup, no capability left live at the exec decision)"
+   say "would run: fixture server (uid $FIXTURE_UID, in $NS_SRV)"
+   say "           Guard (uid $GUARD_UID, in $NS_SRV, CapBnd/CapEff exactly CAP_BPF+CAP_NET_ADMIN)"
+   say "           Core  (uid $CORE_UID, supplementary gid $SHARED_GID, loopback API only)"
+@@ -440,10 +446,10 @@
+ # The lab ids deliberately have **no** passwd/group entry, so `id -u <num>` can
+ # never resolve them; that probe was unsatisfiable next to the collision gate.
+ # This probe instead performs the thing the case phases actually do: launch a
+-# fixed, trusted, read-only helper through `setpriv` as the bare numeric
+-# uid/gid, and read back the kernel's own view from the child's
+-# `/proc/self/status`.  The recorded evidence is the measured identity, never
+-# the expected argv.
++# fixed, trusted, read-only helper through the reviewed `uid_exec.py drop-exec`
++# shim as the bare numeric uid/gid, and read back the kernel's own view from the
++# child's `/proc/self/status`.  The recorded evidence is the measured identity,
++# never the expected argv.
+ # ---------------------------------------------------------------------------
+ 
+ # Per-child wall-clock bound; six children, so the total bound is 12 s.
+@@ -461,20 +467,18 @@
+   "fixture:${FIXTURE_UID}:${FIXTURE_GID}:${SHARED_GID}"
+ )
+ 
+-# Pure argv builder.  Mirrors the case-phase launch scope: `--reuid/--regid`,
+-# then exactly one of `--groups`/`--clear-groups` (mutually exclusive in
+-# util-linux), then every capability set dropped.  No capability is added: this
+-# probe must never be a capability workaround.
++# Pure argv builder.  Mirrors the case-phase launch scope: the reviewed
++# `uid_exec.py drop-exec` shim drops supplementary groups, gid and uid in
++# process, after emptying the capability bounding and ambient sets.  The kernel
++# clears the permitted/effective sets on the uid transition, so the helper is
++# exec'd with no capability at all -- `setpriv`'s capability options cannot
++# prove that (they restore the effective set captured while root).
+ numeric_launch_argv() {
+   local uid="$1" gid="$2" groups="$3" helper="$4"
+-  local -a argv=(setpriv --reuid "$uid" --regid "$gid")
+-  if [ -n "$groups" ]; then
+-    argv+=(--groups "$groups")
+-  else
+-    argv+=(--clear-groups)
+-  fi
+-  argv+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-  argv+=(python3 "$helper" self-identity)
++  [ -n "${EXEC_SHIM:-}" ] || return 1
++  local -a argv=(python3 "$EXEC_SHIM" drop-exec
++    --uid "$uid" --gid "$gid" --groups "$groups" --
++    python3 "$helper" self-identity)
+   printf '%s\0' "${argv[@]}"
+ }
+ 
+@@ -588,7 +592,7 @@
+     return 0
+   fi
+   preflight_row "numeric_uid_launch" PASS \
+-    "measured from /proc/self/status after setpriv exec: ${measured[*]}"
++    "measured from /proc/self/status after the verified privilege drop: ${measured[*]}"
+ }
+ 
+ # Append one row to the numeric-launch evidence ledger.  The measured values are
+@@ -784,6 +788,20 @@
+   fi
+   source_sha="$(sha256_of "$helper_source")"
+ 
++  # The verifying shim is what makes the 61003 denial real; without it the role
++  # matrix would exec with setpriv's restored effective set and the gate would
++  # have to FAIL rather than pass on unproven behaviour.
++  if [ -z "$EXEC_SHIM" ] || [ ! -f "$EXEC_SHIM" ] || [ -L "$EXEC_SHIM" ]; then
++    preflight_row "exec_stage_permitted" FAIL \
++      "the reviewed exec shim is not staged: ${EXEC_SHIM:-unset}"
++    return 0
++  fi
++  if [ "$(sha256_of "$EXEC_SHIM")" != "$(sha256_of "$SCRIPT_DIR/uid_exec.py")" ]; then
++    preflight_row "exec_stage_permitted" FAIL \
++      "the staged exec shim bytes differ from the reviewed source"
++    return 0
++  fi
++
+   if ! install -d -m 0750 -o 0 -g "$SHARED_GID" -- "$EXEC_STAGE_ROOT" 2>/dev/null; then
+     preflight_row "exec_stage_permitted" FAIL "cannot create the exec stage"
+     return 0
+@@ -877,7 +895,7 @@
+     --out "$verdict" >/dev/null 2>&1 || rc=$?
+   if [ "$rc" -eq 0 ]; then
+     preflight_row "exec_stage_permitted" PASS \
+-      "/opt exec mount; root/61001/61002 execute the trusted helper; 61003 denied on main, allowed on its own client stage; both stages removed"
++      "/opt exec mount; root/61001/61002 execute the trusted helper; 61003 denied on main (EACCES), allowed on its own client stage; every role's pre-exec capability record is empty and verified; both stages removed"
+   else
+     local problems
+     problems="$(python3 - "$verdict" <<'PY'
+@@ -1024,7 +1042,12 @@
+   chmod 0600 -- "$PROBE_HELPER_DIR/.owned" || die "cannot protect the probe marker"
+   install -m 0755 -o 0 -g 0 -- "$SCRIPT_DIR/uid_probe.py" \
+     "$PROBE_HELPER_DIR/uid_probe.py" || die "cannot stage the probe helper"
++  # The exec shim runs as root first (it drops the id itself), so it only has to
++  # be readable by root; it is still pinned to the reviewed bytes below.
++  install -m 0600 -o 0 -g 0 -- "$SCRIPT_DIR/uid_exec.py" \
++    "$PROBE_HELPER_DIR/uid_exec.py" || die "cannot stage the exec shim"
+   NUMERIC_LAUNCH_HELPER="$PROBE_HELPER_DIR/uid_probe.py"
++  EXEC_SHIM="$PROBE_HELPER_DIR/uid_exec.py"
+ }
+ 
+ remove_preflight_probe_helper() {
+@@ -1170,6 +1193,7 @@
+     "bootstrap_user.py|$SCRIPT_DIR/$BOOTSTRAP_SCRIPT_REL|$LAB_ROOT/tools/bootstrap_user.py|0|$SHARED_GID|640|" \
+     "uid_probe.py|$SCRIPT_DIR/uid_probe.py|$LAB_ROOT/tools/uid_probe.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_probe.py" \
+     "uid_connect.py|$SCRIPT_DIR/uid_connect.py|$LAB_ROOT/tools/uid_connect.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_connect.py" \
++    "uid_exec.py|$SCRIPT_DIR/uid_exec.py|$LAB_ROOT/tools/uid_exec.py|0|$SHARED_GID|640|tests/operator/guard-identity/uid_exec.py" \
+     "fixture.py|$SCRIPT_DIR/$FIXTURE_SCRIPT_REL|$LAB_ROOT/fixture/fixture.py|$FIXTURE_UID|$FIXTURE_GID|700|" <<'PY'
+ import hashlib
+ import json
+@@ -1251,6 +1275,12 @@
+     "$LAB_ROOT/tools/uid_probe.py" || die "cannot stage uid_probe.py"
+   install -m 0640 -o 0 -g "$SHARED_GID" -- "$SCRIPT_DIR/uid_connect.py" \
+     "$LAB_ROOT/tools/uid_connect.py" || die "cannot stage uid_connect.py"
++  # The exec shim is the only privileged launcher: it starts as root, empties the
++  # capability sets and drops the id, then verifies the measured state before the
++  # execve.  Guard reads it as a member of the shared group; every other role is
++  # started by root, so 0640 root:61000 is enough for both.
++  install -m 0640 -o 0 -g "$SHARED_GID" -- "$SCRIPT_DIR/uid_exec.py" \
++    "$LAB_ROOT/tools/uid_exec.py" || die "cannot stage uid_exec.py"
+   install -m 0700 -o "$FIXTURE_UID" -g "$FIXTURE_GID" -- \
+     "$SCRIPT_DIR/$FIXTURE_SCRIPT_REL" "$LAB_ROOT/fixture/fixture.py" \
+     || die "cannot stage fixture.py"
+@@ -1266,6 +1296,7 @@
+   BOOTSTRAP_TOOL="$LAB_ROOT/tools/bootstrap_user.py"
+   PROBE_TOOL="$LAB_ROOT/tools/uid_probe.py"
+   CONNECT_PROBE_TOOL="$LAB_ROOT/tools/uid_connect.py"
++  EXEC_SHIM="$LAB_ROOT/tools/uid_exec.py"
+   FIXTURE_TOOL="$LAB_ROOT/fixture/fixture.py"
+   capture_runtime_bindings || die "a staged runtime script does not match its reviewed source"
+ }
+@@ -1299,7 +1330,8 @@
+   # measurement.
+   local -a argv=()
+   mapfile -d '' -t argv < <(python3 "$SCRIPT_DIR/uid_config.py" fixture-argv \
+-    --script "$FIXTURE_TOOL" --subnet "$SUBNET" --tcp-port "$TCP_PORT" \
++    --script "$FIXTURE_TOOL" --lab-root "$LAB_ROOT" --subnet "$SUBNET" \
++    --tcp-port "$TCP_PORT" \
+     --udp-port "$UDP_PORT" --out-of-scope-port "$OUT_OF_SCOPE_PORT" \
+     --log "$LAB_ROOT/fixture/server.jsonl" --ready "$LAB_ROOT/fixture/ready" \
+     --max-seconds 900) || die "cannot build the fixture launch argv"
+@@ -1403,8 +1435,8 @@
+ 
+ run_fixture_client() {
+   local scope="$1" log="$2"
+-  ip netns exec "$NS_CLI" setpriv --reuid "$FIXTURE_UID" --regid "$FIXTURE_GID" \
+-    --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- \
++  ip netns exec "$NS_CLI" python3 "$EXEC_SHIM" drop-exec \
++    --uid "$FIXTURE_UID" --gid "$FIXTURE_GID" --groups "" -- \
+     timeout 60s python3 "$FIXTURE_TOOL" client \
+       --connect "${SUBNET}.1" --bind-client "${SUBNET}.2" \
+       --tcp-port "$TCP_PORT" --udp-port "$UDP_PORT" \
+@@ -1473,14 +1505,10 @@
+       --drop-uid "$uid" --drop-gid "$gid" --drop-groups "")
+   else
+     local tool="$CONNECT_PROBE_TOOL"
+-    cmd=(setpriv --reuid "$uid" --regid "$gid")
+-    if [ -n "$groups" ]; then
+-      cmd+=(--groups "$groups")
+-    else
+-      cmd+=(--clear-groups)
+-    fi
+-    cmd+=(--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp --)
+-    cmd+=(python3 "$tool")
++    # Root starts the reviewed shim, which drops to the exact lab id and verifies
++    # the measured capability state before exec'ing the probe.
++    cmd=(python3 "$EXEC_SHIM" drop-exec
++      --uid "$uid" --gid "$gid" --groups "$groups" -- python3 "$tool")
+   fi
+   cmd+=(--socket "$LAB_ROOT/run/guard.sock" --lab-root "$LAB_ROOT" \
+     --timeout-ms 2000)
+@@ -1533,6 +1561,10 @@
+   local pid
+   pid="$(cat "$dir/probe.pid")"
+   track_pid "$pid"
++  # The launcher is the reviewed shim until it execs the Core copy.  Wait for
++  # that exec before measuring, otherwise /proc would describe the shim.
++  wait_for_exec_shim_done "$pid" 10 \
++    || die "$tag probe shim did not exec the reviewed Core copy"
+   capture_proc_status "probe-$tag" "$pid" 2>/dev/null || true
+   # The negative peer is a real Core process.  Bind the bytes the kernel
+   # executed, not the path this script intended to run.
+@@ -1726,8 +1758,8 @@
+     "guard_spool=$LAB_ROOT/guard/spool:read"
+   # The untrusted child's own /proc status proves it holds no capabilities.
+   sh -c 'echo $$ > "$0"; exec "$@"' "$LAB_ROOT/probe-$UNTRUSTED_UID/child.pid" \
+-    setpriv --reuid "$UNTRUSTED_UID" --regid "$UNTRUSTED_GID" --clear-groups \
+-      --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- sleep 5 &
++    python3 "$EXEC_SHIM" drop-exec --uid "$UNTRUSTED_UID" \
++      --gid "$UNTRUSTED_GID" --groups "" -- sleep 5 &
+   local child_launcher=$!
+   track_pid "$child_launcher"
+   wait_for_file "$LAB_ROOT/probe-$UNTRUSTED_UID/child.pid" 10 || warn "untrusted child did not start"
+@@ -1793,6 +1825,7 @@
+     "tests/operator/guard-identity/uid_config.py" \
+     "tests/operator/guard-identity/uid_probe.py" \
+     "tests/operator/guard-identity/uid_connect.py" \
++    "tests/operator/guard-identity/uid_exec.py" \
+     "tests/operator/guard-identity/uid_api.py" \
+     "tests/operator/guard-identity/verify_uid.py" \
+     "tests/operator/guard-identity/evidence/host-snapshot.sh" \

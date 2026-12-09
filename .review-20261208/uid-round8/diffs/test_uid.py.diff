@@ -1,0 +1,1065 @@
+--- pre/test_uid.py	2026-12-06 11:29:32.873419329 +0300
++++ post/test_uid.py	2026-12-08 22:16:45.128077106 +0300
+@@ -10,6 +10,7 @@
+ 
+ from __future__ import annotations
+ 
++import errno
+ import json
+ import os
+ import sqlite3
+@@ -23,6 +24,7 @@
+ sys.path.insert(0, str(HERE))
+ 
+ import uid_config as uc  # noqa: E402
++import uid_exec as ue  # noqa: E402
+ import uid_probe as up  # noqa: E402
+ import verify_uid as vu  # noqa: E402
+ 
+@@ -409,6 +411,8 @@
+          "tests/operator/guard-identity/uid_probe.py"),
+         ("uid_connect.py", 0, uc.SHARED_GID, "640",
+          "tests/operator/guard-identity/uid_connect.py"),
++        ("uid_exec.py", 0, uc.SHARED_GID, "640",
++         "tests/operator/guard-identity/uid_exec.py"),
+         ("fixture.py", uc.FIXTURE_UID, uc.FIXTURE_GID, "700", None),
+     ):
+         runtime_entries.append({
+@@ -612,7 +616,8 @@
+ 
+ 
+ def test_launch_argv() -> None:
+-    guard = uc.guard_launch_argv("/lab/bin/hydra-guard", "/lab/guard/guard.toml")
++    guard = uc.guard_launch_argv("/lab/bin/hydra-guard",
++                                 f"{LAB}/guard/guard.toml", lab_root=LAB)
+     expect_eq(guard[0], "setpriv", "Guard launch uses setpriv")
+     expect("--reuid" in guard and guard[guard.index("--reuid") + 1] == str(uc.GUARD_UID),
+            "Guard reuid is the non-root Guard uid")
+@@ -627,53 +632,727 @@
+     expect(not any("sys_admin" in item for item in guard),
+            "no CAP_SYS_ADMIN in the Guard argv")
+     expect("--groups" not in guard, "Guard has no supplementary groups")
++    # The exec of hydra-guard itself is made by the verifying hop, never by the
++    # process whose effective set setpriv restored.
++    shim = uc.exec_shim_path(LAB)
++    expect(shim in guard, "Guard execs hydra-guard through the reviewed exec shim")
++    hop = guard[guard.index(shim) + 1:]
++    expect_eq(hop[:4], ["verify-exec", "--expect", "guard", "--"],
++              "Guard hop verifies exactly CAP_BPF+CAP_NET_ADMIN before the exec")
++    expect_eq(hop[4], "/lab/bin/hydra-guard",
++              "the verified hop execs the reviewed Guard binary")
++    expect_eq(hop[5:], ["--config", f"{LAB}/guard/guard.toml"],
++              "the verified hop keeps the reviewed Guard config")
+ 
+     core = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+     )
+-    expect_eq(core[core.index("--reuid") + 1], str(uc.CORE_UID), "Core reuid")
+-    expect_eq(core[core.index("--regid") + 1], str(uc.CORE_GID), "Core regid")
+-    expect("--groups" in core and core[core.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "Core has the shared supplementary group")
+-    expect("--bounding-set=-all" in core, "Core bounding set empty")
+-    expect("--inh-caps=-all" in core, "Core inheritable empty")
+-    expect("--ambient-caps=-all" in core, "Core ambient empty")
++    expect_eq(core[:3], ["python3", shim, "drop-exec"],
++              "Core is started by the reviewed privilege-drop shim")
++    expect_eq(core[core.index("--uid") + 1], str(uc.CORE_UID), "Core uid")
++    expect_eq(core[core.index("--gid") + 1], str(uc.CORE_GID), "Core gid")
++    expect_eq(core[core.index("--groups") + 1], str(uc.SHARED_GID),
++              "Core has the shared supplementary group")
++    expect_eq(core[core.index("--") + 1], "/lab/bin/hydra-core",
++              "Core drops first and only then execs the reviewed binary")
++    expect("setpriv" not in core, "Core never relies on setpriv capability rewriting")
++    expect(not any(token.startswith(("--bounding-set", "--inh-caps", "--ambient-caps"))
++                   for token in core),
++           "Core argv carries no setpriv capability options")
+     expect(not any("+bpf" in item or "+net_admin" in item for item in core),
+            "Core never receives kernel capabilities")
++    expect_eq(uc.launcher_problems(core, role="core"), [],
++              "the Core launch shape proves a capless exec decision")
+ 
+     wrong = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=uc.WRONG_UID, gid=uc.WRONG_GID,
+-        supplementary=(), guard_socket="/lab/run/guard.sock",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_UID, gid=uc.WRONG_GID,
++        supplementary=(), guard_socket=f"{LAB}/run/guard.sock",
+         database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
+         snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
+         origin="https://localhost:28081",
+     )
+-    expect_eq(wrong[wrong.index("--reuid") + 1], str(uc.WRONG_UID),
++    expect_eq(wrong[wrong.index("--uid") + 1], str(uc.WRONG_UID),
+               "wrong-uid probe is a real different uid")
+-    expect("--groups" not in wrong, "wrong-uid probe has no shared group")
++    expect_eq(wrong[wrong.index("--groups") + 1], "",
++              "wrong-uid probe has no supplementary group")
+ 
+     wrong_group = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=uc.WRONG_GROUP_UID, gid=uc.WRONG_GROUP_GID,
+-        supplementary=(uc.SHARED_GID,), guard_socket="/lab/run/guard.sock",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_GROUP_UID,
++        gid=uc.WRONG_GROUP_GID, supplementary=(uc.SHARED_GID,),
++        guard_socket=f"{LAB}/run/guard.sock",
+         database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
+         snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
+         origin="https://localhost:28081",
+     )
+-    expect("--groups" in wrong_group
+-           and wrong_group[wrong_group.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "wrong-group probe has the shared group")
++    expect_eq(wrong_group[wrong_group.index("--groups") + 1], str(uc.SHARED_GID),
++              "wrong-group probe has the shared group")
+ 
+     root = uc.probe_launch_argv(
+-        "/lab/bin/hydra-core", uid=0, gid=0, supplementary=(uc.SHARED_GID,),
+-        guard_socket="/lab/run/guard.sock", database="/lab/probe/core.sqlite3",
+-        key="/lab/probe/jwt.pem", snapshot="/lab/probe/snapshot.json",
+-        listen="127.0.0.1:28081", origin="https://localhost:28081",
++        "/lab/bin/hydra-core", lab_root=LAB, uid=0, gid=0,
++        supplementary=(uc.SHARED_GID,), guard_socket=f"{LAB}/run/guard.sock",
++        database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++        snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++        origin="https://localhost:28081",
++    )
++    expect_eq(root[root.index("--uid") + 1], "0", "root probe is uid 0")
++    expect_eq(root[root.index("--groups") + 1], str(uc.SHARED_GID),
++              "root probe can open the 0660 socket via the group")
++
++
++class KernelModel:
++    """A faithful model of the two kernel rules the fix depends on.
++
++    1. ``cap_emulate_setxuid()`` (security/commoncap.c): a uid transition away
++       from 0 clears ``cap_permitted`` and ``cap_effective`` unless
++       ``SECBIT_KEEP_CAPS`` is set.  ``setpriv`` sets that securebit, which is
++       exactly why its exec decision still had ``CAP_DAC_OVERRIDE``.
++    2. The exec permission check runs with the *current* credentials, so
++       ``CAP_DAC_OVERRIDE`` in ``cap_effective`` bypasses the ``MAY_EXEC`` DAC
++       check while a zero effective set respects the mode bits.
++
++    Every other call is a no-op.  The model is the regression oracle: a launch
++    shape that leaves a capability effective at ``execvp`` gets rc 0 here, which
++    is what Team2 run 6 measured on a real host.
++    """
++
++    CAP_DAC_OVERRIDE = 1
++    # A real kernel only carries bits up to /proc/sys/kernel/cap_last_cap, which
++    # the model fixes at 40 (the highest capability defined today).
++    FULL_MASK = (1 << 41) - 1
++
++    def __init__(self, *, file_uid: int, file_gid: int, file_mode: int,
++                 initial_mask: int | None = None) -> None:
++        mask = self.FULL_MASK if initial_mask is None else initial_mask
++        self.uid = 0
++        self.gid = 0
++        self.groups: list[int] = [0]
++        self.euid = 0
++        self.cap_permitted = mask
++        self.cap_effective = mask
++        self.cap_inheritable = 0
++        self.cap_bounding = mask
++        self.cap_ambient = 0
++        self.no_new_privs = False
++        self.keep_caps = False
++        self.calls: list[str] = []
++        self.file_uid = file_uid
++        self.file_gid = file_gid
++        self.file_mode = file_mode
++
++    # --- Sys interface -----------------------------------------------------
++    def geteuid(self) -> int:
++        return self.euid
++
++    def prctl(self, option: int, arg2: int = 0) -> int:
++        self.calls.append(f"prctl({option},{arg2})")
++        if option == ue.PR_CAPBSET_DROP:
++            self.cap_bounding &= ~(1 << arg2)
++        elif option == ue.PR_SET_NO_NEW_PRIVS:
++            self.no_new_privs = True
++        elif option == ue.PR_CAP_AMBIENT:
++            if arg2 == ue.PR_CAP_AMBIENT_CLEAR_ALL:
++                self.cap_ambient = 0
++        return 0
++
++    def read_last_cap(self) -> int:
++        return 40
++
++    def setgroups(self, groups) -> None:
++        self.calls.append("setgroups")
++        self.groups = sorted(set(int(group) for group in groups))
++
++    def setresgid(self, gid: int) -> None:
++        self.calls.append("setresgid")
++        self.gid = gid
++        self.egid = gid
++
++    def setresuid(self, uid: int) -> None:
++        self.calls.append("setresuid")
++        # cap_emulate_setxuid(): the permitted and effective sets are cleared
++        # when the effective uid leaves 0.  A 0->0 "change" changes nothing, so
++        # the reviewed root role keeps the caps it already had.
++        if self.euid == 0 and uid != 0 and not self.keep_caps:
++            self.cap_permitted = 0
++            self.cap_effective = 0
++        self.uid = uid
++        self.euid = uid
++
++    def read_status(self) -> str:
++        return proc_status_vector(self.uid, self.gid, self.groups,
++                                 self.cap_inheritable, self.cap_permitted,
++                                 self.cap_effective, self.cap_bounding,
++                                 self.cap_ambient)
++
++    def open_record(self, path: str):
++        return open(path, "w", encoding="utf-8")
++
++    def write_record(self, handle, data: dict) -> None:
++        # The real Sys truncates and rewrites, so a second write (adding the
++        # exec errno) replaces the document rather than appending to it.
++        handle.seek(0)
++        handle.truncate()
++        json.dump(data, handle, sort_keys=True, indent=2)
++        handle.write("\n")
++        handle.flush()
++
++    def execvp(self, program: str, argv: list[str]) -> None:
++        """Model the kernel's exec permission decision.
++
++        ``execvp`` in the shim only returns normally when the exec succeeded (in
++        reality the image is replaced); a refusal raises ``OSError`` with the
++        kernel's errno.
++        """
++        self.calls.append("execvp")
++        self.exec_argv = list(argv)
++        self.exec_allowed = self._may_exec()
++        self.exec_effective = self.cap_effective
++        self.exec_permitted = self.cap_permitted
++        if not self.exec_allowed:
++            raise OSError(errno.EACCES, "Permission denied")
++
++    # --- exec permission ---------------------------------------------------
++    def _may_exec(self) -> bool:
++        if self.cap_effective & (1 << self.CAP_DAC_OVERRIDE):
++            return True
++        mode = self.file_mode
++        if self.euid == self.file_uid:
++            return bool(mode & 0o100)
++        for gid in {self.gid, *self.groups}:
++            if gid == self.file_gid:
++                return bool(mode & 0o010)
++        return bool(mode & 0o001)
++
++
++class ChildProcessLike(Exception):
++    """Retained for the setpriv model: it never uses the real shim."""
++
++    def __init__(self, allowed: bool) -> None:
++        self.allowed = allowed
++        self.errno = None if allowed else errno.EACCES
++        self.strerror = "allowed" if allowed else "Permission denied"
++        super().__init__(self.strerror)
++
++
++def proc_status_vector(uid: int, gid: int, groups, inh: int, prm: int,
++                       eff: int, bnd: int, amb: int) -> str:
++    """A truthful /proc/self/status body; only the vectors vary."""
++    return (
++        "Name:\tuid_exec\n"
++        f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
++        f"Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n"
++        f"Groups:\t{' '.join(str(group) for group in groups)}\n"
++        f"CapInh:\t{inh:016x}\n"
++        f"CapPrm:\t{prm:016x}\n"
++        f"CapEff:\t{eff:016x}\n"
++        f"CapBnd:\t{bnd:016x}\n"
++        f"CapAmb:\t{amb:016x}\n"
+     )
+-    expect_eq(root[root.index("--reuid") + 1], "0", "root probe is uid 0")
+-    expect("--groups" in root, "root probe can open the 0660 socket via the group")
++
++
++class SetprivModel(KernelModel):
++    """The round-7 ``setpriv`` shape: uid drop with ``PR_SET_KEEPCAPS``.
++
++    ``setpriv`` must keep the permitted set alive across the uid change to be
++    able to rewrite the bounding/inheritable/ambient sets as the root it no
++    longer is.  It then re-applies, through ``capng_apply(CAPNG_SELECT_BOTH)``,
++    the capability state it captured while the process was still root — which
++    includes the full effective set.  That restored effective set, not the child
++    image, is what the kernel's ``execve`` permission check consults.
++    """
++
++    def __init__(self, *, file_uid: int, file_gid: int, file_mode: int,
++                 final_mask: int) -> None:
++        super().__init__(file_uid=file_uid, file_gid=file_gid,
++                         file_mode=file_mode)
++        self.final_mask = final_mask
++        self.captured_effective = self.cap_effective
++
++    def setresgid(self, gid: int) -> None:
++        self.calls.append("setresgid")
++        self.gid = gid
++        self.egid = gid
++
++    def setresuid(self, uid: int) -> None:
++        # PR_SET_KEEPCAPS: permitted survives the uid change (SECBIT_KEEP_CAPS).
++        self.calls.append("setresuid")
++        self.keep_caps = True
++        self.cap_permitted = self.FULL_MASK
++        self.uid = uid
++        self.euid = uid
++
++    def drop_bounding(self, keep_mask: int) -> None:
++        self.calls.append("capng bounding")
++        self.cap_bounding = keep_mask
++
++    def apply_capability_options(self) -> None:
++        """capng_apply(CAPNG_SELECT_BOTH): re-apply the captured sets."""
++        self.calls.append("capng_apply")
++        self.cap_bounding = self.final_mask
++        self.cap_inheritable = self.final_mask
++        self.cap_permitted = self.final_mask
++        self.cap_ambient = self.final_mask
++        # The leak: the effective set re-applied is the captured one.
++        self.cap_effective = self.captured_effective
++
++
++def test_exec_shim_capability_semantics() -> None:
++    """Round 8: the vulnerable argv shape and the fixed shape, side by side."""
++    # The measured Team2 run-6 target: `0700 root:root` copy of /usr/bin/true,
++    # executed by uid 61003 with no shared group.  The round-7 shape left
++    # CAP_DAC_OVERRIDE effective at the exec decision.
++    vulnerable = SetprivModel(file_uid=0, file_gid=0, file_mode=0o700,
++                              final_mask=0)
++    vulnerable.setresgid(uc.WRONG_GID)
++    vulnerable.setresuid(uc.WRONG_UID)
++    vulnerable.drop_bounding(0)
++    vulnerable.apply_capability_options()
++    try:
++        vulnerable.execvp("/opt/staged/probe", ["probe"])
++    except ChildProcessLike:
++        pass
++    expect_eq(vulnerable.exec_allowed, True,
++              "the round-7 setpriv shape DOES execute the 0700 root:root file "
++              "as 61003 (the run-6 leak)")
++    expect_eq(vulnerable.exec_effective != 0, True,
++              "the leak is a live effective set at the execve decision, not in "
++              "the child (CapEff would read 0 after exec)")
++    expect_eq(vulnerable.cap_bounding, 0,
++              "the round-7 shape really did empty the bounding set, so bounding "
++              "alone is proven insufficient")
++
++    # The fixed shape: the real shim, with the model standing in for the kernel.
++    model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++    rc = ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                          program="/opt/staged/probe", args=[],
++                          sys_layer=model)
++    expect_eq(rc, ue.EXIT_EXEC_DENIED,
++              "the reviewed shim is refused (EACCES) on the 0700 root:root file")
++    expect_eq(model.exec_effective, 0,
++              "no effective capability is live at the shim's execve decision")
++    expect_eq(model.exec_permitted, 0,
++              "no permitted capability is live at the shim's execve decision")
++    expect_eq(model.cap_bounding, 0,
++              "the shim empties the whole bounding set, not just some bits")
++    expect_eq(model.cap_ambient, 0, "the shim clears the ambient set")
++    expect("execvp" in model.calls, "the shim really reaches the execve")
++
++    # Order matters: the bounding set can only be dropped while root, so every
++    # PR_CAPBSET_DROP must precede the uid transition and the execve.
++    first_uid = model.calls.index("setresuid")
++    drops = [index for index, call in enumerate(model.calls)
++             if call.startswith(f"prctl({ue.PR_CAPBSET_DROP},")]
++    expect_eq(len(drops), 41, "the shim drops every one of the 41 capability bits")
++    expect(all(index < first_uid for index in drops),
++           "every bounding-set drop happens before the uid transition")
++    expect(model.calls.index("setresgid") < first_uid,
++           "the gid is dropped before the uid, as the kernel requires")
++    expect(model.calls.index("execvp") > first_uid,
++           "the execve happens only after the verified drop")
++    expect_eq(model.no_new_privs, True, "the shim also sets no_new_privs")
++
++    # The guard/core roles are capless in *this* shim; Guard's CAP_BPF +
++    # CAP_NET_ADMIN come from the separate setpriv ambient hop, which verify-exec
++    # checks.  This shim must never hand them out.
++    for role, uid, gid, groups in (
++        ("guard", uc.GUARD_UID, uc.GUARD_GID, ()),
++        ("core", uc.CORE_UID, uc.CORE_GID, (uc.SHARED_GID,)),
++    ):
++        shared = KernelModel(file_uid=0, file_gid=uc.SHARED_GID,
++                             file_mode=0o750)
++        rc = ue.run_drop_exec(uid=uid, gid=gid, groups=groups,
++                              program="/opt/staged/probe", args=[],
++                              sys_layer=shared)
++        expect_eq(rc, 0, f"{role} may execute the 0750 root:61000 main stage")
++        expect_eq(shared.exec_effective, 0,
++                  f"{role} executes the main stage with no capabilities")
++
++    # 61003 is denied on the main stage but allowed on its own root:61003 stage.
++    denied = KernelModel(file_uid=0, file_gid=uc.SHARED_GID, file_mode=0o750)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=denied),
++              ue.EXIT_EXEC_DENIED,
++              "61003 is denied on the 0750 root:61000 main stage")
++    own = KernelModel(file_uid=0, file_gid=uc.WRONG_GID, file_mode=0o750)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=own),
++              0, "61003 may execute its own 0750 root:61003 client stage")
++    expect_eq(own.exec_effective, 0,
++              "61003 executes its own stage with no capabilities either")
++
++    # 61004 and root must still succeed via group 61000 (the negative peers the
++    # case depends on), and the 61002+61000 positive control the Team2
++    # discriminator measured as rc 0.
++    for role, uid, gid, groups in (
++        ("wrong-group", uc.WRONG_GROUP_UID, uc.WRONG_GROUP_GID, (uc.SHARED_GID,)),
++        ("root", 0, 0, (uc.SHARED_GID,)),
++        ("core", uc.CORE_UID, uc.CORE_GID, (uc.SHARED_GID,)),
++    ):
++        control = KernelModel(file_uid=0, file_gid=uc.SHARED_GID, file_mode=0o750)
++        expect_eq(ue.run_drop_exec(uid=uid, gid=gid, groups=groups,
++                                   program="/opt/staged/probe", args=[],
++                                   sys_layer=control),
++                  0, f"{role} succeeds on the main stage via group 61000")
++
++    # The fixture's own root:61006 stage is a positive too?  No: the fixture only
++    # runs python3 from /usr (world-executable).  Its verified drop is checked by
++    # the untrusted/child tests instead.
++    shared_exe = KernelModel(file_uid=0, file_gid=0, file_mode=0o755)
++    expect_eq(ue.run_drop_exec(uid=uc.FIXTURE_UID, gid=uc.FIXTURE_GID,
++                               groups=(uc.SHARED_GID,),
++                               program="/usr/bin/python3", args=[],
++                               sys_layer=shared_exe),
++              0, "the fixture role executes a world-executable interpreter")
++
++    # The on-disk record is what the gate consumes, so its exact contents are
++    # part of the contract: mode, verified state, the kernel errno on a denial,
++    # and the measured vectors.
++    with tempfile.TemporaryDirectory() as tmp:
++        record = Path(tmp) / "denied.exec.json"
++        denied_model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++        ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                         program="/opt/staged/probe", args=[],
++                         record_path=str(record), sys_layer=denied_model)
++        saved = json.loads(record.read_text())
++        expect_eq(saved.get("mode"), "drop-exec",
++                  "the on-disk pre-exec record names drop-exec")
++        expect_eq(saved.get("verified"), True,
++                  "the on-disk record states the mechanism was verified")
++        expect_eq(saved.get("exec_errno"), errno.EACCES,
++                  "the on-disk record carries the kernel's denial errno")
++        expect_eq(saved.get("caps_int", {}).get("CapEff"), 0,
++                  "the on-disk record carries an empty CapEff")
++        expect_eq(saved.get("uid"), [uc.WRONG_UID] * 4,
++                  "the on-disk record carries the measured uid")
++
++        ok_record = Path(tmp) / "allowed.exec.json"
++        allowed_model = KernelModel(file_uid=0, file_gid=uc.SHARED_GID,
++                                    file_mode=0o750)
++        rc = ue.run_drop_exec(uid=uc.CORE_UID, gid=uc.CORE_GID,
++                              groups=(uc.SHARED_GID,),
++                              program="/opt/staged/probe", args=[],
++                              record_path=str(ok_record),
++                              sys_layer=allowed_model)
++        expect_eq(rc, 0, "the allowed role reaches the execve")
++        allowed_saved = json.loads(ok_record.read_text())
++        expect_eq(allowed_saved.get("verified"), True,
++                  "an allowed role still records its verified pre-exec state")
++        expect("exec_errno" not in allowed_saved,
++               "an allowed role records no denial errno")
++
++
++def test_exec_shim_refuses_unverified_state() -> None:
++    """Fail closed: an unverifiable mechanism must never become a permission."""
++    # A model whose uid transition does NOT clear the sets (i.e. a kernel or a
++    # launch shape where the mechanism does not hold) must abort with 125.
++    class LeakyModel(KernelModel):
++        def setresuid(self, uid: int) -> None:
++            self.calls.append("setresuid")
++            self.uid = uid
++            self.euid = uid
++
++    leaky = LeakyModel(file_uid=0, file_gid=0, file_mode=0o700)
++    rc = ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                          program="/opt/staged/probe", args=[],
++                          sys_layer=leaky)
++    expect_eq(rc, ue.EXIT_VERIFY_FAILED,
++              "kept capabilities abort the shim instead of being exec'd with")
++    expect("execvp" not in leaky.calls,
++           "the shim never reaches an execve it could not verify")
++
++    # A bounding-set drop that is refused must abort, not continue.
++    class RefusingModel(KernelModel):
++        def prctl(self, option: int, arg2: int = 0) -> int:
++            if option == ue.PR_CAPBSET_DROP:
++                raise OSError(errno.EPERM, "Operation not permitted")
++            return super().prctl(option, arg2)
++
++    refusing = RefusingModel(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=refusing),
++              ue.EXIT_VERIFY_FAILED,
++              "a refused bounding-set drop aborts the shim")
++
++    # Non-root input is refused before any syscall.
++    class NonRoot(KernelModel):
++        def geteuid(self) -> int:
++            return 1000
++
++    nonroot = NonRoot(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               sys_layer=nonroot),
++              ue.EXIT_VERIFY_FAILED,
++              "a non-root shim refuses to claim it dropped privileges")
++
++    # Only the reviewed lab ids are accepted: no general privilege-dropping tool.
++    for uid, gid in ((1000, 1000), (61007, 61007), (uc.WRONG_UID, 1234)):
++        model = KernelModel(file_uid=0, file_gid=0, file_mode=0o700)
++        expect_eq(ue.run_drop_exec(uid=uid, gid=gid, groups=(),
++                                   program="/opt/staged/probe", args=[],
++                                   sys_layer=model),
++                  ue.EXIT_VERIFY_FAILED,
++                  f"the shim refuses to drop to {uid}:{gid}")
++        expect("setresuid" not in model.calls,
++               f"the shim performs no syscall for the refused {uid}:{gid}")
++
++    # A record path that cannot be opened fails the run, not the exec.
++    class NoRecord(KernelModel):
++        def open_record(self, path: str):
++            raise OSError(errno.EACCES, "Permission denied")
++
++    norec = NoRecord(file_uid=0, file_gid=0, file_mode=0o700)
++    expect_eq(ue.run_drop_exec(uid=uc.WRONG_UID, gid=uc.WRONG_GID, groups=(),
++                               program="/opt/staged/probe", args=[],
++                               record_path="/tmp/x", sys_layer=norec),
++              ue.EXIT_VERIFY_FAILED,
++              "an unwritable record aborts the shim (the gate needs the record)")
++
++    # verify-exec (the Guard hop) refuses a wrong capability mask.
++    class StatusOnly(KernelModel):
++        def __init__(self, status: str) -> None:
++            super().__init__(file_uid=0, file_gid=0, file_mode=0o750)
++            self._status = status
++
++        def read_status(self) -> str:
++            return self._status
++
++    guard_mask = (1 << ue.CAP_BPF) | (1 << ue.CAP_NET_ADMIN)
++    correct = StatusOnly(proc_status_vector(uc.GUARD_UID, uc.GUARD_GID, [],
++                                            guard_mask, guard_mask, guard_mask,
++                                            guard_mask, guard_mask))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=correct),
++              0,
++              "verify-exec proceeds to the exec for the exact Guard mask")
++    expect_eq(correct.calls[-1], "execvp", "verify-exec reaches the execve")
++
++    zero_caps = StatusOnly(proc_status_vector(uc.GUARD_UID, uc.GUARD_GID, [], 0,
++                                              0, 0, 0, 0))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=zero_caps),
++              ue.EXIT_VERIFY_FAILED,
++              "verify-exec refuses a Guard process with no capabilities")
++    expect("execvp" not in zero_caps.calls,
++           "verify-exec does not exec an unverified Guard process")
++
++    with_sysadmin = StatusOnly(proc_status_vector(
++        uc.GUARD_UID, uc.GUARD_GID, [],
++        guard_mask | (1 << 21), guard_mask | (1 << 21),
++        guard_mask | (1 << 21), guard_mask, guard_mask))
++    expect_eq(ue.run_verify_exec(expect="guard", program="/lab/bin/hydra-guard",
++                                 args=[], sys_layer=with_sysadmin),
++              ue.EXIT_VERIFY_FAILED,
++              "verify-exec refuses CAP_SYS_ADMIN on the Guard process")
++
++    bad_expect = StatusOnly(proc_status_vector(0, 0, [], 0, 0, 0, 0, 0))
++    expect_eq(ue.run_verify_exec(expect="zero", program="/lab/bin/x", args=[],
++                                 sys_layer=bad_expect),
++              0,
++              "verify-exec with expect=zero accepts an all-zero process")
++
++
++def test_exec_shim_cli_and_real_fail_closed() -> None:
++    """The shipped CLI contract, and the real helper on this non-root host."""
++    shim = HERE / "uid_exec.py"
++    # A missing `--` separator is a usage error, never an exec.
++    proc = subprocess.run([sys.executable, str(shim), "drop-exec",
++                           "--uid", "61006", "--gid", "61006",
++                           "/bin/true"], capture_output=True, text=True)
++    expect_eq(proc.returncode, 2, "the CLI requires the '--' separator")
++    proc = subprocess.run([sys.executable, str(shim)], capture_output=True,
++                          text=True)
++    expect_eq(proc.returncode, 2, "the CLI requires a mode")
++    proc = subprocess.run([sys.executable, str(shim), "drop-exec", "--",
++                           "/bin/true"], capture_output=True, text=True)
++    expect(proc.returncode, 2, "the CLI requires --uid/--gid")
++    proc = subprocess.run([sys.executable, str(shim), "bogus", "--",
++                           "/bin/true"], capture_output=True, text=True)
++    expect_eq(proc.returncode, 2, "the CLI refuses an unknown mode")
++
++    # Genuine end-to-end fail-closed: this test process is not root, so the real
++    # helper must refuse (125) and must not exec anything.
++    if os.geteuid() != 0:
++        proc = subprocess.run([sys.executable, str(shim), "drop-exec",
++                               "--uid", "61006", "--gid", "61006",
++                               "--groups", "", "--", "/bin/echo",
++                               "SHOULD_NOT_RUN"],
++                              capture_output=True, text=True)
++        expect_eq(proc.returncode, 125,
++                  "the real shim fails closed when it is not root")
++        expect("SHOULD_NOT_RUN" not in proc.stdout,
++               "the real shim never execs the target when it cannot drop")
++        expect("euid 0" in proc.stderr,
++               "the real shim says why it refused")
++        proc = subprocess.run([sys.executable, str(shim), "verify-exec",
++                               "--expect", "zero", "--", "/bin/echo",
++                               "SHOULD_NOT_RUN"], capture_output=True,
++                              text=True)
++        expect_eq(proc.returncode, 125,
++                  "the real verify-exec fails closed as a normal user")
++        expect("SHOULD_NOT_RUN" not in proc.stdout,
++               "the real verify-exec never execs an unverified process")
++
++
++def test_exec_shim_real_proc_parsing() -> None:
++    """Parse this process's *real* /proc/self/status, not a fixture.
++
++    No privilege is needed and nothing is executed: the point is that the shim's
++    parser and judge consume real kernel output.  A normal unprivileged process
++    here has zero permitted/effective capabilities but a non-empty bounding set,
++    so the shim's zero expectation must refuse it — which is exactly the check
++    that would catch "the bounding set was never cleared".
++    """
++    real = Path("/proc/self/status").read_text(encoding="utf-8")
++    status = ue.parse_status(real)
++    expect_eq(len(status.get("uid") or []), 4,
++              "the real /proc/self/status yields four Uid fields")
++    expect_eq(len(status.get("gid") or []), 4,
++              "the real /proc/self/status yields four Gid fields")
++    for key in ue.CAP_KEYS:
++        expect(isinstance(status["caps_int"].get(key), int),
++               f"the real /proc/self/status yields a numeric {key}")
++    # This test process is not root: Blocked/effective must be empty, and the
++    # bounding set of a normal host process is not.
++    expect_eq(status["caps_int"].get("CapEff"), 0,
++              "the real test process has an empty effective set")
++    expect_eq(ue.caps_problems(status, 0) != [], True,
++              "the shim refuses a real process that still has a bounding set")
++    expect(any("CapBnd" in problem for problem in ue.caps_problems(status, 0)),
++           "the refusal names the non-empty CapBnd")
++    # The root expectation records rather than judges the permitted/effective
++    # sets, but still requires an emptied bounding and ambient set.
++    expect(any("CapBnd" in problem for problem in ue.caps_problems(status, None)),
++           "the root expectation still refuses a non-empty bounding set")
++
++
++def test_in_process_drop_verification() -> None:
++    """61003/61005 drop in process to read their helper; that drop is verified.
++
++    Those two roles cannot traverse the `0750 root:61000` lab root to read the
++    helper, so root starts the helper and drops before any path access.  The
++    drop is the same kernel transition the exec shim relies on, so it is held to
++    the same standard: if permitted/effective are non-empty, the probe aborts
++    instead of reporting a filesystem denial it did not really measure.
++    """
++    expect_eq(up.drop_cap_problems({"CapPrm": 0, "CapEff": 0}), [],
++              "a genuinely capless in-process drop is accepted")
++    leaked = up.drop_cap_problems({"CapPrm": 0, "CapEff": 1 << 1})
++    expect(leaked != [], "a surviving CAP_DAC_OVERRIDE is refused")
++    expect(any("CAP_DAC_OVERRIDE" in problem for problem in leaked),
++           "the refusal names CAP_DAC_OVERRIDE")
++    expect(up.drop_cap_problems({"CapPrm": 1 << 8, "CapEff": 0}) != [],
++           "a surviving CAP_SETPCAP in permitted is refused")
++    expect(up.drop_cap_problems(None) != [],
++           "an unreported capability state is refused (fail closed)")
++    expect(up.drop_cap_problems({"CapPrm": 0}) != [],
++           "a missing CapEff measurement is refused")
++    expect(up.drop_cap_problems({"CapPrm": "0", "CapEff": 0}) != [],
++           "a non-numeric capability vector is refused")
++
++    if ux is not None:
++        expect(hasattr(ux, "_drop_cap_problems"),
++               "uid_connect exposes the same drop verification")
++        expect_eq(ux._drop_cap_problems({"CapPrm": 0, "CapEff": 0}), [],
++                  "uid_connect accepts a capless drop")
++        connect_leak = ux._drop_cap_problems({"CapPrm": 0, "CapEff": 1 << 21})
++        expect(connect_leak != [], "uid_connect refuses a surviving CAP_SYS_ADMIN")
++        expect(any("CAP_SYS_ADMIN" in problem for problem in connect_leak),
++               "uid_connect names CAP_SYS_ADMIN")
++        expect(ux._drop_cap_problems(None) != [],
++               "uid_connect fails closed when the drop reported nothing")
++
++
++def test_launch_argv_capability_verified() -> None:
++    """Round 8: no role may exec after setpriv rewrote its capability state.
++
++    Team2 run 6 measured uid 61003 executing a `0750 root:61000` stage with
++    `rc=0` under the round-7 argv, because `setpriv` restores the effective set
++    it captured while root.  This is the regression guard: the shape that leaked
++    must be refused, and every shipped role must carry the verifying shim.
++    """
++    shim = uc.exec_shim_path(LAB)
++    cases = {
++        "guard": uc.guard_launch_argv("/lab/bin/hydra-guard",
++                                      f"{LAB}/guard/guard.toml", lab_root=LAB),
++        "core": uc.core_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++            guard_socket=f"{LAB}/run/guard.sock",
++            database=f"{LAB}/core/core.sqlite3", key=f"{LAB}/core/jwt.pem",
++            snapshot=f"{LAB}/core/snapshot.json", listen="127.0.0.1:28080",
++            origin="https://localhost:28080"),
++        "probe-wrong-uid": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_UID,
++            gid=uc.WRONG_GID, supplementary=(),
++            guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "probe-wrong-group": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=uc.WRONG_GROUP_UID,
++            gid=uc.WRONG_GROUP_GID, supplementary=(uc.SHARED_GID,),
++            guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "probe-root": uc.probe_launch_argv(
++            "/lab/bin/hydra-core", lab_root=LAB, uid=0, gid=0,
++            supplementary=(uc.SHARED_GID,), guard_socket=f"{LAB}/run/guard.sock",
++            database="/lab/probe/core.sqlite3", key="/lab/probe/jwt.pem",
++            snapshot="/lab/probe/snapshot.json", listen="127.0.0.1:28081",
++            origin="https://localhost:28081"),
++        "fixture": uc.fixture_launch_argv(
++            "/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++            tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
++            log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready"),
++        "untrusted": uc.no_cap_launch_argv(
++            "sleep", ["5"], uid=uc.UNTRUSTED_UID, gid=uc.UNTRUSTED_GID,
++            supplementary=(), lab_root=LAB),
++    }
++    for role, argv in cases.items():
++        expect_eq(uc.launcher_problems(argv, role=role), [],
++                  f"{role} launch argv proves a capless exec decision")
++        expect(shim in argv, f"{role} launch argv carries the reviewed exec shim")
++
++    # The exact round-7 shape the Team2 run-6 measurement defeated.
++    legacy_core = [
++        "setpriv", "--reuid", "61002", "--regid", "61002",
++        "--groups", "61000", "--bounding-set=-all", "--inh-caps=-all",
++        "--ambient-caps=-all", "--nnp", "--", "/lab/bin/hydra-core",
++    ]
++    legacy_problems = uc.launcher_problems(legacy_core, role="core")
++    expect(legacy_problems != [],
++           "the round-7 setpriv capability argv is refused (it leaked "
++           "CAP_DAC_OVERRIDE at the execve decision)")
++    expect(any("exec shim" in problem for problem in legacy_problems),
++           "the refusal names the missing exec shim")
++
++    legacy_guard = [
++        "setpriv", "--reuid", "61001", "--regid", "61000", "--clear-groups",
++        "--bounding-set=-all,+bpf,+net_admin", "--inh-caps=+bpf,+net_admin",
++        "--ambient-caps=+bpf,+net_admin", "--nnp", "--", "/lab/bin/hydra-guard",
++        "--config", f"{LAB}/guard/guard.toml",
++    ]
++    expect(uc.launcher_problems(legacy_guard, role="guard") != [],
++           "the round-7 Guard argv is refused (its exec decision was unverified)")
++
++    # A shim that is not a verified hop must not be accepted either.
++    expect(uc.launcher_problems(
++        ["python3", shim, "verify-exec", "--expect", "zero", "--", "/lab/bin/x"],
++        role="core") != [],
++        "verify-exec is refused unless setpriv did the ambient work")
++    expect(uc.launcher_problems(
++        ["python3", shim, "drop-exec", "--uid", "61002", "--gid", "61002",
++         "--groups", "", "--", "/lab/bin/x"], role="core") == [],
++        "drop-exec is accepted as the single privilege drop")
++    expect(uc.launcher_problems([], role="core") != [], "an empty argv is refused")
++    expect(uc.launcher_problems(["/lab/bin/hydra-core"], role="core") != [],
++           "an argv without the shim is refused")
+ 
+ 
+ def test_secret_scanner() -> None:
+@@ -1415,23 +2094,30 @@
+ 
+ def test_core_argv_group_semantics() -> None:
+     core = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+     )
+-    expect("--groups" in core, "Core argv has --groups when supplementary is set")
++    expect_eq(core[core.index("--groups") + 1], str(uc.SHARED_GID),
++              "Core argv carries the shared group when supplementary is set")
+     expect("--clear-groups" not in core,
+-           "Core argv never combines --groups with --clear-groups")
++           "Core argv never passes --clear-groups")
+     core_none = uc.core_launch_argv(
+-        "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
+-        guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+-        key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
++        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
++        guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
++        key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
+         listen="127.0.0.1:28080", origin="https://localhost:28080",
+         supplementary=(),
+     )
+-    expect("--clear-groups" in core_none, "Core argv clears groups when none are set")
+-    expect("--groups" not in core_none, "Core argv has no --groups when none are set")
++    expect_eq(core_none[core_none.index("--groups") + 1], "",
++              "Core argv carries an empty group list when none are set")
++    expect_eq(core_none.count("--groups"), 1,
++              "Core argv carries exactly one group option")
++    expect("--clear-groups" not in core_none,
++           "Core argv never passes --clear-groups")
++    expect_eq(uc.launcher_problems(core_none, role="core"), [],
++              "the group-less Core shape still proves a capless exec decision")
+ 
+ 
+ def test_capture_gate_uses_db_cursor() -> None:
+@@ -1515,23 +2201,29 @@
+     if fn is None:
+         bad("uid_config.fixture_launch_argv is implemented", "missing (RED)")
+         return
+-    argv = fn("/lab/fixture/fixture.py", subnet="10.213.76", tcp_port=21080,
+-               udp_port=21090, out_of_scope_port=21999,
++    argv = fn("/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++               tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
+                log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready")
+-    expect_eq(argv[0], "setpriv", "fixture launch uses setpriv")
+-    expect_eq(argv[argv.index("--reuid") + 1], str(uc.FIXTURE_UID),
+-              "fixture reuid is the fixture uid")
+-    expect_eq(argv[argv.index("--regid") + 1], str(uc.FIXTURE_GID),
++    expect_eq(argv[0], "python3", "fixture launch starts python3")
++    expect_eq(argv[1], uc.exec_shim_path(LAB),
++              "fixture launch runs the reviewed exec shim")
++    expect_eq(argv[2], "drop-exec", "fixture launch uses the drop-exec shim")
++    expect_eq(argv[argv.index("--uid") + 1], str(uc.FIXTURE_UID),
++              "fixture uid is the fixture uid")
++    expect_eq(argv[argv.index("--gid") + 1], str(uc.FIXTURE_GID),
+               "fixture keeps its own primary gid")
+-    expect("--groups" in argv and argv[argv.index("--groups") + 1] == str(uc.SHARED_GID),
+-           "fixture gets the shared group as a supplementary group")
+-    expect("--clear-groups" not in argv,
+-           "fixture never combines --groups with --clear-groups")
+-    expect("--bounding-set=-all" in argv, "fixture bounding set is empty")
+-    expect("--inh-caps=-all" in argv, "fixture inheritable caps empty")
+-    expect("--ambient-caps=-all" in argv, "fixture ambient caps empty")
++    expect_eq(argv[argv.index("--groups") + 1], str(uc.SHARED_GID),
++              "fixture gets the shared group as a supplementary group")
++    expect("--clear-groups" not in argv, "fixture never passes --clear-groups")
++    expect("setpriv" not in argv,
++           "fixture never relies on setpriv capability rewriting")
++    expect(not any(token.startswith(("--bounding-set", "--inh-caps", "--ambient-caps"))
++                   for token in argv),
++           "fixture argv carries no setpriv capability options")
+     expect(not any("+bpf" in item or "+net_admin" in item for item in argv),
+            "fixture receives no capability")
++    expect_eq(argv[argv.index("--") + 1], "python3",
++              "fixture drops first and only then execs the interpreter")
+     expect("server" in argv, "fixture runs the server mode")
+     expect(argv[argv.index("--bind") + 1] == "10.213.76.1",
+            "fixture binds the case address")
+@@ -1539,12 +2231,14 @@
+     expect(argv[argv.index("--ready") + 1] == "/lab/fixture/ready",
+            "fixture readiness path")
+     # A caller may still ask for no supplementary group (unit coverage only).
+-    bare = fn("/lab/fixture/fixture.py", subnet="10.213.76", tcp_port=21080,
+-              udp_port=21090, out_of_scope_port=21999,
++    bare = fn("/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
++              tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
+               log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready",
+               supplementary=())
+-    expect("--clear-groups" in bare, "fixture launch can clear groups when asked")
+-    expect("--groups" not in bare, "fixture launch never emits both group flags")
++    expect_eq(bare[bare.index("--groups") + 1], "",
++              "fixture launch can clear groups when asked")
++    expect_eq(bare.count("--groups"), 1,
++              "fixture launch carries exactly one group option")
+ 
+ 
+ # Clean-host content for the six observations the producer always writes
+@@ -1776,17 +2470,35 @@
+     expect_eq(fn(mountinfo, "/opt")["result"], "ok",
+               "exec mount: the /opt mount itself is covered")
+ 
++    def row_for(role: str, stage: str, outcome: str, **overrides) -> dict:
++        uid = {"root": 0, "guard": uc.GUARD_UID, "core": uc.CORE_UID,
++               "wrong-uid": uc.WRONG_UID}[role]
++        gid = {"root": 0, "guard": uc.GUARD_GID, "core": uc.CORE_GID,
++               "wrong-uid": uc.WRONG_GID}[role]
++        zero = {"CapInh": 0, "CapPrm": 0, "CapEff": 0, "CapAmb": 0, "CapBnd": 0}
++        row = {
++            "role": role, "stage": stage, "expected": outcome,
++            "uid": uid, "gid": gid,
++            "rc": 0 if outcome == "allowed" else 126,
++            "pre_exec": {
++                "mode": "drop-exec", "expect": "zero", "verified": True,
++                "ok": True, "problems": [],
++                "uid": [uid] * 4, "gid": [gid] * 4, "caps_int": dict(zero),
++                **({} if outcome == "allowed" else {"exec_errno": errno.EACCES}),
++            },
++        }
++        row["pre_exec"].update(overrides.pop("pre_exec", {}))
++        row.update(overrides)
++        return row
++
+     def spec(**overrides):
+         data = {
+             "mount": {"result": "ok"},
+             "helper": {"source_sha256": "a" * 64, "staged_sha256": "a" * 64,
+                        "source": "/usr/bin/true"},
+             "cleanup": {"exec_root_gone": True, "client_root_gone": True},
+-            "roles": [
+-                {"role": role, "stage": stage,
+-                 "rc": 0 if outcome == "allowed" else 126}
+-                for role, stage, outcome in up.EXEC_STAGE_ROLES
+-            ],
++            "roles": [row_for(role, stage, outcome)
++                      for role, stage, outcome in up.EXEC_STAGE_ROLES],
+         }
+         data.update(overrides)
+         return data
+@@ -1796,6 +2508,7 @@
+     expect_eq(good["ok"], True, "exec verdict: the reviewed role matrix passes")
+     expect_eq(good["problems"], [], "exec verdict: no problems on the clean matrix")
+ 
++    # The regression Team2 run 6 actually measured: 61003/main executes.
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+         if row["role"] == "wrong-uid" and row["stage"] == "main":
+@@ -1806,19 +2519,76 @@
+     expect(any("wrong-uid/main" in problem for problem in bad_main["problems"]),
+            "exec verdict: names the wrong-uid/main role")
+ 
++    # A live CAP_DAC_OVERRIDE at the exec decision is now a first-class failure,
++    # even when the measured rc looks like a denial.
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+-        if row["role"] == "guard":
+-            row["rc"] = 126
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "caps_int": {**row["pre_exec"]["caps_int"],
++                                           "CapEff": 1 << 1}}
++    leaked = verdict(spec(roles=rows))
++    expect_eq(leaked["ok"], False,
++              "exec verdict: a live CAP_DAC_OVERRIDE at the exec decision fails")
++    expect(any("CAP_DAC_OVERRIDE" in problem for problem in leaked["problems"]),
++           "exec verdict: the leak names CAP_DAC_OVERRIDE")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "caps_int": {**row["pre_exec"]["caps_int"],
++                                           "CapBnd": 1 << 21}}
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+-              "exec verdict: a denied allowed role is a failure")
++              "exec verdict: a non-empty bounding set at the exec decision fails")
+ 
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+         if row["role"] == "guard":
+-            row["rc"] = 124
++            row["pre_exec"] = {**row["pre_exec"], "verified": False,
++                              "ok": False, "problems": ["mechanism unavailable"]}
++    unverified = verdict(spec(roles=rows))
++    expect_eq(unverified["ok"], False,
++              "exec verdict: an unverified mechanism fails closed")
++    expect(any("mechanism unavailable" in problem for problem in unverified["problems"]),
++           "exec verdict: the unverified reason is surfaced")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = None
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+-              "exec verdict: a timeout is never an allowed exec")
++              "exec verdict: a missing pre-exec record is a failure")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "core":
++            row["pre_exec"] = {**row["pre_exec"],
++                              "uid": [uc.WRONG_UID] * 4}
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a pre-exec uid that differs from the role is a failure")
++
++    # A denial must be EACCES/EPERM, not a generic non-zero rc.
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"], "exec_errno": errno.EPERM}
++    expect_eq(verdict(spec(roles=rows))["ok"], True,
++              "exec verdict: EPERM is an accepted filesystem denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["pre_exec"] = {**row["pre_exec"], "exec_errno": errno.ENOENT}
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: ENOENT is not a permission denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["rc"] = 125
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a shim verification failure is never a denial")
+ 
+     rows = [dict(row) for row in spec()["roles"]]
+     for row in rows:
+@@ -1827,6 +2597,27 @@
+     expect_eq(verdict(spec(roles=rows))["ok"], False,
+               "exec verdict: a timeout is not a filesystem denial")
+ 
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "wrong-uid" and row["stage"] == "main":
++            row["rc"] = 127
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a missing target is not a permission denial")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "guard":
++            row["rc"] = 126
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a denied allowed role is a failure")
++
++    rows = [dict(row) for row in spec()["roles"]]
++    for row in rows:
++        if row["role"] == "guard":
++            row["rc"] = 124
++    expect_eq(verdict(spec(roles=rows))["ok"], False,
++              "exec verdict: a timeout is never an allowed exec")
++
+     expect_eq(verdict(spec(roles=spec()["roles"][:-1]))["ok"], False,
+               "exec verdict: a missing role is a failure")
+     duplicated = spec()["roles"] + [dict(spec()["roles"][0])]
+@@ -1887,6 +2678,12 @@
+         test_fixture_launch_argv,
+         test_host_capture_verify,
+         test_exec_stage_decisions,
++        test_launch_argv_capability_verified,
++        test_in_process_drop_verification,
++        test_exec_shim_real_proc_parsing,
++        test_exec_shim_capability_semantics,
++        test_exec_shim_refuses_unverified_state,
++        test_exec_shim_cli_and_real_fail_closed,
+     ):
+         test()
+     print(f"\n{CHECKS} checks, {FAILS} failed")

@@ -781,6 +781,7 @@ fn capture_message(message_id: &str, state: CaptureState) -> CaptureMessage {
         counters: CaptureCounters::default(),
         placement: CapturePlacement::Ram,
         body_ref: None,
+        coverage: None,
     }
 }
 

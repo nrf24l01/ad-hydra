@@ -7,6 +7,9 @@
 
 use super::live_batch::{LiveBatch, MAX_LIVE_BATCH_BYTES};
 use super::*;
+use crate::infrastructure::capture_session::{
+    CaptureReadiness, CaptureSession, CaptureStream, SessionFuture,
+};
 use crate::modules::traffic::ingest::consumer_probe::{Counters, FakeClock};
 use crate::{
     infrastructure::{crypto::Crypto, db::Database},
@@ -36,7 +39,7 @@ async fn shutdown_cancels_an_idle_capture_stream_without_proxy_exit() {
     let shutdown = CancellationToken::new();
     let consumer = CaptureConsumer::new(
         traffic,
-        PathBuf::new(),
+        Arc::new(UnusedSession),
         Arc::new(Recorder::default()),
         shutdown.clone(),
         ConsumerConfig::default(),
@@ -72,7 +75,7 @@ async fn shutdown_cancels_capture_admission_when_the_writer_queue_is_full() {
     let ack = Arc::new(Recorder::default());
     let consumer = CaptureConsumer::new(
         traffic.clone(),
-        PathBuf::new(),
+        Arc::new(UnusedSession),
         ack.clone(),
         shutdown.clone(),
         ConsumerConfig::default(),
@@ -431,6 +434,478 @@ impl CaptureAck for Recorder {
     }
 }
 
+/// A session these reader/writer tests must never open: they drive the consumer
+/// halves directly, so a transport call here would be a test bug.
+struct UnusedSession;
+
+impl CaptureSession for UnusedSession {
+    fn readiness(&self) -> SessionFuture<'_, CaptureReadiness> {
+        panic!("this test drives the consumer halves directly")
+    }
+
+    fn open(&self, _: Option<String>, _: u64, _: u32) -> SessionFuture<'_, CaptureStream> {
+        panic!("this test drives the consumer halves directly")
+    }
+}
+
+/// A scripted, socket-free capture session.
+///
+/// It exists to prove the consumer reads the **injected** transport and stamps the
+/// producer identity returned by the injected readiness. The pre-fix consumer
+/// hard-wired `proxy_client::connect` + `ProxyTelemetryClient`, so this test could
+/// not even be expressed against it.
+struct FakeSession {
+    source: Option<CaptureSource>,
+    ready: bool,
+    batches: Mutex<Vec<proto::EventBatch>>,
+    opened: Mutex<Vec<(Option<String>, u64, u32)>>,
+    readiness_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeSession {
+    fn new(source: CaptureSource, ready: bool, batches: Vec<proto::EventBatch>) -> Self {
+        Self {
+            source: Some(source),
+            ready,
+            batches: Mutex::new(batches),
+            opened: Mutex::new(Vec::new()),
+            readiness_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn guard(batches: Vec<proto::EventBatch>) -> Self {
+        Self::guard_with("guard-instance", batches)
+    }
+
+    fn guard_with(instance: &str, batches: Vec<proto::EventBatch>) -> Self {
+        Self::new(CaptureSource::guard(instance), true, batches)
+    }
+
+    fn proxy(batches: Vec<proto::EventBatch>) -> Self {
+        Self::new(CaptureSource::proxy(), true, batches)
+    }
+
+    /// A ready session that advertises no source: the seam must refuse to commit.
+    fn ready_without_source(batches: Vec<proto::EventBatch>) -> Self {
+        Self {
+            source: None,
+            ready: true,
+            batches: Mutex::new(batches),
+            opened: Mutex::new(Vec::new()),
+            readiness_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn opened(&self) -> Vec<(Option<String>, u64, u32)> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn readiness_calls(&self) -> usize {
+        self.readiness_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl CaptureSession for FakeSession {
+    fn readiness(&self) -> SessionFuture<'_, CaptureReadiness> {
+        self.readiness_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let readiness = if self.ready {
+            CaptureReadiness {
+                ready: true,
+                source: self.source.clone(),
+            }
+        } else {
+            CaptureReadiness::not_ready()
+        };
+        Box::pin(async move { Ok(readiness) })
+    }
+
+    fn open(
+        &self,
+        epoch: Option<String>,
+        after: u64,
+        max_batch_events: u32,
+    ) -> SessionFuture<'_, CaptureStream> {
+        self.opened
+            .lock()
+            .unwrap()
+            .push((epoch, after, max_batch_events));
+        let batches = std::mem::take(&mut *self.batches.lock().unwrap());
+        Box::pin(async move {
+            Ok(Box::pin(tokio_stream::iter(batches.into_iter().map(Ok))) as CaptureStream)
+        })
+    }
+}
+
+/// The producer kind Core stamped onto `epoch`, read from the real table.
+async fn capture_source_kind(traffic: &Traffic, epoch: &str) -> String {
+    let epoch = epoch.to_owned();
+    traffic
+        .auth
+        .db
+        .run(move |db| {
+            Ok(db.query_row(
+                "SELECT backend_kind FROM capture_source WHERE epoch=?1",
+                [epoch],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// The consumer must take its producer identity from the injected session: a
+/// Guard session ingests as `guard`, not as the hard-wired Proxy default.
+#[tokio::test]
+async fn the_consumer_reads_the_injected_session_and_stamps_its_source() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let session = Arc::new(FakeSession::guard(vec![batch_with_sequence(
+        "guard-epoch",
+        1,
+    )]));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+
+    consumer.session().await.unwrap();
+
+    assert_eq!(
+        session.opened(),
+        vec![(None, 0, ConsumerConfig::default().max_batch_events as u32)],
+        "a fresh source opens at no epoch and sequence 0"
+    );
+    assert_eq!(
+        traffic.flows(Query::default()).await.unwrap().items.len(),
+        1,
+        "the injected stream is ingested"
+    );
+    assert_eq!(
+        capture_source_kind(&traffic, "guard-epoch").await,
+        "guard",
+        "rows are attributed to the injected producer, not the Proxy default"
+    );
+    assert_eq!(
+        capture_source_instance(&traffic, "guard-epoch").await,
+        "guard-instance",
+        "the instance advertised with readiness is stamped onto the durable source"
+    );
+    assert_eq!(
+        ack.sent(),
+        vec![("guard-epoch".to_string(), 1)],
+        "the ACK follows the durable commit at the injected source's epoch"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Resume uses the injected source's own epoch **and** cursor. A Guard consumer
+/// must never resume from the Proxy's epoch, and vice versa.
+///
+/// The fixture is deliberately discriminating: the **Proxy** epoch is the newest
+/// (`updated_ms=3`), so any kind-agnostic "latest epoch" selection would hand the
+/// Guard consumer `proxy-epoch@9` and fail the Guard assertion below. Both
+/// directions are asserted, because a kind filter that collapsed to one source
+/// would still pass a single-direction test.
+#[tokio::test]
+async fn the_consumer_resumes_from_the_injected_sources_own_epoch_and_cursor() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) \
+                 VALUES('proxy-epoch',9,3),('guard-epoch',5,2)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO capture_source(epoch,backend_kind,instance_id,first_seen_ms,last_seen_ms) \
+                 VALUES('proxy-epoch','proxy','',1,3),('guard-epoch','guard','',2,2)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The product's per-source selection, both directions, on one mixed fixture.
+    assert_eq!(
+        traffic
+            .capture_epoch_for(hydra_domain::BackendKind::Proxy)
+            .await
+            .unwrap(),
+        Some("proxy-epoch".into()),
+        "the Proxy source selects its own epoch, not the newest row overall"
+    );
+    assert_eq!(
+        traffic
+            .capture_epoch_for(hydra_domain::BackendKind::Guard)
+            .await
+            .unwrap(),
+        Some("guard-epoch".into()),
+        "the Guard source selects its own epoch even though the Proxy row is newer"
+    );
+    assert_eq!(
+        traffic.capture_cursor("proxy-epoch".into()).await.unwrap(),
+        Some(9)
+    );
+    assert_eq!(
+        traffic.capture_cursor("guard-epoch".into()).await.unwrap(),
+        Some(5)
+    );
+
+    let guard_ack = Arc::new(Recorder::default());
+    let guard_session = Arc::new(FakeSession::guard(Vec::new()));
+    CaptureConsumer::new(
+        traffic.clone(),
+        guard_session.clone(),
+        guard_ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+    assert_eq!(
+        guard_session.opened(),
+        vec![(Some("guard-epoch".to_string()), 5, 128)],
+        "the Guard consumer resumes at the Guard epoch and its committed cursor"
+    );
+
+    let proxy_ack = Arc::new(Recorder::default());
+    let proxy_session = Arc::new(FakeSession::proxy(Vec::new()));
+    CaptureConsumer::new(
+        traffic.clone(),
+        proxy_session.clone(),
+        proxy_ack,
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+    assert_eq!(
+        proxy_session.opened(),
+        vec![(Some("proxy-epoch".to_string()), 9, 128)],
+        "the Proxy consumer resumes at the Proxy epoch and its committed cursor"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The fixture above must be able to *fail* a kind-agnostic selection; this pins
+/// that property directly against SQLite so the resume test cannot silently stop
+/// discriminating.
+#[tokio::test]
+async fn the_mixed_epoch_fixture_discriminates_a_kind_agnostic_latest_epoch() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) \
+                 VALUES('proxy-epoch',9,3),('guard-epoch',5,2)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO capture_source(epoch,backend_kind,instance_id,first_seen_ms,last_seen_ms) \
+                 VALUES('proxy-epoch','proxy','',1,3),('guard-epoch','guard','',2,2)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The pre-M2 shape: newest committed epoch, with no source filter at all.
+    // On this fixture it must return the Proxy epoch even when asked for Guard —
+    // which is exactly what the discriminating resume test would catch.
+    let kind_agnostic: String = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT spool_epoch_id FROM capture_ack ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        kind_agnostic, "proxy-epoch",
+        "a kind-agnostic selection returns the newest (Proxy) epoch, so the fixture is discriminating"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The real per-source query text, extracted from `repository.rs` at compile time.
+///
+/// This is the exact literal `Traffic::capture_epoch_for` executes; it is not a
+/// copy. The Rust line-continuation escapes are collapsed the way the compiler
+/// does, so the string handed to SQLite is the string the product prepares.
+fn product_capture_epoch_query() -> String {
+    const SOURCE: &str = include_str!("../../../modules/traffic/repository.rs");
+    let marker = "\"SELECT a.spool_epoch_id FROM capture_ack a";
+    let start = SOURCE
+        .find(marker)
+        .expect("capture_epoch_for query literal is present")
+        + 1;
+    let rest = &SOURCE[start..];
+    let end = rest.find('"').expect("query literal is terminated");
+    rest[..end]
+        .replace('\\', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// I1 disposition: the checked-in per-source query is well-formed and links
+/// `capture_source.epoch` to `capture_ack.spool_epoch_id`. Executed against the
+/// real schema, it must parse and select per kind — disproving the review's
+/// "no such column: s.epo.spool_epoch_id" reading, which came from a rendering
+/// artifact of `s.epoch = a.…`, not from these bytes.
+#[tokio::test]
+async fn the_product_per_source_query_parses_and_filters_by_kind() {
+    let (traffic, path) = setup().await;
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) \
+                 VALUES('proxy-epoch',9,3),('guard-epoch',5,2)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO capture_source(epoch,backend_kind,instance_id,first_seen_ms,last_seen_ms) \
+                 VALUES('proxy-epoch','proxy','',1,3),('guard-epoch','guard','',2,2)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let sql = product_capture_epoch_query();
+    // The product query must link capture_source by epoch. Compare a space-free
+    // form against the exact byte sequence of the ON clause, so this cannot be
+    // satisfied by a column that merely begins with the same prefix:
+    //   4f4e 732e65706f6368 3d61 2e73706f6f6c5f65706f63685f6964
+    const EXPECTED_ON_CLAUSE: &[u8] = &[
+        0x4f, 0x4e, 0x73, 0x2e, 0x65, 0x70, 0x6f, 0x63, 0x68, 0x3d, 0x61, 0x2e, 0x73, 0x70, 0x6f,
+        0x6f, 0x6c, 0x5f, 0x65, 0x70, 0x6f, 0x63, 0x68, 0x5f, 0x69, 0x64,
+    ];
+    let expected = std::str::from_utf8(EXPECTED_ON_CLAUSE).unwrap();
+    let compact: String = sql.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains(expected),
+        "the product query links capture_source by epoch; compact sql = {compact}"
+    );
+
+    let (proxy, guard) = traffic
+        .auth
+        .db
+        .run(move |db| {
+            // `prepare` is the parse step: a malformed ON clause fails here.
+            let mut statement = db.prepare(&sql)?;
+            let proxy: String = statement.query_row(["proxy"], |row| row.get(0))?;
+            let guard: String = statement.query_row(["guard"], |row| row.get(0))?;
+            Ok((proxy, guard))
+        })
+        .await
+        .expect("the product query prepares and executes on the real schema");
+    assert_eq!(proxy, "proxy-epoch");
+    assert_eq!(guard, "guard-epoch");
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A producer that is not ready is waited for: no stream is opened, no row and no
+/// ACK is produced. The readiness decision is the injected session's, not the
+/// consumer's knowledge of any one data plane.
+#[tokio::test]
+async fn a_not_ready_session_is_waited_for_without_rows_or_acks() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let shutdown = CancellationToken::new();
+    let session = Arc::new(FakeSession::new(
+        CaptureSource::guard(""),
+        false,
+        vec![batch_with_sequence("guard-epoch", 1)],
+    ));
+    let consumer = Arc::new(CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        shutdown.clone(),
+        ConsumerConfig::default(),
+    ));
+    let task = tokio::spawn({
+        let consumer = consumer.clone();
+        async move { consumer.session().await }
+    });
+
+    // Let the session observe readiness, then release the 30 s wait.
+    for _ in 0..1_000 {
+        if session.readiness_calls() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(session.readiness_calls(), 1);
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+
+    assert!(
+        session.opened().is_empty(),
+        "a not-ready producer must not be streamed"
+    );
+    assert!(
+        ack.sent().is_empty(),
+        "nothing was committed, so nothing is ACKed"
+    );
+    assert_eq!(
+        traffic.flows(Query::default()).await.unwrap().items.len(),
+        0,
+        "no row is written for a producer that cannot serve its spool"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Failure visibility is rate-bounded: exactly the first failure of a streak is
+/// WARN, every retry stays at debug.
+#[test]
+fn capture_failure_visibility_is_rate_bounded() {
+    assert!(warn_on_first_failure(0));
+    for failures in 1..=10_000 {
+        assert!(
+            !warn_on_first_failure(failures),
+            "failure {failures} must stay at debug"
+        );
+    }
+}
+
 fn capture(flow: &str, state: i32, revision: u64) -> proto::CaptureMessage {
     proto::CaptureMessage {
         message_id: format!("{flow}:2:1"),
@@ -550,6 +1025,7 @@ fn make_writer(traffic: &Traffic, ack: Arc<dyn CaptureAck>, epoch: &str, after: 
         counters: ConsumerCounters::default(),
         resync: CancellationToken::new(),
         probe: traffic.consumer_probe().clone(),
+        source: CaptureSource::proxy(),
     }
 }
 
@@ -1415,6 +1891,7 @@ async fn an_overflowing_window_drops_bounded_and_never_invents_a_gap() {
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
+        source: CaptureSource::proxy(),
     };
     // Three out-of-order events cannot all be held. Nothing is committable, so
     // the writer must request a resync rather than silently continue.
@@ -1483,6 +1960,7 @@ async fn an_overflow_commits_the_contiguous_prefix_and_keeps_the_cursor_honest()
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
+        source: CaptureSource::proxy(),
     };
     // Sequence 1 is contiguous; the rest jump ahead so the window fills and then
     // overflows. They are deliberately *not* contiguous with the head: after the fix,
@@ -1638,7 +2116,7 @@ async fn a_reader_that_exceeds_the_event_cap_is_a_protocol_error() {
     let (traffic, path) = setup().await;
     let consumer = CaptureConsumer::new(
         traffic.clone(),
-        std::path::PathBuf::from("/nonexistent.sock"),
+        Arc::new(UnusedSession),
         Arc::new(Recorder::default()),
         CancellationToken::new(),
         ConsumerConfig {
@@ -1689,6 +2167,7 @@ async fn a_late_replay_below_the_floor_never_resurrects_an_evicted_row() {
     // A replay of 1..=3 arrives again (duplicate delivery after a restart).
     let outcome = traffic
         .commit_durable(DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "epoch".into(),
             through_sequence: 3,
             events: (1..=3)
@@ -1736,6 +2215,7 @@ async fn a_newer_sequence_above_the_floor_is_still_retained() {
         .unwrap();
     let outcome = traffic
         .commit_durable(DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "epoch".into(),
             through_sequence: 4,
             events: vec![event(4, "epoch", "flow4", 4, 1)],
@@ -1788,6 +2268,7 @@ async fn an_active_flow_ordinal_watermark_blocks_only_the_trimmed_ordinal() {
     replay.body_ref.as_mut().unwrap().message_id = "flow:2:1".into();
     let outcome = traffic
         .commit_durable(DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "epoch".into(),
             through_sequence: 5,
             events: vec![{
@@ -1809,6 +2290,7 @@ async fn an_active_flow_ordinal_watermark_blocks_only_the_trimmed_ordinal() {
     fresh.body_ref.as_mut().unwrap().message_id = "flow:2:2".into();
     let outcome = traffic
         .commit_durable(DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "epoch".into(),
             through_sequence: 6,
             events: vec![{
@@ -1845,6 +2327,7 @@ async fn a_floor_from_an_older_epoch_does_not_block_the_current_epoch() {
         .unwrap();
     let outcome = traffic
         .commit_durable(DurableBatch {
+            source: crate::modules::traffic::CaptureSource::default(),
             epoch: "epoch".into(),
             through_sequence: 1,
             events: vec![event(1, "epoch", "flow", 4, 1)],
@@ -1877,6 +2360,7 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: resync.clone(),
+        source: CaptureSource::proxy(),
     };
     // 1 and 2 are contiguous, 4/5 jump ahead, 3 is missing so the window fills.
     let error = writer
@@ -1928,6 +2412,7 @@ async fn an_overflow_requests_a_stream_reset_after_committing_the_prefix() {
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
+        source: CaptureSource::proxy(),
     };
     resumed
         .apply(batch(
@@ -1983,6 +2468,7 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: resync.clone(),
+        source: CaptureSource::proxy(),
     };
     // 1 and 2 are contiguous; 4/5 jump ahead so 3 is missing and the window fills.
     let error = writer
@@ -2038,6 +2524,7 @@ async fn an_overflow_with_a_failed_ack_still_requests_the_reset() {
         counters: ConsumerCounters::default(),
         probe: ConsumerProbe::disabled(),
         resync: CancellationToken::new(),
+        source: CaptureSource::proxy(),
     };
     resumed
         .apply(batch(
@@ -2486,5 +2973,185 @@ async fn a_full_group_plus_a_held_event_commits_instead_of_resyncing() {
             );
         }
     }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Advertised producer identity: readiness and source are one observation.
+// ---------------------------------------------------------------------------
+
+async fn capture_source_instance(traffic: &Traffic, epoch: &str) -> String {
+    let epoch = epoch.to_owned();
+    traffic
+        .auth
+        .db
+        .run(move |db| {
+            Ok(db.query_row(
+                "SELECT instance_id FROM capture_source WHERE epoch=?1",
+                [epoch],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// The consumer must stamp the Guard instance advertised with readiness into the
+/// durable source row. The pre-fix adapter observed the id in `GetStatus` and then
+/// wrote `''`, which this assertion rejects.
+#[tokio::test]
+async fn the_consumer_stamps_the_instance_advertised_with_readiness() {
+    let (traffic, path) = setup().await;
+    let session = Arc::new(FakeSession::guard_with(
+        "guard-instance-a",
+        vec![batch_with_sequence("guard-epoch", 1)],
+    ));
+    CaptureConsumer::new(
+        traffic.clone(),
+        session,
+        Arc::new(Recorder::default()),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+
+    assert_eq!(
+        capture_source_kind(&traffic, "guard-epoch").await,
+        "guard",
+        "the source remains a Guard source"
+    );
+    assert_eq!(
+        capture_source_instance(&traffic, "guard-epoch").await,
+        "guard-instance-a",
+        "the instance advertised with readiness is stamped into the durable source"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A reconnect re-resolves the source with its own readiness observation. The
+/// same epoch served by a new instance (state file deleted, spool kept) must adopt
+/// the new non-empty id, never a cached previous one.
+#[tokio::test]
+async fn a_reconnect_stamps_the_newly_advertised_instance() {
+    let (traffic, path) = setup().await;
+
+    CaptureConsumer::new(
+        traffic.clone(),
+        Arc::new(FakeSession::guard_with(
+            "guard-instance-a",
+            vec![batch_with_sequence("guard-epoch", 1)],
+        )),
+        Arc::new(Recorder::default()),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+    assert_eq!(
+        capture_source_instance(&traffic, "guard-epoch").await,
+        "guard-instance-a",
+        "the first session stamps its own instance"
+    );
+
+    CaptureConsumer::new(
+        traffic.clone(),
+        Arc::new(FakeSession::guard_with(
+            "guard-instance-b",
+            vec![batch_with_sequence("guard-epoch", 2)],
+        )),
+        Arc::new(Recorder::default()),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+    assert_eq!(
+        capture_source_instance(&traffic, "guard-epoch").await,
+        "guard-instance-b",
+        "a reconnect re-resolves the source and never reuses the previous instance"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Proxy source identity is untouched by the Guard fix: a ready Proxy still
+/// stamps `proxy` with the unchanged empty instance id.
+#[tokio::test]
+async fn the_consumer_keeps_the_unchanged_proxy_source() {
+    let (traffic, path) = setup().await;
+    let session = Arc::new(FakeSession::proxy(vec![batch_with_sequence(
+        "proxy-epoch",
+        1,
+    )]));
+    CaptureConsumer::new(
+        traffic.clone(),
+        session,
+        Arc::new(Recorder::default()),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap();
+
+    assert_eq!(
+        capture_source_kind(&traffic, "proxy-epoch").await,
+        "proxy",
+        "the Proxy source kind is unchanged"
+    );
+    assert_eq!(
+        capture_source_instance(&traffic, "proxy-epoch").await,
+        "",
+        "the Proxy source keeps its empty instance id; the Guard fix does not change it"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A ready session that carries no source cannot commit. The seam has no synthetic
+/// placeholder, so the consumer fails instead of writing an unattributed row.
+#[tokio::test]
+async fn a_ready_session_without_a_source_cannot_commit() {
+    let (traffic, path) = setup().await;
+    let session = Arc::new(FakeSession::ready_without_source(vec![
+        batch_with_sequence("guard-epoch", 1),
+    ]));
+    let error = CaptureConsumer::new(
+        traffic.clone(),
+        session,
+        Arc::new(Recorder::default()),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    )
+    .session()
+    .await
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("without a producer source"),
+        "the failure names the missing identity: {error}"
+    );
+    assert_eq!(
+        traffic.flows(Query::default()).await.unwrap().items.len(),
+        0,
+        "no traffic row may be committed without a producer source"
+    );
+    let sources: i64 = traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row("SELECT count(*) FROM capture_source", [], |row| row.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(sources, 0, "no source row may be committed either");
+
+    drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -1,4 +1,5 @@
 pub mod acceptor;
+mod guard;
 mod request_audit;
 mod static_files;
 use crate::modules::{
@@ -11,6 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::get,
 };
+pub use guard::{GuardAttachmentView, GuardCaptureStatusView, GuardLossEntry, GuardView};
 use hydra_wire::v1;
 use serde::Serialize;
 use std::sync::Arc;
@@ -199,6 +201,31 @@ async fn proxy(
     Ok(Json(state.view.read().await.clone()))
 }
 
+/// Guard status. A missing or unconfigured Guard is reported as `installed: false`, never as a
+/// fabricated connected backend; the applied revision is always the Guard's own.
+#[derive(Clone)]
+struct GuardApiState {
+    view: Arc<RwLock<GuardView>>,
+    auth: AuthState,
+}
+#[utoipa::path(get, path = "/api/v1/system/guard", responses((status = 200, description = "Cached Guard status; not installed is explicit", body = GuardView)))]
+async fn guard_status(
+    State(state): State<GuardApiState>,
+    headers: HeaderMap,
+) -> Result<Json<GuardView>, AuthError> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or(AuthError::Unauthenticated)?;
+    state
+        .auth
+        .authenticate(bearer)
+        .await
+        .map_err(AuthError::from)?;
+    Ok(Json(state.view.read().await.clone()))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -206,8 +233,14 @@ async fn proxy(
         version = "0.1.0",
         description = "Authenticated Hydra control plane. Documentation is served only on trusted loopback management interface."
     ),
-    paths(proxy),
-    components(schemas(ProxyView))
+    paths(proxy, guard_status),
+    components(schemas(
+        ProxyView,
+        GuardView,
+        GuardCaptureStatusView,
+        GuardAttachmentView,
+        GuardLossEntry
+    ))
 )]
 pub struct ApiDoc;
 
@@ -223,6 +256,7 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     api.merge(crate::modules::flags::FlagsApi::openapi());
     api.merge(crate::modules::farm::FarmApi::openapi());
     api.merge(crate::modules::filters::FilterApi::openapi());
+    api.merge(crate::modules::mirroring::MirroringApi::openapi());
     let components = api.components.get_or_insert_with(Default::default);
     components.add_security_scheme(
         "AccessJWT",
@@ -258,6 +292,8 @@ pub struct Modules {
     pub farm: crate::modules::farm::Farm,
     pub diagnostics: crate::modules::traffic::diagnostics::Diagnostics,
     pub settings: crate::modules::settings::Settings,
+    pub guard: Arc<RwLock<GuardView>>,
+    pub mirroring: crate::modules::mirroring::Mirroring,
 }
 pub fn router(view: SharedView, modules: Modules) -> Router {
     let Modules {
@@ -269,6 +305,8 @@ pub fn router(view: SharedView, modules: Modules) -> Router {
         farm,
         diagnostics,
         settings,
+        guard,
+        mirroring,
     } = modules;
     let concurrency = Arc::new(tokio::sync::Semaphore::new(32));
     let preview_control = control.clone();
@@ -280,6 +318,14 @@ pub fn router(view: SharedView, modules: Modules) -> Router {
             view,
             auth: auth.clone(),
         })
+        .merge(
+            Router::new()
+                .route("/api/v1/system/guard", get(guard_status))
+                .with_state(GuardApiState {
+                    view: guard,
+                    auth: auth.clone(),
+                }),
+        )
         .merge(static_files::router())
         .merge(crate::modules::settings::router(settings))
         .merge(crate::modules::auth::router(auth))
@@ -288,6 +334,7 @@ pub fn router(view: SharedView, modules: Modules) -> Router {
             preview_control,
             preview_socket,
         ))
+        .merge(crate::modules::mirroring::router(mirroring))
         .merge(crate::modules::traffic::router(traffic))
         .merge(crate::modules::traffic::diagnostics::router(diagnostics))
         .merge(crate::modules::protocols::router(protocols))

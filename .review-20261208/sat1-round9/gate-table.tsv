@@ -1,0 +1,33 @@
+phase	gate	result	producer	evidence_file	validator
+preflight	sat_artifacts_unchanged	PASS	driver.sh sat_preflight_record (saturation_lib.sh sat_verify_artifacts)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/artifacts/artifact-verify.json	verify_saturation.py finalize/acceptance
+preflight	sat_bounds_scope	PASS	driver.sh sat_preflight_record (saturation_lib.sh sat_check_bounds)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py finalize/acceptance
+preflight	sat_case_id	PASS	driver.sh sat_preflight_record	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py finalize/acceptance
+preflight	sat_scope_attestation	PASS	driver.sh sat_preflight_record (saturation_lib.sh sat_scope_check)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py finalize/acceptance
+preflight	sat_network_isolated	PASS	driver.sh sat_run_spool_cap -> sat_create_netns	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py finalize/acceptance
+saturation	sat_case_transport_udp	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_config_tiny_budget	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_config_check_ok	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_guard_ready	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_core_not_consuming_during_burst	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_fixture_bounded	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_service_bytes_unchanged	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_guard_capturing_without_core	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_spool_pressure_observed	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_loss_reported	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_spool_bytes_bounded	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_no_oom	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_core_drains_after_burst	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_ack_within_durable	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_no_semantic_hole	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_no_duplicate_rows	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_capture_source_identity	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_loss_counters_monotonic	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start; probe produced no measurement)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_recovery_capture	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_out_of_scope_untouched	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+saturation	sat_no_forward_loss_in_observe	NOT RUN	driver.sh/verify_saturation.py (case aborted at core_start)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+postflight	artifacts_unchanged_after	FAIL	driver.sh sat_postflight	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/logs/core.log	verify_saturation.py acceptance
+postflight	netns_dir_cleanup	FAIL	guard-team1/lib.sh cleanup_netns_mount (via cleanup_owned)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+postflight	owned_resources_released	FAIL	guard-team1/lib.sh cleanup_owned	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+postflight	no_bpf_pin_created	PASS	driver.sh sat_postflight	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+postflight	no_stale_lab_mount	PASS	driver.sh sat_postflight	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py acceptance
+postflight	host_attestation_operator	NOT RUN	external operator attestation (not produced)	raw/hydra-guard-resilience-20261208T201500Z-4f7c2a91/status.tsv	verify_saturation.py finalize/acceptance

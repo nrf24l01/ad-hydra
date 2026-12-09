@@ -1,0 +1,97 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/README.md	2026-12-08 21:18:57.525026746 +0300
++++ tests/operator/guard-resilience/README.md	2026-12-08 23:27:44.287074033 +0300
+@@ -1,8 +1,9 @@
+ # Guard resilience harness — TB-04 SAT-1 `spool_cap` (SAT-2 and TB-RES UNAVAILABLE)
+ 
+-**Current status: round 6 (full-join preflight/peak/HTTP/host fixes). SAT-1
+-runtime is NOT approved and was NOT run.** The VM route is down; no saturation,
+-loss, monotonicity or resource PASS is claimed.
++**Current status: round 9 (run-1 blocker fixes: Core data dir, netns ownership,
++probe staging/exec, missing-identity reporting). SAT-1 runtime is NOT approved
++and was NOT run by this round.** No saturation, loss, monotonicity or resource
++PASS is claimed.
+ 
+ | Round | Scope | State |
+ |---|---|---|
+@@ -13,7 +14,8 @@
+ | 5 | baseline identity record `e73ff881` replaces the missing pair manifest | preserved |
+ | 6 | executable-join fixes C1/C2 + I1–I4 | preserved |
+ | 7 | strict peak coverage (I-C2) + strict API base/port (I-I2) + cleanup/persist/TOC hardening | preserved |
+-| **8** | **durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes** | **current** |
++| 8 | durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes | preserved |
++| **9** | **run-1 blocker fixes: D1 Core `core/` 0700, D2 netns ownership at creation, D3 probe staging/exec, D4 missing-identity reporting** | **current** |
+ 
+ **Probe.** The status probe component is independently approved **as a tool**
+ (`9178105a…`, durable handoff `fd217881…`). That is component approval only — not SAT-1
+@@ -169,6 +171,55 @@
+ 
+ ---
+ 
++## 0d. Round 9 — run-1 blocker fixes (D1–D4)
++
++Team1 run 1 reached real measurements (preflight 5/5, Guard ingress+egress
++attached, 30,000×512 B UDP, spool peak 8,388,751 B against an 8,388,608 B quota,
++T1 `durable_seq=15446`, ACK 0, holes complete) and then aborted on four
++deterministic harness defects. This round fixes them without weakening any gate.
++
++**D1 — Core's database parent is now an owned private 0700.** `sat_prepare_lab_root`
++previously left `core/` at `0755`, so Core failed every time with
++`database parent must be an owned private directory (0700)`
++(`apps/hydra-core/src/infrastructure/db/mod.rs` `protect_storage`: `uid == euid`
++and `mode & 0o077 == 0`). The new `sat_apply_lab_layout` creates the lab and
++`chmod 0700` the root, `run/`, `guard/`, `core/` and `artifacts/`, then asserts
++`core/` is owned by the running uid at `0700`. Core's requirement is unchanged;
++there is no runtime chmod workaround.
++
++**D2 — `/run/netns` ownership is recorded at creation.** `sat_create_netns` now
++calls `record_netns_ownership` immediately after the first `ip netns add`, so a
++mount created on a host without a baseline `/run/netns` is attributed to this
++run (`NETNS_CREATED_MOUNT_ID` set). `cleanup_netns_mount` then removes exactly
++that mount (id+fstype match, no tracked netns, empty dir) and `rmdir`s the
++directory only when it did not exist at baseline. A pre-existing foreign mount
++is classified `preexisting` and is never unmounted.
++
++**D3 — probe staging and exec diagnostics.** The operator-supplied probe source
++may be staged at any safe mode; the harness copies it into the private lab
++(`run/guard-status-probe`) with `chmod 0700` (`sat_stage_probe`) and executes
++that copy, so a `0400` source can no longer cause `Permission denied`.
++`sat_staged_file_decision` now returns `not-executable` for a staged file without
++an execute bit (the source check passes `require_exec=0`; the executed copy is
++checked with `require_exec=1`). `sat_probe_call` captures the real exit status
++before any negation, so a failed exec is reported as `exit N`, never `exit 0`.
++
++**D4 — missing executed identity is named.** `sat_artifacts_verdict` (used by
++`sat_postflight`) reports `executed identity artifact is missing: <path>` instead
++of the misleading `an artifact or executed identity changed`.
++
++**Observation preserved, not "fixed".** Run 1's spool peak exceeded the quota by
++143 bytes (8,388,751 vs 8,388,608). That is within the peak-sampler window and is
++recorded as observed pressure; the quota threshold was not moved and
++`sat_spool_bytes_bounded` still requires `coverage == complete_window`.
++
++New tests: `test_shell.sh` (staged-file exec-bit decisions, `sat_artifacts_verdict`)
++and `test_producer_integration.sh` (real `sat_apply_lab_layout` 0700 + Core
++predicate, `sat_create_netns` ownership attribution, foreign-mount never removed,
++`sat_stage_probe` 0700 from `0400`, `sat_probe_call` real exit code).
++
++---
++
+ ## 1. Change history — round 2
+ 
+ | Finding | Resolution |
+@@ -409,10 +460,11 @@
+   (15,725 B) and the external review report
+   `813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989` staged with it.
+ - The approved pre-Consumer probe binary (SHA-256 `9178105a…`, size 1,767,072)
+-  staged root-owned `0700`, plus the approved-tool handoff JSON
+-  (`fd217881…`, 4,226 B, durable store). Component approval only; SAT-1 runtime stays blocked
+-  until this join is reviewed. The original pair manifest `3e1a6c0f…` is absent
+-  and is not a fallback.
++  staged root-owned and not writable (any safe mode; the harness copies it into
++  the private lab at `0700` and executes that copy), plus the approved-tool
++  handoff JSON (`fd217881…`, 4,226 B, durable store). Component approval only;
++  SAT-1 runtime stays blocked until this join is reviewed. The original pair
++  manifest `3e1a6c0f…` is absent and is not a fallback.
+ - `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`.
+ 
+ ---

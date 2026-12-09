@@ -1,0 +1,2 @@
+{"ok": false, "problems": ["identity record unavailable at /tmp/ghost-input; the approved baseline identity record is required (the original pair manifest is MISSING and is not reconstructed)"], "record_sha256": "", "record_trusted": false, "review_ok": false}
+EXIT=1

@@ -1,0 +1,148 @@
+test_case2_proves_the_record_bound_overflow (test_round7_production.C1QueueFullOverflow.test_case2_proves_the_record_bound_overflow) ... FAIL
+test_case2_uses_the_slow_reader_profile_not_no_read (test_round7_production.C1QueueFullOverflow.test_case2_uses_the_slow_reader_profile_not_no_read) ... FAIL
+test_last_error_never_clears (test_round7_production.C1QueueFullOverflow.test_last_error_never_clears) ... ok
+test_the_window_is_sampled_while_the_client_is_in_flight (test_round7_production.C1QueueFullOverflow.test_the_window_is_sampled_while_the_client_is_in_flight) ... FAIL
+test_case3_cause_is_distinct_from_queue_admission (test_round7_production.C2CollectorUnavailable.test_case3_cause_is_distinct_from_queue_admission) ... FAIL
+test_case3_observes_the_sink_drop_burst_while_traffic_runs (test_round7_production.C2CollectorUnavailable.test_case3_observes_the_sink_drop_burst_while_traffic_runs) ... FAIL
+test_a_pending_desired_becomes_applied_after_a_tick (test_round7_production.FakeFidelity.test_a_pending_desired_becomes_applied_after_a_tick) ... ok
+test_create_rejects_more_than_queue_records_15 (test_round7_production.FakeFidelity.test_create_rejects_more_than_queue_records_15) ... ok
+test_status_lists_disabled_policies_as_the_exact_set (test_round7_production.FakeFidelity.test_status_lists_disabled_policies_as_the_exact_set) ... ok
+test_phase2_compares_to_the_phase2_baseline (test_round7_production.I1Phase2AppliedReference.test_phase2_compares_to_the_phase2_baseline) ... ERROR
+test_phase1_quiesces_before_the_before_toggle_snapshot (test_round7_production.I2Phase1Quiescence.test_phase1_quiesces_before_the_before_toggle_snapshot) ... FAIL
+test_guard_sun_path_refuses_108_bytes_including_nul (test_round7_production.I5PathBounds.test_guard_sun_path_refuses_108_bytes_including_nul) ... FAIL
+test_token_53_is_the_largest_accepted (test_round7_production.I5PathBounds.test_token_53_is_the_largest_accepted) ... ok
+test_a_missing_artifact_fails_closed_with_a_reason (test_round7_production.Portability.test_a_missing_artifact_fails_closed_with_a_reason) ... ERROR
+test_a_wrong_hash_fails_closed (test_round7_production.Portability.test_a_wrong_hash_fails_closed) ... ERROR
+test_frozen_artifacts_resolve_from_the_source_dir (test_round7_production.Portability.test_frozen_artifacts_resolve_from_the_source_dir) ... ERROR
+test_staging_verifies_and_copies_the_pinned_bytes (test_round7_production.Portability.test_staging_verifies_and_copies_the_pinned_bytes) ... ERROR
+
+======================================================================
+ERROR: test_phase2_compares_to_the_phase2_baseline (test_round7_production.I1Phase2AppliedReference.test_phase2_compares_to_the_phase2_baseline)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 106, in test_phase2_compares_to_the_phase2_baseline
+    self.assertEqual(phase2["applied_reference"],
+                     ~~~~~~^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'applied_reference'
+
+======================================================================
+ERROR: test_a_missing_artifact_fails_closed_with_a_reason (test_round7_production.Portability.test_a_missing_artifact_fails_closed_with_a_reason)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 190, in test_a_missing_artifact_fails_closed_with_a_reason
+    rt._frozen_pins = {n: {"relname": s["relname"], "mode": s["mode"],
+                                      ~^^^^^^^^^^^
+KeyError: 'relname'
+
+======================================================================
+ERROR: test_a_wrong_hash_fails_closed (test_round7_production.Portability.test_a_wrong_hash_fails_closed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 174, in test_a_wrong_hash_fails_closed
+    (src / spec["relname"]).write_bytes(b"wrong bytes")
+           ~~~~^^^^^^^^^^^
+KeyError: 'relname'
+
+======================================================================
+ERROR: test_frozen_artifacts_resolve_from_the_source_dir (test_round7_production.Portability.test_frozen_artifacts_resolve_from_the_source_dir)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 139, in test_frozen_artifacts_resolve_from_the_source_dir
+    pins = contract.artifact_pins(source_dir=str(src))
+           ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'm3_contract' has no attribute 'artifact_pins'
+
+======================================================================
+ERROR: test_staging_verifies_and_copies_the_pinned_bytes (test_round7_production.Portability.test_staging_verifies_and_copies_the_pinned_bytes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 151, in test_staging_verifies_and_copies_the_pinned_bytes
+    (src / spec["relname"]).write_bytes(data)
+           ~~~~^^^^^^^^^^^
+KeyError: 'relname'
+
+======================================================================
+FAIL: test_case2_proves_the_record_bound_overflow (test_round7_production.C1QueueFullOverflow.test_case2_proves_the_record_bound_overflow)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 38, in test_case2_proves_the_record_bound_overflow
+    self.assertEqual(names[gate]["status"], runner.PASS,
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     (gate, names[gate]))
+                     ^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'NOT RUN' != 'PASS'
+- NOT RUN
++ PASS
+ : ('queue_at_record_bound', {'name': 'queue_at_record_bound', 'status': 'NOT RUN', 'detail': {'reasons': ['queue_records_never_at_the_record_bound', 'global_dropped_records_did_not_increase', 'last_error_present_so_not_admission_pressure'], 'window_samples': 3, 'record_bound': 16, 'queue_records': [0, 0, 0], 'queue_bytes': [0, 0, 0], 'dropped_records': [400, 400, 400], 'emitted_records': [0, 0, 0], 'applied_revisions': [3], 'reason_counts': 'not_exposed_by_mirror_status'}})
+
+======================================================================
+FAIL: test_case2_uses_the_slow_reader_profile_not_no_read (test_round7_production.C1QueueFullOverflow.test_case2_uses_the_slow_reader_profile_not_no_read)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 46, in test_case2_uses_the_slow_reader_profile_not_no_read
+    self.assertEqual(world.collector_profile, "slow_reader")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'no_read' != 'slow_reader'
+- no_read
++ slow_reader
+
+
+======================================================================
+FAIL: test_the_window_is_sampled_while_the_client_is_in_flight (test_round7_production.C1QueueFullOverflow.test_the_window_is_sampled_while_the_client_is_in_flight)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 53, in test_the_window_is_sampled_while_the_client_is_in_flight
+    self.assertTrue(world.window_sampled_while_in_flight)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_case3_cause_is_distinct_from_queue_admission (test_round7_production.C2CollectorUnavailable.test_case3_cause_is_distinct_from_queue_admission)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 91, in test_case3_cause_is_distinct_from_queue_admission
+    self.assertIs(obs["sink_error_observed"], True)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not True
+
+======================================================================
+FAIL: test_case3_observes_the_sink_drop_burst_while_traffic_runs (test_round7_production.C2CollectorUnavailable.test_case3_observes_the_sink_drop_burst_while_traffic_runs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 82, in test_case3_observes_the_sink_drop_burst_while_traffic_runs
+    self.assertEqual(names[gate]["status"], runner.PASS,
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     (gate, names[gate]))
+                     ^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'NOT RUN' != 'PASS'
+- NOT RUN
++ PASS
+ : ('last_error_present', {'name': 'last_error_present', 'status': 'NOT RUN', 'detail': {'reasons': ['last_error_present_false', 'last_error_class_is_not_collector_*', 'dropped_records_did_not_increase']}})
+
+======================================================================
+FAIL: test_phase1_quiesces_before_the_before_toggle_snapshot (test_round7_production.I2Phase1Quiescence.test_phase1_quiesces_before_the_before_toggle_snapshot)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 128, in test_phase1_quiesces_before_the_before_toggle_snapshot
+    self.assertEqual(names["phase1_core_rejects_b"]["status"], runner.PASS,
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     names["phase1_core_rejects_b"])
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'FAIL' != 'PASS'
+- FAIL
++ PASS
+ : {'name': 'phase1_core_rejects_b', 'status': 'FAIL', 'detail': {'applied_revision': 5, 'desired_revision': 5, 'before_toggle_desired': 5, 'before_toggle_applied': 4, 'baseline_applied_revision': 3, 'toggle_status': 400, 'toggle_error_code': 'collector_not_approved', 'core_rejected': True, 'desired_unchanged_by_toggle': True, 'applied_unchanged_by_toggle': False, 'counter_comparison': {'before': {'queue_bytes': 0, 'queue_records': 0, 'dropped_records': 0, 'applied_revision': 3}}}}
+
+======================================================================
+FAIL: test_guard_sun_path_refuses_108_bytes_including_nul (test_round7_production.I5PathBounds.test_guard_sun_path_refuses_108_bytes_including_nul)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/r7-prefix-replay/test_round7_production.py", line 221, in test_guard_sun_path_refuses_108_bytes_including_nul
+    with self.assertRaises(ValueError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: ValueError not raised
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.128s
+
+FAILED (failures=7, errors=5)

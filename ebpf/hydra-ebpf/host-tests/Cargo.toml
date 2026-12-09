@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "hydra-ebpf-classify-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Host test harness for the exact Hydra Guard kernel classifier source"
+
+[dependencies]
+hydra-ebpf-common = { path = "../../../crates/hydra-ebpf-common" }

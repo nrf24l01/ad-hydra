@@ -12,4 +12,6 @@ pub mod protocols;
 pub mod farm;
 pub mod flags;
 
+pub mod mirroring;
+
 pub mod settings;

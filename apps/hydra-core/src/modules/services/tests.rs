@@ -166,23 +166,11 @@ async fn a_mixed_snapshot_ack_is_never_recorded_as_applied_for_guard() {
         "the proxy did acknowledge revision 2"
     );
     assert!(proxy.3);
-    let guard = rows
-        .iter()
-        .find(|r| r.0 == "guard")
-        .expect("guard is recorded");
-    assert_eq!(
-        guard.2, 0,
-        "the proxy ACK must never mark a guard service applied"
-    );
-    assert!(!guard.3);
-    assert_eq!(guard.1, revision as i64);
+    // Guard state is owned by the Guard reconcile loop, not by the Proxy ACK. A Proxy ACK must
+    // never create, apply or mark the Guard row, so an unrun Guard reconcile leaves no guard row.
     assert!(
-        guard
-            .4
-            .as_deref()
-            .is_some_and(|e| e.contains("not available")),
-        "guard must carry a structured unavailable reason: {:?}",
-        guard.4
+        !rows.iter().any(|r| r.0 == "guard"),
+        "the proxy ACK must never create or touch the guard backend row: {rows:?}"
     );
 
     // The list is honest: proxy service applied, guard service pending, status pending.
@@ -343,28 +331,20 @@ async fn a_proxy_failure_never_leaves_a_stale_guard_row() {
     );
     assert!(!proxy.3);
     assert_eq!(proxy.4.as_deref(), Some("listener bind failed"));
-    let guard = rows
-        .iter()
-        .find(|r| r.0 == "guard")
-        .expect("guard bookkeeping must run even when the proxy failed");
-    assert_eq!(guard.1, revision as i64);
-    assert_eq!(guard.2, 0, "guard is never applied");
-    assert!(!guard.3);
+    // The Guard row is owned by the Guard reconcile loop. A Proxy failure must neither create a
+    // stale Guard row nor delete a real one; with no Guard reconcile running, there is no row.
     assert!(
-        guard
-            .4
-            .as_deref()
-            .is_some_and(|e| e.contains("not available")),
-        "guard keeps its structured unavailable reason: {:?}",
-        guard.4
+        !rows.iter().any(|r| r.0 == "guard"),
+        "the proxy failure must never create a guard row: {rows:?}"
     );
 
-    // A stale ACK for the previous revision changes nothing.
+    // A stale ACK for the previous revision changes nothing, and still never creates a Guard row.
     control.mark_services(revision - 1, None).await.unwrap();
     let rows = backend_rows(&control).await;
-    let guard = rows.iter().find(|r| r.0 == "guard").unwrap();
-    assert_eq!(guard.1, revision as i64);
-    assert_eq!(guard.2, 0);
+    assert!(
+        !rows.iter().any(|r| r.0 == "guard"),
+        "a stale proxy ACK must still not touch the guard row: {rows:?}"
+    );
     drop(control);
     std::fs::remove_dir_all(path).unwrap();
 }

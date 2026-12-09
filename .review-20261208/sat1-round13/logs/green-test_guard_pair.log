@@ -1,0 +1,52 @@
+ok   status: VmRSS parsed
+ok   status: VmHWM parsed
+ok   status: VmPeak parsed
+ok   status: Threads parsed
+ok   stat: utime/stime parsed
+ok   stat: starttime parsed
+ok   smaps: Rss/Pss parsed
+ok   smaps: Private_Dirty parsed
+ok   cgroup: memory.events parsed
+ok   cgroup: memory.stat parsed
+ok   cgroup: cpu.stat usage parsed
+ok   cgroup: throttling parsed
+ok   status: non-numeric RSS refused
+ok   status: float RSS refused
+ok   stat: malformed line refused
+ok   cgroup: boolean-as-int refused
+ok   summary: min/peak
+ok   summary: median
+ok   summary: growth
+ok   summary: count
+ok   summary: empty series refused
+ok   summary: negative value refused
+ok   summary: boolean value refused
+ok   target: 160 MiB meets the target
+ok   target: 161 MiB misses the target
+ok   report: a complete three-window report is valid
+ok   report: sample counts
+ok   report: environment is included
+ok   report: raw samples are included
+ok   report: SPEC target classified
+ok   report: res_idle_samples passes
+ok   report: res_load_samples passes
+ok   report: res_soak_samples passes
+ok   report: res_metrics_present passes
+ok   report: res_no_oom passes
+ok   report: res_peak_within_cgroup passes
+ok   report: res_spec_targets_reported passes
+ok   report: a missing window is rejected
+ok   report: a missing soak window is NOT RUN
+ok   report: a changed executable is rejected
+ok   report: OOM is a FAIL
+ok   no samples: res_metrics_present is NOT RUN, not a false PASS
+ok   no samples: res_no_oom is NOT RUN, not a false PASS
+ok   limits: pids.max = max parses
+ok   limits: a numeric pids.max parses
+ok   limits: a bad limit is refused
+ok   drift: every measured resource gate is in the contract
+ok   drift: the resource evaluator emits every measured gate
+ok   drift: the resource evaluator emits no stray gate
+
+all pure resource tests passed
+EXIT=0

@@ -19,6 +19,7 @@ import FlowFavoriteButton, { type FavoriteChange } from './FlowFavoriteButton.vu
 import { eventMessage,mergeMessages,type TrafficEvent } from './live'
 import { canReadSavedHistory,closureReasonText,decoderWarningText,differences,direction,fields,flowByteTotals,flowRows,historyPreview,historySegments,historyTextSegments,historyUtf8Segments,initialStreamMode,messageDisplayText,messageRows,onlyRawSummaryMessages,record,timestamp,type Flow,type Message } from './traffic'
 import { segments } from './highlight'
+import { provenanceBadges } from './provenance'
 import type { WorkspaceHistory,WorkspaceStreamSource } from './liveSocket'
 const props=defineProps<{flowId:string;flow?:Flow;protocolId?:string;showBlocked?:boolean;flagPattern?:string;serviceTls?:boolean;wsSource?:WorkspaceStreamSource}>()
 const emit=defineEmits<{favorite:[value:FavoriteChange];'configure-tls':[]}>()
@@ -70,6 +71,7 @@ const visible=computed(()=>messages.value.filter(m=>(props.showBlocked||m.blocke
 const streamCountLabel=computed(()=>rawSummariesOnly.value?`${messages.value.length} raw metadata records`:captureCounters(visible.value).label)
 const openCapture=ref<Record<string,boolean>>({})
 function capture(message:Message){return captureView(message)}
+function provenance(message:Message){return provenanceBadges(message)}
 function toggleCapture(messageId:string){openCapture.value={...openCapture.value,[messageId]:!openCapture.value[messageId]}}
 const terminalTranscript=computed(()=>{
  if(history.value){const saved=terminalHistory(history.value.segments,side.value);if(saved.ordered||side.value!=='both')return saved}
@@ -226,7 +228,7 @@ onUnmounted(()=>{disposed=true;request++})
     </details>
     <p v-else-if="!loading&&!wsLoading&&!messages.length" class="py-8 text-sm text-muted-foreground">No captured messages were retained for this session. Unknown and encrypted protocols still have session metadata. Closed conversations appear here as UTF-8 when saved history is available; use Captured bytes for hex or to inspect the next chunk on a live session.</p>
     <article v-for="message in decodedMessages" :key="message.message_id" :data-message-id="message.message_id" :data-direction="message.direction" class="rounded-sm border-l-2 p-3 @3xl:w-[78%]" :class="message.direction===1?'border-red-400/60 bg-red-500/5 @3xl:mr-auto':message.direction===2?'border-blue-400/60 bg-blue-500/5 @3xl:ml-auto':'border-border'">
-     <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span><span v-if="capture(message).showBytes" data-capture-state>{{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span></div>
+     <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span><span v-if="capture(message).showBytes" data-capture-state>{{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span><span v-if="provenance(message).source !== 'Source: not reported' || provenance(message).coverage !== 'Unknown'" data-capture-provenance class="flex flex-wrap items-center gap-1" :title="provenance(message).detail"><span>{{provenance(message).source}}</span><span aria-hidden="true">·</span><span>{{provenance(message).coverage}}</span><span v-if="provenance(message).coverage !== 'Complete for scope' && provenance(message).coverage !== 'Unknown'" class="text-amber-400">· not a full-payload verdict source</span></span></div>
      <HttpMessage v-if="isHttpMessage(message)" :message="message" @bytes="mode='bytes'" />
      <pre v-else class="!max-h-none !rounded-none !border-0 !bg-transparent !p-0 font-mono !text-[13px] !leading-6"><template v-for="(part,index) in messageSegments(message)" :key="index"><mark v-if="part.flag" class="rounded-sm bg-amber-500/25 px-0.5 text-inherit">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
      <div v-if="!isHttpMessage(message)&&capture(message).hasCapture" class="mt-2 space-y-1 rounded-sm border p-2">

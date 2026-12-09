@@ -1,10 +1,37 @@
 //! Only this crate compiles the canonical protobuf contract.
+//!
+//! Each canonical package is included at the module nesting its `package` statement names
+//! (`hydra.proxy.v1`, `hydra.guard.v1`). Tonic's generated cross-package references assume that
+//! nesting — `guard.proto` imports proxy types, so its module refers to `super::super::super::proxy::v1`
+//! — and re-exporting the flat names keeps every existing `hydra_wire::v1::…` call site working.
 #[allow(clippy::result_large_err)] // tonic 0.12 generated signatures use tonic::Status.
 #[allow(clippy::large_enum_variant)] // generated Event.payload gains the bounded CaptureMessage
-pub mod v1 {
-    tonic::include_proto!("hydra.proxy.v1");
+pub mod hydra {
+    #[allow(clippy::result_large_err)]
+    pub mod proxy {
+        pub mod v1 {
+            tonic::include_proto!("hydra.proxy.v1");
+        }
+    }
+
+    /// Guard-specific operations, compiled from `contracts/hydra/guard/v1/guard.proto` by the same
+    /// build script into the same generated directory. This module **imports** the canonical proxy
+    /// types; it never re-declares them.
+    #[allow(clippy::result_large_err)]
+    pub mod guard {
+        pub mod v1 {
+            tonic::include_proto!("hydra.guard.v1");
+        }
+    }
 }
+
+/// Guard package, re-exported for convenience.
+pub use hydra::guard::v1 as guard;
+/// Canonical proxy package, re-exported at the historical flat path.
+pub use hydra::proxy::v1;
+
 pub mod capture;
+pub mod mirror;
 use hydra_domain::{
     Backend, BackendKind, GuardBackend, InspectionMode, Service, ServiceSnapshot, Transport,
     UnavailablePolicy,

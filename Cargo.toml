@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["apps/hydra-core", "apps/hydra-proxy", "crates/hydra-domain", "crates/hydra-rewrite", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-protocol-sdk", "crates/hydra-protocol-runtime"]
+members = ["apps/hydra-core", "apps/hydra-proxy", "apps/hydra-guard", "crates/hydra-domain", "crates/hydra-rewrite", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-protocol-sdk", "crates/hydra-protocol-runtime", "crates/hydra-capture", "crates/hydra-ebpf-common"]
+# `ebpf/hydra-ebpf` is an isolated nightly kernel build, never a workspace member.
+exclude = ["ebpf/hydra-ebpf"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +11,8 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 hydra-rewrite = { path = "crates/hydra-rewrite" }
+hydra-capture = { path = "crates/hydra-capture" }
+hydra-ebpf-common = { path = "crates/hydra-ebpf-common" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
@@ -27,6 +31,7 @@ prost-types = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-util", "signal", "fs", "process"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }

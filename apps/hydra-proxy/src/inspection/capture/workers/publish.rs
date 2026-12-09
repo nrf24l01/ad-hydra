@@ -132,6 +132,9 @@ pub(crate) fn assemble(parts: EventParts<'_>) -> CaptureEvent {
         counters: parts.counters,
         placement: parts.status.placement,
         body_ref,
+        // The Proxy is not a Guard capture producer: it never measures scope coverage, so it
+        // leaves coverage absent (unspecified) rather than inventing a completeness claim.
+        coverage: None,
     };
     CaptureEvent {
         event_id: parts.event_id,

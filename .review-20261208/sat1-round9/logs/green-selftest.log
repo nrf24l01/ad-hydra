@@ -1,0 +1,12 @@
+SIMULATED SELF-TEST — NOT DELIVERY EVIDENCE — NO RUNTIME
+ok   a fully-shaped synthetic evidence set passes every required gate
+ok   diagnostics are written to a separate file
+ok   internal finalize accepts the synthetic contract
+ok   public acceptance rejects the synthetic attestation by default
+ok   internal synthetic acceptance accepts the same contract
+ok   without the probe, sat_loss_counters_monotonic is NOT RUN
+ok   without the probe the case is not accepted
+ok   an incomplete host measurement is NOT RUN, never PASS
+
+selftest passed (SIMULATED, not delivery evidence)
+EXIT=0

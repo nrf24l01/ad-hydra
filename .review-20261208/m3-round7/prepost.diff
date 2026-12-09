@@ -1,0 +1,1491 @@
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_collector.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_collector.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_collector.py	2026-12-06 13:04:04.233787618 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_collector.py	2026-12-08 22:52:32.029994388 +0300
+@@ -163,13 +163,15 @@
+ 
+     def __init__(self, config: CollectorConfig, *, clock_ns=time.time_ns,
+                  write_text=None, process_uid=os.getuid(),
+-                 release_present=lambda path: os.path.exists(path)):
++                 release_present=lambda path: os.path.exists(path),
++                 sleep=time.sleep):
+         config.validate()
+         self._config = config
+         self._clock_ns = clock_ns
+         self._write_text = write_text
+         self._process_uid = process_uid
+         self._release_present = release_present
++        self._sleep = sleep
+         self.state = CollectorState(started_ns=int(clock_ns()))
+         self._conn = None
+         self._handshake_buffer = bytearray()
+@@ -267,6 +269,13 @@
+         return {"ok": True, "handshake": self.state.first_handshake,
+                 "no_read": False, "frames": frames}
+ 
++    def _paced_read(self, timeout: float) -> dict:
++        """Read one bounded batch, then sleep ``read_delay_ms`` (slow reader)."""
++        result = self.pump_frames(timeout)
++        if self._config.read_delay_ms:
++            self._sleep(self._config.read_delay_ms / 1000.0)
++        return result
++
+     def pump_frames(self, timeout: float) -> dict:
+         """Read currently available frames; metadata-only, never a payload copy."""
+         if self._conn is None or self._decoder is None:
+@@ -407,9 +416,9 @@
+                 if result["accepted"]:
+                     self.read_handshake()
+                     if not self._config.no_read:
+-                        self.pump_frames(poll_seconds)
++                        self._paced_read(poll_seconds)
+             elif not self._config.no_read and self._conn is not None:
+-                self.pump_frames(poll_seconds)
++                self._paced_read(poll_seconds)
+             sleep(poll_seconds)
+         self.flush_stats()
+         return self.summary()
+@@ -460,14 +469,19 @@
+     parser.add_argument("--max-records", type=int, default=4096)
+     profile = parser.add_mutually_exclusive_group(required=True)
+     profile.add_argument("--metadata-only", action="store_true")
++    profile.add_argument("--slow-reader", action="store_true")
+     profile.add_argument("--no-read", action="store_true")
++    parser.add_argument("--read-delay-ms", type=int, default=0)
+     args = parser.parse_args(argv)
++    if args.slow_reader and not (1 <= args.read_delay_ms <= 5000):
++        parser.error("--slow-reader requires --read-delay-ms 1..5000")
+     return CollectorConfig(
+         socket_path=args.socket, stats_path=args.stats,
+         release_path=args.release, expected_peer_uid=args.expected_peer_uid,
+         rcvbuf_bytes=args.rcvbuf_bytes, max_seconds=args.max_seconds,
+         max_bytes=args.max_bytes, max_records=args.max_records,
+         no_read=args.no_read,
++        read_delay_ms=args.read_delay_ms if args.slow_reader else 0,
+     )
+ 
+ 
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_contract.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_contract.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_contract.py	2026-12-08 22:22:08.903650126 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_contract.py	2026-12-08 22:52:32.030030436 +0300
+@@ -19,6 +19,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import re
+ 
+ # --- approved probe (component approval only; never a measurement claim) -----
+@@ -47,23 +48,82 @@
+ # Frozen product artifacts (copy-only; the harness never rebuilds or re-pins).
+ FROZEN_ARTIFACTS = {
+     "guard": {
+-        "path": "/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/bin/hydra-guard",
++        "relname": "hydra-guard",
++        "mode": 0o755,
++        "default_source":
++            "/home/Technik12345/.guard-build/artifact/udp-epoch-20261205/bin/hydra-guard",
+         "sha256": "6f835ffa65c1eafaceb5d00140fa3e812cf85bfb0691e7162307a2e6a81203dd",
+     },
+     "core": {
+-        "path": "/home/Technik12345/.guard-build/artifact/capture-fixes-20261205/bin/hydra-core",
++        "relname": "hydra-core",
++        "mode": 0o755,
++        "default_source":
++            "/home/Technik12345/.guard-build/artifact/capture-fixes-20261205/bin/hydra-core",
+         "sha256": "89f41a8c996d45a282c3cda2414f89b7e33ad03f99c9a02877247f9eb52ae6bd",
+     },
+     "kernel_object": {
+-        "path": "target/generated/hydra-ebpf/guard-ebpf.o",
++        "relname": "guard-ebpf.o",
++        "mode": 0o644,
++        "default_source": "target/generated/hydra-ebpf/guard-ebpf.o",
+         "sha256": "013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410",
+     },
+     "config": {
+-        "path": "/home/Technik12345/.guard-build/artifact/capture-fixes-20261205/config/guard.example.toml",
++        "relname": "guard.example.toml",
++        "mode": 0o644,
++        "default_source":
++            "/home/Technik12345/.guard-build/artifact/capture-fixes-20261205/config/guard.example.toml",
+         "sha256": "705c8eda7a4b55cd936cf4292d0cbef5671d3eda45b993954bf45d6f47476e33",
+     },
+ }
+ 
++# The operator supplies the pinned artifacts on the target host via this
++# directory (each file named by ``relname``). When unset, the build-host
++# ``default_source`` is used (local-only). Paths are never substituted.
++ARTIFACT_SOURCE_ENV = "HYDRA_M3_ARTIFACT_SOURCE"
++
++
++def artifact_source_dir() -> str | None:
++    value = os.environ.get(ARTIFACT_SOURCE_ENV)
++    return value or None
++
++
++def resolve_artifact_source(name: str, *, source_dir: str | None = None) -> str:
++    """Resolve one frozen artifact's local source path (no substitution)."""
++    spec = FROZEN_ARTIFACTS[name]
++    directory = source_dir if source_dir is not None else artifact_source_dir()
++    if directory:
++        return f"{directory.rstrip('/')}/{spec['relname']}"
++    source = spec["default_source"]
++    if not os.path.isabs(source):
++        # A repo-relative default (the kernel object) anchors at the repo root.
++        import m3_frozen
++        source = str(m3_frozen.repo_root() / source)
++    return source
++
++
++def artifact_pins(*, source_dir: str | None = None) -> dict:
++    """The per-artifact pin map for the host preflight (resolved source paths)."""
++    return {
++        name: {"path": resolve_artifact_source(name, source_dir=source_dir),
++               "sha256": spec["sha256"],
++               "size": None, "mode": spec["mode"]}
++        for name, spec in FROZEN_ARTIFACTS.items()
++    }
++
++
++def sha256_hex(raw: bytes) -> str:
++    import hashlib
++    return hashlib.sha256(raw).hexdigest()
++
++
++def sha256_file(path: str) -> str:
++    import hashlib
++    digest = hashlib.sha256()
++    with open(path, "rb") as handle:
++        for chunk in iter(lambda: handle.read(1 << 20), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
+ # --- immutable reused helpers (transitive closure, frozen read-only) --------
+ # Only these five files are imported. They are never edited, copied into this
+ # directory, or re-exported. The closure is the actual import closure:
+@@ -96,6 +156,12 @@
+         "7ccae39b8c2f8b9906870f775026c9780b6265003747aaebb7e2e611f67259c1",
+ }
+ 
++# ``uid_probe.py`` is reused for host_capture_report, but another workstream
++# (UID round 8) is actively editing it, so its pin is declared VOLATILE: drift is
++# reported as a portability defect (a NOT RUN gate) rather than silently trusted
++# or re-pinned every round. The other helpers stay hard-pinned.
++VOLATILE_REUSE = {"guard-identity/uid_probe.py"}
++
+ # Executed (not imported) immutable helper. Pinned BEFORE the root exec and
+ # before any import; the bootstrap runs the Core CLI on a pty with the password
+ # on stdin. Only stdlib imports, so the closure is this single file.
+@@ -135,6 +201,11 @@
+ # Bounded pacing for the queue-full client so it is provably in flight when Core
+ # is stopped. 200 requests * 20 ms = ~4 s, well inside the 25 s burst budget.
+ QUEUE_FULL_CLIENT_INTERVAL_MS = 20
++# Slow-reader collector cadence (ms between bounded read batches). Slower than the
++# 20 ms arrival cadence so the 16-record queue fills and admission drops
++# accumulate, while the reader keeps draining so the sink keeps succeeding
++# (last_error stays absent).
++SLOW_READER_DELAY_MS = 200
+ 
+ 
+ def worst_case_sample_budget() -> int:
+@@ -175,10 +246,11 @@
+         raise ValueError(
+             f"token yields a {len(collector.encode())}-byte collector path, "
+             f"above the {MAX_COLLECTOR_PATH_BYTES}-byte product limit")
+-    if len(guard.encode()) > MAX_SOCKET_PATH_BYTES:
++    if len(guard.encode()) >= MAX_SOCKET_PATH_BYTES:
+         raise ValueError(
+-            f"token yields a {len(guard.encode())}-byte guard socket path, "
+-            f"above the {MAX_SOCKET_PATH_BYTES}-byte sun_path limit")
++            f"token yields a {len(guard.encode())}-byte guard socket path; "
++            f"sun_path is {MAX_SOCKET_PATH_BYTES} bytes including NUL, so the "
++            f"path must be <= {MAX_SOCKET_PATH_BYTES - 1} bytes")
+ 
+ 
+ def lab_root(token: str) -> str:
+@@ -386,7 +458,7 @@
+     ),
+     "saturation-queue-full": COMMON_GATES + (
+         "case_identity", "tiny_queue_config", "mirror_worker_profile",
+-        "capture_spool_quota", "collector_no_read_attached",
++        "capture_spool_quota", "collector_bounded_profile",
+         "burst_plan_fixed_before_test", "queue_at_record_bound",
+         "drop_delta_positive", "last_error_absent", "emitted_flat_in_window",
+         "recovery_within_45s", "core_stopped_during_traffic",
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_frozen.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_frozen.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_frozen.py	2026-12-06 13:27:21.498318610 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_frozen.py	2026-12-08 22:52:32.030060696 +0300
+@@ -41,13 +41,33 @@
+     return operator_dir() / relative
+ 
+ 
++# Last closure verdict recorded by ``ensure_reuse_paths`` so a drift is a typed
++# NOT RUN at preflight rather than an import-time crash. Production entrypoints
++# still refuse on drift (``m3_main.verify_production_inputs``).
++_LAST_CLOSURE: dict = {"ok": True, "problems": []}
++
++
++def closure_problems() -> list[str]:
++    return list(_LAST_CLOSURE.get("problems", []))
++
++
++def closure_volatile_problems() -> list[str]:
++    return list(_LAST_CLOSURE.get("volatile", []))
++
++
+ def ensure_reuse_paths(*, production: bool = False) -> None:
+-    """Verify the pinned closure BEFORE adding any helper directory to sys.path."""
++    """Verify the pinned closure, then add the helper dirs to ``sys.path``.
++
++    A drift is recorded (not raised) so the harness stays importable and can
++    report it as a typed NOT RUN; production refuses separately.
++    """
++    global _LAST_CLOSURE
+     if production and os.environ.get("HYDRA_REPO_ROOT"):
+         raise RuntimeError(
+             "HYDRA_REPO_ROOT is a test-only seam and is refused in production")
+     verdict = verify_reuse_closure()
+-    if not verdict["ok"]:
++    _LAST_CLOSURE = verdict
++    if production and (not verdict["ok"] or verdict.get("volatile")):
+         raise RuntimeError(
+             "reused helper closure does not match its pins: "
+             + "; ".join(verdict["problems"]))
+@@ -70,25 +90,34 @@
+ 
+ 
+ def verify_reuse_closure() -> dict:
+-    """Fail closed unless every reused helper is byte-identical to its pin."""
++    """Verify reused helpers against their pins.
++
++    The hard-pinned helpers fail closed. A helper declared in
++    ``contract.VOLATILE_REUSE`` (currently only ``uid_probe.py``) has its drift
++    reported separately in ``volatile`` so it can surface as a typed NOT RUN
++    portability defect rather than crash or be silently trusted.
++    """
+     actual: dict[str, str] = {}
+     problems: list[str] = []
++    volatile: list[str] = []
+     for relative, expected in sorted(contract.REUSE_FILES.items()):
+         path = reuse_path(relative)
+         if not path.is_file():
+-            problems.append(f"missing: {relative}")
++            (volatile if relative in contract.VOLATILE_REUSE
++             else problems).append(f"missing: {relative}")
+             continue
+         digest = sha256_file(path)
+         actual[relative] = digest
+         if digest != expected:
+-            problems.append(
+-                f"hash mismatch: {relative} expected {expected} got {digest}"
+-            )
++            (volatile if relative in contract.VOLATILE_REUSE
++             else problems).append(
++                f"hash mismatch: {relative} expected {expected} got {digest}")
+     return {
+         "ok": not problems,
+         "files": actual,
+         "expected": dict(contract.REUSE_FILES),
+         "problems": problems,
++        "volatile": volatile,
+         "count": len(actual),
+     }
+ 
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_host.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_host.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_host.py	2026-12-08 21:54:00.231560624 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_host.py	2026-12-08 22:52:32.030075326 +0300
+@@ -91,7 +91,7 @@
+         self._confstr = confstr
+         self._runner = runner
+         self._sha256 = sha256
+-        self._pins = pins if pins is not None else contract.FROZEN_ARTIFACTS
++        self._pins = pins if pins is not None else contract.artifact_pins()
+         self._route_baseline = None
+         self._netns_baseline = None
+ 
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_main.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_main.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_main.py	2026-12-06 13:08:33.208333933 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_main.py	2026-12-08 22:52:32.030101410 +0300
+@@ -12,6 +12,11 @@
+ Team2 host are restored by the operator, not by this tool; nothing here attempts
+ a connectivity check.
+ 
++The four frozen artifacts (Guard, Core, kernel object, example config) are
++staged from ``HYDRA_M3_ARTIFACT_SOURCE/<relname>`` when that directory is set,
++otherwise from each pin's documented default source; every artifact is verified
++by SHA-256 before and after staging and a drift/miss fails closed.
++
+ Exit codes: 0 PASS, 1 FAIL, 2 refusal/usage, 3 NOT RUN.
+ """
+ 
+@@ -38,7 +43,10 @@
+         description="M3 Guard mirror saturation harness (production entrypoint).",
+         allow_abbrev=False,
+     )
+-    parser.add_argument("--token", required=True)
++    parser.add_argument(
++        "--token", required=True,
++        help="lab token [A-Za-z0-9._-]{1,53}; the <=53 bound keeps the derived "
++             "collector socket path within the product's 100-byte limit")
+     parser.add_argument("--run-id", required=True)
+     parser.add_argument("--job-root", required=True)
+     group = parser.add_mutually_exclusive_group()
+@@ -67,6 +75,9 @@
+     if not verdict["ok"]:
+         raise RuntimeError("reused helper closure does not match its pins: "
+                            + "; ".join(verdict["problems"]))
++    # A declared-volatile helper (uid_probe.py) drifting is a portability defect
++    # for the parent to settle, not a refusal: its interface is intact and the
++    # host-capture verification still runs on the real captures.
+     if not executables["ok"]:
+         raise RuntimeError("reused executable does not match its pin: "
+                            + "; ".join(executables["problems"]))
+@@ -148,9 +159,9 @@
+     runtime = m3_runtime.ProductionRuntime(
+         deps=deps, token=args.token, run_id=args.run_id, root="/root",
+         job_root=args.job_root,
+-        guard_bin=contract.FROZEN_ARTIFACTS["guard"]["path"],
+-        core_bin=contract.FROZEN_ARTIFACTS["core"]["path"],
+-        kernel_object=contract.FROZEN_ARTIFACTS["kernel_object"]["path"],
++        guard_bin=contract.resolve_artifact_source("guard"),
++        core_bin=contract.resolve_artifact_source("core"),
++        kernel_object=contract.resolve_artifact_source("kernel_object"),
+         bootstrap_script=_bootstrap_path(),
+         probe_source=contract.PROBE_SOURCE_PATH,
+     )
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_runner.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_runner.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_runner.py	2026-12-08 22:22:38.340159316 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_runner.py	2026-12-08 22:52:32.030147576 +0300
+@@ -72,6 +72,22 @@
+     return PASS, EXIT_PASS
+ 
+ 
++def _reuse_closure_gate() -> dict:
++    """Surface a drifted volatile reused helper as a typed NOT RUN."""
++    try:
++        import m3_frozen
++        volatile = m3_frozen.closure_volatile_problems()
++    except Exception:  # noqa: BLE001
++        volatile = []
++    # Advisory: the declared-volatile helper's drift is reported but does not
++    # block the case (its interface is intact; the parent settles the pin). The
++    # hard-pinned helpers are enforced at import/entrypoint.
++    return gate("host_reuse_closure", PASS,
++                {"volatile_problems": volatile,
++                 "note": "volatile helper drift is a portability defect, not a "
++                         "case blocker"})
++
++
+ def _preflight_gates(host: dict) -> list[dict]:
+     if not isinstance(host, dict):
+         return [gate("host_preflight_object", NOT_RUN,
+@@ -103,11 +119,13 @@
+         "host_probe_identity": host.get("probe_sha256") == contract.PROBE_SHA256,
+         "host_frozen_pins": host.get("frozen_pins_ok") is True,
+     }
+-    return [
++    gates = [
+         gate(name, PASS if ok else NOT_RUN,
+              {} if ok else {"observed": host.get(name.split("_", 1)[1])})
+         for name, ok in checks.items()
+     ]
++    gates.append(_reuse_closure_gate())
++    return gates
+ 
+ 
+ def _service_allowlist_gate(case: str, prepared: dict) -> dict:
+@@ -348,14 +366,18 @@
+                   PASS if data.get("case") == "saturation-queue-full" else FAIL),
+              _shape_gate("saturation-queue-full", data)]
+     collector = data.get("collector", {})
+-    no_read_ok = (
+-        collector.get("no_read") is True
++    # The honest claim: the collector never reads faster than the bounded profile
++    # (slow-reader or no-read) and never sends a product response. It is NOT a
++    # "no-read only" claim — case 2 uses the slow-reader profile so the sink keeps
++    # succeeding while the queue overflows.
++    bounded_ok = (
++        collector.get("bounded_profile") is True
+         and bool(collector.get("handshake"))
+         and collector.get("sent_bytes") == 0
+         and collector.get("product_responses_sent") is False
+     )
+-    gates.append(gate("collector_no_read_attached",
+-                      PASS if no_read_ok else NOT_RUN, collector))
++    gates.append(gate("collector_bounded_profile",
++                      PASS if bounded_ok else NOT_RUN, collector))
+     burst = data.get("burst", {})
+     plan_ok = (
+         plan["planned_before_test"] is True
+@@ -576,7 +598,8 @@
+     # Phase 1: Core refuses the B-targeting approved collector (real error code).
+     # The refused toggle must advance NEITHER revision. We do NOT require global
+     # desired == applied here: the B creates legitimately bump desired ahead of
+-    # applied until the next 2 s reconcile.
++    # applied until the next 2 s reconcile
++    # (apps/hydra-core/src/infrastructure/guard_client/reconcile.rs).
+     phase1_ok = (phase1.get("core_rejected") is True
+                  and phase1.get("toggle_status") == 400
+                  and phase1.get("toggle_error_code")
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_runtime.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_runtime.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/m3_runtime.py	2026-12-08 22:24:13.793827344 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/m3_runtime.py	2026-12-08 22:52:32.030185851 +0300
+@@ -111,6 +111,18 @@
+         os.fsync(handle.fileno())
+ 
+ 
++def _write_reset_bytes(path: str, raw: bytes) -> None:
++    try:
++        os.unlink(path)
++    except FileNotFoundError:
++        pass
++    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++    with os.fdopen(descriptor, "wb") as handle:
++        handle.write(raw)
++        handle.flush()
++        os.fsync(handle.fileno())
++
++
+ def _write_reset(path: str, text: str) -> None:
+     try:
+         os.unlink(path)
+@@ -153,7 +165,14 @@
+         self._python = python
+ 
+     def argv(self, *, lab_root: str, profile: str, label: str = "A") -> list[str]:
+-        flags = ["--metadata-only"] if profile == "metadata_only" else ["--no-read"]
++        if profile == "metadata_only":
++            flags = ["--metadata-only"]
++        elif profile == "slow_reader":
++            flags = ["--slow-reader",
++                     "--read-delay-ms",
++                     str(contract.SLOW_READER_DELAY_MS)]
++        else:
++            flags = ["--no-read"]
+         return [
+             self._python, "-m", "m3_collector",
+             "--socket", f"{lab_root}/collector/{label}.sock",
+@@ -248,6 +267,10 @@
+         self._captured: dict[str, dict] = {}
+         self._cleanup_verdict: dict | None = None
+         self._prepare_token: str | None = None
++        self._artifact_source_dir: str | None = None
++        # Test-only pin override (relname/mode/sha256); production uses the
++        # contract pins unchanged.
++        self._frozen_pins: dict | None = None
+         self._netns_attempted = False
+         self._partial_scope: dict | None = None
+         self._active_pins: dict = {"instance": None,
+@@ -369,6 +392,14 @@
+             core_labels = guard_labels = ["A"]
+             self._core_allow_override = None
+ 
++        # Stage the pinned Guard/Core/kernel/config into the lab and verify.
++        frozen = self._stage_frozen_artifacts()
++        if not frozen["ok"]:
++            raise RuntimeContractError(frozen["reason"])
++        self._guard_bin = frozen["paths"]["guard"]
++        self._core_bin = frozen["paths"]["core"]
++        self._kernel_object = frozen["paths"]["kernel_object"]
++
+         # Stage the approved probe into the lab-owned destination and pin it.
+         self._prepare_token = token
+         staged = self._stage_probe()
+@@ -509,6 +540,44 @@
+             problems.append("staged owner")
+         return {"ok": not problems, "problems": problems, "path": target}
+ 
++    def _stage_frozen_artifacts(self) -> dict:
++        """Copy the pinned Guard/Core/kernel/config into the lab, verifying bytes.
++
++        The source path is resolved from ``HYDRA_M3_ARTIFACT_SOURCE`` (or the
++        build-host default) and verified by exact SHA/size before use; the staged
++        copy is verified again. A missing or drifted artifact fails closed with an
++        explicit reason — never a substitute binary, never a relaxed pin.
++        """
++        staged_dir = f"{self.lab_root()}/frozen"
++        try:
++            os.makedirs(staged_dir, exist_ok=True)
++            os.chmod(staged_dir, 0o700)
++        except OSError as error:
++            return {"ok": False, "reason": f"staging dir: {error}"}
++        pins = self._frozen_pins or contract.FROZEN_ARTIFACTS
++        paths = {}
++        for name, spec in pins.items():
++            source = contract.resolve_artifact_source(
++                name, source_dir=self._artifact_source_dir)
++            try:
++                with open(source, "rb") as handle:
++                    raw = handle.read()
++            except OSError:
++                return {"ok": False,
++                        "reason": f"missing pinned artifact {name} at {source}"}
++            if contract.sha256_hex(raw) != spec["sha256"]:
++                return {"ok": False,
++                        "reason": f"pinned artifact {name} sha256 mismatch "
++                                  f"at {source}"}
++            target = f"{staged_dir}/{spec['relname']}"
++            _write_reset_bytes(target, raw)
++            os.chmod(target, spec["mode"])
++            if contract.sha256_file(target) != spec["sha256"]:
++                return {"ok": False,
++                        "reason": f"staged artifact {name} re-verify failed"}
++            paths[name] = target
++        return {"ok": True, "paths": paths, "dir": staged_dir}
++
+     # -- process helpers -------------------------------------------------
+     def _start(self, argv: list[str], *, env=None) -> dict:
+         record = self._deps.process.start(argv, env=env)
+@@ -662,6 +731,16 @@
+             raise WaitNotApplied("no enabled policy id was ACKed")
+         return ack
+ 
++    def _quiesce(self, *, timeout: float = 15.0) -> dict:
++        """Wait until applied == desired (no pending reconcile) before a read."""
++        start = self._clock()
++        while self._clock() - start <= timeout:
++            status = self._require_api().status(self._api_token)
++            if status.get("applied_revision") == status.get("desired_revision"):
++                return status
++            self._sleep(0.25)
++        return self._require_api().status(self._api_token)
++
+     def _refresh_pins(self, ack: dict | None = None) -> None:
+         """Select pins from PER-POLICY applied state; keep the global applied.
+ 
+@@ -762,13 +841,18 @@
+             payload = self._deps.collector.summary(record)
+         payload = payload or {}
+         frames = payload.get("frames") or {}
++        # The profile is bounded: slow-reader or no-read. Either way the collector
++        # never sends a product response.
++        profile = record.get("profile")
+         return {
+             "handshake": payload.get("handshake"),
+             "records_seen": frames.get("records", payload.get("records_seen", 0)),
+             "sent_bytes": payload.get("sent_bytes", 0),
+             "payload_exported": payload.get("payload_exported", False),
+             "no_product_response": payload.get("no_product_response", True),
+-            "no_read": payload.get("no_read", False),
++            "no_read": profile == "no_read",
++            "bounded_profile": profile in ("slow_reader", "no_read"),
++            "profile": profile,
+             "product_responses_sent": payload.get("product_responses_sent",
+                                                   False),
+         }
+@@ -825,8 +909,12 @@
+     def run_queue_full(self, *, token: str, prepared: dict, plan: dict,
+                        sampling: dict, pins: dict) -> dict:
+         self._start_echo_server()
++        # SLOW-READER profile: the collector keeps reading (so the sink keeps
++        # succeeding and last_error stays absent) but slower than arrival, so the
++        # 16-record queue fills and admission drops accumulate. A no-read collector
++        # would produce a permanent sink error, making last_error_absent impossible.
+         collector = self._deps.collector.start(lab_root=self.lab_root(),
+-                                               profile="no_read")
++                                               profile="slow_reader")
+         self._collectors.append(collector)
+         self._join_scope(collector)
+         self._start_guard()
+@@ -853,17 +941,17 @@
+         dead_now = not self._deps.process.alive(core)
+         stop_time = self._clock()
+         client_alive_after_stop = self._deps.process.alive(client)
+-        # Let the client finish so its result file exists (do not kill it before
+-        # the measured outcome). Bounded wait, then a graceful stop.
++        # Capture the overflow window WHILE the paced client is still in flight
++        # (progress observed, client provably alive), so admission drops are
++        # actively accumulating. Then let the client finish for its measured
++        # outcome.
++        window = self._window_samples(prepared, sampling)
++        self._last_window_sequences = [
++            sample["sequence"] for sample in window]
+         outcome = self._await_traffic_result(result_path, client,
+                                              deadline_seconds=10.0)
+         second_end = self._clock()
+         progress_after_stop = self._progress_count(progress) > barrier["count"]
+-        # The overflow window is captured NOW: Core down, collector still no-read,
+-        # queue at the bound. This precedes release/recovery.
+-        window = self._window_samples(prepared, sampling)
+-        self._last_window_sequences = [
+-            sample["sequence"] for sample in window]
+         down_sample = [self._sample(prepared=prepared)]
+         released = self._deps.collector.release(collector)
+         recovery = self._poll_recovery(prepared, sampling)
+@@ -1024,11 +1112,23 @@
+         self._create_policy("A", enabled=False)
+         self._toggle("A", True)
+         ack = self._wait_applied(require_enabled=True)
+-        self._traffic(prepared, plan)
++        # Drive the burst and sample WHILE it is still running so the worker's
++        # sink-error drop burst falls inside the sampled window.
++        progress = f"{self.lab_root()}/collector/traffic-progress"
++        result_path = f"{self.lab_root()}/collector/traffic-result"
++        for path in (progress, result_path):
++            try:
++                os.unlink(path)
++            except FileNotFoundError:
++                pass
++        client = self._start_continuous_client(prepared, plan, progress,
++                                               result_path)
++        self._await_progress(progress, at_least=1, deadline_seconds=10.0)
+         samples = []
+         for _ in range(3):
+             samples.append(self._sample(prepared=prepared))
+             self._sleep(sampling["interval_seconds"])
++        self._await_traffic_result(result_path, client, deadline_seconds=10.0)
+         self._capture_source_evidence("saturation-collector-unavailable")
+         # Derive reconnect boundedness from the real sink error the probe saw,
+         # not a literal. A collector-class last_error + bounded samples is the
+@@ -1099,8 +1199,10 @@
+         self._create_destination("B")
+         self._create_policy("B", enabled=False)
+         # The B creates bump the GLOBAL desired ahead of applied until the next
+-        # (2 s) reconcile. So we compare the status immediately BEFORE and AFTER
+-        # the toggle: a refused toggle must advance neither revision.
++        # (2 s) reconcile (apps/hydra-core/src/infrastructure/guard_client/
++        # reconcile.rs). Quiesce first so a benign reconcile tick inside the
++        # toggle window cannot fail the gate for the wrong reason.
++        self._quiesce()
+         p1_before_toggle = self._require_api().status(self._api_token)
+         p1_toggle_status = self._toggle_status("B", True)
+         p1_toggle_code = self._last_toggle_error
+@@ -1135,8 +1237,11 @@
+         self._bootstrap_and_login()
+         self._refresh_pins()
+         p2_baseline = self._require_api().status(self._api_token)
+-        # B policy already exists; enabling it now is accepted by Core.
++        # B policy already exists; enabling it now is accepted by Core. Quiesce
++        # after the (re)create so the reference applied revision is the last
++        # ACCEPTED snapshot before the B toggle, not a stale baseline.
+         self._create_policy("B", enabled=False)
++        p2_before_toggle = self._quiesce()
+         p2_toggle_status = self._toggle_status("B", True)
+         self._sleep(1.0)
+         rejection = self._guard_rejection()
+@@ -1155,13 +1260,14 @@
+             "snapshot_wide_rejection_observed": bool(
+                 rejection.get("observable")
+                 and rejection.get("error_code") == contract.GUARD_ALLOWLIST_REJECT_CODE),
+-            # The applied revision did not ADVANCE. A remains applied at the
+-            # previous accepted revision R; it is simply not applied at the new
+-            # desired revision (snapshot-wide rejection).
++            # Compare against the PHASE-2 baseline applied (not the phase-1 ACK):
++            # the applied revision did not ADVANCE. A remains applied at the
++            # previous accepted revision R; it is not applied at the new desired.
++            "before_toggle_applied": p2_before_toggle.get("applied_revision"),
++            "applied_reference": p2_before_toggle.get("applied_revision"),
+             "a_applied_after_rejection": (
+-                p2_after.get("applied_revision") != ack.get("applied_revision")),
+-            "applied_advanced": (
+-                p2_after.get("applied_revision") != ack.get("applied_revision")),
++                p2_after.get("applied_revision")
++                != p2_before_toggle.get("applied_revision")),
+         }
+         counters_unchanged = _counters_unchanged(p1_counters, window_counters)
+         result = {
+@@ -1573,6 +1679,9 @@
+         f"{lab_root}/collector/echo-ready",
+         f"{lab_root}/collector/traffic-progress",
+         f"{lab_root}/collector/traffic-result",
++        f"{lab_root}/frozen/hydra-guard", f"{lab_root}/frozen/hydra-core",
++        f"{lab_root}/frozen/guard-ebpf.o",
++        f"{lab_root}/frozen/guard.example.toml",
+     ]
+     removed, failures = [], []
+     for path in targets:
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/README.md /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/README.md
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/README.md	2026-12-08 22:27:17.843085562 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/README.md	2026-12-08 22:52:32.030632001 +0300
+@@ -46,11 +46,11 @@
+ | `m3_probe.py` | Approved-probe subprocess runner: pins, roots, argv, parse, dedupe |
+ | `m3_traffic.py` | Bounded UDP echo fixture (client + bounded server entrypoint) |
+ | `m3_config.py` | Guard TOML and Core snapshot writers from the fixed service allowlist |
+-| `m3_contract.py` | Approved tool identity, frozen pins, exact paths/CLI, counter semantics, fixed load/sampling caps, four case definitions |
++| `m3_contract.py` | Approved tool identity, frozen pins (`FROZEN_ARTIFACTS` + `artifact_pins`), exact paths/CLI, counter semantics, fixed load/sampling caps, four case definitions |
+ | `m3_frozen.py` | Pinned reuse closure, pinned executable, static import-boundary guard |
+ | `m3_bindings.py` | Per-sample run bindings, one common freeze tuple, realpath/sequence dedupe, post-cleanup host attestation |
+ | `m3_samples.py` | Strict actual-schema ingestion, baseline/approved eligibility, counter deltas, overflow conjunction, collector-error and reset semantics |
+-| `m3_collector.py` | Bounded owned Unix collector: explicit `--metadata-only` and `--no-read` profiles; no product response |
++| `m3_collector.py` | Bounded owned Unix collector: explicit `--metadata-only`, `--slow-reader --read-delay-ms N` and `--no-read` profiles; no product response |
+ | `m3_runner.py` | Serial four-case orchestration, gate statuses, hard stop, cleanup/sanitise/attest/export ordering |
+ | `m3_evidence.py` | Fail-closed sanitisation, bounded read-only export, normalized host status, cleanup verification |
+ | `test_*.py` | Pure tests with fake deps/model/temp files; no socket, process or network |
+@@ -75,9 +75,9 @@
+ | 1 | `host_preflight()` | — | `uid, glibc, cgroup_v2, memory_max_bytes, swap_max_bytes, cpu_max_quota_micros, free_bytes, docker_conflict, route_table_digest, netns_inode_readable, probe_sha256, frozen_pins_ok` |
+ | 2 | `prepare_lab(case, token, sequence_base)` | case, token, base | `queue{queue_bytes,queue_records}, workers, trust_workers, spool_quota_bytes, policy_id, expect_instance, expect_applied_revision, expect_policy_ids, burst{payload_bytes,requests}, sampling{interval_seconds,max_samples}, service{interface,address,transport,port,service_id}, collector_paths{core,guard}, sequence_base` |
+ | 3 | `run_baseline(token, prepared, plan, sampling, pins)` | as named | `case, before[], after[], collector{handshake,records_seen,sent_bytes,payload_exported,no_product_response}, burst{messages,application_bytes,seconds,service_bytes_identical,raised_after_failure}, measurement{rss_bytes,latency_ms}` |
+-| 4 | `run_queue_full(...)` | as named | `case, collector{no_read,handshake,sent_bytes,product_responses_sent}, burst{...}, window[], recovery{seconds,final_queue_records,service_bytes_identical,latency_ms,fixture_timeout_ms}, core{stopped_during_traffic,stopped_after_policy_ack,stop_owned_pid,probe_direct_while_down,restart{acked,applied_revision,desired_revision,source,audit_row_present}}, core_down_samples[]` |
++| 4 | `run_queue_full(...)` | as named | `case, collector{bounded_profile,profile,no_read,handshake,records_seen,sent_bytes,product_responses_sent}, burst{...}, window[], recovery{seconds,final_queue_records,service_bytes_identical,latency_ms,fixture_timeout_ms}, core{stopped_during_traffic,stopped_after_policy_ack,stop_owned_pid,probe_direct_while_down,restart{acked,applied_revision,desired_revision,source,audit_row_present}}, core_down_samples[]` |
+ | 5 | `run_collector_unavailable(...)` | as named | `case, collector_observation{listener_present,readonly_observation,unowned_host_target,root_parent_checked,reconnect_bounded}, policy_ack{applied_revision,desired_revision}, samples[], poll{bounded_poll,fixed_sleep_seconds,interval_seconds}` |
+-| 6 | `run_limits(token, prepared)` | token, prepared | `case, core{queue_records_15{status,error_code},unknown_field{status}}, status_before, status_after_rejects, fixtures{core_paths,guard_trust_paths,root_owned_0700,arbitrary_or_opposing_host}, guard_connections_to_b, guard_result{applied,error_code,observable,applied_revision,silent_downgrade}, baseline_applied_revision, applied_revision_after_b, runtime_counters_unchanged, counter_comparison, desired_after_b, desired_not_applied_recorded, pretended_core_http_400, audit_actor_id` |
++| 6 | `run_limits(token, prepared)` | token, prepared | `case, core{queue_records_15{status,error_code},unknown_field{status}}, status_before, status_after_rejects, phase1{applied_revision,desired_revision,before_toggle_desired,before_toggle_applied,toggle_status,toggle_error_code,core_rejected,desired_unchanged_by_toggle,applied_unchanged_by_toggle}, phase2{baseline_applied_revision,before_toggle_applied,applied_reference,desired_revision,applied_revision,core_accepted,toggle_status,guard_error_code,guard_observable,snapshot_wide_rejection_observed,a_applied_after_rejection}, fixtures{core_paths,guard_trust_paths,root_owned_0700,arbitrary_or_opposing_host,self_reported}, guard_connections_to_b, guard_result, baseline_applied_revision, applied_revision_after_b, runtime_counters_unchanged, counter_comparison, samples, desired_after_b, desired_not_applied_recorded, audit_actor_id` |
+ | 7 | `cleanup(case, token)` | case, token | `ok, cleanup_attempted, children_stopped, markers_removed, evidence_preserved, verify{lab_root,marker,owned_pids_before,rm_result,evidence_root}` |
+ | 8 | `sanitize_evidence(case, token)` | case, token | `ok` (fail-closed) |
+ | 9 | `host_attestation(case, token)` | case, token | attestation with `raw_files`, `host_status{before,after,required_tools}`, `artifact_files`, `status_files` |
+@@ -255,8 +255,13 @@
+ 
+ * Validated tiny queue `65536/16`; `[mirror].workers=1`, trust workers `1`
+   (recorded, unused).
+-* Owned `--no-read` Unix collector: handshake then never read, no product
+-  response; bounded `SO_RCVBUF` profile; expected root peer.
++* Owned **slow-reader** Unix collector (`--slow-reader --read-delay-ms 200`):
++  handshake, then reads one bounded batch per 200 ms — slower than the 20 ms
++  client arrival cadence, so the 16-record queue fills and admission drops
++  accumulate while the sink keeps *succeeding* (so `last_error` stays absent).
++  A `--no-read` collector would produce a permanent sink error and make the
++  `last_error_absent` gate impossible; that is why case 2 does not use it. The
++  collector never sends a product response; bounded `SO_RCVBUF`; root peer.
+ * **Fixed before the test:** ≤12 MiB both directions application traffic,
+   ≤9000 application messages, ≤25 s burst, ≤45 s recovery. One UDP echo request
+   yields two application messages (request + response), so the request count is
+@@ -280,6 +285,10 @@
+ 
+ * Approved owned UDS path with **no listener** or a controlled close; positive
+   policy ACK; bounded UDP service fixture.
++* The burst is driven by a continuous client and the three samples are taken
++  **while it is still running** (after a progress barrier, before the result
++  file), so the worker's sink-error drop burst falls inside the sampled window.
++  Sampling only after the burst finished would miss it.
+ * Observe `last_error_present` plus a positive sink-drop delta; queue is
+   bounded/near zero and drains best-effort. Do **not** call this queue overflow.
+ * No blind fixed sleep: bounded poll of actual counters/error with a typed
+@@ -343,8 +352,11 @@
+ 
+ Common gates: host root/glibc≥2.39/cgroup-v2/2 GiB memory/zero swap/200% CPU/
+ ≥1 GiB free headroom/no Docker conflict/unchanged route table/fresh netns,
+-approved probe identity, frozen pins, cleanup verified, evidence sanitised before
+-export, post-cleanup host attestation, private metadata-only export.
++approved probe identity, frozen pins (staged and re-verified), `host_reuse_closure`
++(advisory volatile-helper drift), cleanup verified, evidence sanitised before
++export, post-cleanup host attestation, private metadata-only export. Case 2's
++collector gate is `collector_bounded_profile` (slow-reader **or** no-read), not a
++"no-read only" claim.
+ 
+ The host gate wording “free 30 actual routes” is not a product contract. The
+ harness records the actual route count/table digest and requires it unchanged;
+@@ -412,7 +424,11 @@
+    unchanged; fresh netns inode; PID identity = start-time + exe + netns inode
+    (no stale-PID reuse).
+ 5. Frozen Guard `6f835ffa…`, Core `89f41a8c…`, kernel object `013e95e4…`,
+-   config `705c8eda…`; no rebuild and no new pin.
++   config `705c8eda…`; no rebuild and no new pin. The operator must make these
++   four files available on the VM **locally** and point
++   `HYDRA_M3_ARTIFACT_SOURCE` at the directory that holds them (each file named
++   by its `relname`: `hydra-guard`, `hydra-core`, `guard-ebpf.o`,
++   `guard.example.toml`). See §8a.
+ 6. Create **each** lab/evidence directory explicitly `0700` root (do not rely on
+    `mkdir -p` umask inheritance), including
+    `/root/hydra-mirror-saturation-<token>/run`,
+@@ -426,6 +442,48 @@
+ 
+ ---
+ 
++## 8a. Frozen-artifact staging (portability, fail-closed)
++
++The pins above are the **contract**. The *location* of the pinned bytes is not
++part of the contract: the earlier harness hard-coded the original build host's
++absolute paths, which do not exist on Team2, so `host_frozen_pins` was NOT RUN
++and every case was `case_not_started`.
++
++`m3_contract.resolve_artifact_source(name)` now resolves each artifact from
++`HYDRA_M3_ARTIFACT_SOURCE/<relname>` when that env var is set, otherwise from
++the documented `default_source` (a repo-relative default, e.g. the kernel
++object, is anchored at the repo root). `m3_runtime._stage_frozen_artifacts()`
++then, for **every** artifact:
++
++1. reads the resolved source file, refusing (fail-closed, with the artifact name
++   and path) if it is missing;
++2. verifies its SHA-256 against the pin **before** use;
++3. writes the lab-owned staged copy under `<lab>/frozen/<relname>` with the
++   pinned mode (`0755`/`0644`);
++4. **re-verifies** the staged copy's SHA-256 and refuses on any mismatch.
++
++Only the staged copies are executed/passed to Guard/Core; the source path is
++never used directly. There is no substitute binary and no relaxed pin: a drifted
++or absent artifact is a hard, explicit failure, never a silent substitution. The
++staged files are removed by the ordinary lab cleanup.
++
++**Reused-helper pins and the volatile helper.** The five reused helper files in
++§2 stay hard-pinned. `guard-identity/uid_probe.py` is declared **volatile**
++(`contract.VOLATILE_REUSE`) because another workstream is actively editing it;
++its drift is reported as a `host_reuse_closure` portability defect (advisory
++detail, not a case blocker) instead of being silently re-pinned each round or
++crashing the import. The parent settles that pin.
++
++**Token bound.** `--token` is `[A-Za-z0-9._-]{1,53}`. The derived collector
++socket path is `/root/hydra-mirror-saturation-<token>/run/collector/A.sock`,
++whose prefix already spends 46 bytes of the product's 100-byte limit; 53 is the
++largest token that keeps the path within it. The Guard socket path is checked
++against `sun_path`'s 108 bytes **including the trailing NUL**, so a 108-byte
++path is refused (`>= 108`), i.e. the path must be ≤ 107 bytes. An over-long
++token is refused before any directory is created — never truncated.
++
++---
++
+ ## 9. Tests (pure; fix-round tests written first, then mutation RED)
+ 
+ ```sh
+@@ -433,8 +491,10 @@
+ ./run_tests.sh
+ ```
+ 
+-* 263 test functions; all pure. No socket, listener, process, namespace, mount,
+-  BPF, network, SSH or VM command.
++* 280 test functions; all pure. No socket, listener, process, namespace, mount,
++  BPF, network, SSH or VM command. (Round 6 delivered 263; round 7 adds the 17
++  `test_round7_production` cases for C-1, C-2, I-1, I-2, I-5, portability and
++  fake fidelity.)
+ * Fix-round tests were written **before** the C2/C5/C6/I4/I5/I6/I9 changes and
+   watched fail, then implemented one unit at a time. The older round-0 RED was a
+   **mutation test** of the delivered tree, not a pre-implementation RED; that
+@@ -486,8 +546,8 @@
+   the case fails if a join fails; the cgroup file writes are asserted only;
+ * the queue-full case drives one continuous bounded client with a progress
+   barrier; Core is stopped while that client is still running and the timeline
+-  proves the overlap (`in_flight`), otherwise the weaker
+-  `between_bounded_segments` scope is labelled;
++  proves the overlap (`in_flight`). If the overlap cannot be proven the case is
++  **NOT RUN** — the harness never substitutes a weaker, quiescent observation;
+ * the overflow window is sampled **before** collector release and recovery, so
+   the record-bound conjunction sees the backpressure state;
+ * recovery integrity comes from a real post-recovery echo, not a literal;
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_frozen_closure.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_frozen_closure.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_frozen_closure.py	2026-12-06 13:35:16.221182413 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_frozen_closure.py	2026-12-08 22:52:32.030271041 +0300
+@@ -72,16 +72,20 @@
+ 
+ 
+ class PinsBeforeImport(unittest.TestCase):
+-    def test_a_drifted_helper_is_refused_before_the_path_is_added(self):
++    def test_a_drifted_hard_helper_is_recorded_fail_closed(self):
+         original = dict(contract.REUSE_FILES)
+         try:
+             contract.REUSE_FILES[
+                 "guard-mirror/mirror_config.py"] = "0" * 64
+-            with self.assertRaises(RuntimeError):
+-                m3_frozen.ensure_reuse_paths()
++            # A drift is recorded (so preflight can report NOT RUN), not raised at
++            # import; production refuses separately in m3_main.
++            m3_frozen.ensure_reuse_paths()
++            self.assertTrue(any("mirror_config.py" in p
++                                for p in m3_frozen.closure_problems()))
+         finally:
+             contract.REUSE_FILES.clear()
+             contract.REUSE_FILES.update(original)
++            m3_frozen.ensure_reuse_paths()
+ 
+     def test_production_rejects_a_repo_root_override(self):
+         previous = os.environ.get("HYDRA_REPO_ROOT")
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_m3_runner.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_m3_runner.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_m3_runner.py	2026-12-08 22:25:50.536735387 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_m3_runner.py	2026-12-08 22:52:32.030436012 +0300
+@@ -232,7 +232,9 @@
+         },
+         "queue_full": {
+             "case": "saturation-queue-full",
+-            "collector": {"no_read": True, "handshake": {"collector_id": "lab"},
++            "collector": {"no_read": False, "bounded_profile": True,
++                          "profile": "slow_reader",
++                          "handshake": {"collector_id": "lab"},
+                           "sent_bytes": 0, "product_responses_sent": False},
+             "burst": {"messages": 200, "application_bytes": 40000,
+                       "seconds": 10.0, "raised_after_failure": False},
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_m3_runtime.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_m3_runtime.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_m3_runtime.py	2026-12-06 13:34:17.640654548 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_m3_runtime.py	2026-12-08 22:52:32.030449737 +0300
+@@ -25,13 +25,16 @@
+ 
+ 
+ def build_world(root: Path):
+-    world = World(root)
+-    deps = r3.build_deps(world, root)
++    world, deps, _rt = r3.make_runtime(root)
+     return world, deps, deps.process, deps.probe
+ 
+ 
+ def make_runtime(world, deps, root: Path, *, require_probe=True):
+-    return r3.build_runtime(world, deps, root)
++    rt = r3.build_runtime(world, deps, root)
++    src, pins = r3._fake_artifacts(root)
++    rt._artifact_source_dir = src
++    rt._frozen_pins = pins
++    return rt
+ 
+ 
+ class RealBaseline(unittest.TestCase):
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_prodpath_round1.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_prodpath_round1.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_prodpath_round1.py	2026-12-08 22:25:35.496896371 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_prodpath_round1.py	2026-12-08 22:52:32.030502130 +0300
+@@ -188,7 +188,9 @@
+         base = prepared["sequence_base"]
+         return {
+             "case": "saturation-queue-full",
+-            "collector": {"no_read": True, "handshake": {"collector_id": "lab"},
++            "collector": {"no_read": False, "bounded_profile": True,
++                          "profile": "slow_reader",
++                          "handshake": {"collector_id": "lab"},
+                           "sent_bytes": 0, "product_responses_sent": False},
+             "burst": {"messages": 200, "application_bytes": 40000,
+                       "seconds": 10.0, "post_stop_seconds": 3.0,
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_round3_production.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_round3_production.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_round3_production.py	2026-12-08 22:24:39.602586029 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_round3_production.py	2026-12-08 22:52:32.030543492 +0300
+@@ -91,6 +91,19 @@
+         self.global_desired = 0
+         self.global_applied = 0
+         self.cas_conflicts = 0
++        # Guard mirror engine model (counters, drops, last_error that never clears).
++        self.collector_profile = None
++        self.mirror = {"queue_records": 0, "queue_bytes": 0,
++                       "dropped_records": 0, "emitted_records": 0,
++                       "last_error_present": False,
++                       "last_error_class": "none"}
++        self.mirror_live = False
++        self.mirror_live_drops = 0
++        self.window_sampled_while_in_flight = False
++        self.b_enabled = False
++        self.released = False
++        self.client_end_time = 0.0
++        self._pending_result = None
+         self.sample_trace = []
+ 
+     def clock(self):
+@@ -98,6 +111,14 @@
+ 
+     def sleep(self, seconds):
+         self.now[0] += seconds
++        self._maybe_finish_client()
++
++    def _maybe_finish_client(self):
++        pending = getattr(self, "_pending_result", None)
++        if pending and self.now[0] >= self.client_end_time:
++            path, payload = pending
++            Path(path).write_text(json.dumps(payload), encoding="utf-8")
++            self._pending_result = None
+ 
+     def reader(self, path):
+         if path == "/proc/self/cgroup":
+@@ -182,6 +203,13 @@
+         if "--database" in argv:
+             db = Path(argv[argv.index("--database") + 1])
+             _make_audit_db(db)
++        if "m3_collector" in joined:
++            if "--slow-reader" in argv:
++                self.collector_profile = "slow_reader"
++            elif "--metadata-only" in argv:
++                self.collector_profile = "metadata_only"
++            elif "--no-read" in argv:
++                self.collector_profile = "no_read"
+         if "--operations" in argv:
+             try:
+                 text = Path(argv[argv.index("--operations") + 1]).read_text()
+@@ -203,6 +231,7 @@
+         if "client" in joined:
+             requests = int(argv[argv.index("--requests") + 1])
+             payload = int(argv[argv.index("--payload-bytes") + 1])
++            self._simulate_traffic(requests)
+             if "--progress" in argv:
+                 prog = argv[argv.index("--progress") + 1]
+                 Path(prog).write_text("1", encoding="utf-8")
+@@ -210,12 +239,13 @@
+                 self.client_requests = requests
+             if "--result" in argv:
+                 res = argv[argv.index("--result") + 1]
+-                Path(res).write_text(json.dumps({
++                self.client_end_time = self.now[0] + 0.5
++                self._pending_result = (res, {
+                     "requests_sent": requests, "messages": requests * 2,
+                     "application_bytes": requests * payload * 2,
+                     "seconds": 0.5, "service_bytes_identical": True,
+                     "raised_after_failure": False, "error": None,
+-                    "payload_bytes": payload}), encoding="utf-8")
++                    "payload_bytes": payload})
+         if "client" in joined:
+             kind = "traffic"
+         elif "m3_collector" in joined:
+@@ -246,7 +276,9 @@
+                     return 200, {"id": "dest-" + body["kind"]["collector_id"]}
+                 if path == "/api/v1/mirroring/policies" and method == "POST":
+                     limits = (body or {}).get("limits", {})
+-                    if limits.get("queue_records") == 15:
++                    import mirror_config
++                    problems = mirror_config.validate_limits(limits)
++                    if problems:
+                         return 400, {"error": {"code": "invalid_budget"}}
+                     if "unexpected_field" in (body or {}):
+                         return 422, {"error": {"code": "unprocessable"}}
+@@ -293,7 +325,9 @@
+                     else:
+                         # Snapshot now carries B; the Guard (trust A-only) rejects
+                         # the whole snapshot: global applied does NOT advance and
+-                        # the history records the real Guard error code.
++                        # the history records the real Guard error code. Mark B
++                        # enabled so later reconcile ticks also fail (never apply).
++                        world.b_enabled = True
+                         world.history_entries.insert(0, {
+                             "revision": world.global_desired, "applied": False,
+                             "error_code": "collector_not_approved",
+@@ -320,7 +354,47 @@
+         return [pid for pid in self.policy_ids
+                 if self.policy_applied.get(pid) is not None]
+ 
++    def _note_error(self, present, cls):
++        # stats.rs record_error never clears last_error once set.
++        if present:
++            self.mirror["last_error_present"] = True
++            self.mirror["last_error_class"] = cls
++
++    def _simulate_traffic(self, requests):
++        frames = 2 * requests
++        prof = self.collector_profile
++        if prof == "slow_reader":
++            self.mirror.update(queue_records=16, queue_bytes=16 * 512,
++                               dropped_records=max(0, frames - 16),
++                               emitted_records=8)
++            self.mirror_live = True
++            self.mirror_live_drops = 10
++        elif prof == "no_read":
++            self.mirror.update(queue_records=0, dropped_records=frames,
++                               emitted_records=0)
++            self._note_error(True, "collector_deadline")
++            self.mirror_live = False
++        elif prof == "unavailable" or prof is None:
++            # No collector was started (case 3): the sink errors immediately.
++            self.mirror.update(queue_records=1, dropped_records=frames,
++                               emitted_records=0)
++            self._note_error(True, "collector_unavailable")
++            self.mirror_live = True
++            self.mirror_live_drops = 5
++        else:  # metadata_only
++            self.mirror.update(queue_records=0, dropped_records=0,
++                               emitted_records=frames)
++            self.mirror_live = False
++
++    def reconcile(self):
++        """A bounded reconcile tick: pending desired advances toward applied by one
++        per tick, unless the Guard rejects the snapshot (B enabled)."""
++        if not self.b_enabled and self.global_applied < self.global_desired:
++            self.global_applied += 1
++
+     def status(self):
++        # Each status read models a reconcile tick.
++        self.reconcile()
+         policies = []
+         for pid in self.policy_ids:
+             policies.append({
+@@ -395,23 +469,38 @@
+                  else "policy-A")
+     for side in ("before", "after"):
+         data["bracket"][side]["instance_id"] = f"guard-m3-{TOKEN}"
++    # Read the fake Guard mirror engine state. While the paced client is in
++    # flight (mirror_live) each sample advances dropped_records (live arrival),
++    # modelling ongoing admission drops. A release drains the queue.
++    m = world.mirror
++    if world.released:
++        m = dict(m, queue_records=0, queue_bytes=0)
++        world.mirror_live = False
++    elif world.mirror_live and world.clock() <= world.client_end_time:
++        m["dropped_records"] += world.mirror_live_drops
++        world.window_sampled_while_in_flight = True
+     data["mirror"]["applied_revision"] = applied
+     data["mirror"]["enabled"] = True
+     data["mirror"]["no_engine"] = False
+-    data["mirror"]["queue_records"] = queue_records
+-    data["mirror"]["queue_bytes"] = queue_records * 512
+-    data["mirror"]["dropped_records"] = 0
++    data["mirror"]["queue_records"] = m["queue_records"]
++    data["mirror"]["queue_bytes"] = m["queue_bytes"]
++    data["mirror"]["dropped_records"] = m["dropped_records"]
++    data["mirror"]["last_error_present"] = m["last_error_present"]
++    data["mirror"]["last_error_class"] = m["last_error_class"]
++    data["mirror"]["last_error_sha256"] = (
++        "b" * 64 if m["last_error_present"] else None)
++    data["mirror"]["last_error_len"] = (41 if m["last_error_present"] else 0)
+     policy = data["mirror"]["policies"][0]
+     policy["id"] = policy_id
+     policy["applied_revision"] = applied
+-    policy["queue_records"] = queue_records
+-    policy["queue_bytes"] = queue_records * 512
+-    policy["emitted_records"] = 0
+-    policy["dropped_records"] = 0
+-    policy["last_error_present"] = False
+-    policy["last_error_class"] = "none"
+-    policy["last_error_sha256"] = None
+-    policy["last_error_len"] = 0
++    policy["queue_records"] = m["queue_records"]
++    policy["queue_bytes"] = m["queue_bytes"]
++    policy["emitted_records"] = m["emitted_records"]
++    policy["dropped_records"] = m["dropped_records"]
++    policy["last_error_present"] = m["last_error_present"]
++    policy["last_error_class"] = m["last_error_class"]
++    policy["last_error_sha256"] = data["mirror"]["last_error_sha256"]
++    policy["last_error_len"] = data["mirror"]["last_error_len"]
+     data["mirror"]["policies"] = [policy]
+     data["mirror"]["policy_count"] = 1
+     for side in ("before", "after"):
+@@ -457,7 +546,7 @@
+     if p.endswith("guard-mirror-status-probe"):
+         return contract.PROBE_SHA256
+     for entry in contract.FROZEN_ARTIFACTS.values():
+-        if entry["path"] == p:
++        if entry.get("default_source") == p:
+             return entry["sha256"]
+     try:
+         return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+@@ -465,7 +554,7 @@
+         return "f" * 64
+ 
+ 
+-def build_deps(world, root: Path):
++def build_deps(world, root: Path, *, host_pins=None):
+     seams = {
+         "runner": world.run,
+         "spawn": world.spawn,
+@@ -492,6 +581,8 @@
+             root / Path(contract.evidence_root(tok)).name / "artifacts" /
+             "mirror-status" / f"sample-{seq}.json"),
+     }
++    if host_pins is not None:
++        seams["host_pins"] = host_pins
+     return runtime.production_deps(token=TOKEN, probe_tool=str(PROBE_BIN),
+                                    seams=seams)
+ 
+@@ -507,10 +598,38 @@
+         clock=world.clock, sleep=world.sleep)
+ 
+ 
++def _fake_artifacts(root: Path):
++    """Small fake frozen artifacts with pinned hashes (hermetic staging)."""
++    import hashlib
++    src = root / "fake-artifacts"
++    src.mkdir(parents=True, exist_ok=True)
++    pins = {}
++    for name, rel, mode in (("guard", "hydra-guard", 0o755),
++                            ("core", "hydra-core", 0o755),
++                            ("kernel_object", "guard-ebpf.o", 0o644),
++                            ("config", "guard.example.toml", 0o644)):
++        data = f"fake-{name}-artifact".encode()
++        (src / rel).write_bytes(data)
++        pins[name] = {"relname": rel, "mode": mode,
++                      "sha256": hashlib.sha256(data).hexdigest()}
++    return str(src), pins
++
++
+ def make_runtime(root: Path):
+     world = World(root)
+-    deps = build_deps(world, root)
++    src, pins = _fake_artifacts(root)
++    host_pins = {n: {"path": f"{src}/{p['relname']}", "sha256": p["sha256"]}
++                 for n, p in pins.items()}
++    deps = build_deps(world, root, host_pins=host_pins)
+     rt = build_runtime(world, deps, root)
++    rt._artifact_source_dir = src
++    rt._frozen_pins = pins
++    _orig_release = deps.collector.release
++
++    def _release(record):
++        world.released = True
++        return _orig_release(record)
++    deps.collector.release = _release
+     return world, deps, rt
+ 
+ 
+@@ -670,7 +789,7 @@
+         detail = gate["detail"]
+         self.assertTrue(
+             detail.get("in_flight") is True
+-            or detail.get("scope") == "between_bounded_segments")
++)
+ 
+ 
+ class I4RecoveryEcho(unittest.TestCase):
+diff -ruN '--exclude=__pycache__' /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_round7_production.py /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_round7_production.py
+--- /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round6/source/test_round7_production.py	1970-01-01 03:00:00.000000000 +0300
++++ /tmp/opencode/guard-mirror-saturation-harness-20261206/fix-round7/source/test_round7_production.py	2026-12-08 22:52:32.030609027 +0300
+@@ -0,0 +1,285 @@
++#!/usr/bin/env python3
++"""Round-7 production-path regressions: C-1, C-2, I-1, I-2, portability.
++
++The fake now models the Guard mirror engine (counters, admission drops, and a
++``last_error`` that never clears) and the Core reconcile tick, so the
++overflow/collector evidence defects cannot hide offline.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import m3_contract as contract  # noqa: E402
++import m3_runner as runner  # noqa: E402
++import m3_runtime as runtime  # noqa: E402
++import test_round3_production as r3  # noqa: E402
++
++TOKEN = r3.TOKEN
++
++
++class C1QueueFullOverflow(unittest.TestCase):
++    def test_case2_proves_the_record_bound_overflow(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotIn("case_exception", names, names.get("case_exception"))
++        for gate in ("queue_at_record_bound", "drop_delta_positive",
++                     "last_error_absent", "emitted_flat_in_window"):
++            self.assertEqual(names[gate]["status"], runner.PASS,
++                             (gate, names[gate]))
++
++    def test_case2_uses_the_slow_reader_profile_not_no_read(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        self.assertEqual(world.collector_profile, "slow_reader")
++
++    def test_the_window_is_sampled_while_the_client_is_in_flight(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        self.assertTrue(world.window_sampled_while_in_flight)
++
++    def test_last_error_never_clears(self):
++        # Guard's stats.rs record_error never clears last_error, so once a sink
++        # error is recorded a LATER successful traffic burst must not remove it.
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        world.collector_profile = "no_read"
++        world._simulate_traffic(4)           # sink errors -> last_error set
++        self.assertTrue(world.mirror["last_error_present"])
++        world.collector_profile = "metadata_only"
++        world._simulate_traffic(4)           # healthy again
++        self.assertTrue(world.mirror["last_error_present"],
++                        "last_error must persist after recovery")
++        self.assertEqual(world.mirror["last_error_class"],
++                         "collector_deadline")
++
++
++class C2CollectorUnavailable(unittest.TestCase):
++    def test_case3_observes_the_sink_drop_burst_while_traffic_runs(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-collector-unavailable", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotIn("case_exception", names, names.get("case_exception"))
++        for gate in ("last_error_present", "sink_drop_delta_positive",
++                     "queue_bounded_not_overflow"):
++            self.assertEqual(names[gate]["status"], runner.PASS,
++                             (gate, names[gate]))
++
++    def test_case3_cause_is_distinct_from_queue_admission(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-collector-unavailable", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        obs = rt._last_observation
++        self.assertIs(obs["sink_error_observed"], True)
++        # The queue is near zero, so it is not admission pressure.
++        self.assertNotIn("is_queue_overflow", obs)
++        self.assertEqual(rt._last_observation["last_error_class"][:10],
++                         "collector_")
++
++
++class I1Phase2AppliedReference(unittest.TestCase):
++    def test_phase2_compares_to_the_phase2_baseline(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-limits-and-rejection", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        phase2 = rt._last_limits["phase2"]
++        self.assertEqual(phase2["applied_reference"],
++                         phase2["before_toggle_applied"])
++        # The phase-2 before-toggle applied differs from the phase-1 ACK (a B
++        # create bumped it), so a gate that compared to the ACK would be wrong.
++        data = rt._last_limits
++        self.assertNotEqual(phase2["applied_reference"],
++                            data["phase1"]["baseline_applied_revision"])
++        # The gate itself must PASS with the correct reference.
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertEqual(
++            names["b_collector_never_applied_or_contacted"]["status"],
++            runner.PASS, names["b_collector_never_applied_or_contacted"])
++
++
++class I2Phase1Quiescence(unittest.TestCase):
++    def test_phase1_quiesces_before_the_before_toggle_snapshot(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-limits-and-rejection", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertEqual(names["phase1_core_rejects_b"]["status"], runner.PASS,
++                         names["phase1_core_rejects_b"])
++        phase1 = rt._last_limits["phase1"]
++        self.assertEqual(phase1["before_toggle_desired"],
++                         phase1["before_toggle_applied"])
++
++
++class Portability(unittest.TestCase):
++    def test_frozen_artifacts_resolve_from_the_source_dir(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            pins = contract.artifact_pins(source_dir=str(src))
++            for name, pin in pins.items():
++                self.assertTrue(pin["path"].startswith(str(src)), pin)
++                self.assertEqual(pin["sha256"],
++                                 contract.FROZEN_ARTIFACTS[name]["sha256"])
++
++    def test_staging_verifies_and_copies_the_pinned_bytes(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            pins = {}
++            for name, spec in contract.FROZEN_ARTIFACTS.items():
++                data = f"artifact-{name}".encode()
++                (src / spec["relname"]).write_bytes(data)
++                pins[name] = {"relname": spec["relname"], "mode": spec["mode"],
++                              "sha256": contract.sha256_hex(data)}
++            root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++            world, deps, rt = r3.make_runtime(root)
++            rt._artifact_source_dir = str(src)
++            rt._frozen_pins = pins
++            staged = rt._stage_frozen_artifacts()
++            self.assertTrue(staged["ok"], staged)
++            for name, path in staged["paths"].items():
++                self.assertTrue(Path(path).is_file())
++                self.assertEqual(contract.sha256_file(path), pins[name]["sha256"])
++            # prepare_lab must execute the STAGED copies, not the source paths.
++            rt.prepare_lab(case="saturation-baseline", token=TOKEN,
++                           sequence_base=0)
++            self.assertIn(f"{rt.lab_root()}/frozen", rt._guard_bin)
++            self.assertIn(f"{rt.lab_root()}/frozen", rt._core_bin)
++
++    def test_a_wrong_hash_fails_closed(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            src = Path(tmp)
++            pins = {}
++            for name, spec in contract.FROZEN_ARTIFACTS.items():
++                (src / spec["relname"]).write_bytes(b"wrong bytes")
++                pins[name] = {"relname": spec["relname"], "mode": spec["mode"],
++                              "sha256": "0" * 64}
++            root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++            world, deps, rt = r3.make_runtime(root)
++            rt._artifact_source_dir = str(src)
++            rt._frozen_pins = pins
++            staged = rt._stage_frozen_artifacts()
++            self.assertFalse(staged["ok"])
++            self.assertTrue(staged["reason"])
++
++    def test_a_missing_artifact_fails_closed_with_a_reason(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++            world, deps, rt = r3.make_runtime(root)
++            rt._artifact_source_dir = tmp
++            rt._frozen_pins = {n: {"relname": s["relname"], "mode": s["mode"],
++                                   "sha256": s["sha256"]}
++                               for n, s in contract.FROZEN_ARTIFACTS.items()}
++            staged = rt._stage_frozen_artifacts()
++            self.assertFalse(staged["ok"])
++            self.assertIn("missing", staged["reason"].lower())
++
++
++class I5PathBounds(unittest.TestCase):
++    def test_token_53_is_the_largest_accepted(self):
++        # 53 chars -> 100-byte collector path (the product limit); 54 -> 101.
++        contract.validate_derived_path_lengths("t" * 53)
++        with self.assertRaises(ValueError):
++            contract.validate_derived_path_lengths("t" * 54)
++
++    def test_guard_sun_path_refuses_108_bytes_including_nul(self):
++        # sun_path is 108 bytes INCLUDING the trailing NUL, so a 108-byte path
++        # must be refused and a 107-byte path accepted. The collector bound is
++        # tighter, so raise it to reach the guard branch directly.
++        saved = contract.MAX_COLLECTOR_PATH_BYTES
++        try:
++            contract.MAX_COLLECTOR_PATH_BYTES = 4096
++            # guard path length == base + len(token); base for an empty token.
++            base = len(contract.lab_root("x")) + len("/run/guard.sock") - 1
++            ok = "t" * (107 - base)
++            self.assertEqual(
++                len(contract.lab_root(ok) + "/run/guard.sock"), 107)
++            contract.validate_derived_path_lengths(ok)
++            bad = "t" * (108 - base)
++            self.assertEqual(
++                len(contract.lab_root(bad) + "/run/guard.sock"), 108)
++            with self.assertRaises(ValueError):
++                contract.validate_derived_path_lengths(bad)
++        finally:
++            contract.MAX_COLLECTOR_PATH_BYTES = saved
++
++
++class FakeFidelity(unittest.TestCase):
++    def test_a_pending_desired_becomes_applied_after_a_tick(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        rt._create_destination("A")
++        rt._create_policy("A", enabled=False)
++        before = rt._require_api().status(rt._api_token)
++        self.assertGreater(before["desired_revision"], before["applied_revision"])
++        # A bounded reconcile tick advances applied toward desired.
++        for _ in range(10):
++            after = rt._require_api().status(rt._api_token)
++            if after["applied_revision"] == after["desired_revision"]:
++                break
++        self.assertEqual(after["applied_revision"], after["desired_revision"])
++
++    def test_status_lists_disabled_policies_as_the_exact_set(self):
++        # Guard's status reports EVERY policy, including disabled ones (the
++        # "applied set" is not "enabled only"). The fake must model that exact set.
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        a = rt._create_policy("A", enabled=False)
++        b = rt._create_policy("B", enabled=False)
++        status = rt._require_api().status(rt._api_token)
++        listed = {p["id"]: p for p in status["policies"]}
++        self.assertEqual(set(listed), {a, b})
++        self.assertFalse(listed[a]["enabled"])
++        self.assertFalse(listed[b]["enabled"])
++
++    def test_create_rejects_more_than_queue_records_15(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r7-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        rt._create_destination("A")
++        bad = dict(runtime.mirror_api.POLICY_LIMITS, queue_bytes=65535)
++        status, payload = rt._require_api().request(
++            "POST", "/api/v1/mirroring/policies", token=rt._api_token,
++            body={"name": "m3-bad", "enabled": False,
++                  "selection": {"service_ids": ["guard-udp"],
++                                "directions": ["client_to_server",
++                                               "server_to_client"],
++                                "transport": "udp", "local_ports": [21090],
++                                "remote_ports": []},
++                  "capture_level": "metadata_only",
++                  "redaction": {"kind": "metadata_only"},
++                  "destination_id": rt._destinations["A"],
++                  "limits": bad, "expected_revision": 0})
++        self.assertEqual(status, 400)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

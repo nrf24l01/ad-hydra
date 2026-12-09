@@ -2,6 +2,11 @@
 
 Authority: SPEC.md. Delivery order: IMPLEMENTATION_PLAN.md. This is a historical milestone ledger. Older paragraphs describe behavior at the time and may be superseded. Use [the current handoff](docs/HANDOFF.md) for continuation and [the documentation index](docs/README.md) to find feature guides.
 
+> **Current delivery status — 2026-12-06.** This ledger stays historical. For where the Guard
+> delivery actually stands (scope, frozen baseline identities, gate matrix, blockers and explicit
+> non-claims), use [docs/DELIVERY_STATUS.md](docs/DELIVERY_STATUS.md); for the narrative history use
+> [docs/HANDOFF.md](docs/HANDOFF.md) and [PROCCESS.md](PROCCESS.md).
+
 ## Documentation handoff — 2026-11-23
 
 Reviewed the existing guides against the current source at `7629be1`. Added a developer guide, current implementation/limitations handoff and documentation index; replaced the obsolete Phase 0 starter prompt. Updated verification build order, TLS/filter configuration, frontend history wording, release distribution and deployment storage guidance. Documented the host runner’s actual shared HOME/cache persistence and temporary run directory; a dedicated per-exploit state mount is a remaining implementation gap. This change documents existing behavior; it adds no runtime feature.

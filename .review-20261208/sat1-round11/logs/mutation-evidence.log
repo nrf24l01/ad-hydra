@@ -1,0 +1,12 @@
+MUTATION-PASS  M1 readiness rejects a pre-ready core.log (port-listening alone is insufficient)
+MUTATION-PASS  M2 an unbounded readiness wait is caught (no unbounded wait ships)
+MUTATION-PASS  M3 busy classification is real (a non-busy error is not retried)
+MUTATION-PASS  M4 an unbounded bootstrap retry is caught
+MUTATION-PASS  M5 a transient busy bootstrap really is retried
+MUTATION-PASS  M6 a bootstrap failure is never attributed to core_start
+MUTATION-PASS  M7 an aborted-before-finalize case is NOT RUN, not FAIL
+MUTATION-PASS  M8 a completed run missing its identity is still a FAIL
+MUTATION-PASS  M9 the two abort stages are separable in the status.tsv reason
+MUTATION-PASS  M10 the real readiness wait really observes the startup-complete line
+
+mutation checks: 10 passed, 0 failed

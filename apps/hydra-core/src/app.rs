@@ -13,6 +13,10 @@ use tokio_util::sync::CancellationToken;
 struct Args {
     #[arg(long, default_value = "/run/hydra/proxy.sock")]
     socket: PathBuf,
+    /// Guard data-plane socket. Only used when a guard-backed service is configured; an absent
+    /// socket is a reported "not installed" state, never a control-plane failure.
+    #[arg(long, default_value = "/run/hydra-guard/guard.sock")]
+    guard_socket: PathBuf,
     #[arg(
         long,
         global = true,
@@ -166,6 +170,7 @@ pub async fn run() -> anyhow::Result<()> {
                 crate::infrastructure::operations::Settings::load(operations.as_deref())?;
             hydra_compression::set_level(settings.traffic_history_compression_level)?;
             let view = Arc::new(RwLock::new(ProxyView::default()));
+            let guard_view = Arc::new(RwLock::new(crate::api::GuardView::default()));
             let (history_policy, history_receiver) = tokio::sync::watch::channel((
                 u64::from(settings.traffic_history_per_service_mib) * hydra_domain::history::MIB,
                 settings.traffic_history_compression_level,
@@ -197,6 +202,11 @@ pub async fn run() -> anyhow::Result<()> {
             )
             .await?;
             let control = Control::open(auth.clone()).await?;
+            let mirroring = crate::modules::mirroring::Mirroring::open(
+                auth.clone(),
+                settings.mirror_allowlist.clone(),
+            )
+            .await?;
             let mut traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
                 .with_runtime(args.socket.clone(), settings.flag_pattern.clone());
@@ -260,6 +270,23 @@ pub async fn run() -> anyhow::Result<()> {
                 traffic.clone(),
                 shutdown.clone(),
             );
+            // Guard is an independent data plane. A missing Guard socket is a reported degraded
+            // state, never a control-plane failure, so these tasks run beside the Proxy ones and
+            // never gate them.
+            let guard_task =
+                tokio::spawn(crate::infrastructure::guard_client::reconcile::reconcile(
+                    args.guard_socket.clone(),
+                    guard_view.clone(),
+                    shutdown.clone(),
+                    control.clone(),
+                    mirroring.clone(),
+                ));
+            let guard_capture_task =
+                crate::infrastructure::guard_client::reconcile::spawn_capture_consumer(
+                    args.guard_socket.clone(),
+                    traffic.clone(),
+                    shutdown.clone(),
+                );
             let signal = shutdown.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -299,6 +326,8 @@ pub async fn run() -> anyhow::Result<()> {
                     farm,
                     diagnostics,
                     settings: settings_state,
+                    guard: guard_view.clone(),
+                    mirroring,
                 },
             );
             let listener = listener.into_std()?;
@@ -345,6 +374,8 @@ pub async fn run() -> anyhow::Result<()> {
             // join/server must not silently skip the one enabled trace summary.
             let reconcile_result = task.await;
             let capture_result = capture_task.await;
+            let _guard_result = guard_task.await;
+            let _guard_capture_result = guard_capture_task.await;
             let submitter_result = submitter_task.await;
             let farm_result = farm_task.await;
             // r12: the consumer probe's single final flush, after every capture

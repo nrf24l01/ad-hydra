@@ -1,0 +1,100 @@
+# Hydra Guard example configuration (optional Linux data plane).
+#
+# Copy to /etc/hydra/guard.toml. This file contains NO secrets. Guard observes a
+# service in place on one configured interface; it does not move the listener or
+# change the service port. Ordinary Guard builds need no root, BPF toolchain or
+# attached interface; loading the kernel object is a separate, narrowly
+# privileged step (`--features kernel` embeds the built object and its sha256).
+#
+# Unknown keys are rejected so a typo cannot silently change what is observed.
+
+socket = "/run/hydra-guard/guard.sock"
+# 0600 = only the Guard uid may connect (standalone/developer default).
+# 0660 = Guard plus a shared group; use it for a Core-managed deployment running
+#        as a DIFFERENT user, together with `allowed_core_uid` below. Never
+#        world-accessible. The socket parent must be a real directory owned by the
+#        Guard uid (or root) and not group/world writable.
+socket_mode = 0o600
+state_file = "/var/lib/hydra/guard/last-good.json"
+# Core's uid allowed to connect. REQUIRED for the 0660 Core-managed case: set this
+# to the *actual* provisioned uid of the Core service account (`id -u hydra-core`
+# on the deployed host), not a placeholder and not a guess. Omit for the 0600
+# same-uid case. There is no TCP fallback and no privileged bypass; a mismatched
+# uid simply cannot connect.
+# allowed_core_uid = <actual uid of the Core service account>
+# Stable instance identity; generated and persisted on first start when absent.
+# Never accepted from a client.
+# instance_id = "guard-1"
+
+[capture]
+# Capture is Guard's primary function. A missing kernel or spool is reported as
+# an explicit unavailable state, never as a fake applied snapshot.
+enabled = true
+spool_path = "/var/lib/hydra/guard/spool"
+spool_quota_bytes = 67108864          # 64 MiB bounded durable spool
+history_bytes = 33554432              # 32 MiB bounded in-memory raw-preview history
+history_ttl_ms = 3600000              # 1 h
+preview_bytes = 128                   # eBPF ABI preview bound (64..=128)
+max_flows = 256
+tcp_idle_ms = 300000
+udp_idle_ms = 30000
+out_of_order_segments = 32
+reassembly_window_bytes = 65536
+global_pending_bytes = 4194304
+sample_max_bytes = 4096               # bounded on-demand sample read for Streams
+
+[kernel]
+# Optional exact artifact identity. When set, a binary embedding a different
+# kernel object sha256 is refused instead of loaded. Empty = accept the object
+# already embedded by the reviewed `--features kernel` build.
+#
+# This example names the object embedded by the reviewed capture-fixes
+# `hydra-guard` load-test build (see `docs/guard-release-artifacts.md`). Set
+# `expected_object_sha256` only to the sha256 recorded for the exact
+# `hydra-guard` binary you deploy; re-pin it whenever that binary changes. A
+# stale or copied hash makes Guard refuse to load its own embedded object.
+expected_object_sha256 = "013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410"
+
+[mirror]
+# Diagnostic mirroring is a separate, independently enabled resource. It is NOT
+# forwarding, NOT flag substitution, NOT a response selector and NOT a filter
+# mode. Disabled by default; enabling it never changes service or filter state.
+enabled = false
+archive_root = "/var/lib/hydra/guard/mirror"
+workers = 2
+
+# The service scope is applied by Core over the protected UDS as a validated
+# snapshot; it is not hand-written here for a Core-managed deployment. A
+# standalone Guard may carry a snapshot directly:
+#
+# [snapshot]
+# revision = 1
+# [[snapshot.services]]
+# id = "game"
+# transport = "tcp"
+# protocol_id = "raw"
+# enabled = true
+# retain_history = true
+# [snapshot.services.backend]
+# kind = "guard"
+# interfaces = ["lab0"]
+# local_addresses = ["192.0.2.10"]
+# service_ports = [8080]
+# inspection_mode = "observe"   # STRICT_RESPONSE is refused; FAST/SHADOW only if built+tested
+# on_unavailable = "allow"
+
+# Locally trusted approved-collector allowlist (never accepted from a client; a
+# Core snapshot is revalidated against it). Empty approves no collector.
+# [mirror_trust]
+# lab_mode = false
+# [[mirror_trust.collectors]]
+# collector_id = "lab"
+# enabled = true
+# [mirror_trust.collectors.endpoint]
+# kind = "unix"
+# path = "/run/hydra-guard/collector.sock"
+# [mirror_trust.collectors.auth]
+# kind = "unix_local_socket"
+# # Required: an explicit collector socket owner uid. The engine authenticates a
+# # Unix collector by socket owner/mode and refuses an absent uid.
+# expected_uid = 1000

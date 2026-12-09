@@ -1,0 +1,135 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round8/pre/guard-resilience-snapshot/README.md	2026-12-06 13:27:05.668110882 +0300
++++ tests/operator/guard-resilience/README.md	2026-12-08 21:18:57.525026746 +0300
+@@ -9,13 +9,14 @@
+ | 1 | C1–C8 + Important fixes for SAT-1 | superseded |
+ | 2 | probe contract, no-stub safety, host correctness | superseded |
+ | 3 | probe join (actual CLI/JSON), host empty sets, ordering, provenance | preserved |
+-| 4 | probe re-pin to the approved `9178105a` tool + `f0af57df` handoff | preserved |
++| 4 | probe re-pin to the approved `9178105a` tool | preserved |
+ | 5 | baseline identity record `e73ff881` replaces the missing pair manifest | preserved |
+ | 6 | executable-join fixes C1/C2 + I1–I4 | preserved |
+-| **7** | **strict peak coverage (I-C2) + strict API base/port (I-I2) + cleanup/persist/TOC hardening** | **current** |
++| 7 | strict peak coverage (I-C2) + strict API base/port (I-I2) + cleanup/persist/TOC hardening | preserved |
++| **8** | **durable pinned store `/var/tmp/hydra-pinned-20261208` + new handoff record for the same approved bytes** | **current** |
+ 
+ **Probe.** The status probe component is independently approved **as a tool**
+-(`9178105a…`, handoff `f0af57df…`). That is component approval only — not SAT-1
++(`9178105a…`, durable handoff `fd217881…`). That is component approval only — not SAT-1
+ join or runtime approval. Until a real probe measurement exists,
+ `sat_loss_counters_monotonic` is **NOT RUN** and SAT-1 is **INCONCLUSIVE**. No
+ zero is synthesized.
+@@ -90,8 +91,9 @@
+ | **I3** | `date +%s` second granularity made ordering flaky | sub-second `date +%s.%N` for burst start/end and Core start |
+ | **I4** | a failed `ps` was masked as a valid empty set | `ps` output is captured first and its own exit status checked; failure/timeout marks `hydra-procs` unavailable |
+ 
+-The probe and identity pins are unchanged (`9178105a`/`f0af57df`/`1142a1f4`,
+-`e73ff881`/`813db99a`); the superseded `ed9a`/`f8169a`/`d691`/`3e1a` remain
++The probe and identity pins are unchanged in value (`9178105a`/`1142a1f4`,
++`e73ff881`/`813db99a`); only the handoff record and the file locations moved to
++the durable store (round 8). The superseded `ed9a`/`f8169a`/`d691`/`3e1a` remain
+ refused. No runtime, VM or network was used.
+ 
+ ---
+@@ -117,6 +119,56 @@
+ 
+ ---
+ 
++## 0c. Round 8 — durable pinned store and a new handoff record
++
++`/tmp` was cleared twice, taking the pinned inputs with it. The pinned inputs now
++live in a durable store and the harness points there; `/tmp` copies are
++disposable.
++
++```
++/var/tmp/hydra-pinned-20261208/          (current-user owned, uid 1000, mode 0700)
++  bin/guard-status-probe                9178105a…  1,767,072 B  0755
++  bin/guard-status-probe.sha256         sidecar
++  artifacts/identity-list.json          e73ff881…  15,725 B
++  reviews/guard-status-probe-rebuild-review.md   1142a1f4…
++  reviews/guard-baseline-identity-review.md      813db99a…
++  reviews/guard-resilience-round7.md             c23a72a2…
++  approved-tool-handoff.json            fd217881…  4,226 B
++  pinned-inputs.json                    manifest (role/path/sha256/size/mode/source/copied_at)
++```
++
++**New handoff record.** The prior record `f0af57df…` is missing and cannot be
++reproduced byte-exactly (it embeds its own creation UTC). The durable record
++`fd217881…` is a **new handoff for the same already-approved binary bytes**: it
++names component `9178105a…` / 1,767,072 B, binds review `1142a1f4…`, records
++`self_approval: false` and `not_a_sat1_approval: true`, states that it is not a
++restoration of `f0af57df…`, and is not SAT-1 runtime approval.
++
++**Harness pins (round 8).**
++
++| Constant | Value |
++|---|---|
++| `DURABLE_STORE` | `/var/tmp/hydra-pinned-20261208` |
++| `TRUSTED_MANIFEST_PATH` | `<store>/artifacts/identity-list.json` |
++| `IDENTITY_REVIEW_REPORT` | `<store>/reviews/guard-baseline-identity-review.md` |
++| `PROBE_APPROVAL_REPORT` | `<store>/reviews/guard-status-probe-rebuild-review.md` |
++| `PROBE_HANDOFF_PATH` | `<store>/approved-tool-handoff.json` |
++| `PROBE_HANDOFF_SHA` | `fd217881ed77683451233abc2dc29fe849c0fc1b460e8b5b7cf6e8a977133b45` |
++| `PROBE_HANDOFF_SIZE` | `4226` |
++| `PROBE_PRIOR_HANDOFF_MISSING_SHA` | `f0af57df…` (recorded, never accepted) |
++
++Unchanged: `PROBE_CANDIDATE_SHA` `9178105a…`, `PROBE_CANDIDATE_SIZE` 1,767,072,
++`PROBE_SOURCE_MANIFEST_SHA` `4cc9bed6…` (18 files), `TRUSTED_MANIFEST_SHA`
++`e73ff881…`, `TRUSTED_MANIFEST_SIZE` 15,725, `TRUSTED_MANIFEST_SCHEMA`,
++`IDENTITY_REVIEW_SHA` `813db99a…`, `PROBE_APPROVAL_REPORT_SHA` `1142a1f4…`, and
++every superseded-set refusal.
++
++**Store ownership caveat.** This host has no root privilege, so the store is
++current-user `0700`. That is not evidence of root VM staging; the future VM gate
++must still verify actual staged bytes, owner, modes and no-symlink.
++
++---
++
+ ## 1. Change history — round 2
+ 
+ | Finding | Resolution |
+@@ -147,15 +199,16 @@
+ 
+ | Item | Value |
+ |---|---|
+-| Review | `/tmp/opencode/guard-status-probe-rebuild-review-20261206/report.md` |
++| Review | `/var/tmp/hydra-pinned-20261208/reviews/guard-status-probe-rebuild-review.md` |
+ | Review SHA-256 | `1142a1f4484f29f26963d78ee90e637eb10440e929dc9ce0abd3c9ab0e0262bf` |
+ | Verdict | `APPROVE_PROBE_FOR_BOUNDED_GETSTATUS_TEST` (component only) |
+-| Binary | `/tmp/opencode/guard-status-probe-restored-20261206/bin/guard-status-probe` |
++| Binary | `/var/tmp/hydra-pinned-20261208/bin/guard-status-probe` |
+ | Binary SHA-256 | `9178105a190b3f723a8ae2cfc00934ac2790bad31c2e08265689d47bdc0fbeb0` |
+ | Binary size | `1,767,072` bytes (rustc 1.100.1, GLIBC ≤ 2.34) |
+ | Source manifest | 18 files, `4cc9bed688ae2ad4b5d4a7c63268190cab421559c6b3f05c692f7500e8d68b7d` |
+-| Handoff | `/tmp/opencode/guard-status-probe-restored-20261206/approved-tool-handoff-new-approval.json` |
+-| Handoff SHA-256 | `f0af57dfda7232b55d14396664350129d028be2b6d0ec2714654f4659999cfb7` (23,274 B) |
++| Handoff | `/var/tmp/hydra-pinned-20261208/approved-tool-handoff.json` |
++| Handoff SHA-256 | `fd217881ed77683451233abc2dc29fe849c0fc1b460e8b5b7cf6e8a977133b45` (4,226 B) |
++| Prior handoff (missing) | `f0af57df…` — absent, never reproduced, never accepted |
+ 
+ This is a **fresh approval of new bytes**, not a restoration and not an identity
+ waiver of `ed9a7d78…`. The original `ed9a` metadata is **MISSING** and cannot be
+@@ -165,10 +218,11 @@
+ **This is not SAT-1 runtime approval.** The join below still needs its own
+ review.
+ 
+-The handoff digest is now pinned (`f0af57df…`), and the probe approval verdict
+-returns APPROVED for the 917 binary and refuses the superseded `ed9a`/`f8169a`
+-bytes and the cleared `d6910093…` handoff. This is component identity metadata
+-only; SAT-1 runtime is still blocked pending review of this join.
++The handoff digest is now pinned to the **durable** record (`fd217881…`), and the
++probe approval verdict returns APPROVED for the 917 binary and refuses the
++superseded `ed9a`/`f8169a` bytes and the cleared `d6910093…` handoff. The prior
++record `f0af57df…` is missing and is never accepted. This is component identity
++metadata only; SAT-1 runtime is still blocked pending review of this join.
+ 
+ ### 2.0 Identity trust input (round 5, resolved)
+ 
+@@ -356,7 +410,7 @@
+   `813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989` staged with it.
+ - The approved pre-Consumer probe binary (SHA-256 `9178105a…`, size 1,767,072)
+   staged root-owned `0700`, plus the approved-tool handoff JSON
+-  (`f0af57df…`, 23,274 B). Component approval only; SAT-1 runtime stays blocked
++  (`fd217881…`, 4,226 B, durable store). Component approval only; SAT-1 runtime stays blocked
+   until this join is reviewed. The original pair manifest `3e1a6c0f…` is absent
+   and is not a fallback.
+ - `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`.

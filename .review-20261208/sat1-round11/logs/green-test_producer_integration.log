@@ -1,0 +1,53 @@
+ok   C1: real preflight succeeds on a fresh lab with the real artifacts
+ok   C1: preflight did not create the lab root
+ok   C1: preflight buffered the verification JSON for later persistence
+ok   C1: a wrong artifact fails preflight and creates no lab
+ok   C1: the buffered verification is persisted after the lab is created
+ok   I1: an invalid probe tool/handoff fails the tool check (hard stop input)
+ok   I1: the driver refuses an invalid probe with exit 2
+ok   I1: the probe refusal created no lab
+ok   I1: the unapproved probe binary was never executed
+ok   I1: sat_probe_call refuses to execute an unverified probe tool
+ok   M-I1: a regular-file invalid handoff with the correct binary is exit 2, no lab
+ok   M-persist: a failed persist fails the record and the artifacts gate
+ok   M-cleanup: an owned private buffer is removable
+ok   M-cleanup: a path outside the derived prefix is refused
+ok   M-cleanup: a nested/traversal path is refused
+ok   M-cleanup: a non-0700 buffer is refused
+ok   M-cleanup: a foreign-owned buffer is refused
+ok   M-cleanup: a symlinked buffer is refused
+ok   M-cleanup: an unnormalised buffer is refused
+ok   M-cleanup: cleanup keeps a path it cannot prove it owns
+ok   M-TOC: a mutated/foreign probe tool is refused at exec time
+ok   I4: a failed ps makes hydra-procs unavailable (state incomplete)
+ok   I4: a successful empty ps is a valid empty set (state complete)
+ok   I4: a timed-out ps is unavailable (state incomplete)
+ok   D1: the lab core/ is exactly 0700 and owned by the running uid (umask 000)
+ok   D1: a copy of Core's owned-private predicate also holds for core/ (umask 000)
+ok   D1: the lab core/ directory is 0700 under umask 000
+ok   D1: the lab run/ directory is 0700 under umask 000
+ok   D1: the lab guard/ directory is 0700 under umask 000
+ok   D1: the lab artifacts/ directory is 0700 under umask 000
+ok   D2: the real baseline reader agrees with the live mount table
+ok   D2: the real baseline reader agrees with the live /run/netns directory state
+ok   D2: the real reader reports an absent baseline when /run/netns does not exist
+ok   D2: an absent real baseline maps a created tmpfs mount to owned
+ok   D2: absent baseline — the created /run/netns mount is attributed as owned
+ok   D2: the absent-baseline integration ran with the real baseline reader (no forced state)
+ok   D2: a pre-existing /run/netns mount is classified preexisting
+ok   D2: a pre-existing baseline without the directory fails closed
+ok   D2: a mount created on an absent baseline is classified owned
+ok   D2: a created mount without an id fails closed
+ok   D2: a pre-existing foreign /run/netns mount is verified untouched, never unmounted
+ok   D3: the staging step sets the executed probe to 0700 from a 0400 source
+ok   D3: sat_probe_call surfaces the real exec failure (exit 7), never success
+ok   D5: the real readiness wait accepts the startup-complete line and fails closed otherwise
+ok   D5: a transiently busy bootstrap is retried and then succeeds (3 attempts)
+ok   D5: a permanently busy bootstrap fails closed after exactly 5 attempts with the real error
+ok   D5: a non-busy bootstrap error is not retried
+ok   D5: the lab password is cleared on a bootstrap failure
+ok   D5: a bootstrap abort is NOT RUN (aborted before finalize), attributed to bootstrap_user
+ok   D5: a completed run missing its executed identity is still FAIL (strict kept)
+
+all producer-integration tests passed (50 checks)
+EXIT=0

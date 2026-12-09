@@ -1,0 +1,5 @@
+MAX_MESSAGE_PAGES_PER_FLOW = 8
+MAX_TOTAL_MESSAGE_PAGES    = 2048
+page size                  = 100 -> per-flow capacity 800 messages
+scan_out_of_scope(production shape) -> {"captured": null, "complete": false, "flows": 4, "messages": 814, "out_of_scope_port": 21999, "pages": 12, "reason": "message pagination cap reached; 1 flow(s) not fully scanned", "unscanned_flows": 1}
+complete = False | unscanned_flows = 1

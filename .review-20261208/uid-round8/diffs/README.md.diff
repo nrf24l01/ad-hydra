@@ -1,0 +1,217 @@
+--- pre/README.md	2026-12-06 11:29:57.666572013 +0300
++++ post/README.md	2026-12-08 22:16:45.122600304 +0300
+@@ -30,7 +30,8 @@
+ |---|---|
+ | `driver.sh` | Orchestrator: `preflight`, `distinct-uid`, `postflight`, `all`, `--dry-run`. Private mount namespace, owned netns/veth, PID start-time/executable identity, `/opt` exec staging, fail-closed cleanup, evidence finalisation. |
+ | `uid_lib.sh` | Self-contained lab helpers. Does **not** source `guard-team1/lib.sh` (its readonly Team1 constants cannot be repointed). Lab/evidence/exec path decisions, mode/ownership checks, the `exec_stage_permitted` probe runner, PID identity, bounded cleanup, evidence writers. The evidence tree is created from an explicit `EVIDENCE_LAYOUT_SUBDIRS` array (one `0700` directory at a time, symlink/non-dir/ownership fail-safe); a brace expansion split across newlines is what blocked Team2 run 1. |
+-| `uid_config.py` | Pure renderer/validator for the Guard TOML and Core snapshot, plus the exact `setpriv` argv builders. |
++| `uid_config.py` | Pure renderer/validator for the Guard TOML and Core snapshot, plus the exact launch (`setpriv` / `uid_exec.py`) argv builders and the `launcher_problems` invariant. |
++| `uid_exec.py` | The verified privilege-drop exec shim: empties the capability sets by the kernel's uid-transition rule, re-reads its own `/proc/self/status` and refuses to exec unless the measurement matches. |
+ | `uid_probe.py` | Pure `/proc` status and capability parsers, peer-decision model, real access probes, secret scanner, read-only SQLite evidence queries, source manifest, lab-id collision decision, and the host-capture completeness verifier. |
+ | `uid_connect.py` | Narrow owned-lab-only Unix connect probe: validates the exact `<lab>/run/guard.sock` path, writes **zero bytes**, and classifies `eacces` / `connected_then_eof` / `connected_open` / `refused` / `timeout` / `unavailable`. Not an application client. |
+ | `uid_api.py` | Bounded Core HTTP client for the **existing** auth/API endpoints; the access token stays in memory and is scanned for, never printed or written. |
+@@ -102,9 +103,11 @@
+ 
+ - after `lab_ids_available` is clean, launch a fixed, trusted, read-only helper
+   (`uid_probe.py self-identity`, zero arguments beyond the subcommand) through
+-  `setpriv` as each bare numeric uid/gid, with `--reuid/--regid`, exactly one of
+-  `--groups 61000` / `--clear-groups`, and every capability set dropped
+-  (`--bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp`);
++  the reviewed `uid_exec.py drop-exec` shim as each bare numeric uid/gid. The
++  shim runs as root, empties the capability bounding set, clears the ambient set
++  and only then drops supplementary groups, gid and uid (see
++  §4a — "Why `setpriv` alone is not enough"), and it refuses to exec unless its
++  own `/proc/self/status` shows every capability vector empty;
+ - the child reads its **own** `/proc/self/status` and reports Uid/Gid/Groups and
+   the capability vectors; the harness compares that measurement — never the
+   expected argv — against the reviewed whitelist (6 roles, `61001..61006` /
+@@ -118,11 +121,11 @@
+   `numeric-launch-<role>.json` per role, carrying the measured values and the
+   `/proc/self/status` source.
+ 
+-The helper is staged once into a root-owned, non-writable
+-`/run/hydra-guard-uid-probe-<token>/` directory (file `0755`, marker-checked)
+-and removed on exit. This proves the **numeric exec works**; it deliberately
+-does **not** prove the Guard/Core capability outcome, which stays with the
+-`uid_guard_caps_exact` / `uid_core_caps_exact_zero` case gates.
++The helper and the exec shim are staged once into a root-owned, non-writable
++`/run/hydra-guard-uid-probe-<token>/` directory (helper `0755`, shim `0600`,
++both marker-checked) and removed on exit. This proves the **numeric exec works**;
++it deliberately does **not** prove the Guard/Core capability outcome, which stays
++with the `uid_guard_caps_exact` / `uid_core_caps_exact_zero` case gates.
+ 
+ ### Preflight row contract (16 rows)
+ 
+@@ -163,18 +166,24 @@
+    (`0750 root:61003`) — stages a **copy of the trusted OS helper**
+    (`/usr/bin/true`, SHA-256 recorded and compared) into each, re-reads the
+    actual owner/group/mode before executing, and runs it through the reviewed
+-   `setpriv` argv with every capability dropped:
++   `uid_exec.py drop-exec` shim (see §4a):
+    - root, `61001:61000` and `61002:61002 + 61000` must execute the main copy;
+-   - `61003:61003` must be **denied** on the main copy (no shared group) and must
+-     execute its own client copy;
++   - `61003:61003` must be **denied** on the main copy (no shared group) with a
++     real `EACCES`/`EPERM`, and must execute its own client copy;
+ 4. removes both probe roots and requires them gone (a surviving root is a FAIL);
+ 5. writes `artifacts/identity/exec-stage.json` with the mount decision, the
+-   helper source/staged digests, the measured per-role return codes and the
+-   cleanup result.
++   helper source/staged digests, the measured per-role return codes, the
++   **pre-exec capability record** each role's shim wrote and the cleanup result.
++
++The verdict requires, for every role, the shim's own pre-exec record (`uid`,
++`gid`, five capability vectors) to show empty `CapBnd`/`CapAmb`; for the
++non-root roles all five vectors must be exactly zero. A missing record, an
++unverified mechanism, rc 124 (timeout), rc 125 (shim verification failure), rc
++127 (missing target) or a denial whose errno is not `EACCES`/`EPERM` is a
++**FAIL** — never a denial, never a pass.
+ 
+ It never launches Guard/Core, binds a socket, changes a mount, remounts, bind-
+-mounts or uses `ld-linux`. A timeout (124) is never accepted as an allowed exec
+-or as a filesystem denial. If no exec-capable `/opt` is available, the row FAILs
++mounts or uses `ld-linux`. If no exec-capable `/opt` is available, the row FAILs
+ and the case is refused — there is no escape hatch.
+ 
+ ### Fixture role and the lab-root traversal rule
+@@ -182,7 +191,7 @@
+ The lab root is `0750 root:61000`; traversal is granted to group `61000` only.
+ The fixture therefore runs as uid `61006` **with its own primary gid `61006`
+ and the shared group `61000` as a supplementary group**
+-(`setpriv --reuid 61006 --regid 61006 --groups 61000 …`), exactly like the
++(`python3 <lab>/tools/uid_exec.py drop-exec --uid 61006 --gid 61006 --groups 61000 -- …`), exactly like the
+ authorized Core. Its private `fixture/` directory stays `0700
+ fixture:fixture`, so the group grants traversal only — never read access to
+ Core or Guard state, whose directories are `0700 core:core` / `0700
+@@ -353,16 +362,19 @@
+ setpriv --reuid 61001 --regid 61000 --clear-groups \
+   --bounding-set=-all,+bpf,+net_admin \
+   --inh-caps=+bpf,+net_admin --ambient-caps=+bpf,+net_admin --nnp -- \
++  python3 <lab>/tools/uid_exec.py verify-exec --expect guard -- \
+   /opt/hydra-guard-uid-bin-<token>/hydra-guard --config <lab>/guard/guard.toml
+ ```
+ 
+ `util-linux 2.42.4` `setpriv.c` applies, in order: `PR_SET_KEEPCAPS`,
+ `setresuid`, `setresgid`, `setgroups`, bounding set, inheritable set, ambient
+-set, then `execvp`. The uid drop therefore retains the permitted caps long
+-enough to drop the bounding set and raise the ambient pair; after `execve` of an
+-unprivileged file the process has **exactly** `CAP_BPF` + `CAP_NET_ADMIN` in
+-`CapInh`, `CapPrm`, `CapEff`, `CapAmb` and `CapBnd`. The runtime gate reads the
+-real `/proc/<pid>/status` and requires that exact mask; `CAP_SYS_ADMIN`,
++set, then `execvp`. Raising the ambient pair needs `CAP_SETPCAP`, so it can only
++happen before the uid transition — which is why Guard keeps this shape. The
++process that `setpriv` execs is therefore *not* yet the decision that matters:
++it is `python3 uid_exec.py verify-exec`, which reads its own `/proc/self/status`
++and refuses to exec `hydra-guard` unless **all five** vectors are exactly
++`CAP_BPF` + `CAP_NET_ADMIN`. The runtime gate then re-reads the live
++`/proc/<pid>/status` and requires the same exact mask; `CAP_SYS_ADMIN`,
+ `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are forbidden.
+ 
+ **Version provenance (not a compatibility claim).** 2.42.4 is the `setpriv`
+@@ -383,24 +395,64 @@
+ The Core launch is:
+ 
+ ```
+-setpriv --reuid 61002 --regid 61002 --clear-groups --groups 61000 \
+-  --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- \
++python3 <lab>/tools/uid_exec.py drop-exec --uid 61002 --gid 61002 --groups 61000 -- \
+   /opt/hydra-guard-uid-bin-<token>/hydra-core --socket ... --guard-socket ... \
+   --database ... --key ... serve --snapshot ... --listen 127.0.0.1:<port> \
+   --origin https://localhost:<port>
+ ```
+ 
+-Every Core capability vector must be zero. The supplementary shared gid only
+-grants filesystem traversal of the `0750` run directory and opening the `0660`
+-socket; it does not bypass the peer-uid check.
++Every Core capability vector must be zero, and the shim proves it from Core's
++own `/proc/self/status` before the `execve` of `hydra-core`. The supplementary
++shared gid only grants filesystem traversal of the `0750` run directory and
++opening the `0660` socket; it does not bypass the peer-uid check.
+ 
+ The three negative peers are the **same reviewed Core bytes** launched with
+-`--reuid 61003` (from its own `/opt` client copy), `--reuid 61004 --groups 61000`
+-and `--reuid 0 --groups 61000` (from the main `/opt` stage). No hand-written UDS
++`--uid 61003` (from its own `/opt` client copy), `--uid 61004 --groups 61000`
++and `--uid 0 --groups 61000` (from the main `/opt` stage). No hand-written UDS
+ client or raw gRPC frame is used. 61003 deliberately does **not** get group
+ `61000`: its filesystem denial depends on having no shared group, so it receives
+ a separately owned exec root instead of a group grant.
+ 
++### 4a. Why `setpriv` alone is not enough (round 8)
++
++Team2 run 6 measured `exec_stage_permitted` failing with
++`wrong-uid/main was expected to be denied but rc=0`. The reviewed round-7 argv
++(`setpriv --reuid 61003 --regid 61003 --clear-groups --bounding-set=-all
++--inh-caps=-all --ambient-caps=-all --nnp --`) let uid 61003 execute a
++`0750 root:61000` stage it has no group membership on, and let it execute a
++`0700 root:root` copy of `/usr/bin/true` too. The child's own `/proc/self/status`
++still showed `CapEff=0`.
++
++That is not a broken-DAC host. `setpriv` must keep the **permitted** set alive
++across the uid change (`PR_SET_KEEPCAPS`) so it can rewrite the bounding,
++inheritable and ambient sets as the root it no longer is, and it then re-applies
++the **effective** set it captured while root. The kernel's `execve` permission
++check (`inode_permission` → `MAY_EXEC` → `capable(CAP_DAC_OVERRIDE)`) therefore
++runs with a live `CAP_DAC_OVERRIDE`. Dropping bounding/inheritable/ambient
++cannot fix that, because none of those three is what the check consults.
++
++`uid_exec.py` uses the kernel rule instead of fighting it. It starts as root,
++empties the bounding set (`prctl(PR_CAPBSET_DROP)`, which needs `CAP_SETPCAP`
++*effective*, hence before the drop), clears the ambient set
++(`PR_CAP_AMBIENT_CLEAR_ALL`), sets `PR_SET_NO_NEW_PRIVS`, and only then calls
++`setgroups`/`setresgid`/`setresuid`. Per `capabilities(7)` and
++`cap_emulate_setxuid()`, a uid transition away from 0 clears `cap_permitted` and
++`cap_effective` unless `SECBIT_KEEP_CAPS` is set — and this shim never sets it.
++The exec that follows is decided with no capability at all. The shim re-reads
++its own `/proc/self/status` and **refuses to exec** (exit 125) unless every
++vector is zero, so an unexpected kernel or `setpriv` version cannot turn an
++unverified mechanism into a permission.
++
++The one role that cannot be zeroed is the uid-0 negative peer: the kernel cannot
++strip root. The shim records its measured vectors and the verdict only requires
++`CapBnd`/`CapAmb` to be empty there (which the shim always empties), so nothing
++about root is assumed and the row still fails if the mechanism did not run.
++
++The regression tests pin this behaviour both ways: a `KernelModel` reproduces
++the run-6 leak for the old shape (`_may_exec()` true on a `0700 root:root` file)
++and `EACCES` for the shim shape, and a `SetprivModel` checks a refused
++bounding-set drop / kept capabilities abort with 125 instead of exec'ing.
++
+ ---
+ 
+ ## 5. Numeric uid layout
+@@ -532,9 +584,10 @@
+ 
+ - root; cgroup v2 scope `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=200%`;
+ - kernel ≥ 6.6 (TCX), glibc ≥ 2.39 for `hydra-core`;
+-- `ip`, `ss`, `python3` (3.11+), `setpriv` (util-linux; the numeric launch probe
+-  uses only flags present in Team2's 2.39.3), `unshare`, `timeout`,
++- `ip`, `ss`, `python3` (3.11+), `setpriv` (util-linux), `unshare`, `timeout`,
+   `sha256sum`, `realpath`, `readlink`, `stat`, `find`, `pgrep`, `ps`, `getent`;
++  `setpriv` is now only used for the Guard ambient-capability hop, which
++  `uid_exec.py verify-exec` then verifies before the real Guard exec;
+ - `bpftool` for BPF inventory, `iptables-save`/`nft` for the firewall snapshot,
+   `docker` for the CTF-container snapshot (missing tools make the corresponding
+   host gate NOT RUN, never PASS);
+@@ -602,9 +655,18 @@
+ 
+ Both are pure: no socket, listener, netns, mount, BPF, Hydra process or VM. The
+ only subprocesses are the harness's own Python/`setpriv` argument builders, a
+-temporary SQLite database and the real `driver.sh --dry-run` (which creates
+-nothing and needs no root). The tests do **not** claim to prove the OS peer
+-credential; that requires the Team2 runtime.
++temporary SQLite database, the real `uid_exec.py` run as a non-root user (which
++must fail closed) and the real `driver.sh --dry-run` (which creates nothing and
++needs no root). The tests do **not** claim to prove the OS peer credential; that
++requires the Team2 runtime.
++
++The exec-shim tests are the round-8 regression guard. A `KernelModel` implements
++the two kernel rules the fix relies on — a uid transition away from 0 clears
++permitted+effective, and `CAP_DAC_OVERRIDE` in effective bypasses the `MAY_EXEC`
++DAC check — so the old `setpriv` shape reproduces the run-6 leak (`rc=0` on a
++`0700 root:root` file as 61003) and the shim shape is refused with `EACCES`.
++`uid_exec.Sys` is fully injectable, so no real privilege drop is performed and
++no capability is requested by the test process.
+ 
+ The preflight numeric-launch tests call the **real** `numeric_uid_launch` /
+ `run_preflight` functions with a mocked process runner and `/proc`-shaped

@@ -1,0 +1,2 @@
+bash -n ok
+py_compile ok

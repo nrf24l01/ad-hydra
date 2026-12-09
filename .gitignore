@@ -1,5 +1,11 @@
 /target/
+target/
 /frontend/dist/
+/frontend/node_modules/
 .superpowers/
 __pycache__/
-/frontend/node_modules/
+*.pyc
+.pytest_cache/
+/scratch/
+/.VSCodeCounter/
+/ad-test/

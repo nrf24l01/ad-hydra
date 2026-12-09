@@ -1,0 +1,2 @@
+final validation 2026-12-08T18:24:18Z  HEAD=11cb3d64fa8eade6c948bd65c7c8fa823bee491a
+test_saturation.py 359 / test_guard_pair.py 49 / test_selftest.py 20 / run_selftest.py 8 / test_shell.sh 117 / test_host_snapshot.sh 30 / test_producer_integration.sh 24 = 607 ok, 0 failed

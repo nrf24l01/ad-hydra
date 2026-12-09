@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 [dependencies]
 hydra-rewrite.workspace = true
+hydra-capture.workspace = true
 sha2 = "0.10"
 anyhow.workspace = true
 clap.workspace = true
@@ -30,6 +31,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+hydra-capture = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 flate2 = "1.1"
 wat = "1"

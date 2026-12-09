@@ -1,0 +1,118 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round8/pre/guard-resilience-snapshot/verify_saturation.py	2026-12-06 13:23:33.966666882 +0300
++++ tests/operator/guard-resilience/verify_saturation.py	2026-12-08 21:20:19.979664622 +0300
+@@ -89,14 +89,22 @@
+ 
+ # Baseline identity record for SAT-1 (round 5 adoption).
+ #
++# DURABLE PINNED STORE (round 8). /tmp was cleared twice, so every pinned input
++# now lives in a durable store and the harness points there. /tmp copies are
++# disposable. The store is current-user owned (uid 1000, mode 0700) because this
++# host has no root privilege; the future VM staging gate must still verify the
++# actual staged bytes/owner/modes on the host.
++DURABLE_STORE = "/var/tmp/hydra-pinned-20261208"
++DURABLE_STORE_MANIFEST = f"{DURABLE_STORE}/pinned-inputs.json"
++
+ # The original pair manifest `3e1a6c0f…` is MISSING from this host and is NOT
+ # restored or re-issued. The replacement trust input is the independently measured
+ # identity record, approved by a fresh external review:
+ #
+-#   record   /tmp/opencode/guard-baseline-identity-record-20261206/identity-list.json
++#   record   /var/tmp/hydra-pinned-20261208/artifacts/identity-list.json
+ #            sha256 e73ff88197ba6039c90bf64d7777024283778c7c02196688077079442a2f4903
+ #            size 15,725 B, schema hydra-guard-baseline-identities/1
+-#   review   /tmp/opencode/guard-baseline-identity-review-20261206/report.md
++#   review   /var/tmp/hydra-pinned-20261208/reviews/guard-baseline-identity-review.md
+ #            sha256 813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989
+ #            verdict APPROVE_IDENTITY_RECORD_FOR_BOUNDED_SAT1_STAGING
+ #
+@@ -109,12 +117,8 @@
+ )
+ TRUSTED_MANIFEST_SIZE = 15725
+ TRUSTED_MANIFEST_SCHEMA = "hydra-guard-baseline-identities/1"
+-TRUSTED_MANIFEST_PATH = (
+-    "/tmp/opencode/guard-baseline-identity-record-20261206/identity-list.json"
+-)
+-IDENTITY_REVIEW_REPORT = (
+-    "/tmp/opencode/guard-baseline-identity-review-20261206/report.md"
+-)
++TRUSTED_MANIFEST_PATH = f"{DURABLE_STORE}/artifacts/identity-list.json"
++IDENTITY_REVIEW_REPORT = f"{DURABLE_STORE}/reviews/guard-baseline-identity-review.md"
+ IDENTITY_REVIEW_SHA = (
+     "813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989"
+ )
+@@ -829,10 +833,10 @@
+ # byte-identical restore was attempted and failed (rustc 1.100.0 unavailable), so
+ # the replacement binary is DIFFERENT BYTES and was reviewed fresh:
+ #
+-#   review      /tmp/opencode/guard-status-probe-rebuild-review-20261206/report.md
++#   review      /var/tmp/hydra-pinned-20261208/reviews/guard-status-probe-rebuild-review.md
+ #               sha256 1142a1f4484f29f26963d78ee90e637eb10440e929dc9ce0abd3c9ab0e0262bf
+ #               verdict APPROVE_PROBE_FOR_BOUNDED_GETSTATUS_TEST (component only)
+-#   binary      /tmp/opencode/guard-status-probe-restored-20261206/bin/guard-status-probe
++#   binary      /var/tmp/hydra-pinned-20261208/bin/guard-status-probe
+ #               sha256 9178105a190b3f723a8ae2cfc00934ac2790bad31c2e08265689d47bdc0fbeb0
+ #               size 1,767,072 (built with rustc 1.100.1; GLIBC <= 2.34)
+ #   source      18 files, manifest sha256 4cc9bed688ae2ad4b5d4a7c63268190cab421559c6b3f05c692f7500e8d68b7d
+@@ -856,23 +860,25 @@
+ # Tool: component approved. SAT-1 join: pending its own review.
+ PROBE_TOOL_APPROVAL_STATE = "APPROVED_TOOL_FOR_BOUNDED_GETSTATUS_TEST"
+ PROBE_APPROVAL_STATE = "PENDING_PARENT_HANDOFF"
+-PROBE_APPROVAL_REPORT = (
+-    "/tmp/opencode/guard-status-probe-rebuild-review-20261206/report.md"
+-)
++PROBE_APPROVAL_REPORT = f"{DURABLE_STORE}/reviews/guard-status-probe-rebuild-review.md"
+ PROBE_APPROVAL_REPORT_SHA = (
+     "1142a1f4484f29f26963d78ee90e637eb10440e929dc9ce0abd3c9ab0e0262bf"
+ )
+-# The new separate artifact-only handoff written by the tool owner. Its bytes are
+-# pinned to the digest the parent relayed. It is component identity metadata from
+-# the fresh independent tool approval — NOT SAT-1/runtime approval and NOT a
+-# restoration of the cleared `d6910093…` handoff.
+-PROBE_HANDOFF_PATH = (
+-    "/tmp/opencode/guard-status-probe-restored-20261206/"
+-    "approved-tool-handoff-new-approval.json"
+-)
+-PROBE_HANDOFF_SHA = "f0af57dfda7232b55d14396664350129d028be2b6d0ec2714654f4659999cfb7"
+-PROBE_HANDOFF_SIZE = 23274
++# Durable tool handoff (round 8). The prior handoff record `f0af57df…` is MISSING
++# and cannot be reproduced byte-exactly (it embeds its own creation UTC). The
++# durable record below is a NEW handoff for the SAME already-approved binary
++# bytes: it references review 1142a1f4…, is not a restoration of `f0af57df…`, is
++# not SAT-1/runtime approval, and records self_approval=false /
++# not_a_sat1_approval=true. It lives in the durable store, not /tmp.
++PROBE_HANDOFF_PATH = f"{DURABLE_STORE}/approved-tool-handoff.json"
++PROBE_HANDOFF_SHA = "fd217881ed77683451233abc2dc29fe849c0fc1b460e8b5b7cf6e8a977133b45"
++PROBE_HANDOFF_SIZE = 4226
+ PROBE_HANDOFF_SCHEMA = "hydra-approved-tool-handoff/1"
++# The prior (missing) handoff for the same approved bytes. It is never accepted:
++# its bytes are absent, and the exact-bytes pin below is the durable record.
++PROBE_PRIOR_HANDOFF_MISSING_SHA = (
++    "f0af57dfda7232b55d14396664350129d028be2b6d0ec2714654f4659999cfb7"
++)
+ # Handoffs from the cleared prior package are historical and never accepted.
+ PROBE_SUPERSEDED_HANDOFF_SHAS = frozenset({
+     "d69100933c828a9df60e115762d17c1d5403ca13c5ac0c012a0f4aba32266b67",
+@@ -2969,13 +2975,22 @@
+ def cmd_identity(args: argparse.Namespace) -> int:
+     """Validate the identity record bytes, the five roles, and the external review."""
+     record_path = args.record
++    # Resolve trust first so a missing/unreadable durable record reports the
++    # named requirement rather than a raw OSError (fail-closed, rc 1).
++    trusted, actual, trust_reason = manifest_trust(record_path)
+     try:
+         blob = Path(record_path).read_bytes()
+         record = json.loads(blob.decode("utf-8"))
+     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
++        if not trusted:
++            print(json.dumps(
++                {"ok": False, "record_sha256": actual, "record_trusted": False,
++                 "review_ok": False, "problems": [trust_reason]},
++                sort_keys=True,
++            ))
++            return 1
+         print(json.dumps({"ok": False, "error": str(error)}, sort_keys=True))
+         return 1
+-    trusted, actual, trust_reason = manifest_trust(record_path)
+     bound, problems = manifest_binding(record)
+     review_ok, review_reason = identity_review_verdict(args.review)
+     ok = trusted and bound and review_ok

@@ -1,0 +1,6 @@
+OLD PROBE_HANDOFF_PATH: /tmp/opencode/guard-status-probe-restored-20261206/approved-tool-handoff-new-approval.json
+exists: False
+OLD verdict approved: False
+OLD reason: probe approval handoff unreadable: [Errno 2] No such file or directory: '/tmp/opencode/guard-status-probe-restored-20261206/approv
+OLD identity record exists: True
+EXIT=0

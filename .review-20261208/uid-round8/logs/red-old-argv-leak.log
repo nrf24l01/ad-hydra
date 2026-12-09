@@ -1,0 +1,17 @@
+## round-7 shipped argv, simulated on the real kernel rules
+## uid_config: /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/uid_config.py
+
+A) no_cap_launch_argv => setpriv --reuid 61003 --regid 61003 --clear-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- /usr/bin/true
+RED  61003 EXECUTES the 0700 root:root helper (rc=0) — the leak
+RED  CAP_DAC_OVERRIDE is live at execve (Eff=0x1ffffffffff)
+RED  bounding/dac-drop was applied, so bounding was not the problem
+
+B) core_launch_argv => setpriv --reuid 61002 --regid 61002 --groups 61000 --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- /opt/staged/hydra-core --socket /lab/run/proxy.sock --guard-socket /lab/run/guard.sock --database /lab/core/core.sqlite3 --key /lab/core/jwt.pem serve --snapshot /lab/core/snapshot.json --listen 127.0.0.1:28080 --origin https://localhost:28080
+RED  Core (61002) also executes a 0700 root:root file (rc=0)
+RED  no_cap argv has no verify-exec hop (so nothing measures the exec creds)
+RED  core argv has no verify-exec hop (so nothing measures the exec creds)
+RED  guard argv has no verify-exec hop (so nothing measures the exec creds)
+RED  no_cap_bare argv has no verify-exec hop (so nothing measures the exec creds)
+RED  the round-7 verdict accepts rows with NO capability measurement at all
+
+RED summary: 9 defect(s) demonstrated on the round-7 sources

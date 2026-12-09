@@ -1,0 +1,393 @@
+--- pre/uid_config.py	2026-12-05 23:10:26.890569572 +0300
++++ post/uid_config.py	2026-12-08 22:16:45.124881264 +0300
+@@ -3,8 +3,24 @@
+ 
+ This module never opens a socket, starts a process or touches the host.  It
+ renders the exact Guard TOML and Core snapshot for one transport and prints the
+-``setpriv`` argv the driver must use.  The argv builders are pure so the shell
+-tests can assert the launch semantics without running ``setpriv``.
++launch argv the driver must use.  The argv builders are pure so the shell tests
++can assert the launch semantics without running a privileged child.
++
++Two launch shapes exist, and they are not interchangeable:
++
++* every **dropped-privilege** role (Core, the three negative peers, the fixture,
++  the untrusted child, the connect probes and the preflight exec probe) goes
++  through ``uid_exec.py drop-exec``, which empties the bounding set and lets the
++  kernel's uid transition clear the permitted/effective sets *before* the
++  ``execve`` decision, then verifies the measured state.  ``setpriv``'s
++  ``--bounding-set/--inh-caps/--ambient-caps`` argv cannot do that: it restores
++  the effective set it captured while still root (Team2 run 6 measured a
++  ``0700 root:root`` exec as uid 61003 succeeding with ``rc=0``).
++* the **Guard** role keeps the reviewed ``setpriv`` ambient-capability argv --
++  raising ambient capabilities needs ``CAP_SETPCAP`` and therefore cannot be
++  done after the drop -- and appends ``uid_exec.py verify-exec --expect guard``,
++  so the ``hydra-guard`` exec is decided with exactly ``CAP_BPF+CAP_NET_ADMIN``
++  and nothing else.
+ 
+ The product contract this lab exercises is unchanged:
+ 
+@@ -52,6 +68,15 @@
+ SOCKET_MODE = 0o660
+ SAFE_SOCKET_MODES = (0o600, 0o660)
+ 
++# The reviewed exec shim.  It is staged inside the traversable lab root as
++# `tools/uid_exec.py` (0640 root:61000), exactly like the other runtime helpers,
++# and bound to its source bytes by `capture_runtime_bindings`.
++EXEC_SHIM_REL = "tools/uid_exec.py"
++
++
++def exec_shim_path(lab_root: str) -> str:
++    return f"{lab_root}/{EXEC_SHIM_REL}"
++
+ # Bounded fixture ports.  The service port is the only captured port; the
+ # extra UDP port is the out-of-scope control.
+ TCP_PORT = 21080
+@@ -300,15 +325,118 @@
+     return problems
+ 
+ 
+-def guard_launch_argv(guard_bin: str, config: str) -> list[str]:
++def drop_exec_argv(program: str, args: list[str], *, uid: int, gid: int,
++                   supplementary: tuple[int, ...], lab_root: str) -> list[str]:
++    """The one shape every dropped-privilege role uses.
++
++    ``uid_exec.py drop-exec`` runs as root, empties the capability bounding set,
++    clears the ambient set, then drops groups/gid/uid.  The kernel clears the
++    permitted and effective sets on that uid transition, so the ``execve`` of
++    ``program`` is decided with no capability at all; the shim re-reads its own
++    ``/proc/self/status`` and refuses to exec unless every vector is zero.  The
++    literal ``--`` keeps the "prefix up to the separator" bootstrap shape.
++    """
++    if not lab_root:
++        raise ValueError("lab_root is required to locate the reviewed exec shim")
++    return [
++        "python3",
++        exec_shim_path(lab_root),
++        "drop-exec",
++        "--uid",
++        str(uid),
++        "--gid",
++        str(gid),
++        "--groups",
++        ",".join(str(group) for group in supplementary),
++        "--",
++        program,
++        *args,
++    ]
++
++
++def verify_exec_argv(program: str, args: list[str], *, expect: str,
++                     lab_root: str) -> list[str]:
++    """The verification hop appended after ``setpriv``'s ambient work."""
++    if not lab_root:
++        raise ValueError("lab_root is required to locate the reviewed exec shim")
++    return [
++        "python3",
++        exec_shim_path(lab_root),
++        "verify-exec",
++        "--expect",
++        expect,
++        "--",
++        program,
++        *args,
++    ]
++
++
++SETPRIV_CAP_OPTIONS = ("--bounding-set", "--inh-caps", "--ambient-caps")
++
++
++def launcher_problems(argv: list[str], *, role: str) -> list[str]:
++    """Prove the launch shape cannot repeat the run-6 capability leak.
++
++    The invariant: whatever execs the role's program must have had its
++    permitted/effective sets cleared (or reduced to the reviewed mask) *before*
++    that ``execve``, and the harness must verify it from the child's own
++    ``/proc/self/status``.  ``setpriv``'s capability options alone cannot
++    promise that -- it keeps the permitted set alive across the uid change and
++    restores the effective set it captured while root -- so they are only
++    allowed in front of ``verify-exec``.
++    """
++    problems: list[str] = []
++    if not argv:
++        return [f"{role}: empty launch argv"]
++    shim_name = EXEC_SHIM_REL.rsplit("/", 1)[-1]
++    positions = [index for index, token in enumerate(argv)
++                 if token.rsplit("/", 1)[-1] == shim_name]
++    if not positions:
++        return [f"{role}: launch argv has no reviewed exec shim ({shim_name})"]
++    index = positions[0]
++    if index == 0 or argv[index - 1] != "python3":
++        problems.append(f"{role}: the exec shim is not started through python3")
++    mode = argv[index + 1] if index + 1 < len(argv) else ""
++    if mode not in ("drop-exec", "verify-exec"):
++        problems.append(f"{role}: the exec shim has no reviewed mode")
++    setpriv_caps = [token for token in argv
++                    if token.startswith(SETPRIV_CAP_OPTIONS)]
++    if [token for token in argv[index + 2:]
++            if token.startswith(SETPRIV_CAP_OPTIONS)]:
++        problems.append(f"{role}: setpriv capability options appear after the exec shim")
++    if mode == "verify-exec":
++        if not argv or argv[0] != "setpriv":
++            problems.append(
++                f"{role}: verify-exec requires the reviewed setpriv ambient launch"
++            )
++        if "--expect" not in argv[index:]:
++            problems.append(f"{role}: verify-exec has no capability expectation")
++    elif mode == "drop-exec":
++        if setpriv_caps:
++            problems.append(
++                f"{role}: drop-exec must not rely on setpriv capability options"
++            )
++        if "setpriv" in argv:
++            problems.append(
++                f"{role}: drop-exec is the only privilege drop and must not nest setpriv"
++            )
++    if "--" not in argv[index:]:
++        problems.append(f"{role}: the exec shim has no program separator")
++    return problems
++
++
++def guard_launch_argv(guard_bin: str, config: str, *, lab_root: str) -> list[str]:
+     """Exact non-root Guard launch.
+ 
+     The bounding set is restricted *before* the inheritable/ambient additions so
+-    the kernel accepts them, then the uid/gid drop happens.  setpriv applies the
+-    options to the current process and only the final execve is unprivileged, so
+-    the execve capability transform leaves exactly the ambient pair.  The
+-    harness verifies the actual ``/proc/<pid>/status`` vectors instead of
+-    trusting this argv.
++    the kernel accepts them, then the uid/gid drop happens.  ``setpriv`` applies
++    the options to the current process and only the final execve is unprivileged,
++    so the execve capability transform leaves exactly the ambient pair.  The
++    exec of ``hydra-guard`` is then made by ``verify-exec``, which refuses to
++    continue unless all five capability vectors are exactly
++    ``CAP_BPF+CAP_NET_ADMIN``: ``setpriv`` keeps the permitted set alive across
++    the uid change and restores the effective set, so its own exec of the
++    interpreter is not the decision that matters -- the verified hop is.
+     """
+     return [
+         "setpriv",
+@@ -322,15 +450,19 @@
+         "--ambient-caps=+bpf,+net_admin",
+         "--nnp",
+         "--",
+-        guard_bin,
+-        "--config",
+-        config,
++        *verify_exec_argv(
++            guard_bin,
++            ["--config", config],
++            expect="guard",
++            lab_root=lab_root,
++        ),
+     ]
+ 
+ 
+ def core_launch_argv(
+     core_bin: str,
+     *,
++    lab_root: str,
+     socket: str,
+     guard_socket: str,
+     database: str,
+@@ -342,28 +474,12 @@
+     gid: int = CORE_GID,
+     supplementary: tuple[int, ...] = (SHARED_GID,),
+ ) -> list[str]:
+-    # `--groups` and `--clear-groups` are mutually exclusive in util-linux
+-    # setpriv.  Emit exactly one of them: the shared group when it is needed for
+-    # traversal, otherwise an explicit clear.  Never both.
+-    argv = [
+-        "setpriv",
+-        "--reuid",
+-        str(uid),
+-        "--regid",
+-        str(gid),
+-    ]
+-    if supplementary:
+-        argv.extend(["--groups", ",".join(str(group) for group in supplementary)])
+-    else:
+-        argv.append("--clear-groups")
+-    argv.extend(
++    # The shared group is exactly what the role needs to traverse the 0750 lab
++    # root; an empty tuple means "no supplementary group" and is rendered as an
++    # empty --groups list, never as a second, conflicting option.
++    return drop_exec_argv(
++        core_bin,
+         [
+-            "--bounding-set=-all",
+-            "--inh-caps=-all",
+-            "--ambient-caps=-all",
+-            "--nnp",
+-            "--",
+-            core_bin,
+             "--socket",
+             socket,
+             "--guard-socket",
+@@ -379,14 +495,18 @@
+             listen,
+             "--origin",
+             origin,
+-        ]
++        ],
++        uid=uid,
++        gid=gid,
++        supplementary=supplementary,
++        lab_root=lab_root,
+     )
+-    return argv
+ 
+ 
+ def probe_launch_argv(
+     core_bin: str,
+     *,
++    lab_root: str,
+     uid: int,
+     gid: int,
+     supplementary: tuple[int, ...],
+@@ -400,6 +520,7 @@
+     """A real Core process as the wrong peer.  It never opens a raw socket by hand."""
+     return core_launch_argv(
+         core_bin,
++        lab_root=lab_root,
+         socket=f"/nonexistent/proxy-{uid}.sock",
+         guard_socket=guard_socket,
+         database=database,
+@@ -414,35 +535,21 @@
+ 
+ 
+ def no_cap_launch_argv(program: str, args: list[str], *, uid: int, gid: int,
+-                       supplementary: tuple[int, ...] = ()) -> list[str]:
+-    argv = [
+-        "setpriv",
+-        "--reuid",
+-        str(uid),
+-        "--regid",
+-        str(gid),
+-    ]
+-    if supplementary:
+-        argv.extend(["--groups", ",".join(str(group) for group in supplementary)])
+-    else:
+-        argv.append("--clear-groups")
+-    argv.extend(
+-        [
+-            "--bounding-set=-all",
+-            "--inh-caps=-all",
+-            "--ambient-caps=-all",
+-            "--nnp",
+-            "--",
+-            program,
+-            *args,
+-        ]
++                       supplementary: tuple[int, ...], lab_root: str) -> list[str]:
++    return drop_exec_argv(
++        program,
++        args,
++        uid=uid,
++        gid=gid,
++        supplementary=supplementary,
++        lab_root=lab_root,
+     )
+-    return argv
+ 
+ 
+ def fixture_launch_argv(
+     fixture_script: str,
+     *,
++    lab_root: str,
+     subnet: str,
+     tcp_port: int,
+     udp_port: int,
+@@ -485,6 +592,7 @@
+         uid=uid,
+         gid=gid,
+         supplementary=supplementary,
++        lab_root=lab_root,
+     )
+ 
+ 
+@@ -513,6 +621,7 @@
+         uid=uid,
+         gid=gid,
+         supplementary=supplementary,
++        lab_root=lab_root,
+     )
+ 
+ 
+@@ -537,6 +646,7 @@
+ 
+     fixture = sub.add_parser("fixture-argv")
+     fixture.add_argument("--script", required=True)
++    fixture.add_argument("--lab-root", required=True)
+     fixture.add_argument("--subnet", required=True)
+     fixture.add_argument("--tcp-port", type=int, required=True)
+     fixture.add_argument("--udp-port", type=int, required=True)
+@@ -583,6 +693,7 @@
+     if args.command == "fixture-argv":
+         out = fixture_launch_argv(
+             args.script,
++            lab_root=args.lab_root,
+             subnet=args.subnet,
+             tcp_port=args.tcp_port,
+             udp_port=args.udp_port,
+@@ -596,10 +707,12 @@
+     if args.command == "setpriv":
+         lab = args.lab_root
+         if args.role == "guard":
+-            out = guard_launch_argv(args.binary, f"{lab}/guard/guard.toml")
++            out = guard_launch_argv(args.binary, f"{lab}/guard/guard.toml",
++                                    lab_root=lab)
+         elif args.role == "core":
+             out = core_launch_argv(
+                 args.binary,
++                lab_root=lab,
+                 socket=f"{lab}/run/proxy.sock",
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/core/core.sqlite3",
+@@ -611,7 +724,8 @@
+         elif args.role == "probe-wrong-uid":
+             root = args.probe_root or f"{lab}/probe-{WRONG_UID}"
+             out = probe_launch_argv(
+-                args.binary, uid=WRONG_UID, gid=WRONG_GID, supplementary=(),
++                args.binary, lab_root=lab, uid=WRONG_UID, gid=WRONG_GID,
++                supplementary=(),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{root}/core.sqlite3",
+                 key=f"{root}/jwt.pem",
+@@ -620,7 +734,7 @@
+             )
+         elif args.role == "probe-wrong-group":
+             out = probe_launch_argv(
+-                args.binary, uid=WRONG_GROUP_UID, gid=WRONG_GROUP_GID,
++                args.binary, lab_root=lab, uid=WRONG_GROUP_UID, gid=WRONG_GROUP_GID,
+                 supplementary=(SHARED_GID,),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/probe-{WRONG_GROUP_UID}/core.sqlite3",
+@@ -630,7 +744,8 @@
+             )
+         elif args.role == "probe-root":
+             out = probe_launch_argv(
+-                args.binary, uid=ROOT_UID, gid=ROOT_GID, supplementary=(SHARED_GID,),
++                args.binary, lab_root=lab, uid=ROOT_UID, gid=ROOT_GID,
++                supplementary=(SHARED_GID,),
+                 guard_socket=f"{lab}/run/guard.sock",
+                 database=f"{lab}/probe-{ROOT_UID}/core.sqlite3",
+                 key=f"{lab}/probe-{ROOT_UID}/jwt.pem",
+@@ -657,10 +772,13 @@
+             )
+         elif args.role == "fixture":
+             # The fixture needs the shared group to traverse the 0750 lab root.
+-            out = no_cap_launch_argv(args.binary, [], uid=FIXTURE_UID, gid=FIXTURE_GID,
+-                                     supplementary=(SHARED_GID,))
++            out = no_cap_launch_argv(args.binary, [], uid=FIXTURE_UID,
++                                     gid=FIXTURE_GID, supplementary=(SHARED_GID,),
++                                     lab_root=lab)
+         else:
+-            out = no_cap_launch_argv(args.binary, [], uid=UNTRUSTED_UID, gid=UNTRUSTED_GID)
++            out = no_cap_launch_argv(args.binary, [], uid=UNTRUSTED_UID,
++                                     gid=UNTRUSTED_GID, supplementary=(),
++                                     lab_root=lab)
+         # NUL-separated so a shell can mapfile it without word splitting.  No
+         # trailing NUL: mapfile reads the final element at EOF.
+         sys.stdout.buffer.write(b"\0".join(item.encode() for item in out))

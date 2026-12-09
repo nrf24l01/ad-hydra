@@ -1,0 +1,82 @@
+{
+  "authority_note": "durable authority for the SAT-1 pinned inputs; /tmp copies are disposable. This store is current-user owned (no root privilege on this host); the VM staging gate must still verify actual staged bytes/owner/modes on the host.",
+  "created_utc": "2026-12-08T18:22:00Z",
+  "entries": [
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "755",
+      "note": "approved probe binary bytes (component approval only)",
+      "path": "/var/tmp/hydra-pinned-20261208/bin/guard-status-probe",
+      "role": "probe_binary",
+      "sha256": "9178105a190b3f723a8ae2cfc00934ac2790bad31c2e08265689d47bdc0fbeb0",
+      "size": 1767072,
+      "source_path": "/tmp/opencode/guard-status-probe-rebuild-20261208/bin/guard-status-probe"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "644",
+      "note": "sha256 sidecar; verifies the adjacent binary",
+      "path": "/var/tmp/hydra-pinned-20261208/bin/guard-status-probe.sha256",
+      "role": "probe_binary_sidecar",
+      "sha256": "e79799f773c56a5c13352a8fdd87f94846d1d2fbf55a1cdb11c0d2fecaf2a364",
+      "size": 85,
+      "source_path": "derived: sha256sum of the copied probe binary"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "644",
+      "note": "measured baseline identity record (identity metadata only)",
+      "path": "/var/tmp/hydra-pinned-20261208/artifacts/identity-list.json",
+      "role": "identity_record",
+      "sha256": "e73ff88197ba6039c90bf64d7777024283778c7c02196688077079442a2f4903",
+      "size": 15725,
+      "source_path": "/tmp/opencode/guard-baseline-identity-record-20261206/identity-list.json"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "644",
+      "note": "independent probe component review (APPROVE, tool-level)",
+      "path": "/var/tmp/hydra-pinned-20261208/reviews/guard-status-probe-rebuild-review.md",
+      "role": "probe_review",
+      "sha256": "1142a1f4484f29f26963d78ee90e637eb10440e929dc9ce0abd3c9ab0e0262bf",
+      "size": 21020,
+      "source_path": "/tmp/opencode/guard-status-probe-rebuild-review-20261206/report.md"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "644",
+      "note": "independent identity-record review (APPROVE, bounded staging)",
+      "path": "/var/tmp/hydra-pinned-20261208/reviews/guard-baseline-identity-review.md",
+      "role": "identity_review",
+      "sha256": "813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989",
+      "size": 13962,
+      "source_path": "/tmp/opencode/guard-baseline-identity-review-20261206/report.md"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:16:17Z",
+      "mode": "644",
+      "note": "independent SAT-1 round-7 scoped re-review (context; not an approval)",
+      "path": "/var/tmp/hydra-pinned-20261208/reviews/guard-resilience-round7.md",
+      "role": "sat1_round7_review",
+      "sha256": "c23a72a2b8c08e03daaff4f9868f8015e0806962b05f880d31ff0cc13e949073",
+      "size": 17938,
+      "source_path": "/tmp/opencode/guard-resilience-review-20261206/scoped-rereview-round7.md"
+    },
+    {
+      "copied_at_utc": "2026-12-08T18:20:00Z",
+      "mode": "644",
+      "note": "NEW handoff record; not a restoration of f0af57df\u2026; not SAT-1 runtime approval",
+      "path": "/var/tmp/hydra-pinned-20261208/approved-tool-handoff.json",
+      "role": "probe_handoff",
+      "sha256": "fd217881ed77683451233abc2dc29fe849c0fc1b460e8b5b7cf6e8a977133b45",
+      "size": 4226,
+      "source_path": "authored in this store (new record for already-approved bytes)"
+    }
+  ],
+  "not_a_release_approval": true,
+  "not_a_runtime_approval": true,
+  "schema": "hydra-pinned-inputs/1",
+  "store_mode": "0700",
+  "store_owner": "Technik12345 (uid 1000)",
+  "store_root": "/var/tmp/hydra-pinned-20261208"
+}

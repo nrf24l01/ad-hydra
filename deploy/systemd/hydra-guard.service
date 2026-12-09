@@ -1,0 +1,47 @@
+[Unit]
+# Optional Guard data plane (multi-backend amendment). Core + Guard is a valid
+# default pair; install this only on a Guard deployment where Guard is the single
+# data plane for the services it observes (or a reviewed non-overlapping mixed
+# installation). Guard never opens the service port.
+Description=Hydra Guard eBPF observation data plane
+After=network.target
+
+[Service]
+Type=simple
+User=hydra-guard
+Group=hydra-guard
+UMask=0077
+# /run/hydra-guard (socket parent) and /var/lib/hydra/guard (state/spool/history).
+RuntimeDirectory=hydra-guard
+RuntimeDirectoryMode=0750
+StateDirectory=hydra/guard
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/hydra-guard --config /etc/hydra/guard.toml
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=10
+# Exactly the two capabilities needed to load the object and attach TCX on a
+# Linux 6.6+ kernel. Core and the UI never receive these. A memlock limit
+# (CAP_SYS_RESOURCE) is only needed if the deployed kernel/limits require it; do
+# not add CAP_SYS_ADMIN.
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# The only writable roots: Guard state and the per-service runtime directory.
+ReadWritePaths=/var/lib/hydra/guard /run/hydra-guard
+# Never log payload bytes; journald only.
+StandardOutput=journal
+StandardError=journal
+LimitNOFILE=16384
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

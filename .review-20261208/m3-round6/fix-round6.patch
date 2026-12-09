@@ -1,0 +1,877 @@
+diff --git a/tests/operator/guard-mirror-saturation/README.md b/tests/operator/guard-mirror-saturation/README.md
+index 72ce13b..b51d5c3 100644
+--- a/tests/operator/guard-mirror-saturation/README.md
++++ b/tests/operator/guard-mirror-saturation/README.md
+@@ -72,7 +72,7 @@ implements the same shape with fakes.
+ 
+ | # | Method | Inputs | Output the coordinator reads |
+ | --- | --- | --- | --- |
+-| 1 | `host_preflight()` | — | `uid, glibc, cgroup_v2, memory_max_bytes, swap_max_bytes, cpu_max_quota_micros, free_bytes, docker_conflict, route_table_unchanged, netns_inode_fresh, probe_sha256, frozen_pins_ok` |
++| 1 | `host_preflight()` | — | `uid, glibc, cgroup_v2, memory_max_bytes, swap_max_bytes, cpu_max_quota_micros, free_bytes, docker_conflict, route_table_digest, netns_inode_readable, probe_sha256, frozen_pins_ok` |
+ | 2 | `prepare_lab(case, token, sequence_base)` | case, token, base | `queue{queue_bytes,queue_records}, workers, trust_workers, spool_quota_bytes, policy_id, expect_instance, expect_applied_revision, expect_policy_ids, burst{payload_bytes,requests}, sampling{interval_seconds,max_samples}, service{interface,address,transport,port,service_id}, collector_paths{core,guard}, sequence_base` |
+ | 3 | `run_baseline(token, prepared, plan, sampling, pins)` | as named | `case, before[], after[], collector{handshake,records_seen,sent_bytes,payload_exported,no_product_response}, burst{messages,application_bytes,seconds,service_bytes_identical,raised_after_failure}, measurement{rss_bytes,latency_ms}` |
+ | 4 | `run_queue_full(...)` | as named | `case, collector{no_read,handshake,sent_bytes,product_responses_sent}, burst{...}, window[], recovery{seconds,final_queue_records,service_bytes_identical,latency_ms,fixture_timeout_ms}, core{stopped_during_traffic,stopped_after_policy_ack,stop_owned_pid,probe_direct_while_down,restart{acked,applied_revision,desired_revision,source,audit_row_present}}, core_down_samples[]` |
+@@ -301,20 +301,31 @@ refused. A case may have a fresh UID/root group; the current lab is root/root.
+   under the lab and `unix_local_socket` `expected_uid` matching the lab uid
+   (matching `render_guard_toml`). The shape is the real product schema
+   (`operations.rs` `Settings` + `mirroring.rs` serde); no wildcard collector.
+-* **Phase 1 — Core allowlist {A} only.** Enabling a policy that targets
+-  approved-collector **B** is refused by Core with HTTP 400
+-  `collector_not_approved`; desired and applied revision stay equal and counters
+-  are unchanged. This is the Core-side rejection leg.
++* **Phase 1 — Core allowlist {A} only.** The toggle CAS sends the **per-policy**
++  `desired_revision` (M1 `driver.sh:656-666`), so it is not a 409. Enabling a
++  policy that targets approved-collector **B** is refused by Core with HTTP 400
++  `collector_not_approved`; the refused toggle advances **neither** the global
++  desired nor applied revision (compared immediately before/after the toggle, not
++  desired-vs-applied, because the B creates legitimately bump desired).
+ * **Phase 2 — restart the owned Core with allowlist {A,B}.** Enabling B is
+   accepted by Core (2xx, desired advances). The Guard, whose `mirror_trust`
+   contains **A only**, revalidates the **whole** snapshot allowlist and rejects it
+   wholesale. The harness records `applied_revision` unchanged, the real history
+-  `error_code`, no B connection, and explicitly that **A is NOT applied after a
+-  rejected snapshot** (`a_applied_after_rejection: false`). It does not claim
+-  "A stays applied".
++  `error_code`, and explicitly that the **applied revision did not advance**
++  (`a_applied_after_rejection: false`): A remains applied at the previous accepted
++  revision R and is not applied at the new desired revision (snapshot-wide
++  rejection). The harness does not claim "A stays applied at the new revision".
+ * The gate is `b_collector_never_applied_or_contacted` (with
+   `snapshot_wide_rejection_observed`); `guard_rejects_b_only` is removed. A phase
+   whose rejection reason cannot be observed is **NOT RUN**, never PASS.
++* **Per-policy pins (M1 `verify_mirror.py:499-527`).** `_refresh_pins` selects a
++  policy when it is enabled and its **per-policy** `applied_revision ==
++  desired_revision`; `--expect-applied-revision` stays the **global** applied
++  revision (the Guard's snapshot-level value). Per-policy applied is never
++  compared to the global revision — they are different counters.
++* **Case 2 pacing.** The queue-full client sleeps a bounded `--interval-ms`
++  between requests so it is provably in flight when Core stops; the gate requires
++  measured overlap (alive at stop **and** progress after stop), else NOT RUN.
+ * The audit actor is the JWT subject UUID from `/auth/me`, never the username.
+ 
+ ---
+@@ -422,7 +433,7 @@ cd tests/operator/guard-mirror-saturation
+ ./run_tests.sh
+ ```
+ 
+-* 249 test functions; all pure. No socket, listener, process, namespace, mount,
++* 263 test functions; all pure. No socket, listener, process, namespace, mount,
+   BPF, network, SSH or VM command.
+ * Fix-round tests were written **before** the C2/C5/C6/I4/I5/I6/I9 changes and
+   watched fail, then implemented one unit at a time. The older round-0 RED was a
+diff --git a/tests/operator/guard-mirror-saturation/m3_contract.py b/tests/operator/guard-mirror-saturation/m3_contract.py
+index a03c26e..8cdaab2 100644
+--- a/tests/operator/guard-mirror-saturation/m3_contract.py
++++ b/tests/operator/guard-mirror-saturation/m3_contract.py
+@@ -132,6 +132,9 @@ SEQUENCE_MAX = 999
+ SEQUENCE_TOTAL_BUDGET = 900
+ RECOVERY_SAMPLE_MAX = 90           # bounded explicit cap, never a loop-until-pass
+ RECOVERY_INTERVAL_SECONDS = 0.5    # documented; 90 * 0.5 s = 45 s ceiling
++# Bounded pacing for the queue-full client so it is provably in flight when Core
++# is stopped. 200 requests * 20 ms = ~4 s, well inside the 25 s burst budget.
++QUEUE_FULL_CLIENT_INTERVAL_MS = 20
+ 
+ 
+ def worst_case_sample_budget() -> int:
+@@ -154,6 +157,30 @@ def validate_token(token: str) -> str:
+     return token
+ 
+ 
++MAX_COLLECTOR_PATH_BYTES = 100
++MAX_SOCKET_PATH_BYTES = 108
++
++
++def validate_derived_path_lengths(token: str) -> None:
++    """Refuse early if the derived paths exceed the product limits.
++
++    ``{lab_root}/collector/<label>.sock`` must be <= 100 bytes
++    (``MAX_COLLECTOR_PATH_BYTES``); the guard socket ``{lab_root}/run/guard.sock``
++    must fit the 108-byte ``sun_path``. No silent truncation.
++    """
++    root = lab_root(token)
++    collector = f"{root}/collector/A.sock"
++    guard = f"{root}/run/guard.sock"
++    if len(collector.encode()) > MAX_COLLECTOR_PATH_BYTES:
++        raise ValueError(
++            f"token yields a {len(collector.encode())}-byte collector path, "
++            f"above the {MAX_COLLECTOR_PATH_BYTES}-byte product limit")
++    if len(guard.encode()) > MAX_SOCKET_PATH_BYTES:
++        raise ValueError(
++            f"token yields a {len(guard.encode())}-byte guard socket path, "
++            f"above the {MAX_SOCKET_PATH_BYTES}-byte sun_path limit")
++
++
+ def lab_root(token: str) -> str:
+     return f"/root/hydra-mirror-saturation-{validate_token(token)}"
+ 
+@@ -345,8 +372,8 @@ CORE_UNKNOWN_FIELD_REJECT = 422  # axum/serde deny_unknown_fields -> 422 Unproce
+ COMMON_GATES = (
+     "host_root", "host_glibc", "host_cgroup_v2", "host_memory_bound",
+     "host_swap_zero", "host_cpu_bound", "host_headroom",
+-    "host_no_docker_conflict", "host_route_table_unchanged",
+-    "host_netns_fresh", "host_probe_identity", "host_frozen_pins",
++    "host_no_docker_conflict", "host_netns_inode_readable",
++    "host_probe_identity", "host_frozen_pins",
+     "cleanup_verified", "evidence_sanitized_before_export",
+     "host_attested_after_cleanup", "evidence_export_private_metadata_only",
+ )
+diff --git a/tests/operator/guard-mirror-saturation/m3_runner.py b/tests/operator/guard-mirror-saturation/m3_runner.py
+index 46238fa..8bc886b 100644
+--- a/tests/operator/guard-mirror-saturation/m3_runner.py
++++ b/tests/operator/guard-mirror-saturation/m3_runner.py
+@@ -414,7 +414,7 @@ def _case_queue_full(runtime, token: str, prepared: dict, plan: dict,
+         and core.get("stopped_after_policy_ack") is True
+         and core.get("stop_owned_pid") is True
+         and core.get("probe_direct_while_down") is True
+-        and (in_flight or timeline.get("scope") == "between_bounded_segments")
++        and in_flight
+     )
+     gates.append(gate(
+         "core_stopped_during_traffic", PASS if stopped_ok else FAIL, {
+@@ -422,9 +422,9 @@ def _case_queue_full(runtime, token: str, prepared: dict, plan: dict,
+             "progress_after_stop": timeline.get("progress_after_stop"),
+             "scope": timeline.get("scope"),
+             "timeline": timeline,
+-            "note": ("in_flight proves Core died while the continuous client "
+-                     "was still running; between_bounded_segments is the weaker "
+-                     "labelled scope"),
++            "note": ("in_flight proves Core died while the continuous paced "
++                     "client was still running (alive at stop AND progress "
++                     "after stop)"),
+         }))
+     down_rows = data.get("core_down_samples", []) or []
+     down = _approved_rows(down_rows, pins=pins)
+@@ -574,12 +574,15 @@ def _case_limits(runtime, token: str, prepared: dict, plan, sampling,
+     phase1 = data.get("phase1", {})
+     phase2 = data.get("phase2", {})
+     # Phase 1: Core refuses the B-targeting approved collector (real error code).
++    # The refused toggle must advance NEITHER revision. We do NOT require global
++    # desired == applied here: the B creates legitimately bump desired ahead of
++    # applied until the next 2 s reconcile.
+     phase1_ok = (phase1.get("core_rejected") is True
+                  and phase1.get("toggle_status") == 400
+                  and phase1.get("toggle_error_code")
+                  == contract.GUARD_ALLOWLIST_REJECT_CODE
+-                 and phase1.get("desired_revision")
+-                 == phase1.get("applied_revision"))
++                 and phase1.get("desired_unchanged_by_toggle") is True
++                 and phase1.get("applied_unchanged_by_toggle") is True)
+     gates.append(gate("phase1_core_rejects_b", PASS if phase1_ok else (
+         NOT_RUN if not phase1 else FAIL), phase1))
+     # Phase 2: Core accepts B (desired advances) and the Guard rejects the
+@@ -605,8 +608,10 @@ def _case_limits(runtime, token: str, prepared: dict, plan, sampling,
+         "guard_error_code": phase2.get("guard_error_code"),
+         "desired_revision": phase2.get("desired_revision"),
+         "applied_revision": phase2.get("applied_revision"),
+-        "note": "the Guard revalidates the whole snapshot allowlist, so A is "
+-                "NOT applied after a B-carrying snapshot is rejected",
++        "note": "the Guard revalidates the whole snapshot allowlist, so the "
++                "applied revision did not advance; A remains applied at the "
++                "previous accepted revision and is not applied at the new "
++                "desired revision",
+     }))
+     counters_ok = data.get("runtime_counters_unchanged") is True
+     gates.append(gate("runtime_counters_unchanged",
+diff --git a/tests/operator/guard-mirror-saturation/m3_runtime.py b/tests/operator/guard-mirror-saturation/m3_runtime.py
+index ab154ee..9aa57e1 100644
+--- a/tests/operator/guard-mirror-saturation/m3_runtime.py
++++ b/tests/operator/guard-mirror-saturation/m3_runtime.py
+@@ -347,6 +347,9 @@ class ProductionRuntime:
+     def prepare_lab(self, *, case: str, token: str,
+                     sequence_base: int) -> dict:
+         spec = contract.validate_case(case)
++        # Refuse early if the token would derive an over-long collector/socket
++        # path (no silent truncation).
++        contract.validate_derived_path_lengths(token)
+         self._token = token
+         lab, ev = self.lab_root(), self.evidence_root()
+         dirs = [lab, f"{lab}/run", f"{lab}/guard", f"{lab}/guard/spool",
+@@ -613,12 +616,28 @@ class ProductionRuntime:
+                 return error["code"]
+         return None
+ 
++    def _policy_desired_revision(self, policy_id: str) -> int:
++        """The policy's OWN desired_revision (the optimistic-concurrency token).
++
++        M1 ``guard-mirror`` driver lines 656-666 read this from the create
++        response and state
++        explicitly that the toggle token is the PER-POLICY desired revision, not
++        the global snapshot revision. We read it from the policy row.
++        """
++        status = self._require_api().status(self._api_token)
++        for policy in status.get("policies", []):
++            if isinstance(policy, dict) and policy.get("id") == policy_id:
++                desired = policy.get("desired_revision")
++                if type(desired) is int and desired >= 1:
++                    return desired
++        raise RuntimeContractError(
++            f"no per-policy desired_revision for {policy_id}")
++
+     def _toggle_status(self, label: str, enabled: bool) -> int:
+         policy_id = self._policies.get(label)
+         if not policy_id:
+             raise RuntimeContractError("policy is not created")
+-        revision = self._require_api().status(
+-            self._api_token).get("desired_revision", 0)
++        revision = self._policy_desired_revision(policy_id)
+         status, payload = self._require_api().request(
+             "POST", f"/api/v1/mirroring/policies/{policy_id}/toggle",
+             token=self._api_token,
+@@ -644,16 +663,25 @@ class ProductionRuntime:
+         return ack
+ 
+     def _refresh_pins(self, ack: dict | None = None) -> None:
++        """Select pins from PER-POLICY applied state; keep the global applied.
++
++        M1 ``verify_mirror.py:499-527`` compares per-policy ``applied == desired``
++        and the global ``applied == desired`` separately; per-policy applied is
++        never compared to the global revision (they are different counters). The
++        probe's ``--expect-applied-revision`` is the GLOBAL applied, because it
++        matches the Guard's snapshot-level ``mirror.applied_revision``.
++        """
+         status = self._require_api().status(self._api_token)
+-        applied = status.get("applied_revision")
++        global_applied = status.get("applied_revision")
+         ids = tuple(
+             policy["id"] for policy in status.get("policies", [])
+             if isinstance(policy, dict)
+-            and policy.get("applied_revision") == applied
+-            and policy.get("enabled") is True)
++            and policy.get("enabled") is True
++            and type(policy.get("applied_revision")) is int
++            and policy.get("applied_revision") == policy.get("desired_revision"))
+         self._active_pins = {
+             "instance": f"guard-m3-{self._token}",
+-            "applied_revision": applied,
++            "applied_revision": global_applied,
+             "policy_ids": ids,
+         }
+ 
+@@ -900,8 +928,11 @@ class ProductionRuntime:
+         argv = m3_traffic.client_argv(
+             target=contract.LAB_NET["server_address"],
+             port=self._lab["service_port"], requests=plan["requests"],
+-            payload_bytes=plan["payload_bytes"], progress=progress,
+-            result=result_path)
++            payload_bytes=plan["payload_bytes"],
++            # Bounded pacing so the client cannot finish before the first
++            # 0.05 s progress poll; the in-flight proof needs it alive at stop.
++            interval_ms=contract.QUEUE_FULL_CLIENT_INTERVAL_MS,
++            progress=progress, result=result_path)
+         return self._start(m3_process.netns_argv(self._netns_client(), argv))
+ 
+     def _await_progress(self, progress: str, *, at_least: int,
+@@ -1002,9 +1033,9 @@ class ProductionRuntime:
+         # Derive reconnect boundedness from the real sink error the probe saw,
+         # not a literal. A collector-class last_error + bounded samples is the
+         # observable evidence; otherwise the gate is NOT RUN downstream.
++        pin_ids = self._active_pins["policy_ids"]
+         evidence_verdict = samples_mod.collector_error_evidence(
+-            samples, policy_id=self._active_pins["policy_ids"][0]
+-            if self._active_pins["policy_ids"] else "collector-A")
++            samples, policy_id=pin_ids[0] if pin_ids else None)
+         target_in_scope = _address_in_lab_net(
+             contract.LAB_NET["server_address"])
+         parent_ok = _private_owner_ok(f"{self.lab_root()}/collector")
+@@ -1067,19 +1098,29 @@ class ProductionRuntime:
+         # refused with the real error code (collector_not_approved, HTTP 400).
+         self._create_destination("B")
+         self._create_policy("B", enabled=False)
++        # The B creates bump the GLOBAL desired ahead of applied until the next
++        # (2 s) reconcile. So we compare the status immediately BEFORE and AFTER
++        # the toggle: a refused toggle must advance neither revision.
++        p1_before_toggle = self._require_api().status(self._api_token)
+         p1_toggle_status = self._toggle_status("B", True)
+         p1_toggle_code = self._last_toggle_error
+         p1_after_b = self._require_api().status(self._api_token)
+         phase1 = {
+             "applied_revision": p1_after_b.get("applied_revision"),
+             "desired_revision": p1_after_b.get("desired_revision"),
++            "before_toggle_desired": p1_before_toggle.get("desired_revision"),
++            "before_toggle_applied": p1_before_toggle.get("applied_revision"),
+             "baseline_applied_revision": ack.get("applied_revision"),
+             "toggle_status": p1_toggle_status,
+             "toggle_error_code": p1_toggle_code,
+             "core_rejected": (p1_toggle_status == 400
+                               and p1_toggle_code == contract.GUARD_ALLOWLIST_REJECT_CODE),
+-            "runtime_counters_unchanged": _counters_unchanged(p1_counters,
+-                                                              p1_counters),
++            "desired_unchanged_by_toggle": (
++                p1_after_b.get("desired_revision")
++                == p1_before_toggle.get("desired_revision")),
++            "applied_unchanged_by_toggle": (
++                p1_after_b.get("applied_revision")
++                == p1_before_toggle.get("applied_revision")),
+             "counter_comparison": {"before": _counter_digest(p1_counters)},
+         }
+ 
+@@ -1114,9 +1155,13 @@ class ProductionRuntime:
+             "snapshot_wide_rejection_observed": bool(
+                 rejection.get("observable")
+                 and rejection.get("error_code") == contract.GUARD_ALLOWLIST_REJECT_CODE),
+-            # A is NOT claimed applied after a snapshot-wide rejection.
++            # The applied revision did not ADVANCE. A remains applied at the
++            # previous accepted revision R; it is simply not applied at the new
++            # desired revision (snapshot-wide rejection).
+             "a_applied_after_rejection": (
+                 p2_after.get("applied_revision") != ack.get("applied_revision")),
++            "applied_advanced": (
++                p2_after.get("applied_revision") != ack.get("applied_revision")),
+         }
+         counters_unchanged = _counters_unchanged(p1_counters, window_counters)
+         result = {
+@@ -1584,9 +1629,12 @@ class _CoreApi:
+     placeholder port.
+     """
+ 
+-    def __init__(self, base: str, origin: str, *, transport_factory=None):
++    def __init__(self, base: str, origin: str, *, transport_factory=None,
++                 sleep=time.sleep, clock=time.monotonic):
+         self._base = base
+         self._origin = origin
++        self._sleep = sleep
++        self._clock = clock
+         factory = transport_factory or (
+             lambda bound: mirror_api.UrllibTransport(bound, timeout=10.0))
+         self._transport = factory(base)
+@@ -1615,7 +1663,8 @@ class _CoreApi:
+ 
+     def wait_for_applied(self, token, *, timeout=15.0, require_enabled=True):
+         return mirror_api.wait_for_applied(
+-            self._api, token, timeout=timeout, require_enabled=require_enabled)
++            self._api, token, timeout=timeout, require_enabled=require_enabled,
++            sleep=self._sleep, clock=self._clock)
+ 
+     def request(self, method, path, *, token, body=None):
+         return self._transport.request(method, path, token=token, body=body,
+@@ -1686,7 +1735,9 @@ def production_deps(*, token: str, probe_tool: str, api_timeout: float = 10.0,
+     return ProductionDeps(
+         runner=runner, host=host,
+         api_factory=lambda base, origin: _CoreApi(
+-            base, origin, transport_factory=seams.get("transport_factory")),
++            base, origin, transport_factory=seams.get("transport_factory"),
++            sleep=seams.get("sleep", time.sleep),
++            clock=seams.get("clock", time.monotonic)),
+         process=process, collector=collector, labnet=labnet,
+         probe=probe, bootstrap=_bootstrap_runner(runner),
+         secret=seams.get("secret", lambda: __import__("secrets").token_hex(24)),
+diff --git a/tests/operator/guard-mirror-saturation/m3_traffic.py b/tests/operator/guard-mirror-saturation/m3_traffic.py
+index 68cac90..8bc060a 100644
+--- a/tests/operator/guard-mirror-saturation/m3_traffic.py
++++ b/tests/operator/guard-mirror-saturation/m3_traffic.py
+@@ -108,16 +108,20 @@ def server_argv(*, bind: str, port: int, max_seconds: float,
+ 
+ 
+ def client_argv(*, target: str, port: int, requests: int, payload_bytes: int,
+-                progress: str | None = None, result: str | None = None,
++                interval_ms: int = 0, progress: str | None = None,
++                result: str | None = None,
+                 python: str = sys.executable) -> list[str]:
+     validate_address(target, port)
+     if requests < 1 or not 0 <= payload_bytes <= 65507:
+         raise ValueError("requests/payload are out of bounds")
++    if not 0 <= interval_ms <= 1000:
++        raise ValueError("interval_ms must be 0..=1000")
+     argv = [
+         python, "-m", "m3_traffic", "client",
+         "--target", f"{target}:{port}",
+         "--requests", str(requests),
+         "--payload-bytes", str(payload_bytes),
++        "--interval-ms", str(int(interval_ms)),
+     ]
+     if progress is not None:
+         argv += ["--progress", progress]
+@@ -155,13 +159,16 @@ def serve(*, bind: str, port: int, max_seconds: float, max_messages: int,
+ 
+ 
+ def client(*, target: str, port: int, requests: int,
+-           payload_bytes: int, progress: str | None = None,
+-           result: str | None = None) -> dict:
+-    """Bounded UDP echo client. Returns the exact result dict; prints JSON.
+-
+-    ``progress`` is rewritten with the count of requests sent after each request,
+-    so a supervising process can observe real forward progress before it acts.
+-    ``result`` receives the final JSON result for the supervisor to read.
++           payload_bytes: int, interval_ms: int = 0,
++           progress: str | None = None,
++           result: str | None = None, sleep=time.sleep) -> dict:
++    """Bounded, PACED UDP echo client. Returns the exact result dict.
++
++    ``interval_ms`` sleeps between requests so a 200-request plan cannot finish
++    before a supervisor's first 0.05 s progress poll — the in-flight proof needs
++    the client to be provably alive when Core is stopped. ``progress`` is
++    rewritten with the count of requests sent after each request; ``result``
++    receives the final JSON result.
+     """
+     plan = contract.plan_burst(payload_bytes=payload_bytes, requests=requests)
+     payload = b"m" * payload_bytes
+@@ -169,6 +176,8 @@ def client(*, target: str, port: int, requests: int,
+     sent = [0]
+ 
+     def counted(payload_bytes_in):
++        if sent[0] and interval_ms:
++            sleep(interval_ms / 1000.0)
+         reply = exchange(payload_bytes_in)
+         sent[0] += 1
+         if progress:
+@@ -203,6 +212,7 @@ def main(argv: list[str]) -> int:
+     client_parser.add_argument("--target", required=True)
+     client_parser.add_argument("--requests", type=int, required=True)
+     client_parser.add_argument("--payload-bytes", type=int, required=True)
++    client_parser.add_argument("--interval-ms", type=int, default=0)
+     client_parser.add_argument("--progress", default=None)
+     client_parser.add_argument("--result", default=None)
+     args = parser.parse_args(argv)
+@@ -214,6 +224,7 @@ def main(argv: list[str]) -> int:
+         host, _, port = args.target.partition(":")
+         result = client(target=host, port=int(port), requests=args.requests,
+                         payload_bytes=args.payload_bytes,
++                        interval_ms=args.interval_ms,
+                         progress=args.progress, result=args.result)
+         print(json.dumps(result, sort_keys=True))
+         return 0
+diff --git a/tests/operator/guard-mirror-saturation/test_m3_runner.py b/tests/operator/guard-mirror-saturation/test_m3_runner.py
+index b79448e..1d51d13 100644
+--- a/tests/operator/guard-mirror-saturation/test_m3_runner.py
++++ b/tests/operator/guard-mirror-saturation/test_m3_runner.py
+@@ -285,10 +285,12 @@ def populated_runtime() -> FakeRuntime:
+             "status_after_rejects": {"desired_revision": 9,
+                                      "applied_revision": 9},
+             "phase1": {"applied_revision": 9, "desired_revision": 9,
++                       "before_toggle_desired": 9, "before_toggle_applied": 9,
+                        "baseline_applied_revision": 9, "toggle_status": 400,
+                        "toggle_error_code": "collector_not_approved",
+                        "core_rejected": True,
+-                       "runtime_counters_unchanged": True,
++                       "desired_unchanged_by_toggle": True,
++                       "applied_unchanged_by_toggle": True,
+                        "counter_comparison": {"before": {}}},
+             "phase2": {"baseline_applied_revision": 9,
+                        "desired_revision": 10, "applied_revision": 9,
+diff --git a/tests/operator/guard-mirror-saturation/test_prodpath_round1.py b/tests/operator/guard-mirror-saturation/test_prodpath_round1.py
+index 1a86275..ce4d8ad 100644
+--- a/tests/operator/guard-mirror-saturation/test_prodpath_round1.py
++++ b/tests/operator/guard-mirror-saturation/test_prodpath_round1.py
+@@ -250,11 +250,13 @@ class BaseRuntime:
+             "status_after_rejects": {"desired_revision": 9,
+                                      "applied_revision": 9},
+             "phase1": {"applied_revision": 9, "desired_revision": 9,
++                       "before_toggle_desired": 9, "before_toggle_applied": 9,
+                        "baseline_applied_revision": 9,
+                        "toggle_status": 400,
+                        "toggle_error_code": "collector_not_approved",
+                        "core_rejected": True,
+-                       "runtime_counters_unchanged": True,
++                       "desired_unchanged_by_toggle": True,
++                       "applied_unchanged_by_toggle": True,
+                        "counter_comparison": {"before": {}}},
+             "phase2": {"baseline_applied_revision": 9,
+                        "desired_revision": 10, "applied_revision": 9,
+diff --git a/tests/operator/guard-mirror-saturation/test_round3_production.py b/tests/operator/guard-mirror-saturation/test_round3_production.py
+index 4f43d03..1c30f7c 100644
+--- a/tests/operator/guard-mirror-saturation/test_round3_production.py
++++ b/tests/operator/guard-mirror-saturation/test_round3_production.py
+@@ -77,15 +77,20 @@ class World:
+         self.requests = []       # HTTP requests
+         self.policy_count = 0
+         self.policy_ids = []
+-        self.applied_policy_ids = []
+-        self.desired_revision = 0
+-        self.applied_revision = 0
++
+         self.history_entries = []
+         self.traffic_progress = {}
+         self.core_allowlist = []
+         self.core_operations = []
+         self.core_generation = 0
+         self.policy_labels = {}
++        # Real product model: per-policy desired/applied tokens distinct from the
++        # global revision; creates bump global desired ahead of applied.
++        self.policy_desired = {}
++        self.policy_applied = {}
++        self.global_desired = 0
++        self.global_applied = 0
++        self.cas_conflicts = 0
+         self.sample_trace = []
+ 
+     def clock(self):
+@@ -237,6 +242,7 @@ class World:
+                 if path == "/api/v1/auth/me":
+                     return 200, {"id": UUID, "username": "operator"}
+                 if path == "/api/v1/mirroring/destinations":
++                    world.global_desired += 1
+                     return 200, {"id": "dest-" + body["kind"]["collector_id"]}
+                 if path == "/api/v1/mirroring/policies" and method == "POST":
+                     limits = (body or {}).get("limits", {})
+@@ -249,31 +255,47 @@ class World:
+                     world.policy_ids.append(pid)
+                     label = (body.get("name") or "").rsplit("-", 1)[-1]
+                     world.policy_labels[pid] = label
+-                    if label == "A":
+-                        world.desired_revision += 1
+-                        world.applied_policy_ids.append(pid)
+-                        world.applied_revision = world.desired_revision
++                    world.policy_desired[pid] = 1
++                    world.policy_applied[pid] = None
++                    world.global_desired += 1
+                     return 200, {"id": pid,
+                                  "enabled": body.get("enabled", False),
++                                 "desired_revision": 1,
+                                  "applied_revision": None}
+                 if "/toggle" in path:
+                     pid = path.split("/policies/")[1].split("/toggle")[0]
+                     label = world.policy_labels.get(pid)
++                    expected = (body or {}).get("expected_revision")
++                    # Record the CAS context so a test can prove the client sent
++                    # the per-policy token, never the global revision.
++                    world.requests[-1].update({
++                        "policy_desired_revision": world.policy_desired.get(pid),
++                        "global_desired_revision": world.global_desired,
++                        "expected_revision": expected})
++                    # Real Core CAS: expected_revision must equal the policy's own
++                    # desired_revision, else 409 mirror_revision_conflict.
++                    if expected != world.policy_desired.get(pid):
++                        world.cas_conflicts += 1
++                        return 409, {"error": {"code": "mirror_revision_conflict"}}
+                     # Real Core rule: an approved_collector policy can only be
+                     # enabled when the collector is in the operator allowlist.
+                     if label not in world.core_allowlist:
+                         return 400, {"error": {"code": "collector_not_approved"}}
+-                    world.desired_revision += 1
++                    world.policy_desired[pid] += 1
++                    world.global_desired += 1
+                     if label == "A":
+-                        world.applied_policy_ids.append(pid) if pid not in \
+-                            world.applied_policy_ids else None
+-                        world.applied_revision = world.desired_revision
++                        # Accepted + applied: per-policy applied == per-policy
++                        # desired; global applied catches up to global desired.
++                        world.policy_applied[pid] = world.policy_desired[pid]
++                        if pid not in world.applied_policy_ids:
++                            world.applied_policy_ids.append(pid)
++                        world.global_applied = world.global_desired
+                     else:
+                         # Snapshot now carries B; the Guard (trust A-only) rejects
+-                        # the whole snapshot, so applied does NOT advance and the
+-                        # history records the real Guard error code.
++                        # the whole snapshot: global applied does NOT advance and
++                        # the history records the real Guard error code.
+                         world.history_entries.insert(0, {
+-                            "revision": world.desired_revision, "applied": False,
++                            "revision": world.global_desired, "applied": False,
+                             "error_code": "collector_not_approved",
+                             "error_message": "", "at_ms": 2})
+                     return 200, {"id": pid, "enabled": True}
+@@ -284,13 +306,35 @@ class World:
+                 return 200, {}
+         return T()
+ 
++    # Backward-compatible views for earlier-round tests.
++    @property
++    def applied_revision(self):
++        return self.global_applied
++
++    @property
++    def desired_revision(self):
++        return self.global_desired
++
++    @property
++    def applied_policy_ids(self):
++        return [pid for pid in self.policy_ids
++                if self.policy_applied.get(pid) is not None]
++
+     def status(self):
+-        return {"desired_revision": self.desired_revision,
+-                "applied_revision": self.applied_revision,
+-                "has_enabled_policy": bool(self.applied_policy_ids),
+-                "policies": [{"id": pid, "enabled": True,
+-                              "applied_revision": self.applied_revision}
+-                             for pid in self.applied_policy_ids],
++        policies = []
++        for pid in self.policy_ids:
++            policies.append({
++                "id": pid,
++                "enabled": self.policy_applied.get(pid) is not None,
++                "desired_revision": self.policy_desired.get(pid),
++                "applied_revision": self.policy_applied.get(pid),
++            })
++        return {"desired_revision": self.global_desired,
++                "applied_revision": self.global_applied,
++                "has_enabled_policy": any(
++                    self.policy_applied.get(pid) is not None
++                    for pid in self.policy_ids),
++                "policies": policies,
+                 "destinations": []}
+ 
+ 
+@@ -435,6 +479,8 @@ def build_deps(world, root: Path):
+         "secret": lambda: "pw",
+         "allocate_port": lambda: 24567,
+         "makedirs": lambda *a, **k: None,
++        "clock": world.clock,
++        "sleep": world.sleep,
+         "geteuid": lambda: 0,
+         "confstr": lambda name: "glibc 2.39",
+         "statvfs": lambda p: type("V", (), {"f_bavail": 1 << 20,
+diff --git a/tests/operator/guard-mirror-saturation/test_round4_production.py b/tests/operator/guard-mirror-saturation/test_round4_production.py
+index 35da986..f1a854a 100644
+--- a/tests/operator/guard-mirror-saturation/test_round4_production.py
++++ b/tests/operator/guard-mirror-saturation/test_round4_production.py
+@@ -46,12 +46,16 @@ class C1RealAckPins(unittest.TestCase):
+                                  run_id="m3-run-1", sequence_base=0)
+         calls = _probe_calls(world)
+         self.assertTrue(calls, "the probe was never executed")
+-        self.assertEqual(world.applied_revision, 2)
++        # The probe's expectation is the GLOBAL applied revision (matches the
++        # Guard's snapshot-level mirror.applied_revision), derived from the real
++        # ACK, not a literal.
++        self.assertGreaterEqual(world.applied_revision, 2)
+         expected_id = world.applied_policy_ids[0]
+         for argv in calls:
+             if "--expect-applied-revision" in argv:
+                 self.assertEqual(
+-                    argv[argv.index("--expect-applied-revision") + 1], "2")
++                    argv[argv.index("--expect-applied-revision") + 1],
++                    str(world.applied_revision))
+             if "--expect-policy-id" in argv:
+                 self.assertEqual(
+                     argv[argv.index("--expect-policy-id") + 1], expected_id)
+diff --git a/tests/operator/guard-mirror-saturation/test_round5_production.py b/tests/operator/guard-mirror-saturation/test_round5_production.py
+index 0cd3f08..3dc8e17 100644
+--- a/tests/operator/guard-mirror-saturation/test_round5_production.py
++++ b/tests/operator/guard-mirror-saturation/test_round5_production.py
+@@ -108,8 +108,11 @@ class C2TwoPhase(unittest.TestCase):
+         data = rt._last_limits
+         phase1 = data["phase1"]
+         phase2 = data["phase2"]
+-        self.assertEqual(phase1["desired_revision"], phase1["applied_revision"])
+-        self.assertGreaterEqual(phase1["applied_revision"], 2)
++        # Round 6 (C-C): the refused toggle advanced neither revision. We do not
++        # require global desired == applied, because the B creates bump desired.
++        self.assertTrue(phase1["desired_unchanged_by_toggle"])
++        self.assertTrue(phase1["applied_unchanged_by_toggle"])
++        self.assertGreaterEqual(phase1["baseline_applied_revision"], 2)
+         self.assertGreater(phase2["desired_revision"],
+                            phase2["applied_revision"])
+ 
+diff --git a/tests/operator/guard-mirror-saturation/test_round6_production.py b/tests/operator/guard-mirror-saturation/test_round6_production.py
+new file mode 100644
+index 0000000..2ace274
+--- /dev/null
++++ b/tests/operator/guard-mirror-saturation/test_round6_production.py
+@@ -0,0 +1,214 @@
++#!/usr/bin/env python3
++"""Round-6 production-path regressions: C-A, C-B, C-C, I-A..I-F.
++
++Drives the real ``run_case`` → ``ProductionRuntime`` → ``production_deps`` chain
++with only the lowest external effects mocked. The fake Core now models the REAL
++product rules the earlier fakes hid:
++
++* toggle CAS against the **per-policy** ``desired_revision`` (409 on mismatch);
++* per-policy ``applied_revision`` set to the policy's own token, distinct from the
++  global applied revision;
++* destination/policy creates bump the global revision ahead of applied until the
++  next (2 s) reconcile;
++* the operator allowlist from ``--operations`` is enforced (400
++  ``collector_not_approved``).
++
++Reference implementation mirrored: M1 ``driver.sh:656-666`` (toggle uses the
++per-policy desired revision) and ``verify_mirror.py:499-527`` (per-policy
++``applied == desired``; global ``applied == desired``; ``global_desired >=
++policy_desired``).
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import m3_contract as contract  # noqa: E402
++import m3_runner as runner  # noqa: E402
++import m3_runtime as runtime  # noqa: E402
++import test_round3_production as r3  # noqa: E402
++
++TOKEN = r3.TOKEN
++
++
++def _core_argv(world):
++    return [a for a in world.spawned if "serve" in a and "--guard-socket" in a]
++
++
++class CA_TogglePerPolicyRevision(unittest.TestCase):
++    def test_toggle_sends_the_per_policy_desired_revision(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-baseline", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotIn("case_exception", names, names.get("case_exception"))
++        toggles = [r for r in world.requests if "/toggle" in r["path"]]
++        self.assertTrue(toggles, "no toggle was sent")
++        # Every toggle carried the policy's own desired token, never the global.
++        for request in toggles:
++            self.assertEqual(request["expected_revision"],
++                             request["policy_desired_revision"], request)
++            self.assertNotEqual(request["expected_revision"],
++                                request["global_desired_revision"], request)
++        self.assertTrue(world.cas_conflicts == 0, world.cas_conflicts)
++
++    def test_the_fake_core_rejects_a_global_revision_with_409(self):
++        # The fake enforces the CAS: a global revision must be a conflict.
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        rt._create_destination("A")
++        rt._create_policy("A", enabled=False)
++        policy_id = rt._policies["A"]
++        global_rev = rt._require_api().status(rt._api_token)["desired_revision"]
++        # Sending the global revision (the old bug) must be refused by the CAS.
++        status, _ = rt._require_api().request(
++            "POST", f"/api/v1/mirroring/policies/{policy_id}/toggle",
++            token=rt._api_token,
++            body={"enabled": True, "expected_revision": global_rev})
++        self.assertEqual(status, 409)
++
++
++class CB_PerPolicyApplied(unittest.TestCase):
++    def test_pins_use_per_policy_applied_not_the_global(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        rt._create_destination("A")
++        rt._create_policy("A", enabled=False)
++        rt._toggle("A", True)
++        ack = rt._wait_applied(require_enabled=True)
++        pins = rt.active_pins()
++        self.assertEqual(len(pins["policy_ids"]), 1)
++        # Global applied != per-policy applied in the real shape.
++        self.assertNotEqual(pins["applied_revision"],
++                            world.policy_applied[pins["policy_ids"][0]])
++        self.assertEqual(pins["applied_revision"], ack["applied_revision"])
++
++    def test_an_empty_pin_set_is_not_run(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        rt.prepare_lab(case="saturation-baseline", token=TOKEN, sequence_base=0)
++        rt._start_core()
++        rt._bootstrap_and_login()
++        rt._create_destination("A")
++        rt._create_policy("A", enabled=False)  # never enabled
++        with self.assertRaises(runtime.WaitNotApplied):
++            rt._refresh_pins()
++            rt._wait_applied(require_enabled=True)
++
++
++class CC_Phase1DoesNotRequireGlobalEquality(unittest.TestCase):
++    def test_case4_phase1_uses_a_before_toggle_snapshot(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-limits-and-rejection", rt,
++                                 token=TOKEN, run_id="m3-run-1",
++                                 sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertEqual(names["phase1_core_rejects_b"]["status"], runner.PASS,
++                         names["phase1_core_rejects_b"])
++        detail = names["phase1_core_rejects_b"]["detail"]
++        self.assertTrue(detail["core_rejected"])
++        self.assertTrue(detail["desired_unchanged_by_toggle"])
++        self.assertTrue(detail["applied_unchanged_by_toggle"])
++
++    def test_unrelated_creates_do_not_fail_the_phase1_gate(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-limits-and-rejection", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        # The fake bumped global desired on the B creates (real behaviour);
++        # the phase-1 gate must still pass because it compares before/after the
++        # toggle, not global desired vs applied.
++        self.assertGreater(world.global_desired, world.global_applied)
++        self.assertEqual(rt._last_limits["phase1"]["desired_unchanged_by_toggle"],
++                         True)
++
++
++class IA_PacedInFlight(unittest.TestCase):
++    def test_the_client_is_provably_in_flight_when_core_stops(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        result = runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        gate = names["core_stopped_during_traffic"]
++        self.assertEqual(gate["status"], runner.PASS, gate)
++        self.assertTrue(gate["detail"]["in_flight"])
++        self.assertTrue(gate["detail"]["progress_after_stop"])
++        # The client actually paced: the argv carries a POSITIVE interval.
++        clients = [a for a in world.spawned if "client" in a]
++        paced = [int(a[a.index("--interval-ms") + 1]) for a in clients
++                 if "--interval-ms" in a]
++        self.assertTrue(paced, clients)
++        self.assertTrue(all(value > 0 for value in paced), paced)
++
++    def test_a_no_overlap_run_is_not_run_not_pass(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        # Force the client to look finished before the stop.
++        deps.process.alive = lambda record: False
++        result = runner.run_case("saturation-queue-full", rt, token=TOKEN,
++                                 run_id="m3-run-1", sequence_base=0)
++        names = {g["name"]: g for g in result["gates"]}
++        self.assertNotEqual(names["core_stopped_during_traffic"]["status"],
++                            runner.PASS)
++
++
++class IB_NoVacuousCounters(unittest.TestCase):
++    def test_phase1_has_no_self_comparison(self):
++        root = Path(tempfile.mkdtemp(prefix="m3-r6-"))
++        world, deps, rt = r3.make_runtime(root)
++        runner.run_case("saturation-limits-and-rejection", rt, token=TOKEN,
++                        run_id="m3-run-1", sequence_base=0)
++        phase1 = rt._last_limits["phase1"]
++        self.assertNotIn("runtime_counters_unchanged", phase1)
++        # The gated top-level comparison is real (pre/post sample).
++        self.assertIn("counter_comparison", rt._last_limits)
++
++
++class IC_AppliedWording(unittest.TestCase):
++    def test_the_note_does_not_claim_a_is_unapplied(self):
++        import inspect
++        source = inspect.getsource(runner._case_limits)
++        self.assertNotIn("so A is \n", source)
++        self.assertIn("did not advance", source)
++
++
++class ID_PathBounds(unittest.TestCase):
++    def test_a_long_token_is_refused_before_any_command(self):
++        long_token = "t" * 60  # 46 + 60 = 106 > 100
++        with self.assertRaises(ValueError):
++            contract.validate_derived_path_lengths(long_token)
++
++    def test_a_normal_token_passes(self):
++        contract.validate_derived_path_lengths(TOKEN)
++
++
++class IF_StaleNames(unittest.TestCase):
++    def test_common_gates_match_the_emitted_flags(self):
++        self.assertIn("host_netns_inode_readable", contract.COMMON_GATES)
++        self.assertNotIn("host_route_table_unchanged", contract.COMMON_GATES)
++        self.assertNotIn("host_netns_fresh", contract.COMMON_GATES)
++
++    def test_no_collector_a_literal_fallback(self):
++        import inspect
++        source = inspect.getsource(runtime.ProductionRuntime)
++        self.assertNotIn('"collector-A"', source)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

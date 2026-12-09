@@ -1,0 +1,53 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round9/pre/guard-resilience-snapshot/driver.sh	2026-12-08 21:17:08.486754689 +0300
++++ tests/operator/guard-resilience/driver.sh	2026-12-08 23:25:50.903013999 +0300
+@@ -538,14 +538,18 @@
+ }
+ 
+ sat_postflight() {
+-  local ok=1
++  local artifacts_changed=0 identity identity_present=0 identity_ok=0
++  local verdict
+   # Re-hash the *executed* files and re-check the recorded proc identity.
+-  [ "$(sha256_of "$(realpath -- "$CORE_BIN")" 2>/dev/null || echo "")" = "$SAT_CORE_SHA" ] || ok=0
+-  [ "$(sha256_of "$(realpath -- "$GUARD_BIN")" 2>/dev/null || echo "")" = "$SAT_GUARD_SHA" ] || ok=0
+-  [ "$(sha256_of "$OBJECT" 2>/dev/null || echo "")" = "$SAT_OBJECT_SHA" ] || ok=0
+-  [ "$(sha256_of "$PROBE" 2>/dev/null || echo "")" = "$SAT_PROBE_SHA" ] || ok=0
+-  [ "$(sha256_of "$GUARD_CONFIG_FILE" 2>/dev/null || echo "")" = "$SAT_CONFIG_SHA" ] || ok=0
+-  if python3 - "$SAT_LAB_ROOT/artifacts/executed-identity.json" <<'PYEOF'
++  [ "$(sha256_of "$(realpath -- "$CORE_BIN")" 2>/dev/null || echo "")" = "$SAT_CORE_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$(realpath -- "$GUARD_BIN")" 2>/dev/null || echo "")" = "$SAT_GUARD_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$OBJECT" 2>/dev/null || echo "")" = "$SAT_OBJECT_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$PROBE" 2>/dev/null || echo "")" = "$SAT_PROBE_SHA" ] || artifacts_changed=1
++  [ "$(sha256_of "$GUARD_CONFIG_FILE" 2>/dev/null || echo "")" = "$SAT_CONFIG_SHA" ] || artifacts_changed=1
++  identity="$SAT_LAB_ROOT/artifacts/executed-identity.json"
++  if [ -e "$identity" ]; then
++    identity_present=1
++    if python3 - "$identity" <<'PYEOF'
+ import json, sys
+ try:
+     data = json.load(open(sys.argv[1]))
+@@ -553,17 +557,14 @@
+     raise SystemExit(1)
+ raise SystemExit(0 if data.get("exe_matches") is True else 1)
+ PYEOF
+-  then
+-    :
+-  else
+-    ok=0
+-  fi
+-  if [ "$ok" -eq 1 ]; then
+-    record postflight "artifacts_unchanged_after" PASS \
+-      "executed binaries re-hashed and /proc identity matched"
+-  else
+-    record postflight "artifacts_unchanged_after" FAIL "an artifact or executed identity changed"
++    then
++      identity_ok=1
++    fi
+   fi
++  # A missing executed-identity.json is reported as the specific missing artifact,
++  # not as the generic "an artifact changed".
++  verdict="$(sat_artifacts_verdict "$artifacts_changed" "$identity" "$identity_present" "$identity_ok")"
++  record postflight "artifacts_unchanged_after" "${verdict%% *}" "${verdict#* }"
+   local pins
+   pins="$(find /sys/fs/bpf -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+   if [ "${SAT_BPF_PINS_BEFORE:-0}" = "$pins" ]; then

@@ -1,0 +1,19 @@
+--- /tmp/opencode/guard-resilience-harness-20261205/fix-round8/pre/guard-resilience-snapshot/test_producer_integration.sh	2026-12-06 13:26:43.006702498 +0300
++++ tests/operator/guard-resilience/test_producer_integration.sh	2026-12-08 21:17:08.522528560 +0300
+@@ -41,10 +41,12 @@
+ LOADONLY="$HOME/.guard-build/artifact/udp-epoch-20261205/bin/guard-load-only"
+ OBJECT="$REPO_ROOT/target/generated/hydra-ebpf/guard-ebpf.o"
+ CONFIG="$REPO_ROOT/config/guard.example.toml"
+-IDENTITY="/tmp/opencode/guard-baseline-identity-record-20261206/identity-list.json"
+-REVIEW="/tmp/opencode/guard-baseline-identity-review-20261206/report.md"
+-PROBE="/tmp/opencode/guard-status-probe-restored-20261206/bin/guard-status-probe"
+-HANDOFF="/tmp/opencode/guard-status-probe-restored-20261206/approved-tool-handoff-new-approval.json"
++# Durable pinned store (round 8): /tmp copies are disposable.
++STORE="/var/tmp/hydra-pinned-20261208"
++IDENTITY="$STORE/artifacts/identity-list.json"
++REVIEW="$STORE/reviews/guard-baseline-identity-review.md"
++PROBE="$STORE/bin/guard-status-probe"
++HANDOFF="$STORE/approved-tool-handoff.json"
+ 
+ artifacts_present=1
+ for path in "$GUARD" "$CORE" "$LOADONLY" "$OBJECT" "$CONFIG" "$IDENTITY" "$REVIEW"; do

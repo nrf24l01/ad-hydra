@@ -1,0 +1,351 @@
+ok   bash -n driver.sh
+ok   bash -n uid_lib.sh
+ok   bash -n test_shell.sh
+ok   bash -n evidence/host-snapshot.sh
+warn shellcheck not installed; skipped (not fatal)
+ok   no chmod 777
+ok   no recursive chmod 777
+ok   no useradd
+ok   no groupadd
+ok   no usermod
+ok   no setcap
+ok   no cap_sys_admin grant
+ok   no sudo
+ok   no systemctl mutation
+ok   no iptables append
+ok   no nft add
+ok   no qdisc add
+ok   no bind mount
+ok   no typed mount
+ok   no remount escape
+ok   no remount token at all
+ok   no dynamic-loader exec bypass
+ok   no dynamic-loader exec bypass by path
+ok   no umount command
+ok   no executable staged under /run
+ok   no chown of /opt itself
+ok   no broad /opt removal
+ok   no arbitrary exec-root argument
+ok   no world/exec permission change on /opt
+ok   no world/exec permission change on /opt
+ok   new lab root accepted
+ok   lab root outside /run refused
+ok   symlinked lab root refused
+ok   existing unmarked lab refused
+ok   existing marked lab recognised
+ok   uppercase/short token refused
+ok   new evidence root accepted
+ok   evidence root outside /root refused
+ok   symlinked evidence root refused
+ok   existing evidence root refused
+ok   lab root 0750 root:shared accepted
+ok   lab root 0770 refused
+ok   run dir guard:shared 0750 accepted
+ok   run dir group-writable 0770 refused
+ok   private dir 0700 accepted
+ok   private dir 0750 refused
+ok   socket 0660 guard:shared accepted
+ok   socket 0666 refused
+ok   root-owned 0600 scope accepted
+ok   root-owned 0400 scope accepted
+ok   non-root scope refused
+ok   group-readable scope refused
+ok   Guard uid is non-root
+ok   root is not a lab service uid
+ok   2 GiB memory accepted
+ok   2 GiB + 1 refused
+ok   unbounded memory refused
+ok   invalid memory refused
+ok   200% CPU accepted
+ok   400% CPU refused
+ok   unbounded CPU refused
+ok   api port 20000 accepted
+ok   api port 28080 accepted
+ok   api port 39999 accepted
+ok   api port '' refused
+ok   api port '0' refused
+ok   api port '19999' refused
+ok   api port '40000' refused
+ok   api port 'abc' refused
+ok   api port '-1' refused
+ok   subnet /30 base accepted
+ok   non-/30 third octet refused
+ok   Guard argv reuid=61001
+ok   Guard argv regid=61000
+ok   Guard bounding set exact
+ok   Guard inheritable exact
+ok   Guard ambient exact
+ok   Guard no_new_privs
+ok   Guard has no supplementary groups
+ok   Guard argv has no cap_sys_admin
+ok   Guard reads its config from the traversable lab root
+ok   Core is started by the reviewed privilege-drop shim
+ok   Core drop uid/gid is 61002:61002
+ok   Core drop carries the shared supplementary group
+ok   Core argv never relies on setpriv capability rewriting
+ok   Core argv carries no setpriv capability options
+ok   Core argv never grants kernel caps
+ok   Core argv points at the lab Guard socket
+ok   wrong-uid probe drops to 61003:61003
+ok   wrong-uid probe has no supplementary group
+ok   wrong-group probe has the shared group
+ok   root probe is uid 0
+ok   connect probe drops to 61003:61003
+ok   connect probe wrong-uid has no supplementary group
+ok   connect probe runs uid_connect.py
+ok   connect probe targets the exact lab Guard socket
+ok   connect probe is bounded
+ok   the bootstrap prefix is the verified drop shim, not a setpriv shape
+ok   the bootstrap prefix never relies on setpriv capability rewriting
+ok   Core argv renders an empty group list when none are set
+ok   Core argv never emits --clear-groups
+ok   config render
+ok   config check
+ok   rendered config uses the exact non-root Core uid
+ok   rendered config uses 0660
+ok   0600 config refused by TB-05
+ok   allowed_core_uid = 0 refused
+ok   0666 config refused
+ok   collision probe runs
+ok   clean lab ids accepted
+ok   existing account uid is a collision
+ok   live process uid is a collision
+ok   clean private mount compare
+ok   stale lab mount detected
+ok   stale owned netns mount detected
+ok   transport gate is a mutually exclusive tcp/udp branch
+ok   required gate present: uid_lab_ids_available
+ok   required gate present: uid_guard_caps_exact
+ok   required gate present: uid_core_caps_exact_zero
+ok   required gate present: uid_wrong_uid_refused
+ok   required gate present: uid_wrong_group_uid_refused
+ok   required gate present: uid_root_not_authorized
+ok   required gate present: uid_negative_no_telemetry
+ok   required gate present: uid_negative_no_ack
+ok   required gate present: uid_negative_no_effect
+ok   required gate present: uid_positive_continues_after_negative
+ok   required gate present: uid_password_not_in_argv_env_logs
+ok   required gate present: uid_jwt_not_in_logs
+ok   required gate present: uid_source_manifest
+ok   required gate present: uid_artifact_pins
+ok   worker isolation is explicitly NOT RUN
+ok   collector isolation is explicitly NOT RUN
+ok   host compare runs
+ok   identical host snapshots compare true
+ok   changed listener set compares false
+ok   missing observation is null (NOT RUN), not PASS
+ok   create_evidence_layout succeeds on a fresh temp evidence root
+ok   layout creates all 18 required subdirectories
+ok   layout root and every subdirectory are mode 0700
+ok   layout root and every subdirectory are owned by the caller
+ok   layout creates no literal-brace directories
+ok   layout root holds exactly the six expected top-level entries
+ok   create_evidence_layout is idempotent on its own tree
+ok   layout refuses a pre-existing symlink subdirectory
+ok   layout refuses a pre-existing regular file in the tree
+ok   layout refuses a symlinked evidence root
+ok   layout refuses an unwritable parent
+ok   preflight stub records PASS only when the layout exists
+ok   preflight stub records no PASS when the layout fails
+ok   unused numeric lab ids launch and report their own identity
+ok   numeric launch records exactly one row
+ok   numeric launch reason carries measured values
+ok   numeric launch evidence records the measured uid
+ok   numeric launch evidence names its /proc source
+ok   numeric launch evidence records a zero CapEff probe child
+ok   numeric launch fails on runner_uid_mismatch
+ok   numeric launch runner_uid_mismatch reason names the field
+ok   numeric launch fails on runner_gid_mismatch
+ok   numeric launch runner_gid_mismatch reason names the field
+ok   numeric launch fails on runner_group_extra
+ok   numeric launch runner_group_extra reason names the field
+ok   numeric launch fails on runner_group_missing
+ok   numeric launch runner_group_missing reason names the field
+ok   numeric launch fails on runner_cap_nonzero
+ok   numeric launch runner_cap_nonzero reason names the field
+ok   numeric launch fails on runner_missing_uid
+ok   numeric launch runner_missing_uid reason names the field
+ok   numeric launch fails on runner_missing_caps
+ok   numeric launch runner_missing_caps reason names the field
+ok   numeric launch fails on runner_unreadable
+ok   numeric launch runner_unreadable reason names the field
+ok   numeric launch fails when the child runner_nonzero
+ok   numeric launch fails when the child runner_timeout
+ok   a used lab id refuses to launch any child
+ok   a probe child still owning a lab uid fails the gate
+ok   numeric launch drops through the reviewed exec shim
+ok   numeric launch never relies on setpriv capability rewriting
+ok   numeric launch passes exactly one group option
+ok   numeric launch targets the fixed trusted helper
+ok   numeric launch sets the supplementary group when given
+ok   numeric launch never emits --clear-groups
+ok   preflight refuses an unknown gate name
+ok   preflight refuses a duplicated gate name
+ok   preflight refuses an incomplete row contract
+ok   preflight accepts the complete row contract
+ok   preflight contract is 16 gates
+ok   every contracted gate is recorded in the driver source
+ok   driver uses only the contract-checked recorder
+ok   the retired id -u / NSS probe is gone
+ok   the numeric launch gate is wired into preflight
+ok   the real run_preflight emits a preflight report
+ok   the real preflight emits exactly the 16 contracted rows in order
+ok   the real preflight emits 16 rows, no duplicates
+ok   the real preflight records numeric_uid_launch PASS from measured identity
+ok   the real preflight records lab_ids_available PASS
+ok   fixture launch runs the reviewed privilege-drop shim
+ok   fixture launch keeps its own gid and adds the shared group
+ok   fixture launch never emits --clear-groups
+ok   fixture launch never relies on setpriv capability rewriting
+ok   fixture launch adds no capability
+ok   fixture launch targets the staged script with the case ports
+ok   numeric launch measures the fixture with the shared group
+ok   path walk: core_dir_keeps_its_own_group
+ok   path walk: core_traverses_root
+ok   path walk: fixture_can_read_script
+ok   path walk: fixture_can_write_its_dir
+ok   path walk: fixture_denied_core_dir
+ok   path walk: fixture_denied_guard_dir
+ok   path walk: fixture_with_group_traverses_root
+ok   path walk: fixture_without_group_denied_root
+ok   path walk: guard_traverses_root
+ok   path walk: untrusted_denied_core_dir
+ok   path walk: untrusted_denied_guard_dir
+ok   path walk: wrong_uid_denied_fixture_dir
+ok   path walk: wrong_uid_denied_root
+ok   path walk covers fixture, 61003 denial, Core secrets
+ok   path-walk parent is created 0750
+ok   0750 grants group traversal and denies other traversal
+ok   exec stage: a new canonical /opt path is accepted
+ok   exec stage: a /run exec path is outside the contract
+ok   exec stage: a symlink is refused
+ok   exec stage: an existing unmarked path is refused
+ok   exec stage: an existing owned path is not reused
+ok   61003 client exec stage: a new canonical path is accepted
+ok   61003 client exec stage: the main prefix is not the client prefix
+ok   61003 client exec stage: a symlink is refused
+ok   61003 client exec stage: an existing unmarked path is refused
+ok   exec stage: root:61000 0750 accepted
+ok   exec stage: 0755 is not the reviewed stage mode
+ok   exec stage: group write is refused
+ok   exec stage: the 61003 client root is root:61003 0750
+ok   exec stage: the 61003 client root is not owned by 61003
+ok   exec stage: the client root does not use the shared group
+ok   exec-shim wait returns for an already-exec'd process
+ok   exec-shim wait does not block a process whose cmdline has no shim
+ok   exec-shim wait refuses an empty pid
+ok   exec-shim wait times out for a pid that never ran a shim
+ok   exec stage owner: actual metadata accepts the reviewed owner
+ok   exec stage owner: actual metadata rejects a different owner
+ok   exec stage owner: actual metadata rejects a non-0750 mode
+ok   exec stage owner: a symlinked stage path is rejected
+ok   opt parent: root:root 0755 with a real path is exec-safe
+ok   opt parent: group-writable /opt is refused
+ok   opt parent: a non-root owner is refused
+ok   opt parent: a symlink /opt is refused
+ok   opt parent: a resolved path different from /opt is refused
+ok   opt parent: a missing /opt is refused
+ok   opt parent: a non-directory /opt is refused
+ok   opt parent: a malformed mode is unknown
+ok   exec cleanup: an owned, marked, unreferenced stage is removable
+ok   exec cleanup: an outside path is refused
+ok   exec cleanup: a symlink is never removed
+ok   exec cleanup: a missing stage is a no-op
+ok   exec cleanup: an unmarked directory is refused
+ok   exec cleanup: an unresolved path is refused
+ok   exec cleanup: a live FD/PID reference is refused
+ok   exec role matrix: root/main is allowed
+ok   exec role matrix: guard/main is allowed
+ok   exec role matrix: core/main is allowed
+ok   exec role matrix: wrong-uid/main is denied
+ok   exec role matrix: wrong-uid/client is allowed
+ok   exec role matrix: root has no client stage
+ok   exec role ids: root
+ok   exec role ids: guard
+ok   exec role ids: core
+ok   exec role ids: wrong-uid
+ok   exec role ids: the fixture has no exec-stage role
+ok   exec argv: guard drops to 61001:61000 with no supplementary group
+ok   exec argv: never relies on setpriv capability rewriting
+ok   exec argv: no capability is added
+ok   exec argv: core carries the shared group
+ok   exec argv: core never emits --clear-groups
+ok   exec pin: the reviewed bytes match the reviewed pin
+ok   exec pin: different bytes at the same path are refused
+ok   exec pin: a missing staged file is refused
+ok   exec probe: the measured role matrix is the reviewed one
+ok   exec probe: a 61003 main-stage success is captured, not hidden
+ok   exec verdict: a missing pre-exec record is fail-closed
+ok   exec verdict: the reviewed matrix is accepted
+ok   exec verdict: a denied allowed role is refused
+ok   exec mount: the /opt stage resolves to an exec mount
+ok   exec mount: a /run exec path is refused
+ok   exec stage layout: root:61000 0750 is in the table
+ok   exec stage layout: hydra-guard is 0750 root:61000
+ok   exec client layout: the client root is 0750 root:61003
+ok   exec client layout: hydra-core is 0750 root:61003
+ok   lab layout: the read-only tools dir is 0750 root:61000
+ok   exec path walk: root_exec_main
+ok   exec path walk: guard_exec_main
+ok   exec path walk: core_exec_main
+ok   exec path walk: fixture_exec_main
+ok   exec path walk: wrong_group_exec_main
+ok   exec path walk: wrong_uid_denied_main
+ok   exec path walk: wrong_uid_exec_client
+ok   exec path walk: guard_denied_client
+ok   exec path walk: core_denied_client
+ok   exec path walk: fixture_denied_client
+ok   exec path walk covers all role principals
+ok   the real producer's sha256sum line lists 14 files
+ok   the real producer's manifest order puts facts.txt last
+ok   capture_host accepts a clean producer-shaped host baseline
+ok   clean baseline contains all 15 expected entries
+ok   clean baseline keeps the legitimately empty observations empty
+ok   empty observations are hashed as the empty-file digest
+ok   capture_host writes a capture verification report
+ok   capture verification reports semantic completeness, not non-emptiness
+ok   capture verification refuses: missing-file
+ok   capture verification refuses: empty-required-facts
+ok   capture verification refuses: empty-required-qdisc
+ok   capture verification refuses: changed-empty
+ok   capture verification refuses: missing-manifest
+ok   capture verification refuses: short-manifest
+ok   capture verification refuses: duplicate-entry
+ok   capture verification refuses: stray-entry
+ok   capture verification refuses: path-traversal
+ok   capture verification refuses: wrong-digest
+ok   capture verification refuses: unknown-file
+ok   capture verification refuses: symlink-file
+ok   capture verification refuses: symlink-manifest
+ok   capture_host refuses an exit-0 capture with no files
+ok   capture_host refuses a hollow capture tree
+ok   startup attestation refuses a missing host baseline
+ok   no startup attestation file is written without a baseline
+ok   startup attestation is written with a verified baseline
+ok   startup attestation binds the verified capture and its empties
+ok   start_fixture succeeds with a correct ready document
+ok   start_fixture launches the fixture with the shared group
+ok   start_fixture never combines --groups with --clear-groups
+ok   start_fixture records the fixture identity after readiness
+ok   start_fixture rejects a ready document with the wrong ports
+ok   start_fixture claims no identity when readiness is wrong
+ok   start_fixture rejects a fixture that is not alive
+ok   fixture readiness wait is bounded
+ok   NOT RUN makes the preflight incomplete
+ok   FAIL makes the preflight fail
+ok   own start time read
+ok   own pid is alive with its start time
+ok   own pid with a different start time is not alive
+ok   own pid matches its executable
+ok   lab state records measured cleanup
+ok   host attestation binds the before/after digests
+ok   driver --dry-run exits 0
+ok   dry run prints the numeric uid layout
+ok   dry run states the exact Guard capability scope
+ok   dry run names the /opt exec stage
+ok   dry run names the 61003 client exec root
+ok   dry run says /run stays data-only under noexec
+ok   dry run created no lab
+ok   dry run created no evidence
+
+all shell checks passed

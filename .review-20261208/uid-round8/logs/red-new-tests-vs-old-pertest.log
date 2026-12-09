@@ -1,0 +1,143 @@
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 2018, in test_core_argv_group_semantics
+    core = uc.core_launch_argv(
+        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+    ...<2 lines>...
+        listen="127.0.0.1:28080", origin="https://localhost:28080",
+    )
+TypeError: core_launch_argv() got an unexpected keyword argument 'lab_root'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 1347, in test_db_snapshot
+    conn.executescript((migrations / name).read_text())
+                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/opencode/guard-identity-harness-20261205/migrations/0001_identity.sql'
+uid_exec: exec /opt/staged/probe refused: [Errno 13] Permission denied
+uid_exec: exec /opt/staged/probe refused: [Errno 13] Permission denied
+uid_exec: CapPrm=0x1ffffffffff (CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_DAC_READ_SEARCH,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_SETGID,CAP_SETUID,CAP_SETPCAP,CAP_LINUX_IMMUTABLE,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_ADMIN,CAP_NET_RAW,CAP_IPC_LOCK,CAP_IPC_OWNER,CAP_SYS_MODULE,CAP_SYS_RAWIO,CAP_SYS_CHROOT,CAP_SYS_PTRACE,CAP_SYS_PACCT,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_NICE,CAP_SYS_RESOURCE,CAP_SYS_TIME,CAP_SYS_TTY_CONFIG,CAP_MKNOD,CAP_LEASE,CAP_AUDIT_WRITE,CAP_AUDIT_CONTROL,CAP_SETFCAP,CAP_MAC_OVERRIDE,CAP_MAC_ADMIN,CAP_SYSLOG,CAP_WAKE_ALARM,CAP_BLOCK_SUSPEND,CAP_AUDIT_READ,CAP_PERFMON,CAP_BPF,CAP_CHECKPOINT_RESTORE) != required 0x0 (none)
+uid_exec: CapEff=0x1ffffffffff (CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_DAC_READ_SEARCH,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_SETGID,CAP_SETUID,CAP_SETPCAP,CAP_LINUX_IMMUTABLE,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_ADMIN,CAP_NET_RAW,CAP_IPC_LOCK,CAP_IPC_OWNER,CAP_SYS_MODULE,CAP_SYS_RAWIO,CAP_SYS_CHROOT,CAP_SYS_PTRACE,CAP_SYS_PACCT,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_NICE,CAP_SYS_RESOURCE,CAP_SYS_TIME,CAP_SYS_TTY_CONFIG,CAP_MKNOD,CAP_LEASE,CAP_AUDIT_WRITE,CAP_AUDIT_CONTROL,CAP_SETFCAP,CAP_MAC_OVERRIDE,CAP_MAC_ADMIN,CAP_SYSLOG,CAP_WAKE_ALARM,CAP_BLOCK_SUSPEND,CAP_AUDIT_READ,CAP_PERFMON,CAP_BPF,CAP_CHECKPOINT_RESTORE) != required 0x0 (none)
+uid_exec: CapPrm carries CAP_DAC_OVERRIDE
+uid_exec: CapPrm carries CAP_DAC_READ_SEARCH
+uid_exec: CapPrm carries CAP_SETGID
+uid_exec: CapPrm carries CAP_SETUID
+uid_exec: CapPrm carries CAP_SETPCAP
+uid_exec: CapPrm carries CAP_SYS_PTRACE
+uid_exec: CapPrm carries CAP_SYS_ADMIN
+uid_exec: CapEff carries CAP_DAC_OVERRIDE
+uid_exec: CapEff carries CAP_DAC_READ_SEARCH
+uid_exec: CapEff carries CAP_SETGID
+uid_exec: CapEff carries CAP_SETUID
+uid_exec: CapEff carries CAP_SETPCAP
+uid_exec: CapEff carries CAP_SYS_PTRACE
+uid_exec: CapEff carries CAP_SYS_ADMIN
+uid_exec: drop-exec requires euid 0
+uid_exec: refusing to drop to 1000:1000; only the reviewed lab ids are allowed
+uid_exec: refusing to drop to 61007:61007; only the reviewed lab ids are allowed
+uid_exec: refusing to drop to 61003:1234; only the reviewed lab ids are allowed
+uid_exec: cannot open the record /tmp/x: [Errno 13] Permission denied
+uid_exec: CapInh=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapEff=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapAmb=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapBnd=0x0 (none) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapInh=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapEff=0x8000201000 (CAP_NET_ADMIN,CAP_SYS_ADMIN,CAP_BPF) != required 0x8000001000 (CAP_NET_ADMIN,CAP_BPF)
+uid_exec: CapPrm carries CAP_SYS_ADMIN
+uid_exec: CapEff carries CAP_SYS_ADMIN
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 2126, in test_fixture_launch_argv
+    argv = fn("/lab/fixture/fixture.py", lab_root=LAB, subnet="10.213.76",
+               tcp_port=21080, udp_port=21090, out_of_scope_port=21999,
+               log="/lab/fixture/server.jsonl", ready="/lab/fixture/ready")
+TypeError: fixture_launch_argv() got an unexpected keyword argument 'lab_root'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 619, in test_launch_argv
+    guard = uc.guard_launch_argv("/lab/bin/hydra-guard",
+                                 f"{LAB}/guard/guard.toml", lab_root=LAB)
+TypeError: guard_launch_argv() got an unexpected keyword argument 'lab_root'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 1201, in test_launch_argv_capability_verified
+    shim = uc.exec_shim_path(LAB)
+           ^^^^^^^^^^^^^^^^^
+AttributeError: module 'uid_config' has no attribute 'exec_shim_path'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/red_per_test.py", line 47, in <module>
+    fn()
+    ~~^^
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py", line 1778, in test_real_capture_ack_schema
+    / "0028_capture_spool_state.sql").read_text())
+                                      ~~~~~~~~~^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/opencode/guard-identity-harness-20261205/migrations/0028_capture_spool_state.sql'
+## old implementation: /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old
+## new tests:          /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old
+## uid_config loaded from: /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/uid_config.py
+FAIL /tmp/tmp79ylqdqy/tcp/lab/status.tsv
+FAIL both-transport acceptance passes: got 1, want 0
+FAIL /tmp/tmp79ylqdqy/tcp/lab/status.tsv
+FAIL /tmp/tmp79ylqdqy/tcp/lab/status.tsv
+FAIL /tmp/tmp79ylqdqy/tampered/lab/status.tsv
+RED  test_acceptance_and_bindings: 1 expectation(s) failed
+ok   test_artifact_pins_trusted_constants
+ok   test_authorization
+FAIL /tmp/tmp4gj9590x/tcp/lab/status.tsv
+ok   test_binding_requires_artifacts
+ok   test_capabilities
+ok   test_capture_gate_uses_db_cursor
+ok   test_collision_probe
+ok   test_config
+ok   test_connect_probe_pure
+ok   test_copies_and_manifest
+RED  test_core_argv_group_semantics: raised
+RED  test_db_snapshot: raised
+ok   test_driver_dry_run
+ok   test_exec_shim_capability_semantics
+ok   test_exec_shim_cli_and_real_fail_closed
+ok   test_exec_shim_real_proc_parsing
+ok   test_exec_shim_refuses_unverified_state
+FAIL exec verdict: a live CAP_DAC_OVERRIDE at the exec decision fails: got True, want False
+FAIL exec verdict: the leak names CAP_DAC_OVERRIDE
+FAIL exec verdict: a non-empty bounding set at the exec decision fails: got True, want False
+FAIL exec verdict: an unverified mechanism fails closed: got True, want False
+FAIL exec verdict: the unverified reason is surfaced
+FAIL exec verdict: a missing pre-exec record is a failure: got True, want False
+FAIL exec verdict: a pre-exec uid that differs from the role is a failure: got True, want False
+FAIL exec verdict: ENOENT is not a permission denial: got True, want False
+FAIL exec verdict: a shim verification failure is never a denial: got True, want False
+FAIL exec verdict: a missing target is not a permission denial: got True, want False
+RED  test_exec_stage_decisions: 10 expectation(s) failed
+RED  test_fixture_launch_argv: raised
+FAIL every synthetic TCP gate passes: got {'uid_source_manifest': ('FAIL', "unexpected runtime script binding 'uid_exec.py'")}, want {}
+FAIL acceptance status evaluator exits 0: got 1, want 0
+RED  test_gates_all_pass: 2 expectation(s) failed
+ok   test_gates_refuse
+ok   test_host_attestation_two_phase
+ok   test_host_capture_verify
+RED  test_launch_argv: raised
+RED  test_launch_argv_capability_verified: raised
+ok   test_negative_gate_requires_os_connect
+ok   test_private_ns_mount_gate
+ok   test_probe_classification
+RED  test_real_capture_ack_schema: raised
+ok   test_secret_scanner
+ok   test_self_identity_and_numeric_verify
+FAIL full explicit content-hash manifest passes: got 'FAIL', want 'PASS'
+RED  test_source_manifest_full_binding: 1 expectation(s) failed
+ok   test_stat_and_access
+ok   test_status_contract
+
+RED test functions: 10 / 34

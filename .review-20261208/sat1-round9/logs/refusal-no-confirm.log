@@ -1,0 +1,2 @@
+REFUSED: set HYDRA_GUARD_RESILIENCE_CONFIRM=yes only on the authorized team1 VM after review
+EXIT=2

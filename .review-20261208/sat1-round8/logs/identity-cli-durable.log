@@ -1,0 +1,2 @@
+{"ok": true, "problems": [], "record_sha256": "e73ff88197ba6039c90bf64d7777024283778c7c02196688077079442a2f4903", "record_status": "PENDING_EXTERNAL_TRUST_REVIEW", "record_trusted": true, "review_ok": true, "review_sha256": "813db99a8a5a67759e232ffba8f137e0206639e013a636bf61844c26b29ba989", "review_verdict": "APPROVE_IDENTITY_RECORD_FOR_BOUNDED_SAT1_STAGING"}
+EXIT=0

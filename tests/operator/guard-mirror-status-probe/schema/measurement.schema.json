@@ -1,0 +1,623 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "guard-mirror-status-probe/1/measurement",
+  "title": "Hydra Guard read-only mirror-status measurement",
+  "description": "One successful transient sample of GuardControl/GetStatus, GuardControl/GetMirrorStatus and GuardControl/GetStatus on one approved Unix socket. `success` means the three read-only RPCs returned well-formed data with a consistent identity bracket; it is NOT a healthy verdict. Capture health is in `capture_health`, and `status`/`m3_gate` carry the explicit classification. Synthetic examples are named examples/synthetic-*.json and are not measurements. This schema is the single source of truth for the JSON shape; src/project.rs must be changed together with it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "probe_protocol_version",
+    "schema",
+    "success",
+    "status",
+    "sequence",
+    "observed_at",
+    "caller_euid",
+    "peer_euid",
+    "peer_euid_source",
+    "allowed_core_uid",
+    "least_privilege_claim",
+    "request_socket_path",
+    "rpc",
+    "timing",
+    "provenance",
+    "expect",
+    "bracket",
+    "capture_health",
+    "m3_gate",
+    "mirror",
+    "interpretation",
+    "units"
+  ],
+  "properties": {
+    "probe_protocol_version": { "const": "guard-mirror-status-probe/1" },
+    "schema": { "const": "guard-mirror-status-probe/1/measurement" },
+    "success": {
+      "const": true,
+      "description": "A valid read-only sample with a consistent identity bracket. Not a health verdict."
+    },
+    "status": {
+      "enum": ["healthy", "unhealthy"],
+      "description": "Explicit capture-health classification. `unhealthy` samples are still valid counter measurements and are never presented as healthy."
+    },
+    "sequence": { "type": "integer", "minimum": 0, "maximum": 999 },
+    "observed_at": {
+      "type": "string",
+      "description": "UTC RFC 3339 timestamp with millisecond precision.",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "caller_euid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Effective uid of the probe process. The probe refuses to run unless this is 0."
+    },
+    "peer_euid": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Equal to caller_euid. This is the identity the Guard's own SO_PEERCRED check compares against allowed_core_uid; it is not an independent SO_PEERCRED measurement and not a server-side value."
+    },
+    "peer_euid_source": { "const": "caller_euid_not_so_peercred" },
+    "allowed_core_uid": {
+      "const": 0,
+      "description": "The documented same-uid root lab value. Not a least-privilege claim."
+    },
+    "least_privilege_claim": { "const": false },
+    "request_socket_path": {
+      "type": "string",
+      "pattern": "^/root/hydra-mirror-saturation-(?!\\.{1,2}/)[A-Za-z0-9._-]{1,64}/run/guard\\.sock$"
+    },
+    "rpc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["calls", "status", "code", "category"],
+      "properties": {
+        "calls": {
+          "const": [
+            "GuardControl/GetStatus",
+            "GuardControl/GetMirrorStatus",
+            "GuardControl/GetStatus"
+          ]
+        },
+        "status": { "const": "ok" },
+        "code": { "const": 0 },
+        "category": { "const": "ok" }
+      }
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status_before_ms", "mirror_status_ms", "status_after_ms", "total_ms"],
+      "properties": {
+        "status_before_ms": { "type": "integer", "minimum": 0 },
+        "mirror_status_ms": { "type": "integer", "minimum": 0 },
+        "status_after_ms": { "type": "integer", "minimum": 0 },
+        "total_ms": { "type": "integer", "minimum": 0, "maximum": 5000 }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["job", "source", "probe_binary_sha256", "guard_build_version"],
+      "properties": {
+        "job": { "const": "guard-mirror-status-probe/1" },
+        "source": { "const": "guard-mirror-status-readonly" },
+        "probe_binary_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "guard_build_version": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._/+:-]*$"
+        }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance",
+        "instance_match",
+        "applied_revision",
+        "applied_revision_match",
+        "policy_ids",
+        "policy_ids_match"
+      ],
+      "properties": {
+        "instance": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "instance_match": { "type": ["boolean", "null"] },
+        "applied_revision": { "type": ["integer", "null"], "minimum": 1 },
+        "applied_revision_match": { "type": ["boolean", "null"] },
+        "policy_ids": {
+          "type": "array",
+          "maxItems": 4,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" }
+        },
+        "policy_ids_match": { "type": ["boolean", "null"] }
+      }
+    },
+    "bracket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consistent", "before", "after", "capture_advanced"],
+      "properties": {
+        "consistent": { "const": true },
+        "before": { "$ref": "#/$defs/identity" },
+        "after": { "$ref": "#/$defs/identity" },
+        "capture_advanced": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "spool_bytes_before",
+            "spool_bytes_after",
+            "spool_bytes_increased",
+            "dropped_events_before",
+            "dropped_events_after",
+            "dropped_events_increased",
+            "durable_sequence_before",
+            "durable_sequence_after",
+            "durable_sequence_increased",
+            "loss_entries_before",
+            "loss_entries_after",
+            "loss_entries_increased"
+          ],
+          "properties": {
+            "spool_bytes_before": { "$ref": "#/$defs/counter" },
+            "spool_bytes_after": { "$ref": "#/$defs/counter" },
+            "spool_bytes_increased": { "type": "boolean" },
+            "dropped_events_before": { "$ref": "#/$defs/counter" },
+            "dropped_events_after": { "$ref": "#/$defs/counter" },
+            "dropped_events_increased": { "type": "boolean" },
+            "durable_sequence_before": { "$ref": "#/$defs/counter" },
+            "durable_sequence_after": { "$ref": "#/$defs/counter" },
+            "durable_sequence_increased": { "type": "boolean" },
+            "loss_entries_before": { "type": "integer", "minimum": 0, "maximum": 64 },
+            "loss_entries_after": { "type": "integer", "minimum": 0, "maximum": 64 },
+            "loss_entries_increased": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "capture_health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "healthy",
+        "health",
+        "completeness",
+        "reasons",
+        "halted",
+        "degraded",
+        "loss_entries",
+        "loss_truncated",
+        "loss_omitted_count",
+        "loss_unrecognized_count",
+        "ack_within_durable_before",
+        "ack_within_durable_after"
+      ],
+      "properties": {
+        "healthy": {
+          "type": "boolean",
+          "description": "Derived: not halted, not degraded, no recorded loss, and a complete loss map. Never inferred from an empty loss map alone."
+        },
+        "health": { "enum": ["healthy", "degraded", "incomplete", "halted"] },
+        "completeness": {
+          "enum": ["complete_for_scope", "partial"],
+          "description": "Loss-map completeness. `partial` means truncated or containing an unrecognised reason code."
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "capture_degraded",
+              "capture_loss_recorded",
+              "loss_map_truncated",
+              "loss_reason_unrecognized",
+              "ack_ahead_of_durable_observed"
+            ]
+          }
+        },
+        "halted": { "type": "boolean" },
+        "degraded": { "type": "boolean" },
+        "loss_entries": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "loss_truncated": { "type": "boolean" },
+        "loss_omitted_count": { "type": "integer", "minimum": 0 },
+        "loss_unrecognized_count": { "type": "integer", "minimum": 0 },
+        "ack_within_durable_before": { "type": "boolean" },
+        "ack_within_durable_after": { "type": "boolean" }
+      }
+    },
+    "m3_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eligible_for_baseline", "reasons"],
+      "properties": {
+        "eligible_for_baseline": {
+          "type": "boolean",
+          "description": "True only when `capture_health.reasons` is empty. A false value means this sample must not be used as M3 baseline data."
+        },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "mirror": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "applied_revision",
+        "enabled",
+        "no_engine",
+        "queue_bytes",
+        "queue_records",
+        "dropped_records",
+        "policy_count",
+        "policies",
+        "destinations",
+        "destinations_note",
+        "reason_counts_unavailable",
+        "consistency",
+        "last_error_present",
+        "last_error_class",
+        "last_error_os_error",
+        "last_error_sha256",
+        "last_error_len"
+      ],
+      "properties": {
+        "applied_revision": { "$ref": "#/$defs/counter" },
+        "enabled": { "type": "boolean" },
+        "no_engine": {
+          "type": "boolean",
+          "description": "True only when applied_revision is 0, enabled is false and the policy list is empty."
+        },
+        "queue_bytes": {
+          "$ref": "#/$defs/counter",
+          "description": "Retained queue weight: encoded wire bytes plus 512 bytes of retained overhead per queued record. This is the product's own memory gauge, not payload bytes."
+        },
+        "queue_records": { "$ref": "#/$defs/counter" },
+        "dropped_records": {
+          "$ref": "#/$defs/counter",
+          "description": "Guard-process cumulative dropped mirror records. Not monotonic across a Guard restart."
+        },
+        "policy_count": { "type": "integer", "minimum": 0, "maximum": 32 },
+        "policies": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/policy" }
+        },
+        "destinations": {
+          "type": "array",
+          "maxItems": 0,
+          "description": "Guard does not publish per-destination health; this probe never invents it."
+        },
+        "destinations_note": { "const": "guard_exposes_no_per_destination_status" },
+        "reason_counts_unavailable": { "const": true },
+        "consistency": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mirror_revision_matches_status_before",
+            "mirror_revision_matches_status_after",
+            "mirror_enabled_matches_status",
+            "atomic_snapshot"
+          ],
+          "properties": {
+            "mirror_revision_matches_status_before": { "type": "boolean" },
+            "mirror_revision_matches_status_after": { "type": "boolean" },
+            "mirror_enabled_matches_status": { "type": "boolean" },
+            "atomic_snapshot": { "const": false }
+          }
+        },
+        "last_error_present": { "type": "boolean" },
+        "last_error_class": { "$ref": "#/$defs/last_error_class" },
+        "last_error_os_error": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "last_error_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "last_error_len": { "type": "integer", "minimum": 0, "maximum": 512 }
+      }
+    },
+    "interpretation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "policy_counters",
+        "global_dropped_records",
+        "destinations",
+        "reason_counts",
+        "capture_loss_aggregation",
+        "success_semantics"
+      ],
+      "properties": {
+        "snapshot": { "const": "not_atomic_three_separate_rpcs" },
+        "policy_counters": { "const": "reset_on_each_accepted_apply_revision" },
+        "global_dropped_records": {
+          "const": "per_guard_process_not_monotonic_across_restart"
+        },
+        "destinations": { "const": "not_exposed_by_guard" },
+        "reason_counts": { "const": "not_exposed_by_mirror_status" },
+        "capture_loss_aggregation": { "const": "dropped_events_is_not_sum_of_loss_map" },
+        "success_semantics": { "const": "valid_readonly_sample_not_a_healthy_verdict" }
+      }
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timing", "mirror", "capture"],
+      "properties": {
+        "timing": { "const": "milliseconds" },
+        "mirror": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "applied_revision",
+            "queue_bytes",
+            "queue_records",
+            "emitted_records",
+            "emitted_bytes",
+            "dropped_records",
+            "filtered_records"
+          ],
+          "properties": {
+            "applied_revision": { "const": "guard_applied_mirror_revision" },
+            "queue_bytes": {
+              "const": "retained_queue_bytes_encoded_wire_plus_512_per_record"
+            },
+            "queue_records": { "const": "records" },
+            "emitted_records": { "const": "records" },
+            "emitted_bytes": { "const": "wire_bytes" },
+            "dropped_records": { "const": "records" },
+            "filtered_records": { "const": "records" }
+          }
+        },
+        "capture": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["spool_bytes", "dropped_events", "durable_sequence", "acked_floor", "loss"],
+          "properties": {
+            "spool_bytes": { "const": "bytes" },
+            "dropped_events": { "const": "events" },
+            "durable_sequence": { "const": "records" },
+            "acked_floor": { "const": "records" },
+            "loss": { "const": "events" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "counter": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "last_error_class": {
+      "enum": [
+        "none",
+        "collector_deadline",
+        "collector_io_os_error",
+        "collector_other",
+        "collector_unavailable",
+        "engine_other",
+        "unrecognized"
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_id",
+        "epoch_id",
+        "epoch_present",
+        "spool_epoch_id",
+        "kernel_object_sha256",
+        "kernel_available",
+        "mode",
+        "supported_inspection_modes",
+        "applied_services_revision",
+        "applied_mirror_revision",
+        "mirror_enabled",
+        "capture_durable",
+        "build_version",
+        "spool_bytes",
+        "dropped_events",
+        "durable_sequence",
+        "capture"
+      ],
+      "properties": {
+        "instance_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "epoch_id": {
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?$"
+        },
+        "epoch_present": { "type": "boolean" },
+        "spool_epoch_id": {
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?$"
+        },
+        "kernel_object_sha256": {
+          "type": "string",
+          "pattern": "^([0-9a-fA-F]{64})?$",
+          "description": "Loaded object SHA-256, or empty when the kernel is unavailable. A Guard 'rejected:'/'load_failed:' state is a measurement failure and is never emitted as a digest."
+        },
+        "kernel_available": { "type": "boolean" },
+        "mode": {
+          "const": "observe",
+          "description": "Only OBSERVE is authorised. SHADOW, FAST, STRICT_RESPONSE and UNSPECIFIED are refused with status_unsupported_mode."
+        },
+        "supported_inspection_modes": {
+          "const": ["observe"],
+          "description": "Exactly one entry. The product currently advertises only OBSERVE."
+        },
+        "applied_services_revision": { "$ref": "#/$defs/counter" },
+        "applied_mirror_revision": { "$ref": "#/$defs/counter" },
+        "mirror_enabled": { "type": "boolean" },
+        "capture_durable": { "type": "boolean" },
+        "build_version": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._/+:-]*$"
+        },
+        "spool_bytes": { "$ref": "#/$defs/counter" },
+        "dropped_events": {
+          "$ref": "#/$defs/counter",
+          "description": "Capture loss events as the Guard reports them. This is NOT the sum of the loss map."
+        },
+        "durable_sequence": { "$ref": "#/$defs/counter" },
+        "capture": { "$ref": "#/$defs/capture" }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The GuardCaptureStatus fields not already carried at identity level. Together they project every proto field of the message.",
+      "required": [
+        "halted",
+        "degraded",
+        "acked_floor",
+        "ack_within_durable",
+        "abi_version",
+        "tcx_probe",
+        "cleanup_verified",
+        "spool_path_hash_present",
+        "attachment_count",
+        "loss",
+        "loss_count",
+        "loss_truncated",
+        "loss_omitted_count",
+        "loss_recognized_count",
+        "loss_unrecognized_count",
+        "completeness"
+      ],
+      "properties": {
+        "halted": {
+          "type": "boolean",
+          "description": "A halted capture is a non-zero exit (capture_halted), never a success object."
+        },
+        "degraded": {
+          "type": "boolean",
+          "description": "The Guard sets this for spool degradation, userspace drain loss and kernel loss. Never hidden."
+        },
+        "acked_floor": { "$ref": "#/$defs/counter" },
+        "ack_within_durable": {
+          "type": "boolean",
+          "description": "acked_floor <= durable_sequence as read. The Guard reads the two from separate spool snapshots, so false is an observed non-atomic read, recorded not corrected."
+        },
+        "abi_version": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "tcx_probe": { "enum": ["unspecified", "unsupported", "failed", "ok", "unknown"] },
+        "cleanup_verified": { "type": "boolean" },
+        "spool_path_hash_present": {
+          "type": "boolean",
+          "description": "Presence of the Guard's spool path hash. The value is never published."
+        },
+        "attachment_count": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "loss": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "Bounded loss map. A reason outside the fixed product set keeps its count but publishes only a digest.",
+          "items": { "$ref": "#/$defs/loss_entry" }
+        },
+        "loss_count": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "loss_truncated": {
+          "type": "boolean",
+          "description": "True when the map exceeded 64 entries. Never truncated to zero; omitted entries are counted."
+        },
+        "loss_omitted_count": { "type": "integer", "minimum": 0 },
+        "loss_recognized_count": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "loss_unrecognized_count": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "completeness": { "enum": ["complete_for_scope", "partial"] }
+      }
+    },
+    "loss_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "code_sha256", "count", "recognized"],
+      "properties": {
+        "code": {
+          "type": ["string", "null"],
+          "description": "A fixed product reason code, or null for an unrecognised reason."
+        },
+        "code_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Digest of the raw reason text. Present only when the reason is unrecognised, so no server text is published."
+        },
+        "count": { "$ref": "#/$defs/counter" },
+        "recognized": { "type": "boolean" }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "enabled",
+        "applied_revision",
+        "state",
+        "queue_bytes",
+        "queue_records",
+        "emitted_records",
+        "emitted_bytes",
+        "dropped_records",
+        "filtered_records",
+        "last_error_present",
+        "last_error_class",
+        "last_error_os_error",
+        "last_error_sha256",
+        "last_error_len"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "enabled": { "type": "boolean" },
+        "applied_revision": { "$ref": "#/$defs/counter" },
+        "state": { "enum": ["applied", "pending", "error", "disabled"] },
+        "queue_bytes": {
+          "$ref": "#/$defs/counter",
+          "description": "Retained queue weight for this policy: encoded wire bytes plus 512 bytes of retained overhead per queued record."
+        },
+        "queue_records": { "$ref": "#/$defs/counter" },
+        "emitted_records": { "$ref": "#/$defs/counter" },
+        "emitted_bytes": {
+          "$ref": "#/$defs/counter",
+          "description": "Encoded wire bytes successfully forwarded. Not retained heap bytes."
+        },
+        "dropped_records": {
+          "$ref": "#/$defs/counter",
+          "description": "Per-policy dropped records since the last accepted apply revision."
+        },
+        "filtered_records": {
+          "$ref": "#/$defs/counter",
+          "description": "Records filtered before enqueue: origin-mirrored, self-capture, policy-disabled, not-selected and duplicate observation. The wire exposes only this aggregate."
+        },
+        "last_error_present": { "type": "boolean" },
+        "last_error_class": { "$ref": "#/$defs/last_error_class" },
+        "last_error_os_error": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "last_error_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "last_error_len": { "type": "integer", "minimum": 0, "maximum": 512 }
+      }
+    }
+  }
+}

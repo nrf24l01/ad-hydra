@@ -1,0 +1,330 @@
+syntax = "proto3";
+
+package hydra.guard.v1;
+
+// Guard-only operations. The canonical Proxy contract stays
+// `hydra/proxy/v1/proxy.proto`; this file imports it and **reuses** its common
+// wire types (`Actor`, `ServiceConfig`, `ApplyResult`, `EventBatch`,
+// `AckCaptureRequest/Reply`, `GetFlowHistory*`, `GetCaptureBody*`,
+// `Transport`, `Direction`, `InspectionMode`) instead of cloning or renumbering
+// them. Only genuinely new Guard operations and Guard-specific messages live
+// here.
+//
+// Transport: one protected Unix domain socket per data plane
+// (`/run/hydra-guard/guard.sock`). The Guard authenticates the local Core
+// process by socket ownership/mode; actor fields are attribution, never
+// credentials. The browser never reaches this socket.
+//
+// Honesty rules encoded in the contract:
+//   * `applied_revision` in `GuardStatus` is what the Guard actually applied,
+//     never what Core desired. A rejected snapshot leaves the previous working
+//     revision in place and reports `ApplyResult.applied = false` with a
+//     structured `error_code`.
+//   * capture health (`durable`, loss counters, coverage) is separate from the
+//     applied configuration revision and from any verdict.
+//   * `STRICT_RESPONSE` is carried so an operator intent can be rejected
+//     explicitly; `supported_inspection_modes` never advertises it.
+import "google/protobuf/timestamp.proto";
+import "hydra/proxy/v1/proxy.proto";
+
+service GuardControl {
+  // Live, honest status of this Guard process and its kernel attachments.
+  rpc GetStatus(GuardStatusRequest) returns (GuardStatus);
+  // Replace the desired service snapshot. The request reuses the proxy service
+  // shape (including the additive `ServiceConfig.backend` field 11) so one
+  // snapshot type describes both data planes.
+  rpc ApplyServiceSnapshot(hydra.proxy.v1.ApplyServiceSnapshotRequest) returns (hydra.proxy.v1.ApplyResult);
+  // Replace the desired mirror snapshot (diagnostics only, default off).
+  rpc ApplyMirrorSnapshot(MirrorApplyRequest) returns (hydra.proxy.v1.ApplyResult);
+  // Applied mirror revision plus bounded per-policy counters.
+  rpc GetMirrorStatus(MirrorStatusRequest) returns (MirrorStatus);
+  // Advance the durable capture ACK watermark. Core sends this only after its
+  // SQLite commit for that sequence. `proxy_epoch_id` is the *source* epoch
+  // (historical proxy field name, deliberately not renumbered).
+  rpc AckCapture(hydra.proxy.v1.AckCaptureRequest) returns (hydra.proxy.v1.AckCaptureReply);
+}
+
+service GuardTelemetry {
+  // Bounded, lossy parsed events only; no raw packet stream. The request is the
+  // proxy request type: `spool_epoch_id` is the Guard source epoch and
+  // `after_sequence` the durable cursor Core committed.
+  rpc StreamTelemetry(hydra.proxy.v1.StreamTelemetryRequest) returns (stream hydra.proxy.v1.EventBatch);
+}
+
+service GuardDiagnostics {
+  // On-demand bounded reads of retained flows and committed raw prefixes.
+  // Both reuse the canonical proxy messages; there is no path or store id in a
+  // request and no full-body response.
+  rpc GetFlowHistory(hydra.proxy.v1.GetFlowHistoryRequest) returns (hydra.proxy.v1.GetFlowHistoryReply);
+  rpc GetCaptureBody(hydra.proxy.v1.GetCaptureBodyRequest) returns (hydra.proxy.v1.GetCaptureBodyReply);
+}
+
+message GuardStatusRequest {}
+
+// Result of the TCX capability probe. Guard creates and immediately drops a TCX
+// link on the target interface before any real attachment, so an unprobeable
+// kernel is refused instead of falling back to a persistent netlink filter.
+enum TcxProbeState {
+  TCX_PROBE_STATE_UNSPECIFIED = 0;
+  TCX_PROBE_STATE_UNSUPPORTED = 1;   // kernel/toolchain cannot attach TCX
+  TCX_PROBE_STATE_FAILED = 2;        // probe attempted and failed
+  TCX_PROBE_STATE_OK = 3;            // probe succeeded on this host
+}
+
+enum AttachmentState {
+  ATTACHMENT_STATE_UNSPECIFIED = 0;
+  ATTACHMENT_STATE_DETACHED = 1;
+  ATTACHMENT_STATE_ATTACHED = 2;
+  ATTACHMENT_STATE_FAILED = 3;
+}
+
+// One fd-owned TCX link pair for one configured interface.
+message GuardAttachment {
+  string interface = 1;
+  AttachmentState ingress = 2;
+  AttachmentState egress = 3;
+  // Diagnostic only. The link is never pinned; `cleanup_verified` is the
+  // independently measured SIGKILL-detachment result, never inferred.
+  bool pinned = 4;
+}
+
+// Bounded capture health. All counters are measurements of this process.
+message GuardCaptureStatus {
+  bool durable = 1;
+  string spool_epoch_id = 2;
+  uint64 durable_sequence = 3;
+  uint64 acked_floor = 4;
+  bool degraded = 5;
+  bool halted = 6;
+  // SHA-256 of the canonical spool path; the path itself is never published.
+  string spool_path_hash = 7;
+  uint64 spool_bytes = 8;
+  // Kernel/userspace ABI version and the loaded object digest, so a mismatched
+  // pair is visible instead of assumed.
+  uint32 abi_version = 9;
+  string kernel_object_sha256 = 10;
+  TcxProbeState tcx_probe = 11;
+  bool cleanup_verified = 12;
+  repeated GuardAttachment attachments = 13;
+  // Loss counters by reason (admission, reserve, decode, truncation, gap...).
+  map<string, uint64> loss = 14;
+  uint64 dropped_events = 15;
+}
+
+message GuardStatus {
+  string instance_id = 1;
+  string epoch_id = 2;
+  google.protobuf.Timestamp started_at = 3;
+  // Applied configuration revisions. `applied_mirror_revision` is 0 until a
+  // mirror snapshot is actually accepted.
+  uint64 applied_services_revision = 4;
+  uint64 applied_mirror_revision = 5;
+  // Modes this build can actually honour. STRICT_RESPONSE is never listed until
+  // its acceptance gates pass.
+  repeated hydra.proxy.v1.InspectionMode supported_inspection_modes = 6;
+  bool kernel_available = 7;
+  GuardCaptureStatus capture = 8;
+  uint64 active_flows = 9;
+  uint64 rejected_flows = 10;
+  uint64 dropped_telemetry_events = 11;
+  string last_error = 12;
+  // Mirroring is diagnostics only and independently enabled; this is the
+  // applied toggle state, not the policy revision.
+  bool mirror_enabled = 13;
+  string build_version = 14;
+}
+
+// ---------------------------------------------------------------------------
+// Mirror control. Core owns policy, validation, revisions, actor attribution
+// and audit. Guard owns queues, workers, collector connections and archive
+// bytes. These messages are Guard-specific: the proxy contract has no mirror
+// surface and must not grow one.
+// ---------------------------------------------------------------------------
+
+enum MirrorActorKind {
+  MIRROR_ACTOR_KIND_UNSPECIFIED = 0;
+  MIRROR_ACTOR_KIND_USER = 1;
+  MIRROR_ACTOR_KIND_LOCAL_CLI = 2;
+  MIRROR_ACTOR_KIND_SYSTEM = 3;
+}
+
+// Attribution only; never read from an HTTP body and never authorises anything.
+message MirrorActor {
+  MirrorActorKind kind = 1;
+  string id = 2;
+}
+
+enum MirrorCaptureLevel {
+  MIRROR_CAPTURE_LEVEL_UNSPECIFIED = 0;
+  MIRROR_CAPTURE_LEVEL_METADATA_ONLY = 1;
+  MIRROR_CAPTURE_LEVEL_PREVIEW = 2;
+  MIRROR_CAPTURE_LEVEL_FULL_FRAME = 3;
+}
+
+// Payload handling. `metadata_only` is the default and the only always-safe
+// mode; the other two are bounded, explicit exposure.
+message MirrorRedaction {
+  oneof kind {
+    bool metadata_only = 1;
+    uint32 captured_prefix_max_bytes = 2;
+    bool raw_captured = 3;
+  }
+}
+
+// Literal predicates only. An unknown predicate cannot be expressed, so it can
+// never be silently widened to "match everything".
+message MirrorSelection {
+  repeated string service_ids = 1;
+  repeated hydra.proxy.v1.Direction directions = 2;
+  // Absent means "any transport".
+  hydra.proxy.v1.Transport transport = 3;
+  repeated uint32 local_ports = 4;
+  repeated uint32 remote_ports = 5;
+}
+
+message MirrorPolicyLimits {
+  uint64 queue_bytes = 1;
+  uint32 queue_records = 2;
+  uint64 retention_bytes = 3;
+  uint32 retention_records = 4;
+  uint64 retention_ms = 5;
+  uint32 connect_timeout_ms = 6;
+  uint32 write_timeout_ms = 7;
+  uint32 drain_timeout_ms = 8;
+}
+
+message MirrorPolicySpec {
+  string name = 1;
+  bool enabled = 2;
+  MirrorSelection selection = 3;
+  MirrorCaptureLevel capture_level = 4;
+  MirrorRedaction redaction = 5;
+  // Destination resource id. Never an endpoint and never a filesystem path.
+  string destination_id = 6;
+  MirrorPolicyLimits limits = 7;
+}
+
+message MirrorPolicy {
+  string id = 1;
+  MirrorPolicySpec spec = 2;
+  uint64 desired_revision = 3;
+  // Set only from a real Guard acknowledgement.
+  optional uint64 applied_revision = 4;
+  // Core-owned audited opt-in for raw capture; never client input.
+  bool raw_content_approved = 5;
+  MirrorActor created_by = 6;
+  MirrorActor updated_by = 7;
+  uint64 created_at_ms = 8;
+  uint64 updated_at_ms = 9;
+}
+
+message MirrorDestinationKind {
+  oneof kind {
+    // Managed archive UUID under the data plane's private root; never a path.
+    string managed_archive_id = 1;
+    // Operator-approved collector identity from the global allowlist.
+    string approved_collector_id = 2;
+  }
+}
+
+message MirrorDestination {
+  string id = 1;
+  string name = 2;
+  MirrorDestinationKind kind = 3;
+  bool enabled = 4;
+  // Credential lookup reference (`env:NAME`), never key material.
+  optional string credential_ref = 5;
+  MirrorActor owner = 6;
+  uint64 created_at_ms = 7;
+  uint64 updated_at_ms = 8;
+}
+
+message CollectorEndpoint {
+  oneof kind {
+    string unix_path = 1;
+    string tcp_address = 2;
+  }
+}
+
+message CollectorAuth {
+  oneof kind {
+    // Local Unix socket authenticated by the managed socket's owner/mode.
+    UnixLocalSocketAuth unix_local_socket = 1;
+    // Modelled only; the first release rejects it instead of inventing crypto.
+    HmacSharedSecretAuth hmac_shared_secret = 2;
+    // Explicit lab-only, unauthenticated loopback; metadata-only records only.
+    bool lab_no_auth = 3;
+  }
+}
+
+message UnixLocalSocketAuth {
+  optional uint32 expected_uid = 1;
+}
+
+message HmacSharedSecretAuth {
+  string credential_ref = 1;
+}
+
+message ApprovedCollector {
+  string collector_id = 1;
+  CollectorEndpoint endpoint = 2;
+  CollectorAuth auth = 3;
+  bool enabled = 4;
+}
+
+// Operator-approved collectors. A snapshot can narrow this list but never widen
+// the Guard's locally trusted allowlist.
+message ApprovedCollectorAllowlist {
+  bool lab_mode = 1;
+  repeated ApprovedCollector collectors = 2;
+}
+
+message MirrorSnapshot {
+  uint64 revision = 1;
+  repeated MirrorPolicy policies = 2;
+  repeated MirrorDestination destinations = 3;
+  ApprovedCollectorAllowlist allowlist = 4;
+}
+
+message MirrorApplyRequest {
+  // Must equal `snapshot.revision`; both must be at least 1.
+  uint64 revision = 1;
+  string request_id = 2;
+  hydra.proxy.v1.Actor actor = 3;
+  MirrorSnapshot snapshot = 4;
+}
+
+message MirrorStatusRequest {}
+
+message MirrorPolicyStatus {
+  string id = 1;
+  bool enabled = 2;
+  uint64 applied_revision = 3;
+  // applied | pending | error | disabled
+  string state = 4;
+  uint64 queue_bytes = 5;
+  uint64 queue_records = 6;
+  uint64 emitted_records = 7;
+  uint64 emitted_bytes = 8;
+  uint64 dropped_records = 9;
+  uint64 filtered_records = 10;
+  string last_error = 11;
+}
+
+message MirrorDestinationStatus {
+  string id = 1;
+  // healthy | unavailable | disabled | unauthenticated
+  string state = 2;
+  string last_error = 3;
+}
+
+message MirrorStatus {
+  uint64 applied_revision = 1;
+  bool enabled = 2;
+  repeated MirrorPolicyStatus policies = 3;
+  repeated MirrorDestinationStatus destinations = 4;
+  uint64 queue_bytes = 5;
+  uint64 queue_records = 6;
+  uint64 dropped_records = 7;
+  string last_error = 8;
+}

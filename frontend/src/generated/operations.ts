@@ -24,9 +24,17 @@ export const operations = {
     "method": "POST",
     "path": "/api/v1/flags"
   },
+  "create_destination": {
+    "method": "POST",
+    "path": "/api/v1/mirroring/destinations"
+  },
   "create_filter": {
     "method": "POST",
     "path": "/api/v1/filters"
+  },
+  "create_policy": {
+    "method": "POST",
+    "path": "/api/v1/mirroring/policies"
   },
   "create_service": {
     "method": "POST",
@@ -44,6 +52,10 @@ export const operations = {
     "method": "DELETE",
     "path": "/api/v1/protocols/activations/{service_id}"
   },
+  "delete_destination": {
+    "method": "DELETE",
+    "path": "/api/v1/mirroring/destinations/{id}"
+  },
   "delete_exploit": {
     "method": "DELETE",
     "path": "/api/v1/farm/exploits/{id}"
@@ -51,6 +63,10 @@ export const operations = {
   "delete_filter": {
     "method": "DELETE",
     "path": "/api/v1/filters/{id}"
+  },
+  "delete_policy": {
+    "method": "DELETE",
+    "path": "/api/v1/mirroring/policies/{id}"
   },
   "delete_request_checker_program": {
     "method": "DELETE",
@@ -164,9 +180,25 @@ export const operations = {
     "method": "GET",
     "path": "/api/v1/filters/{id}"
   },
+  "guard_status": {
+    "method": "GET",
+    "path": "/api/v1/system/guard"
+  },
+  "history": {
+    "method": "GET",
+    "path": "/api/v1/mirroring/history"
+  },
   "list": {
     "method": "GET",
     "path": "/api/v1/protocols"
+  },
+  "list_destinations": {
+    "method": "GET",
+    "path": "/api/v1/mirroring/destinations"
+  },
+  "list_policies": {
+    "method": "GET",
+    "path": "/api/v1/mirroring/policies"
   },
   "list_request_checker_programs": {
     "method": "GET",
@@ -220,6 +252,10 @@ export const operations = {
     "method": "PUT",
     "path": "/api/v1/filters/request-checkers/programs/{program_id}"
   },
+  "raw_approval": {
+    "method": "POST",
+    "path": "/api/v1/mirroring/policies/{id}/raw-approval"
+  },
   "refresh": {
     "method": "POST",
     "path": "/api/v1/auth/refresh"
@@ -267,6 +303,10 @@ export const operations = {
   "settings": {
     "method": "GET",
     "path": "/api/v1/system/settings"
+  },
+  "status": {
+    "method": "GET",
+    "path": "/api/v1/mirroring/status"
   },
   "stream": {
     "method": "GET",
@@ -316,6 +356,10 @@ export const operations = {
     "method": "POST",
     "path": "/api/v1/protocols/{id}/{version}/test"
   },
+  "toggle_policy": {
+    "method": "POST",
+    "path": "/api/v1/mirroring/policies/{id}/toggle"
+  },
   "traffic_capture_body": {
     "method": "GET",
     "path": "/api/v1/traffic/messages/{id}/body"
@@ -324,9 +368,17 @@ export const operations = {
     "method": "POST",
     "path": "/api/v1/flags/{id}/triage"
   },
+  "update_destination": {
+    "method": "PUT",
+    "path": "/api/v1/mirroring/destinations/{id}"
+  },
   "update_filter": {
     "method": "PATCH",
     "path": "/api/v1/filters/{id}"
+  },
+  "update_policy": {
+    "method": "PUT",
+    "path": "/api/v1/mirroring/policies/{id}"
   },
   "update_request_checker_settings": {
     "method": "PUT",

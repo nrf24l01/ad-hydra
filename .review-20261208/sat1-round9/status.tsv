@@ -1,0 +1,33 @@
+phase	gate	result	reason
+preflight	sat_artifacts_unchanged	PASS	executed Core/Guard + object/probe/config hashed; identity record pinned to e73ff88197ba6039c90bf64d7777024283778c7c02196688077079442a2f4903 and bound to the approved review
+preflight	sat_bounds_scope	PASS	2 GiB / 0-swap / 200% cgroup scope verified
+preflight	sat_case_id	PASS	case=spool_cap
+preflight	sat_scope_attestation	PASS	private root-owned guard-resilience attestation accepted
+preflight	sat_network_isolated	PASS	vrd27e0bea-s/vrd27e0bea-c on 10.213.77.0/30
+postflight	artifacts_unchanged_after	FAIL	an artifact or executed identity changed
+postflight	no_bpf_pin_created	PASS	/sys/fs/bpf pin count unchanged (0)
+postflight	no_stale_lab_mount	PASS	no lab path in the mount table
+postflight	netns_dir_cleanup	FAIL	refusing to unmount /run/netns (tracked=0 other=0 id_ok=0 fstype=tmpfs empty=1)
+postflight	owned_resources_released	FAIL	an owned process or netns survived
+postflight	host_attestation_operator	NOT RUN	pending external operator attestation; run finalize after an independent host measurement
+saturation	sat_case_transport_udp	NOT RUN	the producer recorded no result for this gate
+saturation	sat_config_tiny_budget	NOT RUN	the producer recorded no result for this gate
+saturation	sat_config_check_ok	NOT RUN	the producer recorded no result for this gate
+saturation	sat_guard_ready	NOT RUN	the producer recorded no result for this gate
+saturation	sat_core_not_consuming_during_burst	NOT RUN	the producer recorded no result for this gate
+saturation	sat_fixture_bounded	NOT RUN	the producer recorded no result for this gate
+saturation	sat_service_bytes_unchanged	NOT RUN	the producer recorded no result for this gate
+saturation	sat_guard_capturing_without_core	NOT RUN	the producer recorded no result for this gate
+saturation	sat_spool_pressure_observed	NOT RUN	the producer recorded no result for this gate
+saturation	sat_loss_reported	NOT RUN	the producer recorded no result for this gate
+saturation	sat_spool_bytes_bounded	NOT RUN	the producer recorded no result for this gate
+saturation	sat_no_oom	NOT RUN	the producer recorded no result for this gate
+saturation	sat_core_drains_after_burst	NOT RUN	the producer recorded no result for this gate
+saturation	sat_ack_within_durable	NOT RUN	the producer recorded no result for this gate
+saturation	sat_no_semantic_hole	NOT RUN	the producer recorded no result for this gate
+saturation	sat_no_duplicate_rows	NOT RUN	the producer recorded no result for this gate
+saturation	sat_capture_source_identity	NOT RUN	the producer recorded no result for this gate
+saturation	sat_loss_counters_monotonic	NOT RUN	the producer recorded no result for this gate
+saturation	sat_recovery_capture	NOT RUN	the producer recorded no result for this gate
+saturation	sat_out_of_scope_untouched	NOT RUN	the producer recorded no result for this gate
+saturation	sat_no_forward_loss_in_observe	NOT RUN	the producer recorded no result for this gate

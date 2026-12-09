@@ -1,0 +1,39 @@
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/../red_exec_tests.py", line 46, in <module>
+    fn()
+    ~~^^
+TypeError: guard_launch_argv() got an unexpected keyword argument 'lab_root'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/../red_exec_tests.py", line 46, in <module>
+    fn()
+    ~~^^
+AttributeError: module 'uid_config' has no attribute 'exec_shim_path'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/../red_exec_tests.py", line 46, in <module>
+    fn()
+    ~~^^
+TypeError: core_launch_argv() got an unexpected keyword argument 'lab_root'
+Traceback (most recent call last):
+  File "/tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/../red_exec_tests.py", line 46, in <module>
+    fn()
+    ~~^^
+TypeError: fixture_launch_argv() got an unexpected keyword argument 'lab_root'
+## implementation under test: /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/uid_config.py
+## test module:               /tmp/opencode/guard-identity-harness-20261205/fix-round8/red/newtests-vs-old/test_uid.py
+RED  test_launch_argv: raised
+RED  test_launch_argv_capability_verified: raised
+RED  test_core_argv_group_semantics: raised
+RED  test_fixture_launch_argv: raised
+FAIL exec verdict: a live CAP_DAC_OVERRIDE at the exec decision fails: got True, want False
+FAIL exec verdict: the leak names CAP_DAC_OVERRIDE
+FAIL exec verdict: a non-empty bounding set at the exec decision fails: got True, want False
+FAIL exec verdict: an unverified mechanism fails closed: got True, want False
+FAIL exec verdict: the unverified reason is surfaced
+FAIL exec verdict: a missing pre-exec record is a failure: got True, want False
+FAIL exec verdict: a pre-exec uid that differs from the role is a failure: got True, want False
+FAIL exec verdict: ENOENT is not a permission denial: got True, want False
+FAIL exec verdict: a shim verification failure is never a denial: got True, want False
+FAIL exec verdict: a missing target is not a permission denial: got True, want False
+RED  test_exec_stage_decisions: 10 expectation(s) failed
+
+RED: 5 of 5 exec-stage test functions fail on the round-7 sources

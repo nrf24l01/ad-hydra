@@ -1,0 +1,318 @@
+//! Focused unit tests for the Core-side Guard adapter.
+//!
+//! These are pure: no Guard process, no socket, no kernel. They pin the two contracts that matter
+//! most — a Guard request carries only Guard services at the shared revision, and an unreachable
+//! Guard is recorded honestly (never as an applied/connected backend).
+
+use super::*;
+use crate::infrastructure::db::Database;
+use hydra_domain::{Backend, BackendKind, GuardBackend, InspectionMode, Service, ServiceSnapshot};
+
+async fn database() -> (std::path::PathBuf, Database) {
+    let directory = std::env::temp_dir().join(format!("hydra-guard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db = Database::open(directory.join("db")).await.unwrap();
+    (directory, db)
+}
+
+/// A database with the traffic schema (capture_ack/capture_source) the source-selection test needs.
+async fn traffic_database() -> (std::path::PathBuf, Database) {
+    let (directory, db) = database().await;
+    for (version, migration) in [
+        (
+            28,
+            include_str!("../../../../../migrations/0028_capture_spool_state.sql"),
+        ),
+        (
+            31,
+            include_str!("../../../../../migrations/0031_capture_source.sql"),
+        ),
+    ] {
+        db.migrate(version, migration).await.unwrap();
+    }
+    (directory, db)
+}
+
+fn guard_service(id: &str) -> Service {
+    Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            service_ports: vec![8080],
+            inspection_mode: Some(InspectionMode::Observe),
+            on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+        }),
+        forwarding: None,
+        tls: None,
+        id: id.into(),
+        transport: hydra_domain::Transport::Tcp,
+        listen_address: None,
+        upstream_address: None,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+    }
+}
+
+fn proxy_service(id: &str) -> Service {
+    Service {
+        backend: Backend::default(),
+        forwarding: None,
+        tls: None,
+        id: id.into(),
+        transport: hydra_domain::Transport::Tcp,
+        listen_address: Some("127.0.0.1:2001".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:2002".parse().unwrap()),
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+    }
+}
+
+#[test]
+fn guard_request_carries_only_guard_services_at_the_shared_revision() {
+    let snapshot = ServiceSnapshot {
+        revision: 42,
+        services: vec![proxy_service("p1"), guard_service("g1")],
+    };
+    let request = guard_request(&snapshot);
+    assert_eq!(request.revision, 42, "the shared revision is preserved");
+    assert_eq!(request.services.len(), 1, "the proxy service is excluded");
+    assert_eq!(request.services[0].id, "g1");
+    assert!(
+        request.services[0].listen_address.is_empty(),
+        "a guard service has no proxy listener"
+    );
+}
+
+#[test]
+fn guard_request_is_empty_when_no_guard_service_is_configured() {
+    let snapshot = ServiceSnapshot {
+        revision: 3,
+        services: vec![proxy_service("p1")],
+    };
+    let request = guard_request(&snapshot);
+    assert!(request.services.is_empty());
+    assert_eq!(request.revision, 3, "still names the revision to apply");
+}
+
+#[test]
+fn an_absent_guard_is_never_recorded_as_connected() {
+    // Probe a path that does not exist: the honest result is `None`, not a fabricated source.
+    let missing = std::env::temp_dir().join(format!("no-guard-{}", uuid::Uuid::new_v4()));
+    let result = futures_lite_block_on(probe(&missing)).unwrap();
+    assert!(result.is_none(), "an absent Guard socket is not installed");
+}
+
+/// Minimal blocking helper so this test module needs no extra runtime dependency.
+fn futures_lite_block_on<T: std::future::Future>(future: T) -> T::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[tokio::test]
+async fn unreachable_guard_with_a_guard_service_records_a_failure_not_an_apply() {
+    let (_dir, db) = database().await;
+    let registry = crate::infrastructure::backends::Registry::new(db.clone())
+        .await
+        .unwrap();
+    // No Guard row exists yet (the registry may hold only the proxy row).
+    assert!(
+        registry
+            .status()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.kind != BackendKind::Guard)
+    );
+
+    let outcome = crate::infrastructure::backends::record_desired_failure(
+        &db,
+        BackendKind::Guard,
+        7,
+        "guard backend is not connected",
+    )
+    .await;
+    assert_eq!(
+        outcome.applied_revision, 0,
+        "no applied revision is invented"
+    );
+
+    let status = registry.status().await.unwrap();
+    let guard = status
+        .iter()
+        .find(|row| row.kind == BackendKind::Guard)
+        .expect("a configured Guard service records its desired state");
+    assert_eq!(guard.desired_revision, 7);
+    assert_eq!(guard.applied_revision, 0);
+    assert!(!guard.connected, "an unreachable Guard is not connected");
+    assert!(
+        guard
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not connected")
+    );
+}
+
+#[tokio::test]
+async fn a_live_guard_apply_advances_applied_and_records_the_instance() {
+    let (_dir, db) = database().await;
+    let registry = crate::infrastructure::backends::Registry::new(db.clone())
+        .await
+        .unwrap();
+    let outcome = crate::infrastructure::backends::record_applied(
+        &db,
+        BackendKind::Guard,
+        11,
+        "guard-instance-1",
+    )
+    .await;
+    assert_eq!(outcome.applied_revision, 11);
+    let status = registry.status().await.unwrap();
+    let guard = status
+        .iter()
+        .find(|row| row.kind == BackendKind::Guard)
+        .unwrap();
+    assert_eq!(guard.desired_revision, 11);
+    assert_eq!(guard.applied_revision, 11);
+    assert!(guard.connected);
+    assert!(guard.last_error.is_none());
+}
+
+#[test]
+fn default_socket_matches_the_deployment_convention() {
+    assert_eq!(
+        default_socket(),
+        std::path::PathBuf::from("/run/hydra-guard/guard.sock")
+    );
+}
+
+#[tokio::test]
+async fn source_epochs_are_selected_per_backend() {
+    // Two producers committed to different epochs: each backend resumes from its own cursor.
+    let (directory, db) = traffic_database().await;
+    let _registry = crate::infrastructure::backends::Registry::new(db.clone())
+        .await
+        .unwrap();
+    // Directly seed two capture_ack rows and their sources (the durable commit path writes
+    // these; here we prove the read selection, not the write).
+    db.run(|db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) VALUES('proxy-epoch',10,1),('guard-epoch',20,2)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO capture_source(epoch,backend_kind,instance_id,first_seen_ms,last_seen_ms) VALUES('proxy-epoch','proxy','',1,1),('guard-epoch','guard','g',2,2)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let crypto = crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap();
+    let traffic = crate::modules::traffic::Traffic::open(crate::modules::auth::AuthState::new(
+        db.clone(),
+        crypto,
+        "https://hydra.test".into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        traffic.capture_epoch_for(BackendKind::Proxy).await.unwrap(),
+        Some("proxy-epoch".into())
+    );
+    assert_eq!(
+        traffic.capture_epoch_for(BackendKind::Guard).await.unwrap(),
+        Some("guard-epoch".into())
+    );
+    // The legacy no-argument accessor keeps its proxy meaning.
+    assert_eq!(
+        traffic.capture_epoch().await.unwrap(),
+        Some("proxy-epoch".into())
+    );
+}
+
+#[tokio::test]
+async fn capture_source_backfills_old_epochs_as_proxy_and_is_empty_on_fresh_install() {
+    // Fresh install: the migration creates an empty table (no fabricated source).
+    let (_fresh_dir, fresh) = traffic_database().await;
+    let fresh_count: i64 = fresh
+        .run(|db| Ok(db.query_row("SELECT COUNT(*) FROM capture_source", [], |row| row.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(fresh_count, 0, "a fresh install has no source rows yet");
+
+    // An existing installation: run the pre-M2 capture schema, seed a committed epoch, then run
+    // 0031 and prove the epoch backfills as `proxy` without data loss.
+    let (_old_dir, db) = database().await;
+    db.migrate(
+        28,
+        include_str!("../../../../../migrations/0028_capture_spool_state.sql"),
+    )
+    .await
+    .unwrap();
+    db.run(|db| {
+        db.execute(
+            "INSERT INTO capture_ack(spool_epoch_id,last_committed_sequence,updated_ms) VALUES('legacy-epoch',77,1000)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.migrate(
+        31,
+        include_str!("../../../../../migrations/0031_capture_source.sql"),
+    )
+    .await
+    .unwrap();
+    let (kind, instance, last): (String, String, i64) = db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT backend_kind,instance_id,last_seen_ms FROM capture_source WHERE epoch='legacy-epoch'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kind, "proxy", "old epochs backfill as proxy-backed");
+    assert_eq!(instance, "");
+    assert_eq!(last, 1000);
+}
+
+/// R9 — a fresh/empty mirror configuration has a stable global revision and needs exactly one apply
+/// (no per-tick churn; review m2).
+#[tokio::test]
+async fn empty_mirror_config_has_a_stable_revision_and_needs_one_apply() {
+    let (_dir, db) = database().await;
+    let repository = crate::modules::mirroring::repository::Repository::open(db)
+        .await
+        .unwrap();
+    let first = repository.revision().await.unwrap();
+    let second = repository.revision().await.unwrap();
+    assert_eq!(first.desired, 1, "fresh config starts at a valid revision");
+    assert_eq!(
+        second.desired, first.desired,
+        "the global revision is stable across reads (no wall-clock/churn)"
+    );
+    assert_eq!(first.applied, 0);
+    // One apply is needed until acknowledged, then none.
+    assert!(crate::infrastructure::guard_client::reconcile::needs_apply(
+        first.applied,
+        first.desired
+    ));
+    assert!(!crate::infrastructure::guard_client::reconcile::needs_apply(1, 1));
+}

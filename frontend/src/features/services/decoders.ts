@@ -18,13 +18,15 @@ export function decoderLabel(service:{id:string;protocol_id:string},catalog:Deco
  return active&&!active.applied?`${label} · ${active.error||'pending'}`:label
 }
 type Saved = { id?:string; services:{revision:number;services:({id:string}&Omit<ServiceInput,'expected_revision'>)[]} }
-export async function saveWithDecoder(input:ServiceInput,id:string|undefined,choice:string,catalog:DecoderCatalog,onSaved:(id:string,revision:number)=>void) {
+export async function saveWithDecoder(input:ServiceInput,id:string|undefined,choice:string,catalog:DecoderCatalog,onSaved:(id:string,revision:number)=>void,options:{activate?:boolean}={}) {
  const custom=catalog.items.find(item=>decoderValue(item.id,item.version)===choice&&item.state==='installed')
  if(!custom&&!builtins.some(item=>item.value===choice))throw new Error('Select an installed decoder from the list')
+ if(custom&&options.activate===false)throw new Error('WASM decoder activation is a Proxy-only control. Choose a built-in decoder for this service.')
  const saved=await api<Saved>(`/services${id?'/'+encodeURIComponent(id):''}`,id?'PATCH':'POST',{...input,protocol_id:custom?'raw':choice})
  const service=saved.services.services.find(item=>item.id===(id??saved.id))
  if(!service)throw new Error('Service saved; refresh Services to check its state')
  onSaved(service.id,saved.services.revision)
+ if(options.activate===false)return
  try {
  const current=await api<DecoderCatalog>('/protocols')
  const active=current.activations.find(item=>item.service_id===service.id)

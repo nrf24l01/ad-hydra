@@ -1,0 +1,32 @@
+{
+  "case": "spool_cap",
+  "inconclusive": true,
+  "ok": false,
+  "problems": [
+    "gate sat_case_transport_udp is NOT RUN",
+    "gate sat_config_tiny_budget is NOT RUN",
+    "gate sat_config_check_ok is NOT RUN",
+    "gate sat_guard_ready is NOT RUN",
+    "gate sat_core_not_consuming_during_burst is NOT RUN",
+    "gate sat_fixture_bounded is NOT RUN",
+    "gate sat_service_bytes_unchanged is NOT RUN",
+    "gate sat_guard_capturing_without_core is NOT RUN",
+    "gate sat_spool_pressure_observed is NOT RUN",
+    "gate sat_loss_reported is NOT RUN",
+    "gate sat_spool_bytes_bounded is NOT RUN",
+    "gate sat_no_oom is NOT RUN",
+    "gate sat_core_drains_after_burst is NOT RUN",
+    "gate sat_ack_within_durable is NOT RUN",
+    "gate sat_no_semantic_hole is NOT RUN",
+    "gate sat_no_duplicate_rows is NOT RUN",
+    "gate sat_capture_source_identity is NOT RUN",
+    "gate sat_loss_counters_monotonic is NOT RUN",
+    "gate sat_recovery_capture is NOT RUN",
+    "gate sat_out_of_scope_untouched is NOT RUN",
+    "gate sat_no_forward_loss_in_observe is NOT RUN",
+    "gate owned_resources_released is FAIL",
+    "gate netns_dir_cleanup is FAIL",
+    "gate artifacts_unchanged_after is FAIL",
+    "attestation unreadable: [Errno 2] No such file or directory: '/root/hydra-guard-resilience-20261208T201500Z-4f7c2a91/attestation.json'"
+  ]
+}

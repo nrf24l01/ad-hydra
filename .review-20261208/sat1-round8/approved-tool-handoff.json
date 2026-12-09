@@ -1,0 +1,78 @@
+{
+  "approval": {
+    "approval_scope": "component/tool-level only: the exact binary below, for a bounded read-only GuardControl/GetStatus smoke",
+    "approved_by": "independent rebuild review 1142a1f4..., recorded here as a durable bookkeeping copy",
+    "forbidden_claims": [
+      "SAT-1 spool_cap run or PASS",
+      "saturation or loss-series PASS",
+      "loss monotonicity or pre-Consumer reset survival",
+      "dropped_events PASS",
+      "capture consumer, mirror, Proxy or mixed three-process",
+      "whole-product or release readiness",
+      "probe T2 as a joined loss-series point",
+      "distinct-UID (TB-05) or inode-TOCTOU guarantee"
+    ],
+    "fresh_review_performed_by_this_task": false,
+    "independent_review_not_self_asserted": true,
+    "not_a_getstatus_execution_pass": true,
+    "not_a_release_approval": true,
+    "not_a_runtime_pass": true,
+    "not_a_sat1_approval": true,
+    "note": "this task performed artifact bookkeeping only; it did not review, build, test or execute anything",
+    "self_approval": false,
+    "verdict": "APPROVE_PROBE_FOR_BOUNDED_GETSTATUS_TEST"
+  },
+  "bookkeeping_only": true,
+  "component": {
+    "durable_path": "/var/tmp/hydra-pinned-20261208/bin/guard-status-probe",
+    "kind": "standalone test-only operator tool; not a product command; not a root workspace member",
+    "mode": "0755",
+    "name": "guard-status-probe",
+    "protocol_version": "guard-status-probe/1",
+    "rpc_surface": "GuardControl/GetStatus only (read-only); per independent review 1142a1f4...",
+    "sha256": "9178105a190b3f723a8ae2cfc00934ac2790bad31c2e08265689d47bdc0fbeb0",
+    "size_bytes": 1767072,
+    "source_path_copied_from": "/tmp/opencode/guard-status-probe-rebuild-20261208/bin/guard-status-probe"
+  },
+  "created_utc": "2026-12-08T18:20:00Z",
+  "created_utc_source": "environment UTC date at authoring time on the build host; not a build timestamp",
+  "durable_store": {
+    "authority": "this store is the durable authority for these inputs; /tmp copies are disposable",
+    "manifest": "/var/tmp/hydra-pinned-20261208/pinned-inputs.json",
+    "owner": "Technik12345 (uid 1000), mode 0700 (current-user store; no root privilege available)",
+    "root": "/var/tmp/hydra-pinned-20261208"
+  },
+  "handoff_id": "guard-status-probe-durable-handoff-20261208",
+  "handoff_kind": "SEPARATE_TRUSTED_PROBE_HANDOFF",
+  "independent_review": {
+    "repo_head_reviewed": "11cb3d64fa8eade6c948bd65c7c8fa823bee491a",
+    "report_date_utc": "2026-12-06",
+    "report_path": "/var/tmp/hydra-pinned-20261208/reviews/guard-status-probe-rebuild-review.md",
+    "report_sha256": "1142a1f4484f29f26963d78ee90e637eb10440e929dc9ce0abd3c9ab0e0262bf",
+    "report_size_bytes": 21020,
+    "reviewer_kind": "independent artifact/source/provenance review (read-only)",
+    "verdict": "APPROVE_PROBE_FOR_BOUNDED_GETSTATUS_TEST"
+  },
+  "new_record_for_already_approved_bytes": true,
+  "not_a_restoration": true,
+  "parent_manager": "DeepSeek V4.1 Flash (parent-manager-only; no subagents)",
+  "runtime_scope_restrictions": {
+    "note": "no GetStatus was executed on any host by this task; SAT-1 runtime remains blocked pending independent review",
+    "runtime_performed": false
+  },
+  "schema": "hydra-approved-tool-handoff/1",
+  "source_identity": {
+    "frozen_source_tree_present_in_repo": "tests/operator/guard-status-probe/ (untouched by this task)",
+    "note": "the 18-file probe source manifest file is absent on this host; the recorded digest is carried unchanged from the prior approved metadata and is not re-derived here",
+    "source_file_count": 18,
+    "source_manifest_available_on_host": false,
+    "source_manifest_sha256": "4cc9bed688ae2ad4b5d4a7c63268190cab421559c6b3f05c692f7500e8d68b7d"
+  },
+  "supersedes_handoff": {
+    "handoff_id": "guard-status-probe-approved-tool-handoff-20261206",
+    "note": "the prior handoff record is absent; it cannot be reproduced byte-exactly because it embeds its own creation timestamp. This record is a NEW handoff for the SAME already-approved binary bytes, not a restoration of those bytes.",
+    "sha256": "f0af57dfda7232b55d14396664350129d028be2b6d0ec2714654f4659999cfb7",
+    "size_bytes": 23274,
+    "status": "MISSING_ON_THIS_HOST"
+  }
+}

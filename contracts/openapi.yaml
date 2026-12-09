@@ -1189,6 +1189,276 @@ paths:
           description: ''
         '401':
           description: ''
+  /api/v1/mirroring/destinations:
+    get:
+      tags:
+      - mirroring
+      operationId: list_destinations
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DestinationsResponse'
+        '401':
+          description: ''
+    post:
+      tags:
+      - mirroring
+      operationId: create_destination
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DestinationInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DestinationView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+  /api/v1/mirroring/destinations/{id}:
+    put:
+      tags:
+      - mirroring
+      operationId: update_destination
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DestinationInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DestinationView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+    delete:
+      tags:
+      - mirroring
+      operationId: delete_destination
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+  /api/v1/mirroring/history:
+    get:
+      tags:
+      - mirroring
+      operationId: history
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryResponse'
+        '401':
+          description: ''
+  /api/v1/mirroring/policies:
+    get:
+      tags:
+      - mirroring
+      operationId: list_policies
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoliciesResponse'
+        '401':
+          description: ''
+    post:
+      tags:
+      - mirroring
+      operationId: create_policy
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+  /api/v1/mirroring/policies/{id}:
+    put:
+      tags:
+      - mirroring
+      operationId: update_policy
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+    delete:
+      tags:
+      - mirroring
+      operationId: delete_policy
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+  /api/v1/mirroring/policies/{id}/raw-approval:
+    post:
+      tags:
+      - mirroring
+      operationId: raw_approval
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RawApprovalInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+  /api/v1/mirroring/policies/{id}/toggle:
+    post:
+      tags:
+      - mirroring
+      operationId: toggle_policy
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToggleInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
+        '400':
+          description: ''
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+  /api/v1/mirroring/status:
+    get:
+      tags:
+      - mirroring
+      operationId: status
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MirrorStatusView'
+        '401':
+          description: ''
   /api/v1/protocol-profiles/{id}/{version}:
     put:
       tags:
@@ -1737,6 +2007,17 @@ paths:
           description: ''
         '401':
           description: ''
+  /api/v1/system/guard:
+    get:
+      tags: []
+      operationId: guard_status
+      responses:
+        '200':
+          description: Cached Guard status; not installed is explicit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuardView'
   /api/v1/system/proxy:
     get:
       tags: []
@@ -2489,6 +2770,12 @@ components:
       properties:
         sample_id:
           type: string
+    CaptureLevelInput:
+      type: string
+      enum:
+      - metadata_only
+      - preview
+      - full_frame
     CaptureStatus:
       type: object
       description: |-
@@ -2711,6 +2998,101 @@ components:
           format: int64
           minimum: 0
       additionalProperties: false
+    DestinationInput:
+      type: object
+      description: Create/update a destination.
+      required:
+      - name
+      - kind
+      properties:
+        credential_ref:
+          type:
+          - string
+          - 'null'
+          description: Opaque credential lookup reference (`env:NAME`); never key material.
+        enabled:
+          type: boolean
+        kind:
+          $ref: '#/components/schemas/DestinationKindInput'
+          description: '`managed_archive` (with `archive_id`) or `approved_collector` (with `collector_id`).'
+        name:
+          type: string
+      additionalProperties: false
+    DestinationKindInput:
+      oneOf:
+      - type: object
+        description: A managed archive identified by a canonical UUID; never a filesystem path.
+        required:
+        - archive_id
+        - kind
+        properties:
+          archive_id:
+            type: string
+          kind:
+            type: string
+            enum:
+            - managed_archive
+      - type: object
+        description: An operator-approved collector identity from the global allowlist.
+        required:
+        - collector_id
+        - kind
+        properties:
+          collector_id:
+            type: string
+          kind:
+            type: string
+            enum:
+            - approved_collector
+    DestinationView:
+      type: object
+      required:
+      - id
+      - name
+      - kind
+      - target_id
+      - enabled
+      - credential_configured
+      - owner
+      - created_at_ms
+      - updated_at_ms
+      properties:
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        credential_configured:
+          type: boolean
+        enabled:
+          type: boolean
+        id:
+          type: string
+        kind:
+          type: string
+        name:
+          type: string
+        owner:
+          type: string
+        target_id:
+          type: string
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+    DestinationsResponse:
+      type: object
+      required:
+      - destinations
+      properties:
+        destinations:
+          type: array
+          items:
+            $ref: '#/components/schemas/DestinationView'
+    DirectionInput:
+      type: string
+      enum:
+      - client_to_server
+      - server_to_client
     EditableConfig:
       type: object
       required:
@@ -3409,6 +3791,208 @@ components:
         name:
           type: string
       additionalProperties: false
+    GuardAttachmentView:
+      type: object
+      required:
+      - interface
+      - ingress
+      - egress
+      - pinned
+      properties:
+        egress:
+          type: string
+        ingress:
+          type: string
+          description: '`attached` | `detached` | `failed` | `unspecified`.'
+        interface:
+          type: string
+        pinned:
+          type: boolean
+          description: Diagnostic only; the link is never pinned.
+    GuardCaptureStatusView:
+      type: object
+      description: Capture health, kept separate from the applied revision and from any verdict.
+      required:
+      - durable
+      - spool_epoch_id
+      - durable_sequence
+      - acked_floor
+      - degraded
+      - halted
+      - spool_path_hash
+      - spool_bytes
+      - abi_version
+      - kernel_object_sha256
+      - tcx_probe
+      - cleanup_verified
+      - attachments
+      - loss
+      - dropped_events
+      properties:
+        abi_version:
+          type: integer
+          format: int32
+          minimum: 0
+        acked_floor:
+          type: integer
+          format: int64
+          minimum: 0
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/GuardAttachmentView'
+        cleanup_verified:
+          type: boolean
+          description: Independently measured SIGKILL-detachment result; `false` until verified on the host.
+        degraded:
+          type: boolean
+        dropped_events:
+          type: integer
+          format: int64
+          minimum: 0
+        durable:
+          type: boolean
+        durable_sequence:
+          type: integer
+          format: int64
+          minimum: 0
+        halted:
+          type: boolean
+        kernel_object_sha256:
+          type: string
+        loss:
+          type: array
+          items:
+            $ref: '#/components/schemas/GuardLossEntry'
+          description: Bounded loss counters keyed by reason (admission, reserve, decode, truncation, gap, ...).
+        spool_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        spool_epoch_id:
+          type: string
+        spool_path_hash:
+          type: string
+          description: SHA-256 of the spool path; the path itself is never published.
+        tcx_probe:
+          type: string
+          description: '`unsupported` | `failed` | `ok` | `unspecified`.'
+    GuardLossEntry:
+      type: object
+      required:
+      - reason
+      - count
+      properties:
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+        reason:
+          type: string
+    GuardView:
+      type: object
+      description: Honest Guard status for the operator.
+      required:
+      - connected
+      - installed
+      - instance_id
+      - epoch_id
+      - desired_revision
+      - applied_revision
+      - supported_inspection_modes
+      - kernel_available
+      - build_version
+      - active_flows
+      - rejected_flows
+      - dropped_telemetry_events
+      - mirror_enabled
+      properties:
+        active_flows:
+          type: integer
+          format: int64
+          minimum: 0
+        applied_revision:
+          type: integer
+          format: int64
+          description: The revision the Guard itself last reported applying. Never derived from `desired` here.
+          minimum: 0
+        build_version:
+          type: string
+        capture:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/GuardCaptureStatusView'
+        connected:
+          type: boolean
+          description: A Guard socket was reachable on the last reconcile tick.
+        desired_revision:
+          type: integer
+          format: int64
+          description: Core's desired services revision the Guard is being reconciled toward.
+          minimum: 0
+        dropped_telemetry_events:
+          type: integer
+          format: int64
+          minimum: 0
+        epoch_id:
+          type: string
+        installed:
+          type: boolean
+          description: |-
+            A Guard is *configured* in this installation (a guard-backed service or a stored row).
+            `false` means the optional data plane is not part of this deployment.
+        instance_id:
+          type: string
+        kernel_available:
+          type: boolean
+        last_error:
+          type:
+          - string
+          - 'null'
+        mirror_enabled:
+          type: boolean
+        rejected_flows:
+          type: integer
+          format: int64
+          minimum: 0
+        supported_inspection_modes:
+          type: array
+          items:
+            type: string
+          description: |-
+            Only modes this Guard build actually advertises. `strict_response` is never present until its
+            acceptance gates pass.
+    HistoryEntryView:
+      type: object
+      required:
+      - revision
+      - applied
+      - error_code
+      - error_message
+      - at_ms
+      properties:
+        applied:
+          type: boolean
+        at_ms:
+          type: integer
+          format: int64
+        error_code:
+          type: string
+        error_message:
+          type: string
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+    HistoryResponse:
+      type: object
+      required:
+      - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryEntryView'
     HistorySegment:
       type: object
       required:
@@ -3496,6 +4080,98 @@ components:
       - shadow
       - fast
       - strict_response
+    LimitsInput:
+      type: object
+      required:
+      - queue_bytes
+      - queue_records
+      - retention_bytes
+      - retention_records
+      - retention_ms
+      - connect_timeout_ms
+      - write_timeout_ms
+      - drain_timeout_ms
+      properties:
+        connect_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
+        drain_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
+        queue_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        queue_records:
+          type: integer
+          format: int32
+          minimum: 0
+        retention_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        retention_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        retention_records:
+          type: integer
+          format: int32
+          minimum: 0
+        write_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
+      additionalProperties: false
+    LimitsView:
+      type: object
+      description: |-
+        Read model for the persisted policy limits. Same field set/names as [`LimitsInput`] so a client
+        can copy a stored policy's limits straight back into a PUT body without losing any value.
+      required:
+      - queue_bytes
+      - queue_records
+      - retention_bytes
+      - retention_records
+      - retention_ms
+      - connect_timeout_ms
+      - write_timeout_ms
+      - drain_timeout_ms
+      properties:
+        connect_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
+        drain_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
+        queue_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        queue_records:
+          type: integer
+          format: int32
+          minimum: 0
+        retention_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        retention_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        retention_records:
+          type: integer
+          format: int32
+          minimum: 0
+        write_timeout_ms:
+          type: integer
+          format: int32
+          minimum: 0
     ListResponse:
       type: object
       required:
@@ -3579,6 +4255,37 @@ components:
         value:
           type: string
       additionalProperties: false
+    MirrorStatusView:
+      type: object
+      description: Bounded status envelope for the mirroring page.
+      required:
+      - desired_revision
+      - applied_revision
+      - has_enabled_policy
+      - policies
+      - destinations
+      properties:
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        desired_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        destinations:
+          type: array
+          items:
+            $ref: '#/components/schemas/DestinationView'
+        has_enabled_policy:
+          type: boolean
+          description: |-
+            Whether at least one policy is enabled. This is NOT "mirroring is applied": an enabled but
+            pending/not-yet-acknowledged policy still reports `applied_revision < desired_revision`.
+        policies:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyView'
     Page:
       type: object
       required:
@@ -3593,6 +4300,117 @@ components:
           - integer
           - 'null'
           format: int64
+    PoliciesResponse:
+      type: object
+      required:
+      - desired_revision
+      - applied_revision
+      - policies
+      properties:
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        desired_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        policies:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyView'
+    PolicyInput:
+      type: object
+      description: Create/update a policy. `expected_revision` is only read on update; create ignores it.
+      required:
+      - name
+      - selection
+      - capture_level
+      - redaction
+      - destination_id
+      - limits
+      properties:
+        capture_level:
+          $ref: '#/components/schemas/CaptureLevelInput'
+        destination_id:
+          type: string
+        enabled:
+          type: boolean
+        expected_revision:
+          type: integer
+          format: int64
+          description: Optimistic concurrency on update. Omitted means 0 (create only).
+          minimum: 0
+        limits:
+          $ref: '#/components/schemas/LimitsInput'
+        name:
+          type: string
+        redaction:
+          $ref: '#/components/schemas/RedactionInput'
+        selection:
+          $ref: '#/components/schemas/SelectionInput'
+      additionalProperties: false
+    PolicyView:
+      type: object
+      required:
+      - id
+      - name
+      - enabled
+      - destination_id
+      - selection
+      - capture_level
+      - redaction
+      - limits
+      - desired_revision
+      - raw_content_approved
+      - created_by
+      - updated_by
+      - created_at_ms
+      - updated_at_ms
+      properties:
+        applied_revision:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        capture_level:
+          type: string
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        created_by:
+          type: string
+        desired_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        destination_id:
+          type: string
+        enabled:
+          type: boolean
+        id:
+          type: string
+        limits:
+          $ref: '#/components/schemas/LimitsView'
+          description: |-
+            The actually persisted bounded budgets. Present so an edit form can round-trip the stored
+            values instead of silently resetting them to defaults on an unrelated change.
+        name:
+          type: string
+        raw_content_approved:
+          type: boolean
+        redaction:
+          $ref: '#/components/schemas/RedactionView'
+        selection:
+          $ref: '#/components/schemas/SelectionView'
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_by:
+          type: string
     ProbeInput:
       type: object
       required:
@@ -3791,6 +4609,60 @@ components:
         source:
           type: string
       additionalProperties: false
+    RawApprovalInput:
+      type: object
+      description: Record or clear the Core-owned raw-content approval.
+      required:
+      - approved
+      properties:
+        approved:
+          type: boolean
+      additionalProperties: false
+    RedactionInput:
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - metadata_only
+      - type: object
+        required:
+        - max_bytes
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - captured_prefix
+          max_bytes:
+            type: integer
+            format: int32
+            minimum: 0
+      - type: object
+        description: Requires a separate Core-owned audited approval; a create/update body cannot grant it.
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - raw_captured
+    RedactionView:
+      type: object
+      required:
+      - kind
+      properties:
+        kind:
+          type: string
+        max_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
     RequestCheckerPolicy:
       type: object
       required:
@@ -3980,6 +4852,70 @@ components:
             type:
             - string
             - 'null'
+    SelectionInput:
+      type: object
+      description: The literal selection dimensions an operator may set.
+      required:
+      - service_ids
+      - directions
+      properties:
+        directions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectionInput'
+        local_ports:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+        remote_ports:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+        service_ids:
+          type: array
+          items:
+            type: string
+        transport:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TransportInput'
+      additionalProperties: false
+    SelectionView:
+      type: object
+      required:
+      - service_ids
+      - directions
+      - local_ports
+      - remote_ports
+      properties:
+        directions:
+          type: array
+          items:
+            type: string
+        local_ports:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+        remote_ports:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+        service_ids:
+          type: array
+          items:
+            type: string
+        transport:
+          type:
+          - string
+          - 'null'
     ServiceColorInput:
       type: object
       properties:
@@ -4488,6 +5424,20 @@ components:
         upstream:
           type: boolean
       additionalProperties: false
+    ToggleInput:
+      type: object
+      description: Toggle a policy. Independent of service and filter state.
+      required:
+      - enabled
+      - expected_revision
+      properties:
+        enabled:
+          type: boolean
+        expected_revision:
+          type: integer
+          format: int64
+          minimum: 0
+      additionalProperties: false
     TokenResponse:
       type: object
       required:
@@ -4503,6 +5453,11 @@ components:
           type: integer
           format: int32
           minimum: 0
+    TransportInput:
+      type: string
+      enum:
+      - tcp
+      - udp
     Triage:
       type: object
       required:

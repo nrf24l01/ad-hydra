@@ -1,0 +1,2 @@
+round	path	task	python_checks	python_failed	shell_checks	shell_failed	runtime	approval
+8	fix-round8	capability-verified privilege drop so the 61003 exec denial is real	382	0	348	0	NOT RUN	pending independent review

@@ -28,6 +28,10 @@ pub struct Settings {
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     pub host_runtime: Option<HostRuntimeSettings>,
+    /// Operator-approved mirror collector allowlist (never from HTTP). Empty approves no collector;
+    /// managed-archive destinations remain usable. A policy or request body can never widen it.
+    #[serde(default)]
+    pub mirror_allowlist: hydra_domain::mirroring::ApprovedCollectorAllowlist,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -40,6 +44,7 @@ impl Default for Settings {
             sandbox: None,
             execution_mode: ExecutionMode::default(),
             host_runtime: None,
+            mirror_allowlist: hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
         }
     }
 }

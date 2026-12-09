@@ -1,0 +1,39 @@
+# Standalone test-only workspace (NOT a member of the Hydra root workspace).
+#
+# This is the operator load-only gate: it loads the embedded Guard eBPF object
+# through the SAME Aya 0.16 loader the production Guard uses (legacy `maps`
+# supported), creates the four maps, and calls `SchedClassifier::load()` for both
+# programs so the kernel verifier runs. It does NOT attach, pin, set up netlink,
+# qdisc or any network state, and it is not a product command.
+#
+# Kept out of the root workspace so `aya` never becomes a Core/Proxy dependency
+# and ordinary `cargo build --workspace` never pulls a loader. See
+# `docs/guard-aya-load-probe.md` and `docs/guard-loader-compatibility.md`.
+[workspace]
+
+[package]
+name = "guard-load-only"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Hydra Guard eBPF load-only verifier gate (test tool; no attach)"
+
+[[bin]]
+name = "guard-load-only"
+path = "src/main.rs"
+
+[dependencies]
+# The exact loader crate/version the production Guard uses (apps/hydra-guard).
+aya = "0.16"
+# The parser Aya 0.16 uses; used only for the pure, no-syscall object parse.
+aya-obj = "0.6"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

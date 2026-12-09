@@ -1,0 +1,14 @@
+[package]
+name = "hydra-ebpf-common"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Hydra Guard kernel/userspace capture ABI v1 (no_std, zero dependencies)"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

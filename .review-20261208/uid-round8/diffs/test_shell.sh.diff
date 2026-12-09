@@ -1,0 +1,454 @@
+--- pre/test_shell.sh	2026-12-06 11:26:54.272142585 +0300
++++ post/test_shell.sh	2026-12-08 22:16:45.128653537 +0300
+@@ -58,7 +58,8 @@
+ 
+ FILES=(
+   "$HERE/driver.sh" "$HERE/uid_lib.sh" "$HERE/uid_config.py"
+-  "$HERE/uid_probe.py" "$HERE/uid_connect.py" "$HERE/uid_api.py" "$HERE/verify_uid.py"
++  "$HERE/uid_probe.py" "$HERE/uid_connect.py" "$HERE/uid_exec.py"
++  "$HERE/uid_api.py" "$HERE/verify_uid.py"
+   "$HERE/evidence/host-snapshot.sh"
+ )
+ 
+@@ -238,28 +239,26 @@
+   --listen 127.0.0.1:28080 --origin https://localhost:28080)
+ core_line=" ${argv_core[*]} "
+ case "$core_line" in
+-  *" --reuid $CORE_UID "*) ok "Core argv reuid=$CORE_UID" ;;
+-  *) bad "Core argv reuid=$CORE_UID" ;;
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec "*) \
++    ok "Core is started by the reviewed privilege-drop shim" ;;
++  *) bad "Core is started by the reviewed privilege-drop shim (got '$core_line')" ;;
+ esac
+ case "$core_line" in
+-  *" --groups $SHARED_GID "*) ok "Core argv supplementary shared gid" ;;
+-  *) bad "Core argv supplementary shared gid" ;;
++  *" --uid $CORE_UID --gid $CORE_GID "*) ok "Core drop uid/gid is 61002:61002" ;;
++  *) bad "Core drop uid/gid is 61002:61002" ;;
+ esac
+ case "$core_line" in
+-  *" --clear-groups "*) bad "Core argv does not combine --groups with --clear-groups" ;;
+-  *) ok "Core argv does not combine --groups with --clear-groups" ;;
++  *" --groups $SHARED_GID -- "*) ok "Core drop carries the shared supplementary group" ;;
++  *) bad "Core drop carries the shared supplementary group" ;;
+ esac
+ case "$core_line" in
+-  *" --bounding-set=-all "*) ok "Core bounding set empty" ;;
+-  *) bad "Core bounding set empty" ;;
++  *"setpriv"*) bad "Core argv never relies on setpriv capability rewriting" ;;
++  *) ok "Core argv never relies on setpriv capability rewriting" ;;
+ esac
+ case "$core_line" in
+-  *" --inh-caps=-all "*) ok "Core inheritable empty" ;;
+-  *) bad "Core inheritable empty" ;;
+-esac
+-case "$core_line" in
+-  *" --ambient-caps=-all "*) ok "Core ambient empty" ;;
+-  *) bad "Core ambient empty" ;;
++  *"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "Core argv carries no setpriv capability options" ;;
++  *) ok "Core argv carries no setpriv capability options" ;;
+ esac
+ case "$core_line" in
+   *"+bpf"*|*"+net_admin"*) bad "Core argv never grants kernel caps" ;;
+@@ -278,12 +277,12 @@
+   --origin https://localhost:28081)
+ wrong_line=" ${argv_wrong[*]} "
+ case "$wrong_line" in
+-  *" --reuid $WRONG_UID "*) ok "wrong-uid probe reuid=$WRONG_UID" ;;
+-  *) bad "wrong-uid probe reuid=$WRONG_UID" ;;
++  *" --uid $WRONG_UID --gid $WRONG_GID "*) ok "wrong-uid probe drops to 61003:61003" ;;
++  *) bad "wrong-uid probe drops to 61003:61003" ;;
+ esac
+ case "$wrong_line" in
+-  *" --groups "*) bad "wrong-uid probe has no shared group" ;;
+-  *) ok "wrong-uid probe has no shared group" ;;
++  *" --groups  -- "*) ok "wrong-uid probe has no supplementary group" ;;
++  *) bad "wrong-uid probe has no supplementary group" ;;
+ esac
+ 
+ argv_wrong_group=()
+@@ -293,8 +292,8 @@
+   --origin https://localhost:28081)
+ wrong_group_line=" ${argv_wrong_group[*]} "
+ case "$wrong_group_line" in
+-  *" --groups $SHARED_GID "*) ok "wrong-group probe has the shared group" ;;
+-  *) bad "wrong-group probe has the shared group" ;;
++  *" --groups $SHARED_GID -- "*) ok "wrong-group probe has the shared group" ;;
++  *) bad "wrong-group probe has the shared group (got '$wrong_group_line')" ;;
+ esac
+ 
+ argv_root=()
+@@ -304,7 +303,7 @@
+   --origin https://localhost:28081)
+ root_line=" ${argv_root[*]} "
+ case "$root_line" in
+-  *" --reuid 0 "*) ok "root probe is uid 0" ;;
++  *" --uid 0 --gid 0 "*) ok "root probe is uid 0" ;;
+   *) bad "root probe is uid 0" ;;
+ esac
+ 
+@@ -316,12 +315,12 @@
+   --lab-root /run/hydra-guard-uid-aaaaaaaa)
+ connect_line=" ${argv_connect[*]} "
+ case "$connect_line" in
+-  *" --reuid $WRONG_UID "*) ok "connect probe reuid=$WRONG_UID" ;;
+-  *) bad "connect probe reuid=$WRONG_UID" ;;
++  *" --uid $WRONG_UID --gid $WRONG_GID "*) ok "connect probe drops to 61003:61003" ;;
++  *) bad "connect probe drops to 61003:61003" ;;
+ esac
+ case "$connect_line" in
+-  *" --groups "*) bad "connect probe wrong-uid has no shared group" ;;
+-  *) ok "connect probe wrong-uid has no shared group" ;;
++  *" --groups  -- "*) ok "connect probe wrong-uid has no supplementary group" ;;
++  *) bad "connect probe wrong-uid has no supplementary group" ;;
+ esac
+ case "$connect_line" in
+   *"/lab/tools/uid_connect.py"*) ok "connect probe runs uid_connect.py" ;;
+@@ -337,13 +336,43 @@
+   *) bad "connect probe is bounded" ;;
+ esac
+ 
+-# Core with no supplementary group must clear groups, not pass --groups.
++# The bootstrap splice: the reviewed prefix up to the program separator is
++# reused to run the password helper as the Core uid, so it must also be the
++# verified shim rather than a setpriv capability rewrite.
++bootstrap_prefix="$(python3 - "$HERE" <<'PY'
++import sys
++sys.path.insert(0, sys.argv[1])
++import uid_config
++argv = uid_config.core_launch_argv(
++    "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
++    socket="/lab/run/proxy.sock", guard_socket="/lab/run/guard.sock",
++    database="/lab/core/core.sqlite3", key="/lab/core/jwt.pem",
++    snapshot="/lab/core/snapshot.json", listen="127.0.0.1:28080",
++    origin="https://localhost:28080")
++prefix = []
++for token in argv:
++    prefix.append(token)
++    if token == "--":
++        break
++print(" ".join(prefix))
++PY
++) "
++case " $bootstrap_prefix " in
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec --uid 61002 --gid 61002 --groups 61000 -- "*) \
++    ok "the bootstrap prefix is the verified drop shim, not a setpriv shape" ;;
++  *) bad "the bootstrap prefix is the verified drop shim, not a setpriv shape (got '$bootstrap_prefix')" ;;
++esac
++case " $bootstrap_prefix " in
++  *"setpriv"*) bad "the bootstrap prefix never relies on setpriv capability rewriting" ;;
++  *) ok "the bootstrap prefix never relies on setpriv capability rewriting" ;;
++esac
+ core_none_line=" $(python3 - "$HERE" <<'PY'
+ import sys
+ sys.path.insert(0, sys.argv[1])
+ import uid_config
+ print(" ".join(uid_config.core_launch_argv(
+-    "/lab/bin/hydra-core", socket="/lab/run/proxy.sock",
++    "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
++    socket="/lab/run/proxy.sock",
+     guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
+     key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
+     listen="127.0.0.1:28080", origin="https://localhost:28080",
+@@ -351,12 +380,12 @@
+ PY
+ ) "
+ case "$core_none_line" in
+-  *" --clear-groups "*) ok "Core argv clears groups when none are set" ;;
+-  *) bad "Core argv clears groups when none are set" ;;
++  *" --groups  -- "*) ok "Core argv renders an empty group list when none are set" ;;
++  *) bad "Core argv renders an empty group list when none are set" ;;
+ esac
+ case "$core_none_line" in
+-  *" --groups "*) bad "Core argv has no --groups when none are set" ;;
+-  *) ok "Core argv has no --groups when none are set" ;;
++  *"--clear-groups"*) bad "Core argv never emits --clear-groups" ;;
++  *) ok "Core argv never emits --clear-groups" ;;
+ esac
+ 
+ # ---------------------------------------------------------------------------
+@@ -939,25 +968,22 @@
+ # ---------------------------------------------------------------------------
+ 
+ numeric_argv=()
++EXEC_SHIM="$HERE/uid_exec.py"
++export EXEC_SHIM
+ mapfile -d '' -t numeric_argv < <(numeric_launch_argv 61001 61000 "" /lab/tools/uid_probe.py)
+ numeric_line=" ${numeric_argv[*]} "
+ case "$numeric_line" in
+-  *" --reuid 61001 --regid 61000 --clear-groups "*) \
+-    ok "numeric launch uses the bare numeric uid/gid and clears groups" ;;
+-  *) bad "numeric launch uses the bare numeric uid/gid and clears groups" ;;
+-esac
+-case "$numeric_line" in
+-  *" --groups "*) bad "numeric launch never combines --groups with --clear-groups" ;;
+-  *) ok "numeric launch never combines --groups with --clear-groups" ;;
++  *" python3 $HERE/uid_exec.py drop-exec --uid 61001 --gid 61000 --groups  -- "*) \
++    ok "numeric launch drops through the reviewed exec shim" ;;
++  *) bad "numeric launch drops through the reviewed exec shim (got '$numeric_line')" ;;
+ esac
+ case "$numeric_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp "*) \
+-    ok "numeric launch drops every capability" ;;
+-  *) bad "numeric launch drops every capability" ;;
++  *"setpriv"*) bad "numeric launch never relies on setpriv capability rewriting" ;;
++  *) ok "numeric launch never relies on setpriv capability rewriting" ;;
+ esac
+ case "$numeric_line" in
+-  *"+bpf"*|*"+net_admin"*|*"-all,+"*) bad "numeric launch adds no capability" ;;
+-  *) ok "numeric launch adds no capability" ;;
++  *" --groups "*) ok "numeric launch passes exactly one group option" ;;
++  *) bad "numeric launch passes exactly one group option" ;;
+ esac
+ case "$numeric_line" in
+   *"/lab/tools/uid_probe.py self-identity"*) \
+@@ -968,12 +994,12 @@
+ mapfile -d '' -t numeric_argv_groups < <(numeric_launch_argv 61002 61002 61000 /lab/tools/uid_probe.py)
+ numeric_groups_line=" ${numeric_argv_groups[*]} "
+ case "$numeric_groups_line" in
+-  *" --groups 61000 "*) ok "numeric launch sets the supplementary group when given" ;;
++  *" --groups 61000 -- "*) ok "numeric launch sets the supplementary group when given" ;;
+   *) bad "numeric launch sets the supplementary group when given" ;;
+ esac
+ case "$numeric_groups_line" in
+-  *" --clear-groups "*) bad "numeric launch uses --groups xor --clear-groups" ;;
+-  *) ok "numeric launch uses --groups xor --clear-groups" ;;
++  *"--clear-groups"*) bad "numeric launch never emits --clear-groups" ;;
++  *) ok "numeric launch never emits --clear-groups" ;;
+ esac
+ 
+ # Stray and duplicate rows are refused by the production recorder.
+@@ -1097,30 +1123,36 @@
+ 
+ fixture_argv=()
+ mapfile -d '' -t fixture_argv < <(python3 "$HERE/uid_config.py" fixture-argv \
+-  --script /lab/fixture/fixture.py --subnet 10.213.76 --tcp-port 21080 \
++  --script /lab/fixture/fixture.py --lab-root /run/hydra-guard-uid-aaaaaaaa \
++  --subnet 10.213.76 --tcp-port 21080 \
+   --udp-port 21090 --out-of-scope-port 21999 --log /lab/fixture/server.jsonl \
+   --ready /lab/fixture/ready --max-seconds 900 2>/dev/null)
+ fixture_line=" ${fixture_argv[*]} "
+ case "$fixture_line" in
+-  *" --reuid 61006 --regid 61006 --groups 61000 "*) \
++  *" python3 /run/hydra-guard-uid-aaaaaaaa/tools/uid_exec.py drop-exec "*) \
++    ok "fixture launch runs the reviewed privilege-drop shim" ;;
++  *) bad "fixture launch runs the reviewed privilege-drop shim (got '$fixture_line')" ;;
++esac
++case "$fixture_line" in
++  *" --uid 61006 --gid 61006 --groups 61000 -- "*) \
+     ok "fixture launch keeps its own gid and adds the shared group" ;;
+   *) bad "fixture launch keeps its own gid and adds the shared group (got '$fixture_line')" ;;
+ esac
+ case "$fixture_line" in
+-  *" --clear-groups "*) bad "fixture launch never combines --groups with --clear-groups" ;;
+-  *) ok "fixture launch never combines --groups with --clear-groups" ;;
++  *"--clear-groups"*) bad "fixture launch never emits --clear-groups" ;;
++  *) ok "fixture launch never emits --clear-groups" ;;
+ esac
+ case "$fixture_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp "*) \
+-    ok "fixture launch drops every capability" ;;
+-  *) bad "fixture launch drops every capability" ;;
++  *"setpriv"*|*"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "fixture launch never relies on setpriv capability rewriting" ;;
++  *) ok "fixture launch never relies on setpriv capability rewriting" ;;
+ esac
+ case "$fixture_line" in
+   *"+bpf"*|*"+net_admin"*) bad "fixture launch adds no capability" ;;
+   *) ok "fixture launch adds no capability" ;;
+ esac
+ case "$fixture_line" in
+-  *" /lab/fixture/fixture.py server --bind 10.213.76.1 --tcp-port 21080 "*) \
++  *" -- python3 /lab/fixture/fixture.py server --bind 10.213.76.1 --tcp-port 21080 "*) \
+     ok "fixture launch targets the staged script with the case ports" ;;
+   *) bad "fixture launch targets the staged script with the case ports" ;;
+ esac
+@@ -1153,11 +1185,10 @@
+ 
+ def argv_groups(line):
+     parts = line.split()
+-    if "--clear-groups" in parts:
++    if "--groups" not in parts:
+         return []
+-    if "--groups" in parts:
+-        return [int(g) for g in parts[parts.index("--groups") + 1].split(",") if g]
+-    return []
++    value = parts[parts.index("--groups") + 1]
++    return [int(g) for g in value.split(",") if g and g != "--"]
+ 
+ def perm_bits(entry):
+     mode = entry[3]
+@@ -1296,6 +1327,34 @@
+ else
+   ok "exec stage: the client root does not use the shared group"
+ fi
++# The exec stage must not be measured until the shim has exec'd: a /proc read
++# during the shim window describes the root interpreter, not the dropped role.
++# This is exercised against a real process, not a fixture.
++sleep_shim=$$
++wait_for_exec_shim_done "$sleep_shim" 1 \
++  && ok "exec-shim wait returns for an already-exec'd process" \
++  || bad "exec-shim wait returns for an already-exec'd process"
++if ( exec sleep 5 ) & then
++  shim_pid=$!
++  if wait_for_exec_shim_done "$shim_pid" 1; then
++    ok "exec-shim wait does not block a process whose cmdline has no shim"
++  else
++    bad "exec-shim wait does not block a process whose cmdline has no shim"
++  fi
++  kill "$shim_pid" 2>/dev/null || true
++  wait "$shim_pid" 2>/dev/null || true
++fi
++if wait_for_exec_shim_done "" 1; then
++  bad "exec-shim wait refuses an empty pid"
++else
++  ok "exec-shim wait refuses an empty pid"
++fi
++if wait_for_exec_shim_done 999999 1; then
++  bad "exec-shim wait times out for a pid that never ran a shim"
++else
++  ok "exec-shim wait times out for a pid that never ran a shim"
++fi
++
+ owner_probe="$tmp/ownerprobe"
+ mkdir -p "$owner_probe"
+ chmod 0750 "$owner_probe"
+@@ -1375,14 +1434,14 @@
+ mapfile -d '' -t exec_argv < <(exec_stage_argv 61001 61000 "" /opt/stage/exec-probe)
+ exec_line=" ${exec_argv[*]} "
+ case "$exec_line" in
+-  *"setpriv --reuid 61001 --regid 61000 --clear-groups "*) \
+-    ok "exec argv: guard drops to 61001:61000 with an explicit clear" ;;
+-  *) bad "exec argv: guard drops to 61001:61000 with an explicit clear" ;;
++  *" python3 $EXEC_SHIM drop-exec --uid 61001 --gid 61000 --groups  -- "*) \
++    ok "exec argv: guard drops to 61001:61000 with no supplementary group" ;;
++  *) bad "exec argv: guard drops to 61001:61000 with no supplementary group (got '$exec_line')" ;;
+ esac
+ case "$exec_line" in
+-  *" --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp -- /opt/stage/exec-probe"*) \
+-    ok "exec argv: every capability is dropped and only the fixed helper runs" ;;
+-  *) bad "exec argv: every capability is dropped and only the fixed helper runs" ;;
++  *"setpriv"*|*"--bounding-set"*|*"--inh-caps"*|*"--ambient-caps"*) \
++    bad "exec argv: never relies on setpriv capability rewriting" ;;
++  *) ok "exec argv: never relies on setpriv capability rewriting" ;;
+ esac
+ case "$exec_line" in
+   *"+bpf"*|*"+net_admin"*) bad "exec argv: no capability is added" ;;
+@@ -1391,12 +1450,12 @@
+ mapfile -d '' -t exec_argv_core < <(exec_stage_argv 61002 61002 61000 /opt/stage/exec-probe)
+ exec_core_line=" ${exec_argv_core[*]} "
+ case "$exec_core_line" in
+-  *" --groups 61000 "*) ok "exec argv: core carries the shared group" ;;
+-  *) bad "exec argv: core carries the shared group" ;;
++  *" --groups 61000 -- "*) ok "exec argv: core carries the shared group" ;;
++  *) bad "exec argv: core carries the shared group (got '$exec_core_line')" ;;
+ esac
+ case "$exec_core_line" in
+-  *" --clear-groups "*) bad "exec argv: core never combines --groups and --clear-groups" ;;
+-  *) ok "exec argv: core never combines --groups and --clear-groups" ;;
++  *"--clear-groups"*) bad "exec argv: core never emits --clear-groups" ;;
++  *) ok "exec argv: core never emits --clear-groups" ;;
+ esac
+ 
+ exec_probe_root="$tmp/execprobe"
+@@ -1421,6 +1480,28 @@
+   ok "exec pin: a missing staged file is refused"
+ fi
+ 
++# Stub runners write the same row shape as the production runner: the measured
++# rc plus the shim's pre-exec capability record.  They never execute anything.
++stub_exec_row() {
++  local uid="$1" gid="$2" groups="$3" rc="$4" out="$5" errno_value="$6"
++  python3 - "$uid" "$gid" "$groups" "$rc" "$out" "$errno_value" <<'PY'
++import json, sys
++uid, gid, groups, rc, out, errno_value = sys.argv[1:]
++uid_i, gid_i = int(uid), int(gid)
++groups_i = [int(g) for g in groups.split(",") if g]
++record = {
++    "mode": "drop-exec", "expect": "zero" if uid_i else "root",
++    "expect_mask": 0, "verified": True, "ok": True, "problems": [],
++    "uid": [uid_i] * 4, "gid": [gid_i] * 4, "groups": groups_i,
++    "caps_int": {k: 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb", "CapBnd")},
++}
++if int(rc) != 0 and errno_value:
++    record["exec_errno"] = int(errno_value)
++row = {"rc": int(rc), "uid": uid_i, "gid": gid_i, "groups": groups_i,
++       "pre_exec": record}
++json.dump(row, open(out, "w", encoding="utf-8"), sort_keys=True, indent=2)
++PY
++}
+ stub_exec_runner() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
+   case "$uid:$binary" in
+@@ -1428,16 +1509,12 @@
+     61003:*client*) rc=0 ;;
+     *) rc=0 ;;
+   esac
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  stub_exec_row "$uid" "$gid" "$groups" "$rc" "$out" 13
+   return 0
+ }
+ stub_exec_runner_bad() {
+   local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
+-  case "$uid:$binary" in
+-    61003:*main*) rc=0 ;;
+-    *) rc=0 ;;
+-  esac
+-  printf '{"rc": %d}\n' "$rc" > "$out"
++  stub_exec_row "$uid" "$gid" "$groups" 0 "$out" ""
+   return 0
+ }
+ 
+@@ -1466,10 +1543,42 @@
+ rows = json.load(open(sys.argv[1], encoding="utf-8"))["roles"]
+ by = {(row["role"], row["stage"]): row for row in rows}
+ assert by[("wrong-uid", "main")]["rc"] == 0
++assert by[("wrong-uid", "main")]["pre_exec"]["ok"] is True
+ PY
+ [ "$?" -eq 0 ] && ok "exec probe: a 61003 main-stage success is captured, not hidden" \
+   || bad "exec probe: a 61003 main-stage success is captured, not hidden"
+ 
++# A runner that omits the pre-exec record must be refused, not treated as a pass.
++stub_exec_runner_no_record() {
++  local uid="$1" gid="$2" groups="$3" binary="$4" out="$5" rc=0
++  case "$uid:$binary" in
++    61003:*main*) rc=126 ;;
++    *) rc=0 ;;
++  esac
++  printf '{"rc": %d, "uid": %s, "gid": %s}\n' "$rc" "$uid" "$gid" > "$out"
++  return 0
++}
++exec_stage_run_probe "$exec_probe_root/main" "$exec_probe_root/client" \
++  stub_exec_runner_no_record "$exec_probe_root/roles-norec.json" \
++  || bad "exec probe: the no-record role run completes"
++python3 - "$exec_probe_root/roles-norec.json" "$HERE" <<'PY'
++import json, sys
++rows = json.load(open(sys.argv[1], encoding="utf-8"))["roles"]
++sys.path.insert(0, sys.argv[2])
++import uid_probe as up
++spec = {
++    "mount": {"result": "ok"},
++    "helper": {"source_sha256": "a" * 64, "staged_sha256": "a" * 64},
++    "cleanup": {"exec_root_gone": True, "client_root_gone": True},
++    "roles": rows,
++}
++verdict = up.exec_stage_verdict(spec)
++assert verdict["ok"] is False, verdict
++assert any("no verified pre-exec capability record" in p for p in verdict["problems"]), verdict
++PY
++[ "$?" -eq 0 ] && ok "exec verdict: a missing pre-exec record is fail-closed" \
++  || bad "exec verdict: a missing pre-exec record is fail-closed"
++
+ sha="$(sha256sum /bin/true | cut -d' ' -f1)"
+ python3 - "$exec_probe_root/spec.json" "$exec_probe_root/roles.json" "$sha" <<'PY'
+ import json, sys
+@@ -1891,7 +2000,7 @@
+   bad "start_fixture succeeds with a correct ready document"
+ fi
+ case " $(tr '\n' ' ' < "$fixture_case/argv.txt") " in
+-  *" --reuid 61006 --regid 61006 --groups 61000 "*) \
++  *" drop-exec --uid 61006 --gid 61006 --groups 61000 -- "*) \
+     ok "start_fixture launches the fixture with the shared group" ;;
+   *) bad "start_fixture launches the fixture with the shared group" ;;
+ esac

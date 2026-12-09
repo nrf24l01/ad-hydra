@@ -563,6 +563,31 @@ message CaptureMessage {
   // durability and not "no successful pass". Values are <= prefix_len.
   optional uint64 durable_prefix = 33;
   optional uint64 parsed_through = 34;
+  // Additive capture coverage (Guard milestone). Absent means "unspecified":
+  // a sender that never measured coverage must not be read as complete. This is
+  // independent of the parse `state` above and of any verdict/enforcement
+  // outcome; partial data never supports a definitive negative inspection.
+  optional CaptureCoverage coverage = 35;
+}
+
+// How much of the declared capture scope was actually observed.
+enum CaptureCoverageState {
+  CAPTURE_COVERAGE_STATE_UNSPECIFIED = 0;
+  CAPTURE_COVERAGE_STATE_COMPLETE_FOR_SCOPE = 1;
+  CAPTURE_COVERAGE_STATE_PARTIAL = 2;
+  CAPTURE_COVERAGE_STATE_GAP = 3;
+  CAPTURE_COVERAGE_STATE_OPAQUE = 4;
+  CAPTURE_COVERAGE_STATE_UNKNOWN = 5;
+}
+
+message CaptureCoverage {
+  CaptureCoverageState state = 1;
+  // Bytes known to be missing from this observation (truncation or gap).
+  uint64 truncated_bytes = 2;
+  // Records in this observation that were truncated by the capture bound.
+  uint64 records_truncated = 3;
+  // Bounded machine-readable reason; empty when complete and healthy.
+  string reason = 4;
 }
 
 message ParsedMessage {

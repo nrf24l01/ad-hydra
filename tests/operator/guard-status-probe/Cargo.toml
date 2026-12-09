@@ -1,0 +1,43 @@
+# Standalone test-only workspace (NOT a member of the Hydra root workspace).
+#
+# Transient READ-ONLY GuardStatus probe for the SAT-1 pre-Core loss measurement.
+# It speaks ONLY the canonical `hydra.guard.v1.GuardControl/GetStatus` RPC over
+# the Guard's protected Unix socket. It never calls StreamTelemetry, AckCapture,
+# ApplyServiceSnapshot, ApplyMirrorSnapshot, GetMirrorStatus, GetFlowHistory,
+# GetCaptureBody or any Proxy RPC, and it never mutates Guard/Core state.
+#
+# Kept out of the root workspace so this operator tool never becomes a product
+# dependency and `cargo build --workspace` never builds it. It reuses the
+# existing `hydra-wire` generated contract; it does not add a proto or change
+# codegen. See `tests/operator/guard-status-probe/README.md`.
+[workspace]
+
+[package]
+name = "guard-status-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "Transient read-only Hydra Guard GetStatus probe (test tool)"
+
+[[bin]]
+name = "guard-status-probe"
+path = "src/main.rs"
+
+[dependencies]
+# The canonical generated Guard client types. This is the same crate Core uses
+# for its Guard adapter; no new proto, no codegen change.
+hydra-wire = { path = "../../../crates/hydra-wire" }
+tonic = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

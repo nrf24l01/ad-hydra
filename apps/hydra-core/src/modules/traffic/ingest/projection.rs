@@ -197,6 +197,27 @@ pub fn project_capture(
         )
         .into(),
     );
+    // Capture completeness is a distinct fact from parser state and from any verdict. Absent
+    // coverage is `unspecified`, never `complete_for_scope`; the SQL default for legacy rows is
+    // the same "unknown" sentinel so an old Proxy row is never read as authoritative coverage.
+    let (coverage_state, coverage_truncated_bytes, coverage_records_truncated) =
+        match &capture.coverage {
+            Some(coverage) => (
+                coverage.state.map_or("unspecified", |state| state.as_str()),
+                coverage.truncated_bytes,
+                coverage.records_truncated,
+            ),
+            None => ("unspecified", 0, 0),
+        };
+    row.insert("coverage_state".into(), coverage_state.into());
+    row.insert(
+        "coverage_truncated_bytes".into(),
+        coverage_truncated_bytes.into(),
+    );
+    row.insert(
+        "coverage_records_truncated".into(),
+        coverage_records_truncated.into(),
+    );
     row.insert("terminal_unknown".into(), message.terminal_unknown.into());
     row.insert("reason".into(), reason.into());
     row.insert(

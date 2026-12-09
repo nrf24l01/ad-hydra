@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { ListResponse, RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
+import { guardStatusLabel, parseGuardCapability, type GuardCapability } from '@/shared/guard'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import DataTable from '@/components/DataTable.vue'
@@ -14,7 +15,19 @@ import {decoderLabel,type DecoderCatalog} from './decoders'
 import ServiceColorDialog from './ServiceColorDialog.vue'
 import { resolveServiceColors } from './colors'
 import { useRoute, useRouter } from 'vue-router'
+import { api as apiClient } from '@/shared/api/client'
 const catalog=ref<DecoderCatalog>({items:[],activations:[]})
+const guardStatus=ref<GuardCapability>()
+const guardStatusText=computed(()=>guardStatus.value?guardStatusLabel(guardStatus.value):'')
+async function loadGuardStatus(){
+  try {
+    // Distinguish "not published" (older Core) from a live report: both leave the form on OBSERVE
+    // only, and neither fabricates a capture/enforcement capability.
+    guardStatus.value=parseGuardCapability(await apiClient('/system/guard'))
+  } catch {
+    guardStatus.value=undefined
+  }
+}
 
 type Service = Omit<ServiceInput, 'expected_revision'> & ProtectionService & { id: string; name?:string; applied_enabled: boolean | null; color?: string | null }
 type Services = Omit<ListResponse, 'items'> & { items: Service[] }
@@ -123,6 +136,7 @@ const route = useRoute(), router = useRouter()
 // The traffic view links here when a TLS stream needs a certificate.
 onMounted(async () => {
   await load()
+  void loadGuardStatus()
   const target = typeof route.query.tls === 'string' ? route.query.tls : ''
   if (!target || disposed) return
   void router.replace({ path: '/services' })
@@ -136,20 +150,22 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
   <section class="space-y-4">
     <ServiceColorDialog :service="coloring" :color="coloring ? colors[coloring.id] ?? '#4dabf7' : '#4dabf7'" @close="coloring=undefined" @saved="load" />
     <h1 class="text-2xl font-semibold">Services</h1>
-    <p class="text-sm text-muted-foreground">Keep each service's original public port on Hydra and move its application to a separate private backend port. The application sees Hydra's source address.</p>
+    <p class="text-sm text-muted-foreground">Proxy services keep each original public port on Hydra and forward to a relocated private port. Guard services observe the service in place. The data plane is chosen per service; legacy services keep Proxy.</p>
     <div class="flex flex-wrap items-center gap-3">
       <p v-if="data" class="text-sm text-muted-foreground">Revision {{ data.revision }} · {{ data.apply_status }} · applied {{ data.applied_revision }}</p>
       <Button :disabled="busy || !data" @click="edit()">Add service</Button>
       <Button variant="outline" :disabled="busy" @click="load()">Refresh</Button>
     </div>
     <p v-if="error || data?.apply_error" role="alert" class="text-sm text-destructive">{{ error || data?.apply_error }}</p>
-    <div v-if="data?.apply_error" class="space-y-1 text-sm text-muted-foreground">
-      <p>If a listener bind failed, free the listener address, then retry. Hydra does not stop the process using that address or choose another port.</p>
-      <p>Pending listener and filter changes are applied together.</p>
-    </div>
+    <p v-if="data?.apply_error" class="space-y-1 text-sm text-muted-foreground">
+      <span class="block">If a Proxy listener bind failed, free the listener address, then retry. Hydra does not stop the process using that address or choose another port.</span>
+      <span class="block">A Guard service reports its own apply state; a Guard failure is not a listener bind failure.</span>
+      <span class="block">Pending listener and filter changes are applied together.</span>
+    </p>
     <p v-if="notice" role="status" class="text-sm text-muted-foreground">{{ notice }}</p>
+    <p v-if="guardStatusText" class="text-sm text-muted-foreground" data-services-guard-status>{{ guardStatusText }}</p>
     <p v-if="busy" role="status">Loading services…</p>
-    <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services configured. Add a listener and its defended upstream.</p>
+    <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services configured. Add a Proxy listener and its defended upstream, or select Guard to observe an in-place service.</p>
     <DataTable v-if="data?.items.length" :columns="columns" :rows="data.items">
       <template #cell-name="{row}"><span class="font-medium">{{row.name||row.id}}</span><span class="mt-1 block text-xs" :class="row.applied_enabled===null?'text-amber-400':row.enabled?'text-green-400':'text-muted-foreground'">{{row.applied_enabled===null?'Pending application':row.enabled?'Enabled':'Disabled'}}</span></template>
       <template #cell-color="{row}"><Button variant="ghost" size="sm" class="size-8 p-2" :aria-label="'Set color for ' + (row.name||row.id)" @click="coloring=row"><span class="size-4 shrink-0 rounded-sm border border-white/10" :style="{backgroundColor:colors[row.id]}" aria-hidden="true"></span></Button></template>
@@ -164,9 +180,9 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
       <DialogContent class="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{{ editing ? 'Edit service' : 'Create service' }}</DialogTitle>
-          <DialogDescription>Clients → public listener → application backend. Saving an enabled service applies its listener configuration to Proxy.</DialogDescription>
+          <DialogDescription>Choose the data plane per service. A Guard service observes the service in place; a Proxy service relays from a listener to a relocated backend. A new service defaults to Guard; legacy Proxy services are unchanged.</DialogDescription>
         </DialogHeader>
-        <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :initial-section="formSection" @busy="value => formBusy = value" @saved="saved" />
+        <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :initial-section="formSection" :guard-status="guardStatus" @busy="value => formBusy = value" @saved="saved" />
       </DialogContent>
     </Dialog>
   </section>
