@@ -267,6 +267,10 @@ enum InspectionMode {
   INSPECTION_MODE_FAST = 3;
   // Carried so an operator intent can be rejected explicitly; not implemented.
   INSPECTION_MODE_STRICT_RESPONSE = 4;
+  // Additive (guard content filtering, 2026-12-10): synchronous NFQUEUE
+  // packet INLINE enforcement inside hydra-guard. A data plane that has not
+  // negotiated it must refuse the mode, never map it to OBSERVE.
+  INSPECTION_MODE_INLINE = 5;
 }
 enum UnavailablePolicy {
   UNAVAILABLE_POLICY_UNSPECIFIED = 0;

@@ -301,6 +301,33 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
     // A Guard that already applied this desired revision is not re-applied: the loop is
     // idempotent and a re-apply would churn its revision and last-known-good state.
     if applied_revision >= desired_revision {
+        // Services are current, but a filter-only change bumps the rule revision
+        // without touching services; push rules when the Guard's applied rule
+        // revision lags. Same-revision applies short-circuit on the Guard.
+        let rules_error = if status.applied_rules_revision < desired.rules.revision {
+            match super::apply_rule_snapshot(
+                channel.clone(),
+                &desired.rules,
+                &desired.services,
+                crate::infrastructure::proxy_client::system_actor(),
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .await
+            {
+                Ok(result) if result.applied => None,
+                Ok(result) => Some(if result.error_code.is_empty() {
+                    "guard rule apply rejected".to_string()
+                } else {
+                    format!(
+                        "guard rule apply rejected: {}: {}",
+                        result.error_code, result.error_message
+                    )
+                }),
+                Err(error) => Some(format!("guard rule apply failed: {error}")),
+            }
+        } else {
+            None
+        };
         let _ = backends::record_connected(
             &control.db,
             BackendKind::Guard,
@@ -313,20 +340,38 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             desired_revision,
             applied_revision,
             applied_snapshot: false,
-            error: (!status.last_error.is_empty()).then(|| status.last_error.clone()),
+            error: rules_error
+                .or_else(|| (!status.last_error.is_empty()).then(|| status.last_error.clone())),
             status: Some(status),
         };
     }
     let result = super::apply_services(
-        channel,
+        channel.clone(),
         &desired.services,
         crate::infrastructure::proxy_client::system_actor(),
         uuid::Uuid::new_v4().to_string(),
     )
     .await;
+    // Rules apply after services: a rule compile against a not-yet-applied
+    // scope would be refused as unknown-service. A rule apply failure is
+    // recorded but never rolls back an applied service snapshot.
+    let rules_result = if result.as_ref().is_ok_and(|r| r.applied) {
+        Some(
+            super::apply_rule_snapshot(
+                channel,
+                &desired.rules,
+                &desired.services,
+                crate::infrastructure::proxy_client::system_actor(),
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     match result {
         Ok(result) => {
-            let error = (!result.applied).then(|| {
+            let mut error = (!result.applied).then(|| {
                 format!(
                     "{}: {}",
                     if result.error_code.is_empty() {
@@ -337,6 +382,15 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                     result.error_message
                 )
             });
+            // A rule apply failure is surfaced, never swallowed: the operator
+            // must see that a saved filter is not active on the Guard.
+            if let Some(Err(rule_error)) = rules_result {
+                let failure = format!("guard rule apply failed: {rule_error}");
+                error = Some(match error {
+                    Some(existing) => format!("{existing}; {failure}"),
+                    None => failure,
+                });
+            }
             let outcome = if result.applied {
                 backends::record_applied(
                     &control.db,

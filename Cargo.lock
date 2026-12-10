@@ -1052,6 +1052,7 @@ dependencies = [
  "hydra-capture",
  "hydra-domain",
  "hydra-ebpf-common",
+ "hydra-filter-engine",
  "hydra-wire",
  "nix",
  "prost",

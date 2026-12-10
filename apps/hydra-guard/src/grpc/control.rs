@@ -95,6 +95,21 @@ impl GuardControl for Rpc {
             // toggle that could disagree with `GetMirrorStatus`.
             mirror_enabled,
             build_version: crate::BUILD_VERSION.into(),
+            applied_rules_revision: self.rules.as_ref().map_or(0, |c| c.applied_revision()),
+            rule_hits: self
+                .rules
+                .as_ref()
+                .map(|c| c.stats().to_maps().0)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            rule_unknown: self
+                .rules
+                .as_ref()
+                .map(|c| c.stats().to_maps().1)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
         }))
     }
 
@@ -140,6 +155,51 @@ impl GuardControl for Rpc {
                 applied: false,
                 error_code: error.code.into(),
                 error_message: error.message,
+                applied_at: Some(super::now()),
+            })),
+        }
+    }
+
+    async fn apply_rule_snapshot(
+        &self,
+        request: Request<v1::ApplyRuleSnapshotRequest>,
+    ) -> Result<Response<ApplyResult>, Status> {
+        let snapshot = request.into_inner();
+        check_provenance(snapshot.actor.as_ref(), &snapshot.request_id)?;
+        // Rules compile against the *applied* scope: a rule for a service this
+        // Guard has not applied is an unknown service, not a pending one.
+        let Some(supervisor) = self.supervisor.as_ref() else {
+            return Ok(Response::new(ApplyResult {
+                applied_revision: self.rules.as_ref().map_or(0, |c| c.applied_revision()),
+                applied: false,
+                error_code: "scope_unavailable".into(),
+                error_message: "no applied service scope to compile rules against".into(),
+                applied_at: Some(super::now()),
+            }));
+        };
+        let Some(rules) = self.rules.as_ref() else {
+            return Ok(Response::new(ApplyResult {
+                applied_revision: 0,
+                applied: false,
+                error_code: "rules_unavailable".into(),
+                error_message: "the rule coordinator is not available".into(),
+                applied_at: Some(super::now()),
+            }));
+        };
+        let plan = supervisor.current_plan();
+        match rules.apply(&snapshot, &plan) {
+            Ok(revision) => Ok(Response::new(ApplyResult {
+                applied_revision: revision,
+                applied: true,
+                error_code: String::new(),
+                error_message: String::new(),
+                applied_at: Some(super::now()),
+            })),
+            Err(rejection) => Ok(Response::new(ApplyResult {
+                applied_revision: rules.applied_revision(),
+                applied: false,
+                error_code: rejection.code.into(),
+                error_message: rejection.message,
                 applied_at: Some(super::now()),
             })),
         }

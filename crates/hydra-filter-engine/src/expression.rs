@@ -265,7 +265,7 @@ fn has_high_byte_escape(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
         if bytes[i] == b'\\'
-            && bytes[i + 1].to_ascii_lowercase() == b'x'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'x')
             && bytes[i + 2].is_ascii_hexdigit()
             && bytes[i + 3].is_ascii_hexdigit()
         {

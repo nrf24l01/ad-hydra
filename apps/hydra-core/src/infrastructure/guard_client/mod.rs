@@ -86,6 +86,28 @@ pub async fn apply_services(
     )
 }
 
+/// Apply the guard-scoped rule snapshot. Rules compile on the Guard against its
+/// applied service scope; a rule naming a non-guard service never leaves Core
+/// (`backends::rules_for` partitions by backend).
+pub async fn apply_rule_snapshot(
+    channel: Channel,
+    rules: &hydra_domain::RuleSnapshot,
+    services: &ServiceSnapshot,
+    actor: v1::Actor,
+    request_id: String,
+) -> anyhow::Result<v1::ApplyResult> {
+    let scoped = crate::infrastructure::backends::rules_for(rules, services, BackendKind::Guard);
+    let mut wire = v1::ApplyRuleSnapshotRequest::from(&scoped);
+    wire.request_id = request_id;
+    wire.actor = Some(actor);
+    Ok(
+        guard::guard_control_client::GuardControlClient::new(channel)
+            .apply_rule_snapshot(request(wire))
+            .await?
+            .into_inner(),
+    )
+}
+
 /// Apply a validated mirror snapshot. Core owns the revision and actor; the Guard revalidates
 /// against its own allowlist before applying.
 pub async fn apply_mirror(

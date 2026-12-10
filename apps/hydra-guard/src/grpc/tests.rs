@@ -47,6 +47,7 @@ fn rpc() -> Rpc {
         mirror: None,
         live: None,
         supervisor: None,
+        rules: None,
     }
 }
 

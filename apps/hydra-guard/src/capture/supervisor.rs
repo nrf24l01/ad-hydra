@@ -154,6 +154,12 @@ impl CaptureSupervisor {
         self.scope.clone()
     }
 
+    /// The currently applied scope plan. Rules compile against exactly this
+    /// set: a rule naming a service outside it is an unknown service.
+    pub fn current_plan(&self) -> crate::config::scope::ScopePlan {
+        self.state.plan().unwrap_or_default()
+    }
+
     pub fn live(&self) -> Arc<LiveStats> {
         self.live.clone()
     }

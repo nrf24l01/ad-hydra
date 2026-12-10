@@ -34,6 +34,11 @@ service GuardControl {
   // shape (including the additive `ServiceConfig.backend` field 11) so one
   // snapshot type describes both data planes.
   rpc ApplyServiceSnapshot(hydra.proxy.v1.ApplyServiceSnapshotRequest) returns (hydra.proxy.v1.ApplyResult);
+  // Replace the desired rule snapshot. The request reuses the proxy rule
+  // shape (including the additive filter_type/inspection fields) so one rule
+  // model serves both data planes. Rules are compiled against the *applied*
+  // service scope; a rule naming an unknown or non-guard service is refused.
+  rpc ApplyRuleSnapshot(hydra.proxy.v1.ApplyRuleSnapshotRequest) returns (hydra.proxy.v1.ApplyResult);
   // Replace the desired mirror snapshot (diagnostics only, default off).
   rpc ApplyMirrorSnapshot(MirrorApplyRequest) returns (hydra.proxy.v1.ApplyResult);
   // Applied mirror revision plus bounded per-policy counters.
@@ -132,6 +137,12 @@ message GuardStatus {
   // applied toggle state, not the policy revision.
   bool mirror_enabled = 13;
   string build_version = 14;
+  // Additive (guard content filtering, 2026-12-10): the rule snapshot this
+  // Guard actually applied, and cumulative per-rule hit counters bounded by
+  // active rule membership. 0 means no rule snapshot has been applied.
+  uint64 applied_rules_revision = 15;
+  map<string, uint64> rule_hits = 16;
+  map<string, uint64> rule_unknown = 17;
 }
 
 // ---------------------------------------------------------------------------

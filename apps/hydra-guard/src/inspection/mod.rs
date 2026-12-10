@@ -10,6 +10,8 @@
 //!   never advertises a mode without an implementation.
 
 use crate::enforcement::{KernelBackend, Mode, ModeError};
+
+pub mod rules;
 use hydra_wire::v1;
 
 /// Stable negotiation outcome for a requested mode.
@@ -37,6 +39,7 @@ pub fn parse_proto_mode(value: i32) -> ModeDecision {
         Ok(v1::InspectionMode::StrictResponse) => {
             ModeDecision::Refused(ModeError::unsupported("strict_response"))
         }
+        Ok(v1::InspectionMode::Inline) => ModeDecision::Refused(ModeError::unsupported("inline")),
         Ok(v1::InspectionMode::Unspecified) | Err(_) => {
             ModeDecision::Refused(ModeError::unsupported("unspecified"))
         }
@@ -63,6 +66,7 @@ fn leak(value: &str) -> &'static str {
         "shadow" => "shadow",
         "fast" => "fast",
         "strict_response" => "strict_response",
+        "inline" => "inline",
         _ => "unspecified",
     }
 }
@@ -77,7 +81,7 @@ mod tests {
             parse_mode("observe"),
             ModeDecision::Accepted(Mode::Observe)
         ));
-        for mode in ["shadow", "fast", "strict_response", "banana"] {
+        for mode in ["shadow", "fast", "strict_response", "inline", "banana"] {
             match parse_mode(mode) {
                 ModeDecision::Refused(error) => assert_eq!(error.code, "unsupported_mode"),
                 ModeDecision::Accepted(_) => panic!("{mode} must be refused"),

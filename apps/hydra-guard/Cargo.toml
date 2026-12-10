@@ -17,6 +17,7 @@ clap.workspace = true
 hydra-capture.workspace = true
 hydra-domain.workspace = true
 hydra-ebpf-common.workspace = true
+hydra-filter-engine.workspace = true
 hydra-wire.workspace = true
 nix = { workspace = true, features = ["user", "time", "socket", "poll"] }
 prost.workspace = true

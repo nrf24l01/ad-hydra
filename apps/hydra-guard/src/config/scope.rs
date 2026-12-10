@@ -262,6 +262,17 @@ pub fn validate_scope(snapshot: &ServiceSnapshot) -> Result<ScopePlan, ScopeReje
                     ),
                 ));
             }
+            Some(InspectionMode::Inline) => {
+                // INLINE has no NFQUEUE decision path yet (Task 6); refusing
+                // explicitly beats silently downgrading to OBSERVE.
+                return Err(ScopeRejection::new(
+                    "unsupported_mode",
+                    format!(
+                        "service {} requests inline enforcement, which has no implemented queue decision path yet",
+                        service.id
+                    ),
+                ));
+            }
             Some(InspectionMode::StrictResponse) | None => {
                 return Err(ScopeRejection::new(
                     "unsupported_mode",

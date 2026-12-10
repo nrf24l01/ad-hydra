@@ -121,6 +121,15 @@ impl GuardControl for GuardStub {
         ))
     }
 
+    async fn apply_rule_snapshot(
+        &self,
+        _: Request<v1::ApplyRuleSnapshotRequest>,
+    ) -> Result<Response<v1::ApplyResult>, Status> {
+        Err(Status::unimplemented(
+            "not used by the capture-session test",
+        ))
+    }
+
     async fn apply_mirror_snapshot(
         &self,
         _: Request<guard::MirrorApplyRequest>,
