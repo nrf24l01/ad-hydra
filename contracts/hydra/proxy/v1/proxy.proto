@@ -113,6 +113,10 @@ enum Action {
   ACTION_RATE_LIMIT = 6;
   ACTION_TAG = 7;
   ACTION_LOG = 8;
+  // Guard packet-INLINE only: drop the current queued packet. Buffered proxy
+  // enforcement can never honour it; the engine's capability check refuses it
+  // for proxy-backed services.
+  ACTION_DROP_PACKET = 9;
 }
 enum Comparison {
   COMPARISON_UNSPECIFIED = 0;
@@ -188,6 +192,51 @@ message Rule {
   RuleActionConfig action_config = 11;
   google.protobuf.Timestamp expires_at = 12;
   repeated string additional_service_ids = 13;
+  // Additive (guard content filtering, 2026-12-10). Absent filter_type means
+  // REGEX; absent inspection means legacy field semantics — a converter on a
+  // transport that cannot carry content inspection must refuse such rules
+  // rather than silently stripping the spec.
+  optional FilterType filter_type = 14;
+  optional InspectionSpec inspection = 15;
+}
+
+// Which evaluator runs a content predicate. REGEX is built in; PYTHON reuses
+// the confined checker-worker infrastructure.
+enum FilterType {
+  FILTER_TYPE_UNSPECIFIED = 0;
+  FILTER_TYPE_REGEX = 1;
+  FILTER_TYPE_PYTHON = 2;
+}
+
+// Versioned content-inspection parameters attached to a rule.
+message InspectionSpec {
+  uint32 version = 1;
+  InspectionScope scope = 2;
+  InspectionDirection direction = 3;
+  InspectionFallback on_incomplete = 4;
+  InspectionFallback on_error = 5;
+  optional uint32 window_bytes = 6;  // StreamWindow only
+}
+
+enum InspectionScope {
+  INSPECTION_SCOPE_UNSPECIFIED = 0;
+  INSPECTION_SCOPE_PACKET_PAYLOAD = 1;
+  INSPECTION_SCOPE_DATAGRAM = 2;
+  INSPECTION_SCOPE_STREAM_WINDOW = 3;
+  INSPECTION_SCOPE_LEGACY_FIELDS = 4;
+}
+
+enum InspectionDirection {
+  INSPECTION_DIRECTION_UNSPECIFIED = 0;
+  INSPECTION_DIRECTION_BOTH = 1;
+  INSPECTION_DIRECTION_CLIENT_TO_SERVER = 2;
+  INSPECTION_DIRECTION_SERVER_TO_CLIENT = 3;
+}
+
+enum InspectionFallback {
+  INSPECTION_FALLBACK_UNSPECIFIED = 0;
+  INSPECTION_FALLBACK_ALLOW = 1;
+  INSPECTION_FALLBACK_DENY = 2;
 }
 
 message ServiceConfig {

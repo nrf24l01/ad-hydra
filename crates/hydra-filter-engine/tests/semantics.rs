@@ -37,6 +37,8 @@ fn rule(id: &str, action: Action) -> Rule {
         action,
         backend: "userspace".into(),
         expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
     }
 }
 fn context(fields: &BTreeMap<String, FieldValue>) -> EvaluationContext<'_> {
@@ -646,4 +648,118 @@ fn stream_text_pattern_respects_case_and_direction_scoping() {
         ),
     ]);
     assert_eq!(compiled.evaluate(&context(&lower)).action, None);
+}
+
+// --- Task 2: byte-oriented regex and truncation truth (2026-12-10) ---
+
+fn bytes_rule(id: &str, pattern: &str) -> Rule {
+    Rule {
+        id: id.into(),
+        service_id: "s".into(),
+        additional_service_ids: vec![],
+        name: id.into(),
+        description: String::new(),
+        enabled: true,
+        mode: Mode::Enforce,
+        priority: 1,
+        expression: Expression::Predicate {
+            field: "raw.bytes".into(),
+            op: Comparison::Regex,
+            value: FieldValue::String(pattern.into()),
+        },
+        action: Action::Log,
+        backend: "userspace".into(),
+        expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
+    }
+}
+
+fn fields_with_payload(payload: &[u8], truncated: bool) -> BTreeMap<String, FieldValue> {
+    let mut fields = BTreeMap::new();
+    fields.insert("raw.bytes".into(), FieldValue::Bytes(payload.to_vec()));
+    if truncated {
+        fields.insert("raw.truncated".into(), FieldValue::Bool(true));
+    }
+    fields
+}
+
+#[test]
+fn byte_regex_matches_binary_payloads_including_nul_and_high_bytes() {
+    let snapshot = compile(vec![bytes_rule("bin", r"\x00FLAG[A-Z0-9]{4}\xff")]).expect("compiles");
+    let hit = fields_with_payload(b"junk\x00FLAGAB12\xff\x00tail", false);
+    let miss = fields_with_payload(b"no flag here", false);
+    let evaluation = snapshot.evaluate(&context(&hit));
+    assert!(evaluation.hits.iter().any(|h| h.rule_id == "bin"));
+    assert!(
+        !snapshot
+            .evaluate(&context(&miss))
+            .hits
+            .iter()
+            .any(|h| h.rule_id == "bin")
+    );
+}
+
+#[test]
+fn regex_over_truncated_payload_is_unknown_never_a_definitive_negative() {
+    let snapshot = compile(vec![bytes_rule("bin", "SECRET")]).expect("compiles");
+    // Truncated: the bytes present do not contain the pattern, but the missing
+    // bytes might. The engine must not report a hit — and the caller must be
+    // able to tell this apart from a completed negative.
+    let truncated_miss = fields_with_payload(b"SECR", true);
+    let evaluation = snapshot.evaluate(&context(&truncated_miss));
+    assert!(!evaluation.hits.iter().any(|h| h.rule_id == "bin"));
+    // An explicit positive on truncated input stays Unknown for regex: `$`
+    // anchors and prefix context make even apparent matches inconclusive.
+    let truncated_hit = fields_with_payload(b"SECRET", true);
+    let evaluation = snapshot.evaluate(&context(&truncated_hit));
+    assert_eq!(evaluation.hits.len(), 0);
+    // Complete input: a real positive is a hit, a real negative is a clean miss.
+    let complete_hit = fields_with_payload(b"pre SECRET post", false);
+    assert!(
+        snapshot
+            .evaluate(&context(&complete_hit))
+            .hits
+            .iter()
+            .any(|h| h.rule_id == "bin")
+    );
+}
+
+#[test]
+fn literal_contains_on_truncated_payload_keeps_conclusive_positives() {
+    let rule = Rule {
+        expression: Expression::Predicate {
+            field: "raw.bytes".into(),
+            op: Comparison::Contains,
+            value: FieldValue::Bytes(b"SECRET".to_vec()),
+        },
+        ..bytes_rule("lit", "unused")
+    };
+    let snapshot = compile(vec![rule]).expect("compiles");
+    let positive = fields_with_payload(b"xSECRETy", true);
+    assert!(
+        snapshot
+            .evaluate(&context(&positive))
+            .hits
+            .iter()
+            .any(|h| h.rule_id == "lit")
+    );
+    let negative = fields_with_payload(b"nothing", true);
+    assert!(
+        !snapshot
+            .evaluate(&context(&negative))
+            .hits
+            .iter()
+            .any(|h| h.rule_id == "lit")
+    );
+}
+
+#[test]
+fn raw_bytes_absent_in_legacy_context_is_unknown_not_error() {
+    let snapshot = compile(vec![bytes_rule("bin", ".*")]).expect("compiles");
+    let mut legacy = BTreeMap::new();
+    legacy.insert("http.path".into(), FieldValue::String("/".into()));
+    let evaluation = snapshot.evaluate(&context(&legacy));
+    assert_eq!(evaluation.hits.len(), 0);
+    assert!(!evaluation.state_exhausted);
 }

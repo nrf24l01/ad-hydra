@@ -66,6 +66,8 @@ fn rule(id: &str, service_id: &str) -> Rule {
         action: hydra_domain::Action::Alert,
         backend: "userspace".into(),
         expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
     }
 }
 

@@ -36,7 +36,12 @@ fn needs_stream(expression: &Expression) -> bool {
 fn is_enforcing(action: &Action) -> bool {
     matches!(
         action,
-        Action::Block { .. } | Action::DropConnection | Action::DropDatagram
+        Action::Block { .. }
+            | Action::DropConnection
+            | Action::DropDatagram
+            // Packet INLINE drop: only a backend with synchronous enforcement
+            // can honour it; asynchronous observation may never pretend to.
+            | Action::DropPacket
     )
 }
 
@@ -65,6 +70,12 @@ fn required(rule: &Rule, service: &Service) -> Vec<Capability> {
             BackendKind::Proxy => Capability::BufferedEnforcement,
             BackendKind::Guard => Capability::SynchronousEnforcement,
         });
+    }
+    // DropPacket is only meaningful where a packet can be held and dropped in
+    // the kernel path. Buffered proxy enforcement forwards whole messages and
+    // can never promise a packet-level drop, whatever its other capabilities.
+    if rule.mode == Mode::Enforce && matches!(enforcement, Action::DropPacket) {
+        required.push(Capability::SynchronousEnforcement);
     }
     required
 }

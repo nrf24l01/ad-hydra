@@ -682,6 +682,8 @@ fn rule() -> Rule {
         action: Action::Block { http_status: 403 },
         backend: "userspace".into(),
         expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
     }
 }
 #[tokio::test]

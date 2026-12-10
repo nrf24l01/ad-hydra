@@ -169,7 +169,8 @@ pub struct Rule {
     pub inspection: Option<InspectionSpec>,
 }
 impl FilterType {
-    fn is_default(value: &FilterType) -> bool {
+    /// Serde skip predicate: legacy rules serialize without the field.
+    pub fn is_default(value: &FilterType) -> bool {
         *value == FilterType::default()
     }
 }

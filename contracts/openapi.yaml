@@ -3464,6 +3464,14 @@ components:
         expression:
           type: object
           description: Expression AST supports all/any/not/predicate and {direction, scoped}; scoped conditions are inapplicable outside their direction, even under NOT.
+        filter_type:
+          type:
+          - string
+          - 'null'
+        inspection:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/FilterInspectionInput'
         mode:
           type: string
         name:
@@ -3474,6 +3482,39 @@ components:
           minimum: 0
         service_id:
           type: string
+      additionalProperties: false
+    FilterInspectionInput:
+      type: object
+      description: |-
+        API shape of the content-inspection parameters; converted to the domain
+        spec after validation. Kept separate from the domain type so the domain
+        stays free of schema annotations.
+      required:
+      - version
+      - scope
+      - on_incomplete
+      - on_error
+      properties:
+        direction:
+          type:
+          - string
+          - 'null'
+        on_error:
+          type: string
+        on_incomplete:
+          type: string
+        scope:
+          type: string
+        version:
+          type: integer
+          format: int32
+          minimum: 0
+        window_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
       additionalProperties: false
     FilterPreviewInput:
       type: object

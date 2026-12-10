@@ -14,7 +14,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use hydra_domain::{Action, Expression, Mode, Rule};
+use hydra_domain::{
+    Action, Expression, FilterType, InspectionDirection, InspectionFallback, InspectionScope,
+    InspectionSpec, Mode, Rule,
+};
 use hydra_domain::{FieldValue, RuleSnapshot, Transport};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -167,6 +170,9 @@ async fn preview_filter(
         action: input.action,
         backend: input.backend,
         expires_at_ms: input.expires_at_ms,
+        // Content-inspection API fields arrive with the guard filtering change.
+        filter_type: Default::default(),
+        inspection: None,
     };
     let mut wire = hydra_wire::v1::ApplyRuleSnapshotRequest::from(&RuleSnapshot {
         revision: 1,
@@ -242,10 +248,79 @@ pub struct FilterInput {
     pub action: Action,
     pub backend: String,
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<FilterInspectionInput>,
+}
+
+/// API shape of the content-inspection parameters; converted to the domain
+/// spec after validation. Kept separate from the domain type so the domain
+/// stays free of schema annotations.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilterInspectionInput {
+    pub version: u16,
+    pub scope: String,
+    #[serde(default)]
+    pub direction: Option<String>,
+    pub on_incomplete: String,
+    pub on_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bytes: Option<u32>,
+}
+
+impl FilterInspectionInput {
+    fn into_domain(self) -> Result<InspectionSpec, String> {
+        let parse = |value: &str, allowed: &[(&str, InspectionFallback)]| {
+            allowed
+                .iter()
+                .find(|(name, _)| *name == value)
+                .map(|(_, parsed)| *parsed)
+                .ok_or_else(|| format!("invalid inspection fallback {value}"))
+        };
+        let scope = match self.scope.as_str() {
+            "packet_payload" => InspectionScope::PacketPayload,
+            "datagram" => InspectionScope::Datagram,
+            "stream_window" => InspectionScope::StreamWindow,
+            "legacy_fields" => InspectionScope::LegacyFields,
+            other => return Err(format!("invalid inspection scope {other}")),
+        };
+        let direction = match self.direction.as_deref().unwrap_or("both") {
+            "both" => InspectionDirection::Both,
+            "client_to_server" => InspectionDirection::ClientToServer,
+            "server_to_client" => InspectionDirection::ServerToClient,
+            other => return Err(format!("invalid inspection direction {other}")),
+        };
+        let fallbacks = [
+            ("allow", InspectionFallback::Allow),
+            ("deny", InspectionFallback::Deny),
+        ];
+        if self.version != 1 {
+            return Err("unsupported inspection spec version".into());
+        }
+        Ok(InspectionSpec {
+            version: self.version,
+            scope,
+            direction,
+            on_incomplete: parse(&self.on_incomplete, &fallbacks)?,
+            on_error: parse(&self.on_error, &fallbacks)?,
+            window_bytes: self.window_bytes,
+        })
+    }
 }
 impl FilterInput {
-    fn into_rule(self, id: String) -> Rule {
-        Rule {
+    fn into_rule(self, id: String) -> Result<Rule, String> {
+        let filter_type = match self.filter_type.as_deref() {
+            None | Some("regex") => FilterType::Regex,
+            Some("python") => FilterType::Python,
+            Some(other) => return Err(format!("invalid filter_type {other}")),
+        };
+        let inspection = match self.inspection {
+            None => None,
+            Some(input) => Some(input.into_domain()?),
+        };
+        Ok(Rule {
             id,
             service_id: self.service_id,
             additional_service_ids: self.additional_service_ids,
@@ -258,7 +333,9 @@ impl FilterInput {
             action: self.action,
             backend: self.backend,
             expires_at_ms: self.expires_at_ms,
-        }
+            filter_type,
+            inspection,
+        })
     }
 }
 #[derive(Deserialize, ToSchema)]
@@ -287,22 +364,19 @@ pub async fn create_filter(
 ) -> Result<Response, Error> {
     let a = actor(&c, &headers).await?;
     let revision = input.expected_revision;
-    c.put_rule(
-        a,
-        revision,
-        input.into_rule(uuid::Uuid::new_v4().to_string()),
-        true,
-        request(),
-    )
-    .await
-    .map(|v| {
-        (
-            StatusCode::ACCEPTED,
-            Json(crate::modules::services::http::public_desired(v)),
-        )
-            .into_response()
-    })
-    .map_err(Error::from)
+    let rule = input
+        .into_rule(uuid::Uuid::new_v4().to_string())
+        .map_err(|e| Error::Invalid(anyhow::anyhow!(e)))?;
+    c.put_rule(a, revision, rule, true, request())
+        .await
+        .map(|v| {
+            (
+                StatusCode::ACCEPTED,
+                Json(crate::modules::services::http::public_desired(v)),
+            )
+                .into_response()
+        })
+        .map_err(Error::from)
 }
 #[utoipa::path(patch,path="/api/v1/filters/{id}",params(("id"=String,Path)),request_body=FilterInput,responses((status=202,body=Object),(status=409)),tag="filters")]
 pub async fn update_filter(
@@ -313,7 +387,10 @@ pub async fn update_filter(
 ) -> Result<Response, Error> {
     let a = actor(&c, &headers).await?;
     let revision = input.expected_revision;
-    c.put_rule(a, revision, input.into_rule(id), false, request())
+    let rule = input
+        .into_rule(id)
+        .map_err(|e| Error::Invalid(anyhow::anyhow!(e)))?;
+    c.put_rule(a, revision, rule, false, request())
         .await
         .map(|v| {
             (
@@ -488,6 +565,8 @@ async fn from_message(
         action: input.action,
         backend: "userspace".into(),
         expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
     };
     c.put_rule(a, input.expected_revision, rule, true, request())
         .await

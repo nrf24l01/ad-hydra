@@ -1,5 +1,8 @@
 use crate::v1 as p;
-use hydra_domain::{Action, Comparison, Expression, FieldValue, Mode, Rule, RuleSnapshot};
+use hydra_domain::{
+    Action, Comparison, Expression, FieldValue, FilterType, InspectionDirection,
+    InspectionFallback, InspectionScope, InspectionSpec, Mode, Rule, RuleSnapshot,
+};
 use std::collections::BTreeMap;
 impl From<&RuleSnapshot> for p::ApplyRuleSnapshotRequest {
     fn from(s: &RuleSnapshot) -> Self {
@@ -20,6 +23,7 @@ pub fn action_code(action: &Action) -> i32 {
         Action::RateLimit { .. } => 6,
         Action::Tag { .. } => 7,
         Action::Log => 8,
+        Action::DropPacket => 9,
     }
 }
 pub fn rule_to_wire(r: &Rule) -> p::Rule {
@@ -35,6 +39,7 @@ pub fn rule_to_wire(r: &Rule) -> p::Rule {
         ),
         Action::DropConnection => (4, None),
         Action::DropDatagram => (5, None),
+        Action::DropPacket => (9, None),
         Action::RateLimit {
             key,
             requests,
@@ -82,6 +87,33 @@ pub fn rule_to_wire(r: &Rule) -> p::Rule {
         expires_at: r.expires_at_ms.map(|ms| prost_types::Timestamp {
             seconds: (ms / 1000) as i64,
             nanos: ((ms % 1000) * 1_000_000) as i32,
+        }),
+        filter_type: Some(match r.filter_type {
+            FilterType::Regex => 1,
+            FilterType::Python => 2,
+        }),
+        inspection: r.inspection.as_ref().map(|spec| p::InspectionSpec {
+            version: spec.version as u32,
+            scope: match spec.scope {
+                InspectionScope::PacketPayload => 1,
+                InspectionScope::Datagram => 2,
+                InspectionScope::StreamWindow => 3,
+                InspectionScope::LegacyFields => 4,
+            },
+            direction: match spec.direction {
+                InspectionDirection::Both => 1,
+                InspectionDirection::ClientToServer => 2,
+                InspectionDirection::ServerToClient => 3,
+            },
+            on_incomplete: match spec.on_incomplete {
+                InspectionFallback::Allow => 1,
+                InspectionFallback::Deny => 2,
+            },
+            on_error: match spec.on_error {
+                InspectionFallback::Allow => 1,
+                InspectionFallback::Deny => 2,
+            },
+            window_bytes: spec.window_bytes,
         }),
     }
 }
@@ -210,7 +242,49 @@ impl TryFrom<&p::ApplyRuleSnapshotRequest> for RuleSnapshot {
                         }
                         7 => Action::Tag { tag: config.tag },
                         8 => Action::Log,
+                        9 => Action::DropPacket,
                         _ => return Err("invalid or unsupported action".into()),
+                    },
+                    filter_type: match r.filter_type.unwrap_or(0) {
+                        0 | 1 => FilterType::Regex,
+                        2 => FilterType::Python,
+                        other => return Err(format!("unknown filter_type {other}")),
+                    },
+                    inspection: match &r.inspection {
+                        None => None,
+                        Some(spec) => {
+                            if spec.version != 1 {
+                                return Err("unsupported inspection spec version".into());
+                            }
+                            let scope = match spec.scope {
+                                1 => InspectionScope::PacketPayload,
+                                2 => InspectionScope::Datagram,
+                                3 => InspectionScope::StreamWindow,
+                                4 => InspectionScope::LegacyFields,
+                                other => return Err(format!("unknown inspection scope {other}")),
+                            };
+                            let direction = match spec.direction {
+                                0 | 1 => InspectionDirection::Both,
+                                2 => InspectionDirection::ClientToServer,
+                                3 => InspectionDirection::ServerToClient,
+                                other => {
+                                    return Err(format!("unknown inspection direction {other}"));
+                                }
+                            };
+                            let fallback = |f: i32| match f {
+                                1 => Ok(InspectionFallback::Allow),
+                                2 => Ok(InspectionFallback::Deny),
+                                other => Err(format!("unknown inspection fallback {other}")),
+                            };
+                            Some(InspectionSpec {
+                                version: spec.version as u16,
+                                scope,
+                                direction,
+                                on_incomplete: fallback(spec.on_incomplete)?,
+                                on_error: fallback(spec.on_error)?,
+                                window_bytes: spec.window_bytes,
+                            })
+                        }
                     },
                     expires_at_ms: match &r.expires_at {
                         None => None,
@@ -365,6 +439,8 @@ mod tests {
                 action: Action::Log,
                 backend: "userspace".into(),
                 expires_at_ms: Some(123456),
+                filter_type: Default::default(),
+                inspection: None,
             }],
         };
         assert_eq!(
