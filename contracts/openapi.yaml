@@ -3654,6 +3654,11 @@ components:
           type: boolean
         truncated_server_to_client:
           type: boolean
+    ForwardUnavailableInput:
+      type: string
+      enum:
+      - deny
+      - fallback_local
     ForwardingInput:
       type: object
       required:
@@ -3666,6 +3671,9 @@ components:
           type: string
         framing:
           type: object
+        on_unavailable:
+          $ref: '#/components/schemas/ForwardUnavailableInput'
+          description: Failure behaviour when the target cannot be reached. Omitted means `deny`.
         target_port:
           type: integer
           format: int32

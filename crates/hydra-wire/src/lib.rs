@@ -522,6 +522,12 @@ impl From<&hydra_domain::Forwarding> for v1::ForwardingConfig {
                     length_includes_header: *length_includes_header,
                 }),
             }),
+            on_unavailable: match f.on_unavailable {
+                hydra_domain::ForwardUnavailable::Deny => v1::ForwardUnavailable::Deny as i32,
+                hydra_domain::ForwardUnavailable::FallbackLocal => {
+                    v1::ForwardUnavailable::FallbackLocal as i32
+                }
+            },
         }
     }
 }
@@ -552,6 +558,15 @@ impl TryFrom<&v1::ForwardingConfig> for hydra_domain::Forwarding {
                 .map_err(|_| "invalid forwarding target")?,
             flag_pattern: f.flag_pattern.clone(),
             framing,
+            // An unknown enum value is a peer that means something this build does
+            // not implement; refuse instead of guessing a failure policy.
+            on_unavailable: match v1::ForwardUnavailable::try_from(f.on_unavailable) {
+                Ok(v1::ForwardUnavailable::Deny) => hydra_domain::ForwardUnavailable::Deny,
+                Ok(v1::ForwardUnavailable::FallbackLocal) => {
+                    hydra_domain::ForwardUnavailable::FallbackLocal
+                }
+                Err(_) => return Err("unknown forwarding unavailability policy".into()),
+            },
         })
     }
 }
@@ -579,11 +594,42 @@ mod forwarding_tests {
                 target_address: "192.0.2.3:9000".parse().unwrap(),
                 flag_pattern: "FLAG[A-Z0-9]{8}".into(),
                 framing,
+                on_unavailable: hydra_domain::ForwardUnavailable::Deny,
             };
             assert_eq!(
                 hydra_domain::Forwarding::try_from(&v1::ForwardingConfig::from(&config)).unwrap(),
                 config
             );
         }
+    }
+
+    #[test]
+    fn forwarding_contract_round_trips_the_fallback_policy() {
+        let config = hydra_domain::Forwarding {
+            team_id: "two".into(),
+            target_address: "192.0.2.3:9000".parse().unwrap(),
+            flag_pattern: "FLAG[A-Z0-9]{8}".into(),
+            framing: hydra_domain::ForwardFraming::Http1,
+            on_unavailable: hydra_domain::ForwardUnavailable::FallbackLocal,
+        };
+        let wire = v1::ForwardingConfig::from(&config);
+        assert_eq!(
+            wire.on_unavailable,
+            v1::ForwardUnavailable::FallbackLocal as i32
+        );
+        assert_eq!(hydra_domain::Forwarding::try_from(&wire).unwrap(), config);
+    }
+
+    #[test]
+    fn an_unknown_unavailability_policy_is_refused() {
+        let mut wire = v1::ForwardingConfig::from(&hydra_domain::Forwarding {
+            team_id: "two".into(),
+            target_address: "192.0.2.3:9000".parse().unwrap(),
+            flag_pattern: "FLAG[A-Z0-9]{8}".into(),
+            framing: hydra_domain::ForwardFraming::Http1,
+            on_unavailable: hydra_domain::ForwardUnavailable::Deny,
+        });
+        wire.on_unavailable = 7;
+        assert!(hydra_domain::Forwarding::try_from(&wire).is_err());
     }
 }

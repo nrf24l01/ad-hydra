@@ -8,7 +8,7 @@ pub use backend::{
     Backend, BackendKind, Capability, GuardBackend, InspectionMode, ProxyEndpoints,
     UnavailablePolicy,
 };
-pub use forwarding::{ForwardFraming, Forwarding};
+pub use forwarding::{ForwardFraming, ForwardUnavailable, Forwarding};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::SocketAddr};
 

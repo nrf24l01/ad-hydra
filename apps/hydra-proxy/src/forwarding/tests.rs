@@ -113,3 +113,64 @@ async fn tcp_forwarding_substitutes_split_flags_and_restores_across_connections(
     drop(restarted);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A forwarding service whose target is a closed loopback port and whose local
+/// upstream is a live listener. Used by both unavailability tests.
+async fn unavailability_fixture(policy: &str) -> (hydra_domain::Service, tokio::net::TcpListener) {
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_address = local.local_addr().unwrap();
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_address = closed.local_addr().unwrap();
+    drop(closed);
+    let service: hydra_domain::Service = serde_json::from_value(serde_json::json!({
+        "id": "forwarding",
+        "transport": "tcp",
+        "listen_address": "127.0.0.1:31011",
+        "upstream_address": local_address.to_string(),
+        "enabled": true,
+        "forwarding": {
+            "team_id": "two",
+            "target_address": closed_address.to_string(),
+            "flag_pattern": "FLAG[A-Z0-9]{8}",
+            "framing": {"type": "http1"},
+            "on_unavailable": policy
+        }
+    }))
+    .unwrap();
+    (service, local)
+}
+
+#[tokio::test]
+async fn an_unreachable_target_is_refused_by_default() {
+    let (service, _local) = unavailability_fixture("deny").await;
+    assert_eq!(
+        service.forwarding.as_ref().unwrap().on_unavailable,
+        hydra_domain::ForwardUnavailable::Deny
+    );
+    match connect(&service, None).await {
+        Ok(_) => panic!("a denied forwarding target must not reach the local backend"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+    }
+}
+
+#[tokio::test]
+async fn fallback_local_relays_to_our_own_upstream_without_substitution() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (service, local) = unavailability_fixture("fallback_local").await;
+    let backend = tokio::spawn(async move {
+        let (mut stream, _) = local.accept().await.unwrap();
+        stream.write_all(b"local-backend").await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let mut upstream = connect(&service, None).await.unwrap();
+    // The local application must see real values, so the fallback path is a plain
+    // relay rather than the substituting bridge.
+    assert!(matches!(
+        upstream,
+        crate::forwarding::bridge::Upstream::Direct(_)
+    ));
+    let mut seen = Vec::new();
+    upstream.read_to_end(&mut seen).await.unwrap();
+    assert_eq!(seen, b"local-backend");
+    backend.await.unwrap();
+}

@@ -1125,6 +1125,7 @@ async fn forwarding_resolves_only_enabled_catalog_teams_and_rejects_bad_formats(
         target_port: 9000,
         flag_pattern: pattern.into(),
         framing: hydra_domain::ForwardFraming::Http1,
+        on_unavailable: super::forwarding::ForwardUnavailableInput::Deny,
     };
     assert_eq!(
         input("FLAG[A-Z0-9]{8}")
@@ -1135,6 +1136,30 @@ async fn forwarding_resolves_only_enabled_catalog_teams_and_rejects_bad_formats(
         "127.0.0.3:9000".parse().unwrap()
     );
     assert!(input("FLAG.*").resolve(&control).await.is_err());
+    // An omitted field means deny; an explicit value is carried through unchanged.
+    let omitted: super::forwarding::ForwardingInput = serde_json::from_value(serde_json::json!({
+        "team_id": "two",
+        "target_port": 9000,
+        "flag_pattern": "FLAG[A-Z0-9]{8}",
+        "framing": {"type": "http1"}
+    }))
+    .unwrap();
+    assert_eq!(
+        omitted.resolve(&control).await.unwrap().on_unavailable,
+        hydra_domain::ForwardUnavailable::Deny
+    );
+    let explicit: super::forwarding::ForwardingInput = serde_json::from_value(serde_json::json!({
+        "team_id": "two",
+        "target_port": 9000,
+        "flag_pattern": "FLAG[A-Z0-9]{8}",
+        "framing": {"type": "http1"},
+        "on_unavailable": "fallback_local"
+    }))
+    .unwrap();
+    assert_eq!(
+        explicit.resolve(&control).await.unwrap().on_unavailable,
+        hydra_domain::ForwardUnavailable::FallbackLocal
+    );
     control
         .db
         .run(|db| {

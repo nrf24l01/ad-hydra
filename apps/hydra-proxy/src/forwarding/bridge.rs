@@ -104,11 +104,57 @@ impl AsyncWrite for Upstream {
         }
     }
 }
+/// The forwarding target could not be reached: apply the configured policy.
+///
+/// `FallbackLocal` relays to the service's own upstream and returns a plain
+/// (non-forwarding) upstream, so **no substitution happens** — the local
+/// application must see real values. `Deny` returns the original connect error,
+/// so the client is refused instead of being served by the local backend.
+async fn unreachable(
+    service: &Service,
+    address: std::net::SocketAddr,
+    error: std::io::Error,
+) -> std::io::Result<Upstream> {
+    let Some(policy) = &service.forwarding else {
+        return Err(error);
+    };
+    if policy.on_unavailable != hydra_domain::ForwardUnavailable::FallbackLocal {
+        return Err(error);
+    }
+    let Some(local) = service.upstream_address else {
+        return Err(error);
+    };
+    if local == address {
+        return Err(error);
+    }
+    tracing::warn!(
+        service_id = %service.id,
+        target = %address,
+        fallback = %local,
+        "forwarding target unreachable; relaying to the local backend without substitution"
+    );
+    let stream = TcpStream::connect(local).await?;
+    match service.tls.as_ref().filter(|tls| tls.upstream) {
+        Some(tls) => Ok(Upstream::Tls(Box::new(
+            crate::transport::tls::connect(stream, tls, local)
+                .await
+                .map_err(std::io::Error::other)?,
+        ))),
+        None => Ok(Upstream::Direct(stream)),
+    }
+}
+
 pub async fn connect(service: &Service, store: Option<Arc<Store>>) -> std::io::Result<Upstream> {
     let address = service
         .effective_upstream()
         .ok_or_else(|| std::io::Error::other("service has no proxy upstream"))?;
-    let stream = TcpStream::connect(address).await?;
+    let stream = match TcpStream::connect(address).await {
+        Ok(stream) => stream,
+        // A forwarding target that cannot be reached is a policy decision, not a
+        // silent downgrade: `deny` fails the connection, `fallback_local` relays to
+        // the service's own upstream without substitution.
+        Err(error) => return unreachable(service, address, error).await,
+    };
     let tls = service.tls.as_ref().filter(|tls| tls.upstream);
     let Some(policy) = &service.forwarding else {
         return Ok(match tls {

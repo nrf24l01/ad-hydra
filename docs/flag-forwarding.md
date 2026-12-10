@@ -38,6 +38,33 @@ Limits are8192 mappings and16MiB for the entire Proxy, across all namespaces. Ma
 
 Services shows value-free global counts for durable mappings, reuse, restoration and failures alongside live traffic metrics. The Traffic viewer sees original client requests and restored server replies. Existing filtering/history and authenticated diagnostic access remain in place. No substitute is exposed as a submission candidate.
 
+## When the target is unreachable
+
+`on_unavailable` decides what a client gets when the target cannot be reached.
+It is optional and defaults to `deny`, so existing services are unchanged.
+
+- `deny` — the connection fails. The client never reaches the local backend, so a
+  real flag is never served from this VM.
+- `fallback_local` — Proxy relays to the service's own configured upstream
+  **without flag substitution**, because the local application must see real
+  values. This keeps the service answering when the other team is down, at the
+  cost of a client possibly observing real local data. The fallback triggers only
+  on a failed target connection; a target that accepts and then misbehaves is
+  treated as ordinary traffic.
+
+In the UI the setting is **If the target team is unreachable** in the service's
+forwarding section.
+
+```json
+"forwarding": {
+  "team_id": "team1-lab",
+  "target_port": 18080,
+  "flag_pattern": "[A-Z0-9]{31}=",
+  "framing": {"type": "http1"},
+  "on_unavailable": "fallback_local"
+}
+```
+
 ## API and build
 
 `POST /api/v1/services` and `PATCH /api/v1/services/{id}` accept optional `forwarding` (omit/null disables):

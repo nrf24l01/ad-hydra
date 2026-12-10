@@ -1,5 +1,5 @@
 use super::Control;
-use hydra_domain::{ForwardFraming, Forwarding};
+use hydra_domain::{ForwardFraming, ForwardUnavailable, Forwarding};
 use serde::Deserialize;
 use utoipa::ToSchema;
 #[derive(Deserialize, ToSchema)]
@@ -11,6 +11,28 @@ pub struct ForwardingInput {
     pub flag_pattern: String,
     #[schema(value_type=Object)]
     pub framing: ForwardFraming,
+    /// Failure behaviour when the target cannot be reached. Omitted means `deny`.
+    #[serde(default)]
+    pub on_unavailable: ForwardUnavailableInput,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardUnavailableInput {
+    /// Refuse the connection; a client never reaches the local backend.
+    #[default]
+    Deny,
+    /// Relay to the service's own upstream without flag substitution.
+    FallbackLocal,
+}
+
+impl From<ForwardUnavailableInput> for ForwardUnavailable {
+    fn from(value: ForwardUnavailableInput) -> Self {
+        match value {
+            ForwardUnavailableInput::Deny => Self::Deny,
+            ForwardUnavailableInput::FallbackLocal => Self::FallbackLocal,
+        }
+    }
 }
 impl ForwardingInput {
     pub async fn resolve(self, control: &Control) -> anyhow::Result<Forwarding> {
@@ -37,6 +59,7 @@ impl ForwardingInput {
             target_address: std::net::SocketAddr::new(ip, self.target_port),
             flag_pattern: self.flag_pattern,
             framing: self.framing,
+            on_unavailable: self.on_unavailable.into(),
         };
         hydra_rewrite::validate(&config)?;
         Ok(config)

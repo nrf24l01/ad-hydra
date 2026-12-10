@@ -9,7 +9,7 @@ import type {ForwardingDraft,ForwardFraming} from './forwarding'
 const props=defineProps<{disabled:boolean;transport:string;listenAddress:string}>()
 const model=defineModel<ForwardingDraft|null>({required:true})
 const teams=ref<{id:string;name:string;host:string;enabled:boolean}[]>([]),loading=ref(false),error=ref('')
-const enabled=computed({get:()=>model.value!==null,set:(value:boolean)=>{model.value=value?{team_id:'',target_port:Number(props.listenAddress.split(':').at(-1))||9000,flag_pattern:'[A-Z0-9]{31}=',framing:props.transport==='udp'?{type:'datagram'}:{type:'http1'}}:null}})
+const enabled=computed({get:()=>model.value!==null,set:(value:boolean)=>{model.value=value?{team_id:'',target_port:Number(props.listenAddress.split(':').at(-1))||9000,flag_pattern:'[A-Z0-9]{31}=',on_unavailable:'deny',framing:props.transport==='udp'?{type:'datagram'}:{type:'http1'}}:null}})
 const framing=computed({get:()=>model.value?.framing.type??'http1',set:(type:string)=>{if(model.value)model.value.framing=type==='delimited'?{type:'delimited',delimiter:'\n'}:type==='length_prefixed'?{type:'length_prefixed',offset:0,width:4,little_endian:false,length_includes_header:false}:{type:type as 'http1'|'datagram'}}})
 function setFraming(value:Partial<ForwardFraming>){if(model.value)model.value.framing={...model.value.framing,...value} as ForwardFraming}
 watch(()=>props.transport,transport=>{if(model.value)model.value.framing=transport==='udp'?{type:'datagram'}:{type:'http1'}})
@@ -30,7 +30,8 @@ onMounted(async()=>{loading.value=true;try{let after='';do{const page=await api<
     <div><Label for="forward-width">Length field bytes</Label><Select :model-value="String(model.framing.width)" @update:model-value="setFraming({width:Number($event)})"><SelectTrigger id="forward-width"><SelectValue/></SelectTrigger><SelectContent><SelectItem v-for="width in [1,2,4]" :key="width" :value="String(width)">{{width}}</SelectItem></SelectContent></Select></div>
     <div class="flex items-center gap-2"><Checkbox id="forward-le" v-model="model.framing.little_endian"/><Label for="forward-le">Little endian</Label></div><div class="flex items-center gap-2"><Checkbox id="forward-header" v-model="model.framing.length_includes_header"/><Label for="forward-header">Length includes header</Label></div>
    </div>
-   <p class="text-xs text-muted-foreground">Messages are limited to 64 KiB, with a 5-second deadline for incomplete frames. TLS, compressed bodies, upgrades and signed payloads require a protocol-specific rewrite adapter. The target sees Hydra's source address. Full mapping storage rejects new flags; mappings are never automatically rotated.</p>
+   <div class="space-y-1"><Label for="forward-unavailable">If the target team is unreachable</Label><Select :model-value="model.on_unavailable" :disabled="disabled" @update:model-value="model.on_unavailable=$event as 'deny'|'fallback_local'"><SelectTrigger id="forward-unavailable"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="deny">Refuse the connection</SelectItem><SelectItem value="fallback_local">Serve from this service's own backend</SelectItem></SelectContent></Select><p class="text-xs text-muted-foreground">The local backend is used without flag substitution, so a client may then see real local data.</p></div>
+  <p class="text-xs text-muted-foreground">Messages are limited to 64 KiB, with a 5-second deadline for incomplete frames. TLS, compressed bodies, upgrades and signed payloads require a protocol-specific rewrite adapter. The target sees Hydra's source address. Full mapping storage rejects new flags; mappings are never automatically rotated.</p>
   </template>
   <p v-if="error" role="alert" class="text-sm text-destructive">{{error}}</p>
  </fieldset>

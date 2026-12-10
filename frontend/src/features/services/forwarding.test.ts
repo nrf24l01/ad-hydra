@@ -11,3 +11,17 @@ test('editing mirroring framing does not mutate the saved service before Save',(
  const draft=forwardingDraft(original)!;if(draft.framing.type==='length_prefixed')draft.framing.offset=8
  expect(original.framing.offset).toBe(0)
 })
+
+test('a saved relay keeps its failure policy and an older service defaults to refuse',()=>{
+  const fallback=forwardingDraft({team_id:'two',target_address:'10.58.57.1:18080',flag_pattern:'FLAG[A-Z0-9]{8}',framing:{type:'http1'},on_unavailable:'fallback_local'})
+  expect(fallback?.on_unavailable).toBe('fallback_local')
+  const older=forwardingDraft({team_id:'two',target_address:'10.58.57.1:18080',flag_pattern:'FLAG[A-Z0-9]{8}',framing:{type:'http1'}})
+  expect(older?.on_unavailable).toBe('deny')
+})
+
+test('a relay rejects an unknown failure policy',()=>{
+  const draft=forwardingDraft({team_id:'two',target_address:'10.58.57.1:18080',flag_pattern:'FLAG[A-Z0-9]{8}',framing:{type:'http1'}})!
+  expect(validateForwarding({...draft,on_unavailable:'retry_forever' as never})).toContain('unreachable')
+  expect(validateForwarding({...draft,on_unavailable:'deny'})).toBe('')
+  expect(validateForwarding({...draft,on_unavailable:'fallback_local'})).toBe('')
+})

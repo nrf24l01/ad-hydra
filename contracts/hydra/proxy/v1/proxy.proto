@@ -722,6 +722,14 @@ message ForwardingConfig {
     ForwardLengthPrefix length_prefix = 6;
     bool datagram = 7;
   }
+  // Failure behaviour when the target cannot be reached. Additive field: the
+  // zero value keeps the historical fail-closed meaning for every older peer.
+  ForwardUnavailable on_unavailable = 8;
+}
+// Additive enum. FORWARD_UNAVAILABLE_DENY must stay the zero value.
+enum ForwardUnavailable {
+  FORWARD_UNAVAILABLE_DENY = 0;
+  FORWARD_UNAVAILABLE_FALLBACK_LOCAL = 1;
 }
 message ForwardLengthPrefix {
   uint32 offset = 1;

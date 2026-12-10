@@ -1541,3 +1541,55 @@ calibration, not a product queue-capacity defect.
   recorded, and a reset of either still disqualifies).
 - Suite after the change: **462 tests OK** (456 after DECISIONS 051 + 6 new
   round-18 cases).
+
+## 053 — Forwarding failure policy is explicit and configurable (`on_unavailable`): additive, Proxy-only (2026-12-10, operator)
+
+The operator asked for reversible flag forwarding between the two lab VMs
+(DECISIONS-less deployment, see [`docs/team2-flag-forwarding-lab.md`](team2-flag-forwarding-lab.md))
+and for the behaviour when the target is unreachable to be configurable. The
+product had no such setting: `hydra_domain::Forwarding` carried only the team,
+target, pattern and framing, and an unreachable target simply failed the
+connection. `UnavailablePolicy` exists, but only for Guard backends, where it
+means *observe vs enforce* in a scope — a different question that must not be
+reused.
+
+- **Decision:** add `on_unavailable: ForwardUnavailable` to
+  `hydra_domain::Forwarding` with `Deny` as the serde default and
+  `FallbackLocal` as the only alternative.
+  - `deny` keeps the historical behaviour exactly: the client is refused and
+    never reaches the local backend.
+  - `fallback_local` relays to the service's own `upstream_address` **without
+    substitution**, because the local application must see real values; the
+    fallback is a plain relay, not the rewrite bridge.
+- **Contract:** additive only. `ForwardingConfig` gains field `8`
+  (`ForwardUnavailable`), and the enum's zero value is
+  `FORWARD_UNAVAILABLE_DENY`, so an older peer and every stored document keep the
+  fail-closed meaning. Any value this build does not implement is refused by the
+  wire conversion instead of being guessed. `proxy.proto` field numbers 1–7 and
+  the framing oneof are unchanged; `contracts/openapi.yaml` is regenerated and
+  the contract check passes.
+- **Surface:** Core accepts `on_unavailable` on the `forwarding` object
+  (`deny` | `fallback_local`), defaulting to `deny` when omitted; the Proxy
+  applies the policy on connect failure and logs one `warn` with the service,
+  target and fallback address. No Guard file or migration changed. The forwarding form has an **If the target
+  team is unreachable** control; it always sends the field, and an older saved
+  service loads as `deny`.
+- **What is NOT claimed:** there is no per-request fallback, no active health
+  probe, and no counter for fallback events (the Proxy statistics contract is
+  unchanged). Fallback triggers only when the target connection fails; a target
+  that accepts and then misbehaves is treated as normal traffic.
+- **Evidence:** unit tests in `hydra-wire` (round-trip, fallback value, unknown
+  value refused), `hydra-core` (omitted means deny; explicit value carried), and
+  `hydra-proxy` (deny refuses a closed target; `fallback_local` yields a plain
+  `Direct` upstream to the local listener). Live on Team2 with Core
+  `1d7bcdcd…` and Proxy `003999e5…`: a closed target gave connection refused
+  under `deny` and `200` from the local Bazaar under `fallback_local`, then the
+  real target was restored and the substituted/restored path re-verified with the
+  real flag absent from the wire. `cargo fmt --check` clean and workspace clippy
+  shows only the pre-existing unused-dependency warning. The Core library suite
+  passes 508/508 in most runs but `modules::traffic::ws_tests::
+  pause_stops_pushes_and_resume_resnapshots_with_new_generation` fails
+  intermittently under full-suite load: **2 of 5** full-library runs at clean HEAD
+  `942d7c6` in a detached worktree (same test, same assertion) versus **1 of 4**
+  with this change. It is a pre-existing timing flake in WebSocket pause/resume,
+  not a regression from forwarding, and it is not fixed here.
