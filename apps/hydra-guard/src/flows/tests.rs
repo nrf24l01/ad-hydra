@@ -1013,3 +1013,290 @@ fn pending_segments_at_close_become_a_proven_gap() {
     assert_eq!(loss[0].count, 1);
     assert_eq!(closed(&events).unwrap().coverage, Coverage::Gap);
 }
+
+// ---- Stream window accumulator (capture plan task 4) ----
+
+/// Table limits with a small stream window enabled for deterministic tests.
+fn windowed_table(window_bytes: u32) -> FlowTable {
+    let mut limits = Limits::default();
+    limits.stream_window_bytes = window_bytes;
+    table(limits)
+}
+
+/// (a) Two in-order segments merge into one window payload.
+#[test]
+fn stream_window_merges_in_order_segments() {
+    let mut table = windowed_table(64);
+    let key = key(Transport::Tcp);
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    let first = table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"PING ",
+        5,
+        20,
+    ));
+    let m = messages(&first);
+    assert_eq!(m.len(), 2, "segment message + window snapshot");
+    assert_eq!(m[0].reason, "tcp_stream_prefix");
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(&*m[1].payload, b"PING ");
+    assert_eq!(m[1].payload_len, 5);
+    assert_eq!(m[1].truncated_bytes, 0);
+    assert_eq!(m[1].state, MessageState::Partial);
+    assert_eq!(m[1].direction, Direction::ClientToServer);
+
+    let second = table.observe(observation(
+        key,
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1006,
+        b"PONG",
+        4,
+        30,
+    ));
+    let m = messages(&second);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(&*m[1].payload, b"PING PONG", "window accumulates in order");
+    assert_eq!(m[1].payload_len, 9);
+    assert_eq!(m[1].truncated_bytes, 0);
+    assert_ne!(m[0].message_id, m[1].message_id, "unique ids");
+    assert!(
+        m[1].ordinal > m[0].ordinal,
+        "window event follows the segment"
+    );
+}
+
+/// (b) Request and response windows are independent.
+#[test]
+fn stream_window_directions_are_independent() {
+    let mut table = windowed_table(64);
+    let key = key(Transport::Tcp);
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"GET",
+        3,
+        20,
+    ));
+    let events = table.observe(observation(
+        key,
+        Direction::ServerToClient,
+        TCP_FLAG_ACK,
+        5000,
+        b"HTTP/1.1 200",
+        12,
+        30,
+    ));
+    let m = messages(&events);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(m[1].direction, Direction::ServerToClient);
+    assert_eq!(
+        &*m[1].payload, b"HTTP/1.1 200",
+        "response window has no request bytes"
+    );
+}
+
+/// (c) Window eviction drops the oldest bytes and reports the exact count.
+#[test]
+fn stream_window_evicts_oldest_bytes_and_counts_them() {
+    let mut table = windowed_table(8);
+    let key = key(Transport::Tcp);
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"ABCDEFGH",
+        8,
+        20,
+    ));
+    let events = table.observe(observation(
+        key,
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1009,
+        b"IJKL",
+        4,
+        30,
+    ));
+    let m = messages(&events);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(
+        &*m[1].payload, b"EFGHIJKL",
+        "window keeps the newest window_bytes"
+    );
+    assert_eq!(m[1].truncated_bytes, 4, "exactly the evicted count");
+    assert_eq!(m[1].payload_len, 12, "window content plus evicted bytes");
+    assert_eq!(
+        m[1].payload.len() as u32 + m[1].truncated_bytes,
+        m[1].payload_len
+    );
+    assert_eq!(m[1].state, MessageState::Partial);
+}
+
+/// (d) A sequence gap clears the window, reports the loss, and the post-gap
+/// segment re-seeds a fresh window epoch.
+#[test]
+fn stream_window_gap_clears_and_reseeds() {
+    let mut limits = Limits::default();
+    limits.stream_window_bytes = 64;
+    limits.reassembly_window = 32;
+    let mut table = table(limits);
+    let key = key(Transport::Tcp);
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"KEEP",
+        4,
+        20,
+    ));
+    // Jump 100 bytes ahead: proven gap within the reassembly window.
+    let events = table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1105,
+        b"AFTER",
+        5,
+        30,
+    ));
+    let loss = losses(&events);
+    assert_eq!(loss.len(), 1);
+    assert_eq!(loss[0].reason, "sequence_gap");
+    let m = messages(&events);
+    let window = m.iter().find(|m| m.reason == "stream_window").unwrap();
+    assert_eq!(&*window.payload, b"AFTER", "window restarted at the gap");
+    assert_eq!(
+        window.truncated_bytes, 0,
+        "evicted counter reset with the window"
+    );
+    assert_eq!(window.payload_len, 5);
+}
+
+/// (e) `stream_window_bytes = 0` disables window events entirely.
+#[test]
+fn stream_window_disabled_emits_no_window_events() {
+    let mut table = table(Limits::default());
+    let key = key(Transport::Tcp);
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    let first = table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"PING",
+        4,
+        20,
+    ));
+    assert_eq!(messages(&first).len(), 1, "segment message only");
+    let second = table.observe(observation(
+        key,
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1005,
+        b"PONG",
+        4,
+        30,
+    ));
+    let m = messages(&second);
+    assert_eq!(m.len(), 1);
+    assert_ne!(m[0].reason, "stream_window");
+}
+
+/// (e2) UDP datagrams never enter the TCP window accumulator.
+#[test]
+fn stream_window_never_touches_udp() {
+    let mut table = windowed_table(64);
+    let key = key(Transport::Udp);
+    let events = table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        0,
+        0,
+        b"AAA",
+        3,
+        10,
+    ));
+    assert_eq!(
+        messages(&events).len(),
+        1,
+        "datagram only, no window snapshot"
+    );
+    let events = table.observe(observation(
+        key,
+        Direction::ClientToServer,
+        0,
+        0,
+        b"BBB",
+        3,
+        20,
+    ));
+    let m = messages(&events);
+    assert_eq!(m.len(), 1, "UDP has no stream window");
+    assert_eq!(m[0].reason, "complete_datagram");
+}
+
+/// Limits validation bounds the window.
+#[test]
+fn stream_window_limits_are_validated() {
+    let mut limits = Limits::default();
+    limits.stream_window_bytes = 0;
+    assert!(limits.validate().is_ok(), "0 disables the window");
+    limits.stream_window_bytes = crate::flows::table::MAX_STREAM_WINDOW_BYTES;
+    assert!(limits.validate().is_ok());
+    limits.stream_window_bytes = crate::flows::table::MAX_STREAM_WINDOW_BYTES + 1;
+    assert!(limits.validate().is_err());
+}

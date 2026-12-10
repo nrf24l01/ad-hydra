@@ -42,6 +42,11 @@ pub struct CaptureConfig {
     pub out_of_order_segments: usize,
     pub reassembly_window_bytes: u32,
     pub global_pending_bytes: usize,
+    /// Per-direction sliding window over the contiguous captured TCP stream,
+    /// emitted as derived `stream_window` message events for cross-segment
+    /// content inspection. `0` disables window events. Bounded by the flow
+    /// table (`MAX_STREAM_WINDOW_BYTES`, 16 KiB).
+    pub stream_window_bytes: u32,
     /// Bounded sample read served to Core for the Streams body view.
     pub sample_max_bytes: u32,
 }
@@ -61,6 +66,7 @@ impl Default for CaptureConfig {
             out_of_order_segments: 32,
             reassembly_window_bytes: 64 * 1024,
             global_pending_bytes: 4 * 1024 * 1024,
+            stream_window_bytes: 4096,
             sample_max_bytes: 4096,
         }
     }
@@ -75,6 +81,7 @@ impl CaptureConfig {
             out_of_order_segments: self.out_of_order_segments,
             reassembly_window: self.reassembly_window_bytes,
             global_pending_bytes: self.global_pending_bytes,
+            stream_window_bytes: self.stream_window_bytes,
         }
     }
 
@@ -95,6 +102,11 @@ impl CaptureConfig {
         ensure!(
             (64..=crate::capture::MAX_PREVIEW_BYTES as u32).contains(&self.preview_bytes),
             "preview_bytes must be 64..=512"
+        );
+        ensure!(
+            self.stream_window_bytes <= crate::flows::table::MAX_STREAM_WINDOW_BYTES,
+            "stream_window_bytes must be 0..={} (0 disables the window)",
+            crate::flows::table::MAX_STREAM_WINDOW_BYTES
         );
         ensure!(
             (1..=4096).contains(&self.sample_max_bytes),

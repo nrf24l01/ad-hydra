@@ -7,6 +7,15 @@
 //! Raw payload is copied once (at most the kernel preview) and shared through
 //! `Arc<[u8]>`; the table never performs I/O, allocation proportional to the
 //! original packet length, or awaits.
+//!
+//! Optionally (`Limits::stream_window_bytes` > 0, operator configuration
+//! `capture.stream_window_bytes`), every contiguous TCP emission also extends
+//! a per-direction sliding window over the captured stream and emits its
+//! current content as a derived `stream_window` message event. Window events
+//! make cross-segment content inspection possible without claiming the stream
+//! is a complete message: their state is always `Partial`, the payload is
+//! byte-exact captured data, and the evicted byte count is reported truthfully.
+//! A proven sequence gap resets the window.
 
 use super::coverage::{Coverage, CoverageAccum};
 use super::key::{Direction, FlowKey, Identity, Transport};
@@ -24,6 +33,9 @@ pub const MAX_FLOWS: usize = 256;
 pub const MAX_OUT_OF_ORDER_SEGMENTS: usize = 32;
 pub const MAX_REASSEMBLY_WINDOW: u32 = 64 * 1024;
 pub const MAX_GLOBAL_PENDING_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound of the per-direction contiguous stream window. The window is a
+/// bounded derived view for cross-segment inspection, never stream reassembly.
+pub const MAX_STREAM_WINDOW_BYTES: u32 = 16 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Limits {
@@ -33,6 +45,13 @@ pub struct Limits {
     pub out_of_order_segments: usize,
     pub reassembly_window: u32,
     pub global_pending_bytes: usize,
+    /// Per-flow per-direction sliding window over the contiguous captured
+    /// stream. `0` disables window events; otherwise `1..=MAX_STREAM_WINDOW_BYTES`.
+    /// The table-level default is `0` (off): window events are derived views
+    /// consumed by content inspection, so the operator configuration opts in
+    /// (`capture.stream_window_bytes`, default 4096). Enabling never changes
+    /// the per-segment emission semantics below.
+    pub stream_window_bytes: u32,
 }
 
 impl Default for Limits {
@@ -44,6 +63,7 @@ impl Default for Limits {
             out_of_order_segments: MAX_OUT_OF_ORDER_SEGMENTS,
             reassembly_window: MAX_REASSEMBLY_WINDOW,
             global_pending_bytes: MAX_GLOBAL_PENDING_BYTES,
+            stream_window_bytes: 0,
         }
     }
 }
@@ -67,6 +87,11 @@ impl Limits {
         if self.global_pending_bytes == 0 || self.global_pending_bytes > MAX_GLOBAL_PENDING_BYTES {
             return Err(format!(
                 "global_pending_bytes must be 1..={MAX_GLOBAL_PENDING_BYTES}"
+            ));
+        }
+        if self.stream_window_bytes > MAX_STREAM_WINDOW_BYTES {
+            return Err(format!(
+                "stream_window_bytes must be 0..={MAX_STREAM_WINDOW_BYTES} (0 disables the window)"
             ));
         }
         if self.tcp_idle_ns == 0 || self.udp_idle_ns == 0 {
@@ -210,12 +235,57 @@ struct PendingSegment {
     opaque: bool,
 }
 
+/// Bounded sliding window over the *contiguous captured* bytes of one TCP
+/// direction. This is a derived inspection view beside the reassembler, never
+/// a synthetic full-message claim: `content` holds the most recent
+/// `stream_window_bytes` captured bytes, `evicted` counts the bytes the window
+/// has slid past. Uncaptured bytes (truncated previews) never enter the
+/// window, so the content is always byte-exact captured stream data. A proven
+/// sequence gap resets the window; the post-gap segment starts a new epoch.
+struct StreamWindow {
+    content: Vec<u8>,
+    evicted: u64,
+}
+
+impl StreamWindow {
+    fn new() -> Self {
+        Self {
+            content: Vec::new(),
+            evicted: 0,
+        }
+    }
+
+    /// Reset the window: a sequence gap proved the previous bytes
+    /// disconnected from what follows.
+    fn clear(&mut self) {
+        self.content.clear();
+        self.evicted = 0;
+    }
+
+    /// Append newly contiguous captured bytes, evicting from the front beyond
+    /// `limit`. The caller only invokes this when new bytes exist, so every
+    /// call extends the window.
+    fn push(&mut self, bytes: &[u8], limit: usize) {
+        self.content.extend_from_slice(bytes);
+        let excess = self.content.len().saturating_sub(limit);
+        if excess > 0 {
+            self.content.drain(..excess);
+            self.evicted = self.evicted.saturating_add(excess as u64);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.content.len()
+    }
+}
+
 struct DirectionState {
     ordinal: u32,
     loss_ordinal: u32,
     next_seq: u32,
     seq_initialized: bool,
     pending: Vec<PendingSegment>,
+    window: StreamWindow,
     coverage: CoverageAccum,
     bytes: u64,
     records: u64,
@@ -231,6 +301,7 @@ impl DirectionState {
             next_seq: 0,
             seq_initialized: false,
             pending: Vec::new(),
+            window: StreamWindow::new(),
             coverage: CoverageAccum::default(),
             bytes: 0,
             records: 0,
@@ -540,6 +611,7 @@ impl FlowTable {
                 obs.opaque,
                 false,
                 &identity,
+                limits.stream_window_bytes,
             );
             events.append(&mut message);
         }
@@ -782,6 +854,7 @@ fn process_segment(
             opaque,
             false,
             identity,
+            limits.stream_window_bytes,
         );
         events.append(&mut message);
         d.next_seq = d.next_seq.wrapping_add(payload_len);
@@ -793,6 +866,7 @@ fn process_segment(
             generation,
             direction,
             identity,
+            limits,
         );
         delta -= released as isize;
         events.append(&mut flushed);
@@ -826,6 +900,7 @@ fn process_segment(
             opaque,
             false,
             identity,
+            limits.stream_window_bytes,
         );
         events.append(&mut message);
         d.next_seq = seq.wrapping_add(payload_len);
@@ -837,6 +912,7 @@ fn process_segment(
             generation,
             direction,
             identity,
+            limits,
         );
         delta -= released as isize;
         events.append(&mut flushed);
@@ -869,6 +945,9 @@ fn process_segment(
             let cleared: usize = d.pending.iter().map(|p| p.payload.len()).sum();
             d.pending.clear();
             delta -= cleared as isize;
+            // The window content is disconnected from what follows: reset it
+            // so the post-gap segment starts a fresh window epoch.
+            d.window.clear();
             d.next_seq = seq;
             let mut message = emit_message(
                 d,
@@ -884,6 +963,7 @@ fn process_segment(
                 opaque,
                 true,
                 identity,
+                limits.stream_window_bytes,
             );
             events.append(&mut message);
             d.next_seq = d.next_seq.wrapping_add(payload_len);
@@ -895,6 +975,7 @@ fn process_segment(
                 generation,
                 direction,
                 identity,
+                limits,
             );
             delta -= released as isize;
             events.append(&mut flushed);
@@ -930,6 +1011,7 @@ fn flush_pending(
     generation: u32,
     direction: Direction,
     identity: &Arc<dyn Identity>,
+    limits: &Limits,
 ) -> (Vec<FlowEvent>, usize) {
     let mut events = Vec::new();
     let mut released = 0usize;
@@ -958,6 +1040,7 @@ fn flush_pending(
                 pending.opaque,
                 false,
                 identity,
+                limits.stream_window_bytes,
             );
             events.append(&mut message);
         }
@@ -980,6 +1063,7 @@ fn flush_pending(
             pending.opaque,
             false,
             identity,
+            limits.stream_window_bytes,
         );
         events.append(&mut message);
         d.next_seq = d.next_seq.wrapping_add(pending.payload_len);
@@ -1015,6 +1099,7 @@ fn emit_message(
     opaque: bool,
     after_gap: bool,
     identity: &Arc<dyn Identity>,
+    window_limit: u32,
 ) -> Vec<FlowEvent> {
     let ordinal = d.ordinal;
     if ordinal == u32::MAX {
@@ -1065,7 +1150,8 @@ fn emit_message(
         "complete_datagram"
     };
     let message_id = identity.message_id(flow_id, direction, ordinal);
-    vec![FlowEvent::Message(MessageEvent {
+    let payload_for_window = payload.clone();
+    let mut events = vec![FlowEvent::Message(MessageEvent {
         flow_id: flow_id.to_owned(),
         message_id,
         service_id: service_id.to_owned(),
@@ -1080,7 +1166,48 @@ fn emit_message(
         state,
         reason,
         occurred_at_ns: timestamp_ns,
-    })]
+    })];
+
+    // Stream window snapshot: every contiguous TCP emission extends the
+    // per-direction window, and the window's current content is emitted as a
+    // derived view for cross-segment inspection. UDP is excluded (datagrams
+    // are already complete units); the ordinal exhaustion path never reaches
+    // here. The window event consumes its own ordinal so message ids stay
+    // unique, but never touches records/bytes/coverage: it is a view of bytes
+    // the segment events already accounted for.
+    if key.transport == Transport::Tcp && window_limit > 0 {
+        let window_payload = {
+            let window = &mut d.window;
+            window.push(&payload_for_window, window_limit as usize);
+            Arc::from(window.content.as_slice())
+        };
+        let ordinal = d.ordinal;
+        if ordinal != u32::MAX {
+            d.ordinal = ordinal.saturating_add(1);
+            let evicted = u32::try_from(d.window.evicted).unwrap_or(u32::MAX);
+            let window_len = d.window.len() as u32;
+            events.push(FlowEvent::Message(MessageEvent {
+                flow_id: flow_id.to_owned(),
+                message_id: identity.message_id(flow_id, direction, ordinal),
+                service_id: service_id.to_owned(),
+                key: key.clone(),
+                generation,
+                direction,
+                ordinal,
+                payload: window_payload,
+                // Window content plus the bytes slid out of it: the
+                // `payload.len() + truncated_bytes == payload_len` shape is
+                // preserved for the window epoch.
+                payload_len: window_len.saturating_add(evicted),
+                truncated_bytes: evicted,
+                coverage,
+                state: MessageState::Partial,
+                reason: "stream_window",
+                occurred_at_ns: timestamp_ns,
+            }));
+        }
+    }
+    events
 }
 
 /// Wrapping TCP sequence comparison: true when `a` precedes `b`.
