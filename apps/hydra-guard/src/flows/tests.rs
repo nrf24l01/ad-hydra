@@ -225,7 +225,7 @@ fn zero_length_udp_datagram_is_complete_not_a_gap() {
 }
 
 /// The UDP lengths the run-7 fixture sends, in send order.
-const UDP_FIXTURE_LENGTHS: [u32; 6] = [0, 4, 127, 128, 129, 200];
+const UDP_FIXTURE_LENGTHS: [u32; 6] = [0, 4, 127, 128, 513, 584];
 
 /// Fixture-compatible payload byte: `ABCDEFGHIJKLMNOPQRSTUVWXYZ` cycling.
 fn fixture_payload(len: u32) -> Vec<u8> {
@@ -488,13 +488,13 @@ fn udp_duplicate_empty_and_binary_datagrams_are_distinct_messages() {
     }
 }
 
-/// A datagram larger than the 128-byte preview keeps its original length and
+/// A datagram larger than the 512-byte preview keeps its original length and
 /// byte-exact prefix, reports the exact truncation and is never definitive.
 #[test]
 fn udp_datagram_larger_than_preview_keeps_original_length_and_prefix() {
     let mut table = table(Limits::default());
     let key = key(Transport::Udp);
-    let full: Vec<u8> = (0..300usize)
+    let full: Vec<u8> = (0..600usize)
         .map(|i| if i % 7 == 0 { 0x00 } else { (i % 251) as u8 })
         .collect();
     let events = table.observe(observation(
@@ -503,17 +503,17 @@ fn udp_datagram_larger_than_preview_keeps_original_length_and_prefix() {
         0,
         0,
         &full[..crate::capture::MAX_PREVIEW_BYTES],
-        300,
+        600,
         10,
     ));
     let message = messages(&events);
     assert_eq!(message.len(), 1);
-    assert_eq!(message[0].payload_len, 300);
+    assert_eq!(message[0].payload_len, 600);
     assert_eq!(
         &*message[0].payload,
         &full[..crate::capture::MAX_PREVIEW_BYTES]
     );
-    assert_eq!(message[0].truncated_bytes, 300 - 128);
+    assert_eq!(message[0].truncated_bytes, 600 - 512);
     assert_eq!(message[0].state, MessageState::Partial);
     assert_eq!(message[0].reason, "capture_truncated");
     assert_eq!(message[0].coverage, Coverage::Partial);
@@ -529,7 +529,7 @@ fn udp_partial_opaque_and_inconsistent_inputs_follow_the_completeness_contract()
     let mut table = table(Limits::default());
     let key = key(Transport::Udp);
     // A truncated datagram makes the direction partial.
-    let truncated = table.observe(udp_observation(&key, Direction::ClientToServer, 200, 10));
+    let truncated = table.observe(udp_observation(&key, Direction::ClientToServer, 600, 10));
     let message = messages(&truncated);
     assert_eq!(message.len(), 1);
     assert_eq!(message[0].coverage, Coverage::Partial);
@@ -593,7 +593,7 @@ fn truncated_tcp_preview_is_partial_with_exact_truncated_bytes() {
     ));
     let message = messages(&events);
     assert_eq!(message.len(), 1);
-    assert_eq!(message[0].truncated_bytes, 2048 - 128);
+    assert_eq!(message[0].truncated_bytes, 2048 - 512);
     assert_eq!(message[0].coverage, Coverage::Partial);
     assert_eq!(message[0].state, MessageState::Partial);
     assert_eq!(message[0].reason, "capture_truncated");

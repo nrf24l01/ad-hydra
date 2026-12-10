@@ -90,7 +90,7 @@ pub use scope::{
 };
 
 /// Version of this kernel/userspace ABI.
-pub const ABI_VERSION: u16 = 1;
+pub const ABI_VERSION: u16 = 2;
 
 /// Maximum number of service scopes in the `SCOPES` map.
 pub const MAX_SCOPES: usize = 32;
@@ -101,8 +101,47 @@ pub const SCOPE_WORDS: usize = 4;
 /// Total `u64` words in the `SCOPES` map value.
 pub const SCOPE_TABLE_WORDS: usize = MAX_SCOPES * SCOPE_WORDS;
 
-/// Maximum number of payload bytes captured per record.
-pub const MAX_CAPTURE_BYTES: usize = 128;
+/// Maximum number of payload bytes captured per record (ABI v2).
+pub const MAX_CAPTURE_BYTES: usize = 512;
+
+/// Minimum configurable capture length. The kernel clamps the `CONFIG` entry
+/// into `MIN_CAPTURE_BYTES..=MAX_CAPTURE_BYTES`, so a record never carries
+/// fewer than 64 meaningful payload bytes when capture is enabled.
+pub const MIN_CAPTURE_BYTES: usize = 64;
+
+/// Capture length used when the `CONFIG` map entry is absent. Equal to
+/// [`MAX_CAPTURE_BYTES`]; lowering it is an operator decision, never a default.
+pub const DEFAULT_CAPTURE_BYTES: usize = MAX_CAPTURE_BYTES;
+
+/// `CONFIG` map slot holding the configured capture length as a `u64` byte
+/// count. The kernel clamps it with [`clamp_capture_bytes`]; userspace must
+/// apply the same function so both sides agree on what one record can hold.
+pub const CONFIG_CAPTURE_BYTES: u32 = 0;
+
+/// Clamp a configured capture length into the published window.
+///
+/// Missing (`None`) configuration is the caller's default; a present value is
+/// clamped, never rejected, so a bad operator value cannot disable capture.
+///
+/// The lower bound is applied **last** and via an explicit comparison rather
+/// than `usize::clamp`: LLVM otherwise computes `min(raw, MAX)` before the
+/// `raw >= MIN` guard and stores the copy, so the object-level B3 check (see
+/// `scripts/check-ebpf-b3.py`) cannot connect the guard's refinement to the
+/// stored register through the CFG merge. With the guard-last shape the
+/// `jgt MIN-1` taken branch refines the very register that is stored, and the
+/// read size's lower bound stays provably >= 1.
+#[inline(always)]
+#[must_use]
+pub fn clamp_capture_bytes(raw: u64) -> usize {
+    let mut len = usize::try_from(raw).unwrap_or(MAX_CAPTURE_BYTES);
+    if len > MAX_CAPTURE_BYTES {
+        len = MAX_CAPTURE_BYTES;
+    }
+    if len < MIN_CAPTURE_BYTES {
+        len = MIN_CAPTURE_BYTES;
+    }
+    len
+}
 
 /// Wire size of [`CaptureHeader`].
 pub const HEADER_SIZE: usize = 80;

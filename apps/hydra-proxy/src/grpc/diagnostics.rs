@@ -358,6 +358,8 @@ mod history_tests {
                         action: Action::DropDatagram,
                         backend: "userspace".into(),
                         expires_at_ms: None,
+                        filter_type: hydra_domain::FilterType::default(),
+                        inspection: None,
                     }],
                 },
                 std::slice::from_ref(&service),

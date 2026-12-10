@@ -37,5 +37,5 @@ mod programs;
 // directly; refuse to build this object for a big-endian target.
 const _: () = assert!(cfg!(target_endian = "little"));
 const _: () = assert!(core::mem::size_of::<hydra_ebpf_common::CaptureHeader>() == 80);
-const _: () = assert!(core::mem::size_of::<hydra_ebpf_common::CaptureEvent>() == 208);
+const _: () = assert!(core::mem::size_of::<hydra_ebpf_common::CaptureEvent>() == 592);
 const _: () = assert!(core::mem::align_of::<hydra_ebpf_common::CaptureEvent>() <= 8);

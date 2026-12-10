@@ -29,8 +29,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 /// Bounded preview length from the capture design. The decoder refuses a longer
-/// record rather than truncating silently; the kernel never sends one.
-pub const MAX_PREVIEW_BYTES: usize = 128;
+/// record rather than truncating silently; the kernel never sends one. Widen in
+/// lockstep with `hydra_ebpf_common::MAX_CAPTURE_BYTES` (ABI v2, 128 -> 512).
+pub const MAX_PREVIEW_BYTES: usize = hydra_ebpf_common::MAX_CAPTURE_BYTES;
 
 /// One decoded ABI record, already validated for internal consistency.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,7 +155,7 @@ impl DecodeError {
 
 /// ABI version this Guard build understands. Must match
 /// `hydra_ebpf_common::ABI_VERSION`; the adapter asserts it at compile time.
-pub const ABI_VERSION: u16 = 1;
+pub const ABI_VERSION: u16 = hydra_ebpf_common::ABI_VERSION;
 
 /// The one clock the kernel ABI uses: `CLOCK_MONOTONIC` in nanoseconds.
 ///

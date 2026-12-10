@@ -8,18 +8,35 @@ use aya_ebpf::programs::TcContext;
 use hydra_ebpf_common::{
     COUNTER_CONFIG_INVALID, COUNTER_PACKETS_SEEN, COUNTER_PAYLOAD_READ_FAILED,
     COUNTER_PREVIEW_TRUNCATED, COUNTER_RESERVE_FAILED, COUNTER_SCOPE_MATCHED, COUNTER_SCOPE_MISS,
-    COUNTER_UNSUPPORTED_SHAPE, CaptureEvent, DIRECTION_INGRESS, MAX_CAPTURE_BYTES, MAX_SCOPES,
+    COUNTER_UNSUPPORTED_SHAPE, DIRECTION_INGRESS, HEADER_SIZE, MAX_CAPTURE_BYTES, MAX_SCOPES,
 };
+
+/// Zero payload tail for clearing a fresh ring reservation with one
+/// constant-size copy (a dynamic memset would not be verifier-friendly).
+const ZERO_PAYLOAD_TAIL: [u8; MAX_CAPTURE_BYTES] = [0; MAX_CAPTURE_BYTES];
 
 use crate::classify;
 use crate::kernel::{self, TcReader};
-use crate::maps::{COUNTERS, EVENTS, SCOPE_COUNT, SCOPES};
+use crate::maps::{CONFIG, COUNTERS, EVENTS, SCOPE_COUNT, SCOPES};
+use hydra_ebpf_common::{CONFIG_CAPTURE_BYTES, DEFAULT_CAPTURE_BYTES, clamp_capture_bytes};
 
 fn bump(slot: u32) {
     if let Some(value) = COUNTERS.get(slot) {
         let next = value.wrapping_add(1);
         let _ = COUNTERS.set(slot, &next, 0);
     }
+}
+
+/// The configured capture length, clamped into the published window.
+///
+/// A missing entry means the default; a present value is clamped, never
+/// rejected, so a bad operator value cannot disable capture or widen the read.
+fn capture_len() -> usize {
+    let raw = CONFIG
+        .get(CONFIG_CAPTURE_BYTES)
+        .copied()
+        .unwrap_or(DEFAULT_CAPTURE_BYTES as u64);
+    clamp_capture_bytes(raw)
 }
 
 fn scope_count() -> Option<u32> {
@@ -85,8 +102,22 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     }
     bump(COUNTER_SCOPE_MATCHED);
 
-    let mut payload = [0u8; MAX_CAPTURE_BYTES];
-    // The read size is the validated `want = min(payload_len, MAX_CAPTURE_BYTES)`,
+    let capture_len = capture_len();
+    // Reserve the record first and use its payload tail as the read buffer: a
+    // 592-byte record cannot exist on the 512-byte BPF stack, and ring memory
+    // is verifier-tracked destination memory, so no per-CPU staging map is
+    // needed. A failed reserve is explicit capture loss.
+    let Some(mut entry) = EVENTS.reserve_bytes(hydra_ebpf_common::EVENT_SIZE, 0) else {
+        bump(COUNTER_RESERVE_FAILED);
+        return;
+    };
+    let slot: &mut [u8] = &mut *entry;
+    // Reserved ring memory may hold stale bytes from a previous record. Clear
+    // the whole payload tail with one constant-size copy so the record is zero
+    // beyond `captured` regardless of what read_payload writes.
+    slot[HEADER_SIZE..hydra_ebpf_common::EVENT_SIZE]
+        .copy_from_slice(&ZERO_PAYLOAD_TAIL);
+    // The read size is the validated `want = min(payload_len, capture_len)`,
     // computed inside `read_payload` after its own zero-length branch. This keeps
     // the emitted helper size provably >= 1 and avoids the L2-inclusive
     // `packet_len` estimate that broke egress short-payload reads (B4).
@@ -94,36 +125,40 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     // Egress payloads can live in page frags, so a failed egress read is retried
     // once after a bounded `bpf_skb_pull_data` prefix (B6). Ingress never pulls.
     // A failed pull or retry still returns here and is counted as
-    // `payload_read_failed`: the event is lost explicitly, never silently.
-    let captured = match classify::read_payload(&reader, &packet, direction, &mut payload) {
+    // `payload_read_failed`: the event is lost explicitly, never silently, and
+    // the half-written reservation is discarded.
+    let captured = match classify::read_payload(
+        &reader,
+        &packet,
+        direction,
+        capture_len,
+        &mut slot[HEADER_SIZE..hydra_ebpf_common::EVENT_SIZE],
+    ) {
         Ok(captured) => captured,
         Err(_) => {
+            entry.discard(0);
             bump(COUNTER_PAYLOAD_READ_FAILED);
             return;
         }
     };
+    let truncated = captured < usize::from(packet.payload_len);
 
-    let event = classify::build_event(
+    // Stamp the 80-byte header in front of the already-placed payload.
+    classify::write_event(
+        slot,
         &packet,
         direction,
         ifindex,
         kernel::now_ns(),
         kernel::cpu_id(),
-        &payload,
+        capture_len,
         captured,
     );
-    let truncated = captured < usize::from(packet.payload_len);
-
-    if let Some(mut entry) = EVENTS.reserve::<CaptureEvent>(0) {
-        entry.write(event);
-        entry.submit(0);
-        // Count only records that actually reached the ring, so the name is
-        // truthful: a truncated record dropped by a failed reserve appears in
-        // `reserve_failed`, not here.
-        if truncated {
-            bump(COUNTER_PREVIEW_TRUNCATED);
-        }
-    } else {
-        bump(COUNTER_RESERVE_FAILED);
+    entry.submit(0);
+    // Count only records that actually reached the ring, so the name is
+    // truthful: a truncated record dropped by a failed reserve appears in
+    // `reserve_failed`, not here.
+    if truncated {
+        bump(COUNTER_PREVIEW_TRUNCATED);
     }
 }

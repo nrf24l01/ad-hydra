@@ -33,8 +33,8 @@ pub struct CaptureConfig {
     /// memory-only; there is no on-disk history root.
     pub history_bytes: u64,
     pub history_ttl_ms: u64,
-    /// Maximum retained/served prefix. The kernel ABI preview is fixed at 128;
-    /// this bounds what Guard keeps and advertises to Core (64..=128).
+    /// Maximum retained/served prefix. The kernel ABI v2 preview is capped at
+    /// 512; this bounds what Guard keeps and advertises to Core (64..=512).
     pub preview_bytes: u32,
     pub max_flows: usize,
     pub tcp_idle_ms: u64,
@@ -94,7 +94,7 @@ impl CaptureConfig {
         );
         ensure!(
             (64..=crate::capture::MAX_PREVIEW_BYTES as u32).contains(&self.preview_bytes),
-            "preview_bytes must be 64..=128"
+            "preview_bytes must be 64..=512"
         );
         ensure!(
             (1..=4096).contains(&self.sample_max_bytes),
@@ -292,7 +292,7 @@ mod tests {
         assert!(!Config::default().mirror.enabled, "mirroring defaults off");
         assert_eq!(capture.spool_quota_bytes, 64 * 1024 * 1024);
         assert_eq!(capture.history_bytes, 32 * 1024 * 1024);
-        assert_eq!(capture.preview_bytes, 128);
+        assert_eq!(capture.preview_bytes, 512);
         assert_eq!(capture.max_flows, 256);
         assert_eq!(capture.out_of_order_segments, 32);
         assert_eq!(capture.reassembly_window_bytes, 64 * 1024);
@@ -347,7 +347,7 @@ mod tests {
         let mut config = Config::default();
         config.capture.preview_bytes = 4096;
         assert!(config.validate().is_err());
-        config.capture.preview_bytes = 128;
+        config.capture.preview_bytes = 512;
         config.capture.spool_quota_bytes = 1024;
         assert!(config.validate().is_err());
         config.capture.spool_quota_bytes = 64 * 1024 * 1024;
