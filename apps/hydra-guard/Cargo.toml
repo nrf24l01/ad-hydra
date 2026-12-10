@@ -9,6 +9,9 @@ default = []
 # Adds the Aya loader and the embedded kernel object. The ordinary build needs
 # no BPF object, nightly toolchain, root or attached interface.
 kernel = ["dep:aya"]
+# Adds the NFQUEUE INLINE packet decision path (pure-Rust nfq netlink client).
+# The ordinary build has no queue worker and refuses INLINE services.
+inline = ["dep:nfq"]
 
 
 [dependencies]
@@ -36,6 +39,10 @@ uuid = { workspace = true, features = ["v5"] }
 
 [dependencies.aya]
 version = "0.16"
+optional = true
+
+[dependencies.nfq]
+version = "0.2"
 optional = true
 
 [dev-dependencies]

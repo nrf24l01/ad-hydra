@@ -59,6 +59,12 @@ pub struct Rpc {
     /// Applied rule snapshot coordinator. `None` until the app constructs it;
     /// rule applies are then refused instead of recorded as applied.
     pub rules: Option<Arc<crate::inspection::rules::RuleCoordinator>>,
+    /// INLINE packet decision lifecycle. `None` unless the build has the
+    /// `inline` feature and `[inline].enabled` is set.
+    pub inline: Option<Arc<crate::enforcement::inline::lifecycle::InlineLifecycle>>,
+    /// Whether the compiled inline decision path is enabled by configuration.
+    /// Snapshot validation refuses INLINE services otherwise.
+    pub inline_enabled: bool,
 }
 
 impl Rpc {
@@ -74,6 +80,8 @@ impl Rpc {
             live: None,
             supervisor: None,
             rules: None,
+            inline: None,
+            inline_enabled: false,
         }
     }
 

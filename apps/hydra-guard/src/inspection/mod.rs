@@ -31,6 +31,8 @@ pub fn parse_mode(requested: &str) -> ModeDecision {
 
 /// Parse a protobuf `InspectionMode`. An unspecified mode is refused because the
 /// domain model already requires an explicit mode for Guard services.
+/// INLINE is parsed whenever this build carries the decision path; snapshot
+/// validation still refuses it when the operator disabled it.
 pub fn parse_proto_mode(value: i32) -> ModeDecision {
     match v1::InspectionMode::try_from(value) {
         Ok(v1::InspectionMode::Observe) => ModeDecision::Accepted(Mode::Observe),
@@ -39,23 +41,35 @@ pub fn parse_proto_mode(value: i32) -> ModeDecision {
         Ok(v1::InspectionMode::StrictResponse) => {
             ModeDecision::Refused(ModeError::unsupported("strict_response"))
         }
-        Ok(v1::InspectionMode::Inline) => ModeDecision::Refused(ModeError::unsupported("inline")),
+        Ok(v1::InspectionMode::Inline) => {
+            if cfg!(feature = "inline") {
+                ModeDecision::Accepted(Mode::Inline)
+            } else {
+                ModeDecision::Refused(ModeError::unsupported("inline"))
+            }
+        }
         Ok(v1::InspectionMode::Unspecified) | Err(_) => {
             ModeDecision::Refused(ModeError::unsupported("unspecified"))
         }
     }
 }
 
-/// The modes this build actually implements. OBSERVE is always listed; a
-/// stricter mode is added only after its kernel decision path and gates exist.
+/// The modes this build actually implements. OBSERVE is always listed; INLINE
+/// is added only in builds with the compiled decision path. A stricter mode
+/// appears only after its decision path and gates exist.
 pub fn supported_modes(_kernel: &dyn KernelBackend) -> Vec<v1::InspectionMode> {
-    vec![v1::InspectionMode::Observe]
+    let mut modes = vec![v1::InspectionMode::Observe];
+    if cfg!(feature = "inline") {
+        modes.push(v1::InspectionMode::Inline);
+    }
+    modes
 }
 
 /// Conversion from the wire mode into the enforcement plan value.
 pub fn wire_mode(mode: Mode) -> v1::InspectionMode {
     match mode {
         Mode::Observe => v1::InspectionMode::Observe,
+        Mode::Inline => v1::InspectionMode::Inline,
     }
 }
 
@@ -81,7 +95,7 @@ mod tests {
             parse_mode("observe"),
             ModeDecision::Accepted(Mode::Observe)
         ));
-        for mode in ["shadow", "fast", "strict_response", "inline", "banana"] {
+        for mode in ["shadow", "fast", "strict_response", "banana"] {
             match parse_mode(mode) {
                 ModeDecision::Refused(error) => assert_eq!(error.code, "unsupported_mode"),
                 ModeDecision::Accepted(_) => panic!("{mode} must be refused"),
@@ -96,6 +110,18 @@ mod tests {
         ] {
             assert!(matches!(parse_proto_mode(value), ModeDecision::Refused(_)));
         }
+        // INLINE is parsed exactly when this build carries the decision path.
+        if cfg!(feature = "inline") {
+            assert!(matches!(
+                parse_proto_mode(v1::InspectionMode::Inline as i32),
+                ModeDecision::Accepted(Mode::Inline)
+            ));
+        } else {
+            match parse_proto_mode(v1::InspectionMode::Inline as i32) {
+                ModeDecision::Refused(error) => assert_eq!(error.code, "unsupported_mode"),
+                ModeDecision::Accepted(_) => panic!("inline must be refused without the feature"),
+            }
+        }
         assert!(matches!(
             parse_proto_mode(v1::InspectionMode::Observe as i32),
             ModeDecision::Accepted(_)
@@ -106,7 +132,14 @@ mod tests {
     fn supported_modes_never_advertise_strict() {
         let backend = crate::capture::kernel::UnavailableKernel::new();
         let modes = supported_modes(&backend);
-        assert_eq!(modes, vec![v1::InspectionMode::Observe]);
+        assert_eq!(
+            modes,
+            if cfg!(feature = "inline") {
+                vec![v1::InspectionMode::Observe, v1::InspectionMode::Inline]
+            } else {
+                vec![v1::InspectionMode::Observe]
+            }
+        );
         assert!(!modes.contains(&v1::InspectionMode::StrictResponse));
     }
 }

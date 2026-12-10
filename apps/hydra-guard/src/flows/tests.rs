@@ -1018,9 +1018,10 @@ fn pending_segments_at_close_become_a_proven_gap() {
 
 /// Table limits with a small stream window enabled for deterministic tests.
 fn windowed_table(window_bytes: u32) -> FlowTable {
-    let mut limits = Limits::default();
-    limits.stream_window_bytes = window_bytes;
-    table(limits)
+    table(Limits {
+        stream_window_bytes: window_bytes,
+        ..Default::default()
+    })
 }
 
 /// (a) Two in-order segments merge into one window payload.
@@ -1172,10 +1173,11 @@ fn stream_window_evicts_oldest_bytes_and_counts_them() {
 /// segment re-seeds a fresh window epoch.
 #[test]
 fn stream_window_gap_clears_and_reseeds() {
-    let mut limits = Limits::default();
-    limits.stream_window_bytes = 64;
-    limits.reassembly_window = 32;
-    let mut table = table(limits);
+    let mut table = table(Limits {
+        stream_window_bytes: 64,
+        reassembly_window: 32,
+        ..Default::default()
+    });
     let key = key(Transport::Tcp);
     table.observe(observation(
         key.clone(),
@@ -1292,8 +1294,10 @@ fn stream_window_never_touches_udp() {
 /// Limits validation bounds the window.
 #[test]
 fn stream_window_limits_are_validated() {
-    let mut limits = Limits::default();
-    limits.stream_window_bytes = 0;
+    let mut limits = Limits {
+        stream_window_bytes: 0,
+        ..Default::default()
+    };
     assert!(limits.validate().is_ok(), "0 disables the window");
     limits.stream_window_bytes = crate::flows::table::MAX_STREAM_WINDOW_BYTES;
     assert!(limits.validate().is_ok());

@@ -8,6 +8,8 @@
 
 pub mod manager;
 
+pub mod inline;
+
 pub use manager::{ApplyOutcome, AttachmentManager};
 
 use std::fmt;
@@ -16,12 +18,16 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Observe,
+    /// NFQUEUE packet INLINE. Parsed only in builds with the `inline`
+    /// feature; snapshot validation additionally honours `[inline].enabled`.
+    Inline,
 }
 
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Observe => "observe",
+            Self::Inline => "inline",
         }
     }
 }

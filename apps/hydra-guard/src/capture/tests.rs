@@ -91,6 +91,7 @@ fn scope() -> ScopeIndex {
             interface: "lab0".into(),
             local_address: "10.213.77.1".parse().unwrap(),
             ports: vec![21080],
+            inspection_mode: hydra_domain::InspectionMode::Observe,
         }],
     };
     plan.index(&std::collections::HashMap::from([(

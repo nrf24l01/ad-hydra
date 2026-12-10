@@ -83,7 +83,14 @@ impl GuardControl for Rpc {
             started_at: Some(self.state.started_at),
             applied_services_revision: self.state.applied_services_revision(),
             applied_mirror_revision,
-            supported_inspection_modes: vec![v1::InspectionMode::Observe as i32],
+            supported_inspection_modes: if self.inline_enabled {
+                vec![
+                    v1::InspectionMode::Observe as i32,
+                    v1::InspectionMode::Inline as i32,
+                ]
+            } else {
+                vec![v1::InspectionMode::Observe as i32]
+            },
             kernel_available: kernel.available,
             capture: Some(capture_status),
             // Current table size, never a lifetime total.
@@ -120,7 +127,7 @@ impl GuardControl for Rpc {
         let snapshot = request.into_inner();
         check_provenance(snapshot.actor.as_ref(), &snapshot.request_id)?;
         self.state.set_desired_services_revision(snapshot.revision);
-        let validated = match validate_request(&snapshot) {
+        let validated = match validate_request(&snapshot, self.inline_enabled) {
             Ok(validated) => validated,
             Err(rejection) => {
                 return Ok(Response::new(rejected(
@@ -142,13 +149,37 @@ impl GuardControl for Rpc {
             }));
         };
         match supervisor.apply(&validated).await {
-            Ok(report) => Ok(Response::new(ApplyResult {
-                applied_revision: report.revision,
-                applied: true,
-                error_code: String::new(),
-                error_message: String::new(),
-                applied_at: Some(super::now()),
-            })),
+            Ok(report) => {
+                // The INLINE packet decision path activates after the kernel
+                // scope applied. Its activation is part of the apply's
+                // honesty: a service that requested inline but whose queue
+                // could not be installed is not "applied".
+                if let Some(inline) = self.inline.as_ref() {
+                    let scopes = crate::enforcement::inline::InlineScope::from_plan(
+                        &validated.plan.services,
+                    );
+                    match inline.update(&scopes) {
+                        Ok(_facts) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "inline activation failed");
+                            return Ok(Response::new(ApplyResult {
+                                applied_revision: self.state.applied_services_revision(),
+                                applied: false,
+                                error_code: "inline_activation_failed".into(),
+                                error_message: error.to_string(),
+                                applied_at: Some(super::now()),
+                            }));
+                        }
+                    }
+                }
+                Ok(Response::new(ApplyResult {
+                    applied_revision: report.revision,
+                    applied: true,
+                    error_code: String::new(),
+                    error_message: String::new(),
+                    applied_at: Some(super::now()),
+                }))
+            }
             Err(error) => Ok(Response::new(ApplyResult {
                 // The actual applied revision, never the rejected request's.
                 applied_revision: self.state.applied_services_revision(),

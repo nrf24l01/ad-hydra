@@ -26,6 +26,11 @@ pub struct PersistedScopeService {
     pub interface: String,
     pub local_address: String,
     pub ports: Vec<u16>,
+    /// Requested inspection mode, so a restored last-known-good plan
+    /// recompiles rules against the same capability as the original apply.
+    /// Absent in pre-inline state files; those were all observe.
+    #[serde(default)]
+    pub inspection_mode: String,
 }
 
 /// Snapshot of what Guard believes it last applied. `applied_revision = 0`
@@ -107,6 +112,7 @@ impl Persisted {
                     interface: service.interface.clone(),
                     local_address: service.local_address.to_string(),
                     ports: service.ports.clone(),
+                    inspection_mode: service.inspection_mode.as_str().into(),
                 })
                 .collect(),
             kernel_available: false,
@@ -135,9 +141,20 @@ impl Persisted {
                 interface: service.interface.clone(),
                 local_address: address,
                 ports: service.ports.clone(),
+                inspection_mode: parse_persisted_mode(&service.inspection_mode)?,
             });
         }
         Ok(ScopePlan { services })
+    }
+}
+
+/// Parse a persisted inspection mode. Empty (pre-inline state files) means
+/// observe; anything unknown is an error, never a silent downgrade.
+fn parse_persisted_mode(mode: &str) -> Result<hydra_domain::InspectionMode, String> {
+    match mode {
+        "" | "observe" => Ok(hydra_domain::InspectionMode::Observe),
+        "inline" => Ok(hydra_domain::InspectionMode::Inline),
+        other => Err(format!("unknown persisted inspection mode {other:?}")),
     }
 }
 
@@ -240,6 +257,7 @@ mod tests {
                 interface: "lab0".into(),
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![21080],
+                inspection_mode: hydra_domain::InspectionMode::Observe,
             }],
         }
     }
@@ -266,6 +284,7 @@ mod tests {
             interface: "lab0".into(),
             local_address: "10.213.77.1".into(),
             ports: vec![1],
+            inspection_mode: String::new(),
         }];
         assert!(persisted.validate().is_ok());
         assert!(persisted.to_plan().is_err());

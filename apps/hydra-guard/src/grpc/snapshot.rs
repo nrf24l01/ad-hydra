@@ -49,6 +49,7 @@ impl std::fmt::Display for Rejection {
 /// applying a snapshot under the wrong revision.
 pub fn validate_request(
     request: &v1::ApplyServiceSnapshotRequest,
+    inline_available: bool,
 ) -> Result<ValidatedSnapshot, Rejection> {
     if request.revision == 0 {
         return Err(Rejection::new(
@@ -61,9 +62,9 @@ pub fn validate_request(
     let snapshot = ServiceSnapshot::try_from(request)
         .map_err(|error| Rejection::new("invalid_snapshot", error))?;
     // Guard-specific capability gate: refuse a mode/topology it cannot honour.
-    // `validate_scope` already refuses every non-observe mode with a typed code,
-    // so a validated plan is always OBSERVE.
-    let plan = validate_scope(&snapshot)
+    // Modes other than OBSERVE/INLINE are refused with a typed code, so a
+    // validated plan never silently downgrades a requested mode.
+    let plan = validate_scope(&snapshot, inline_available)
         .map_err(|rejection| Rejection::new(rejection.code, rejection.message))?;
     Ok(ValidatedSnapshot {
         revision: snapshot.revision,
@@ -75,7 +76,10 @@ pub fn validate_request(
 ///
 /// A non-empty snapshot must carry a real revision; the same domain and
 /// capability validators run as for a Core request.
-pub fn validate_domain(snapshot: &ServiceSnapshot) -> Result<ValidatedSnapshot, Rejection> {
+pub fn validate_domain(
+    snapshot: &ServiceSnapshot,
+    inline_available: bool,
+) -> Result<ValidatedSnapshot, Rejection> {
     if !snapshot.services.is_empty() && snapshot.revision == 0 {
         return Err(Rejection::new(
             "invalid_revision",
@@ -85,7 +89,7 @@ pub fn validate_domain(snapshot: &ServiceSnapshot) -> Result<ValidatedSnapshot, 
     snapshot
         .validate()
         .map_err(|error| Rejection::new("invalid_snapshot", error))?;
-    let plan = validate_scope(snapshot)
+    let plan = validate_scope(snapshot, inline_available)
         .map_err(|rejection| Rejection::new(rejection.code, rejection.message))?;
     Ok(ValidatedSnapshot {
         revision: snapshot.revision,
@@ -171,7 +175,7 @@ mod tests {
 
     #[test]
     fn accepts_the_single_veth_observe_snapshot() {
-        let validated = validate_request(&request(3, vec![guard_service(21080)])).unwrap();
+        let validated = validate_request(&request(3, vec![guard_service(21080)]), false).unwrap();
         assert_eq!(validated.revision, 3);
         assert_eq!(validated.plan.services.len(), 1);
         let attach =
@@ -184,7 +188,7 @@ mod tests {
 
     #[test]
     fn zero_revision_is_refused() {
-        let error = validate_request(&request(0, vec![guard_service(21080)])).unwrap_err();
+        let error = validate_request(&request(0, vec![guard_service(21080)]), false).unwrap_err();
         assert_eq!(error.code, "invalid_revision");
     }
 
@@ -196,7 +200,7 @@ mod tests {
         // The domain validator already refuses STRICT_RESPONSE because its
         // acceptance gates have not passed; Guard's own mode gate would also
         // refuse it. Either typed refusal is correct; a silent accept is not.
-        let error = validate_request(&request(4, vec![service])).unwrap_err();
+        let error = validate_request(&request(4, vec![service]), false).unwrap_err();
         assert!(
             matches!(error.code, "unsupported_mode" | "invalid_snapshot"),
             "{error:?}"
@@ -219,7 +223,7 @@ mod tests {
             .unwrap()
             .local_addresses = vec!["127.0.0.1".into()];
         assert_eq!(
-            validate_request(&request(5, vec![service]))
+            validate_request(&request(5, vec![service]), false)
                 .unwrap_err()
                 .code,
             "unsupported_topology_loopback"
@@ -228,7 +232,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_interface_is_refused_not_guessed() {
-        let validated = validate_request(&request(7, vec![guard_service(21080)])).unwrap();
+        let validated = validate_request(&request(7, vec![guard_service(21080)]), false).unwrap();
         assert_eq!(
             single_attach(&validated, &HashMap::new()).unwrap_err().code,
             "unknown_interface"
@@ -236,11 +240,28 @@ mod tests {
     }
 
     #[test]
+    fn inline_mode_follows_inline_availability() {
+        let mut service = guard_service(21080);
+        if let Some(backend) = service.backend.as_mut() {
+            backend.inspection_mode = v1::InspectionMode::Inline as i32;
+        }
+        // Unavailable: typed refusal, never a downgrade to observe.
+        let error = validate_request(&request(3, vec![service.clone()]), false).unwrap_err();
+        assert_eq!(error.code, "inline_unavailable");
+        // Available: accepted, and the plan carries the inline mode.
+        let validated = validate_request(&request(3, vec![service]), true).unwrap();
+        assert_eq!(
+            validated.plan.services[0].inspection_mode,
+            hydra_domain::InspectionMode::Inline
+        );
+    }
+
+    #[test]
     fn multiple_services_are_not_silently_taken_as_one() {
-        let validated = validate_request(&request(
-            6,
-            vec![guard_service(21080), guard_service(21090)],
-        ))
+        let validated = validate_request(
+            &request(6, vec![guard_service(21080), guard_service(21090)]),
+            false,
+        )
         .unwrap();
         assert_eq!(validated.plan.services.len(), 2);
         assert_eq!(

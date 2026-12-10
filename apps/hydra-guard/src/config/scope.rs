@@ -40,6 +40,10 @@ pub struct ScopeService {
     pub interface: String,
     pub local_address: IpAddr,
     pub ports: Vec<u16>,
+    /// The requested inspection mode, validated before the plan is built.
+    /// Rules compile against this mode, so capability checks see INLINE
+    /// services as INLINE, never as a downgraded OBSERVE.
+    pub inspection_mode: hydra_domain::InspectionMode,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -219,7 +223,14 @@ impl ScopeIndex {
 }
 
 /// Validate a snapshot against the currently implemented Guard capability.
-pub fn validate_scope(snapshot: &ServiceSnapshot) -> Result<ScopePlan, ScopeRejection> {
+///
+/// `inline_available` reflects the compiled `inline` feature *and* the
+/// operator's `[inline].enabled` configuration: a refused mode is never
+/// silently downgraded to OBSERVE.
+pub fn validate_scope(
+    snapshot: &ServiceSnapshot,
+    inline_available: bool,
+) -> Result<ScopePlan, ScopeRejection> {
     let mut services = Vec::new();
     for service in &snapshot.services {
         if service.backend_kind() != BackendKind::Guard {
@@ -244,6 +255,20 @@ pub fn validate_scope(snapshot: &ServiceSnapshot) -> Result<ScopePlan, ScopeReje
         }
         match guard.inspection_mode {
             Some(InspectionMode::Observe) => {}
+            Some(InspectionMode::Inline) if inline_available => {}
+            Some(InspectionMode::Inline) => {
+                // INLINE has an NFQUEUE decision path only in builds with the
+                // `inline` feature and `[inline].enabled`; refusing explicitly
+                // beats silently downgrading to OBSERVE.
+                return Err(ScopeRejection::new(
+                    "inline_unavailable",
+                    format!(
+                        "service {} requests inline enforcement, which this build has not enabled \
+                         (requires the inline feature and [inline].enabled)",
+                        service.id
+                    ),
+                ));
+            }
             Some(InspectionMode::Shadow) => {
                 return Err(ScopeRejection::new(
                     "unsupported_mode",
@@ -258,17 +283,6 @@ pub fn validate_scope(snapshot: &ServiceSnapshot) -> Result<ScopePlan, ScopeReje
                     "unsupported_mode",
                     format!(
                         "service {} requests fast enforcement, which has no implemented kernel decision path",
-                        service.id
-                    ),
-                ));
-            }
-            Some(InspectionMode::Inline) => {
-                // INLINE has no NFQUEUE decision path yet (Task 6); refusing
-                // explicitly beats silently downgrading to OBSERVE.
-                return Err(ScopeRejection::new(
-                    "unsupported_mode",
-                    format!(
-                        "service {} requests inline enforcement, which has no implemented queue decision path yet",
                         service.id
                     ),
                 ));
@@ -342,6 +356,7 @@ pub fn validate_scope(snapshot: &ServiceSnapshot) -> Result<ScopePlan, ScopeReje
             interface: guard.interfaces[0].clone(),
             local_address: address,
             ports: guard.service_ports.clone(),
+            inspection_mode: guard.inspection_mode.unwrap_or(InspectionMode::Observe),
         });
     }
     // The domain rejects duplicate interface+port scopes. Guard additionally
@@ -388,11 +403,19 @@ fn is_broadcast(address: IpAddr) -> bool {
 /// Whether a service can be attached with the current implementation. Used by
 /// the control path before any map or link is touched.
 pub fn validate_service(service: &Service) -> Result<(), ScopeRejection> {
-    validate_scope(&ServiceSnapshot {
-        revision: 0,
-        services: vec![service.clone()],
-    })
+    validate_scope(
+        &ServiceSnapshot {
+            revision: 0,
+            services: vec![service.clone()],
+        },
+        inline_available(),
+    )
     .map(|_| ())
+}
+
+/// Whether the inline packet decision path exists in this build and is enabled.
+pub fn inline_available() -> bool {
+    cfg!(feature = "inline")
 }
 
 #[cfg(test)]
@@ -432,7 +455,7 @@ mod tests {
 
     #[test]
     fn accepts_the_single_veth_ipv4_observe_shape() {
-        let plan = validate_scope(&snapshot(guard_service())).unwrap();
+        let plan = validate_scope(&snapshot(guard_service()), false).unwrap();
         assert_eq!(plan.services.len(), 1);
         assert_eq!(plan.interfaces(), vec!["lab0"]);
         assert_eq!(plan.ports_for("lab0"), vec![21080]);
@@ -474,7 +497,7 @@ mod tests {
                 inspection_mode: Some(InspectionMode::Observe),
                 on_unavailable: Default::default(),
             });
-            let error = validate_scope(&snapshot(service)).unwrap_err();
+            let error = validate_scope(&snapshot(service), false).unwrap_err();
             assert!(
                 matches!(
                     error.code,
@@ -498,7 +521,9 @@ mod tests {
             on_unavailable: Default::default(),
         });
         assert_eq!(
-            validate_scope(&snapshot(service.clone())).unwrap_err().code,
+            validate_scope(&snapshot(service.clone()), false)
+                .unwrap_err()
+                .code,
             "unsupported_topology_interfaces"
         );
         service.backend = Backend::Guard(GuardBackend {
@@ -512,7 +537,7 @@ mod tests {
             on_unavailable: Default::default(),
         });
         assert_eq!(
-            validate_scope(&snapshot(service)).unwrap_err().code,
+            validate_scope(&snapshot(service), false).unwrap_err().code,
             "unsupported_topology_addresses"
         );
     }
@@ -532,7 +557,7 @@ mod tests {
                 inspection_mode: Some(mode),
                 on_unavailable: Default::default(),
             });
-            let error = validate_scope(&snapshot(service)).unwrap_err();
+            let error = validate_scope(&snapshot(service), false).unwrap_err();
             assert_eq!(error.code, "unsupported_mode", "{mode:?}");
         }
         let mut proxy = guard_service();
@@ -540,8 +565,25 @@ mod tests {
         proxy.listen_address = Some("127.0.0.1:1".parse().unwrap());
         proxy.upstream_address = Some("127.0.0.1:2".parse().unwrap());
         assert_eq!(
-            validate_scope(&snapshot(proxy)).unwrap_err().code,
+            validate_scope(&snapshot(proxy), false).unwrap_err().code,
             "not_guard_backend"
         );
+    }
+
+    #[test]
+    fn inline_mode_is_refused_when_unavailable_and_kept_when_available() {
+        let mut service = guard_service();
+        service.backend = Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        });
+        let error = validate_scope(&snapshot(service.clone()), false).unwrap_err();
+        assert_eq!(error.code, "inline_unavailable");
+        let plan = validate_scope(&snapshot(service), true).unwrap();
+        assert_eq!(plan.services.len(), 1);
+        assert_eq!(plan.services[0].inspection_mode, InspectionMode::Inline);
     }
 }

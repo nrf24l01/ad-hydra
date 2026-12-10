@@ -117,6 +117,61 @@ impl CaptureConfig {
     }
 }
 
+/// NFQUEUE INLINE packet enforcement configuration. Every bound here is a
+/// validation limit, not a measured performance claim. The real nft/netlink
+/// backend only exists in builds with the `inline` feature.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InlineConfig {
+    pub enabled: bool,
+    /// First NFQUEUE number used; each queue consumes one number.
+    pub queue_start: u16,
+    /// Kernel queue length applied to every queue (bounded, never unbounded).
+    pub queue_len_default: u32,
+    /// Upper bound for a configured queue length.
+    pub queue_len_max: u32,
+    /// Per-queue payload copy range in bytes (bounded by the nfq u16 copy range).
+    pub copy_range_bytes: u32,
+    /// Total payload bytes a single admitted packet may occupy (per-packet
+    /// bound). Cross-packet bounding is the kernel queue length.
+    pub payload_budget_bytes: u64,
+}
+
+impl Default for InlineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_start: 100,
+            queue_len_default: 128,
+            queue_len_max: 256,
+            copy_range_bytes: 4096,
+            payload_budget_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl InlineConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.queue_start <= 65534,
+            "inline.queue_start must be <= 65534"
+        );
+        ensure!(
+            (1..=self.queue_len_max).contains(&self.queue_len_default) && self.queue_len_max <= 256,
+            "inline.queue_len_default must be 1..=queue_len_max and queue_len_max <= 256"
+        );
+        ensure!(
+            (512..=65535).contains(&self.copy_range_bytes),
+            "inline.copy_range_bytes must be 512..=65535"
+        );
+        ensure!(
+            (64 * 1024..=4 * 1024 * 1024).contains(&self.payload_budget_bytes),
+            "inline.payload_budget_bytes must be 64 KiB..4 MiB"
+        );
+        Ok(())
+    }
+}
+
 /// Diagnostic mirroring. Default off; enabling it never changes service or
 /// filter state and never forwards traffic. The engine itself (queues, workers,
 /// collector connections, archive bytes) is owned by the mirror peer.
@@ -192,6 +247,11 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub kernel: KernelConfig,
     pub mirror: MirrorConfig,
+    /// NFQUEUE INLINE packet enforcement. Default off; enabling it requires the
+    /// compiled `inline` feature and installs only the owned `hydra_inline_*`
+    /// nft table. `capture` TCX programs are never modified by it.
+    #[serde(default)]
+    pub inline: InlineConfig,
     pub snapshot: ServiceSnapshot,
     /// Locally trusted approved-collector allowlist. Never accepted from a
     /// client; a Core snapshot is revalidated against it.
@@ -210,6 +270,7 @@ impl Default for Config {
             capture: CaptureConfig::default(),
             kernel: KernelConfig::default(),
             mirror: MirrorConfig::default(),
+            inline: InlineConfig::default(),
             snapshot: ServiceSnapshot::default(),
             mirror_trust: mirror::MirrorTrustConfig::default(),
         }
@@ -270,6 +331,12 @@ impl Config {
         self.kernel.validate()?;
         self.mirror.validate()?;
         self.mirror_trust.validate()?;
+        self.inline.validate()?;
+        if self.inline.enabled && !cfg!(feature = "inline") {
+            return Err(anyhow::anyhow!(
+                "[inline].enabled requires a build with the inline feature"
+            ));
+        }
         if self.mirror.enabled {
             // The engine's archive root is its own managed directory; the trust
             // config must not silently point somewhere else.
@@ -282,7 +349,11 @@ impl Config {
         // validity. Guard additionally checks that it can honour the requested
         // topology and mode; it never widens a rejected scope.
         self.snapshot.validate().map_err(anyhow::Error::msg)?;
-        scope::validate_scope(&self.snapshot).map_err(|rejection| {
+        scope::validate_scope(
+            &self.snapshot,
+            self.inline.enabled && cfg!(feature = "inline"),
+        )
+        .map_err(|rejection| {
             anyhow::anyhow!(
                 "unsupported guard scope ({}): {}",
                 rejection.code,

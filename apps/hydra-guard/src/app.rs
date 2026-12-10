@@ -103,7 +103,13 @@ pub async fn build_with_kernel_factory(
     // last-known-good plan. It is fully revalidated; a stale/tampered plan is
     // refused rather than attached.
     let startup = if !config.snapshot.services.is_empty() {
-        Some(validate_domain(&config.snapshot).map_err(anyhow::Error::msg)?)
+        Some(
+            validate_domain(
+                &config.snapshot,
+                config.inline.enabled && cfg!(feature = "inline"),
+            )
+            .map_err(anyhow::Error::msg)?,
+        )
     } else if let Some(persisted) = persisted.as_ref() {
         let plan = persisted.to_plan().map_err(anyhow::Error::msg)?;
         if plan.is_empty() {
@@ -224,6 +230,19 @@ pub async fn build_with_kernel_factory(
         rpc = rpc.with_supervisor(sup.clone());
         supervisor = Some(sup);
         pipeline = Some(capture);
+    }
+    // INLINE packet enforcement: constructed only when the build has the
+    // feature and the operator enabled it. The worker runs for the process
+    // lifetime; it idles while no activation exists.
+    if config.inline.enabled && cfg!(feature = "inline") {
+        let instance = state.instance_id.clone();
+        let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::new(
+            &instance,
+            config.inline.clone(),
+        );
+        crate::enforcement::inline::lifecycle::spawn_worker(lifecycle.clone());
+        rpc.inline = Some(lifecycle);
+        rpc.inline_enabled = true;
     }
     Ok(Runtime {
         state,
@@ -490,6 +509,7 @@ mod tests {
                     interface: "lab0".into(),
                     local_address: "10.213.77.1".parse().unwrap(),
                     ports: vec![21080],
+                    inspection_mode: hydra_domain::InspectionMode::Observe,
                 }],
             },
         };

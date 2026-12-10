@@ -13,7 +13,7 @@
 
 use crate::config::scope::ScopePlan;
 use crate::grpc::snapshot::Rejection;
-use hydra_domain::{Backend, GuardBackend, InspectionMode, RuleSnapshot, Service, Transport};
+use hydra_domain::{Backend, GuardBackend, RuleSnapshot, Service, Transport};
 use hydra_filter_engine::CompiledSnapshot;
 use hydra_wire::v1;
 use std::collections::BTreeMap;
@@ -32,6 +32,14 @@ impl RuleCoordinator {
             current: Mutex::new(None),
             stats: Arc::new(RuleStats::default()),
         }
+    }
+
+    /// Publish an already-compiled snapshot (tests and the inline engine
+    /// bootstrap path).
+    #[cfg(test)]
+    pub fn apply_for_test(&self, snapshot: Arc<CompiledSnapshot>) {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Some((1, snapshot));
     }
 
     /// Compile and atomically publish a new snapshot. Idempotent: the same
@@ -79,6 +87,17 @@ impl RuleCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |(revision, _)| *revision)
+    }
+
+    /// The compiled snapshot for packet-level evaluation, if one is applied.
+    /// The INLINE queue worker uses this; `None` means no rules are applied and
+    /// the worker fails open.
+    pub fn compiled(&self) -> Option<Arc<hydra_filter_engine::CompiledSnapshot>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, snapshot)| snapshot.clone())
     }
 
     /// Diagnostic evaluation of one captured message. OBSERVE never enforces:
@@ -187,7 +206,7 @@ fn services_for(plan: &ScopePlan) -> Vec<Service> {
                 interfaces: vec![scope.interface.clone()],
                 local_addresses: vec![scope.local_address],
                 service_ports: scope.ports.clone(),
-                inspection_mode: Some(InspectionMode::Observe),
+                inspection_mode: Some(scope.inspection_mode),
                 on_unavailable: hydra_domain::UnavailablePolicy::Allow,
             }),
             forwarding: None,
@@ -220,6 +239,7 @@ mod tests {
                 interface: "eth0".into(),
                 local_address: "172.19.0.2".parse().unwrap(),
                 ports: vec![8080],
+                inspection_mode: hydra_domain::InspectionMode::Observe,
             }],
         }
     }

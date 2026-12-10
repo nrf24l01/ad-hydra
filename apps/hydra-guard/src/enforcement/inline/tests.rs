@@ -1,0 +1,492 @@
+//! Task 6 tests: INLINE engine, queue parser, selector plan and lifecycle.
+//!
+//! Every test here runs without root, nft or a kernel queue: the engine is
+//! exercised through the fake backend, the selector plan through its
+//! deterministic JSON output, and the lifecycle through its injected factory.
+
+use super::backend::fake::FakeBackend;
+use super::backend::{InlineBackend, InlineVerdict, QueueFacts};
+use super::lifecycle::InlineLifecycle;
+use super::queue::{ParseError, QueuedPacket, parse_envelope};
+use super::ruleset::{SelectorPlan, plan_batch, remove_batch};
+use super::{InlineEngine, InlineEngineConfig, InlineScope};
+use crate::config::{InlineConfig, scope::ScopeService};
+use crate::flows::Transport;
+use hydra_domain::{
+    Backend, Comparison, Expression, FieldValue, GuardBackend, InspectionDirection,
+    InspectionFallback, InspectionMode, InspectionScope, InspectionSpec, Mode, Rule, RuleSnapshot,
+};
+use std::sync::Arc;
+
+fn inline_scope() -> InlineScope {
+    InlineScope {
+        service_id: "svc".into(),
+        transport: Transport::Tcp,
+        local: "10.213.77.1".parse().unwrap(),
+        ports: vec![21080],
+    }
+}
+
+fn inline_config() -> InlineConfig {
+    InlineConfig {
+        enabled: true,
+        ..InlineConfig::default()
+    }
+}
+
+fn scope_service(mode: InspectionMode) -> ScopeService {
+    ScopeService {
+        service_id: "svc".into(),
+        transport: Transport::Tcp,
+        interface: "lab0".into(),
+        local_address: "10.213.77.1".parse().unwrap(),
+        ports: vec![21080],
+        inspection_mode: mode,
+    }
+}
+
+/// A drop rule over raw packet bytes for the inline scope, with the given
+/// completeness fallback.
+fn drop_rule(on_incomplete: InspectionFallback) -> Rule {
+    Rule {
+        id: "drop-flag".into(),
+        service_id: "svc".into(),
+        additional_service_ids: vec![],
+        name: "drop flag".into(),
+        description: String::new(),
+        enabled: true,
+        mode: Mode::Enforce,
+        priority: 1,
+        expression: Expression::Predicate {
+            field: "raw.bytes".into(),
+            op: Comparison::Contains,
+            value: FieldValue::Bytes(b"EVILPATTERN".to_vec()),
+        },
+        action: hydra_domain::Action::DropPacket,
+        backend: "userspace".into(),
+        expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: Some(InspectionSpec {
+            version: 1,
+            scope: InspectionScope::PacketPayload,
+            direction: InspectionDirection::Both,
+            on_incomplete,
+            on_error: InspectionFallback::Allow,
+            window_bytes: None,
+        }),
+    }
+}
+
+fn compile_rules(rules: Vec<Rule>) -> Arc<hydra_filter_engine::CompiledSnapshot> {
+    let snapshot = RuleSnapshot { revision: 1, rules };
+    let service = hydra_domain::Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        }),
+        forwarding: None,
+        id: "svc".into(),
+        transport: hydra_domain::Transport::Tcp,
+        listen_address: None,
+        upstream_address: None,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+        tls: None,
+    };
+    Arc::new(
+        hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
+            .expect("inline rules compile"),
+    )
+}
+
+fn engine_with(
+    backend: FakeBackend,
+    rules: Option<Arc<hydra_filter_engine::CompiledSnapshot>>,
+) -> InlineEngine {
+    InlineEngine::new(
+        Box::new(backend),
+        rules.map(|snapshot| {
+            let coordinator = crate::inspection::rules::RuleCoordinator::new();
+            coordinator.apply_for_test(snapshot);
+            Arc::new(coordinator)
+        }),
+        vec![inline_scope()],
+        InlineEngineConfig::from_config(&inline_config()),
+    )
+}
+
+/// A minimal IPv4 TCP packet addressed to the scope's local endpoint.
+fn tcp_packet(payload: &[u8], truncated: bool, to_local: bool) -> QueuedPacket {
+    let mut skb = Vec::new();
+    // IPv4 header: 20 bytes, protocol 6.
+    let total_len = 20 + 20 + payload.len();
+    skb.push(0x45);
+    skb.push(0);
+    skb.extend_from_slice(&(total_len as u16).to_be_bytes());
+    skb.extend_from_slice(&[0, 0, 0, 0, 64, 6, 0, 0]);
+    let (src, dst) = if to_local {
+        ("10.213.77.9", "10.213.77.1")
+    } else {
+        ("10.213.77.1", "10.213.77.9")
+    };
+    for part in src.split('.') {
+        skb.push(part.parse().unwrap());
+    }
+    for part in dst.split('.') {
+        skb.push(part.parse().unwrap());
+    }
+    // TCP header: 20 bytes (data offset 5), ports 55555 -> 21080.
+    skb.extend_from_slice(&55555u16.to_be_bytes());
+    skb.extend_from_slice(&21080u16.to_be_bytes());
+    skb.extend_from_slice(&[0, 0, 0, 0]); // seq
+    skb.extend_from_slice(&[0, 0, 0, 0]); // ack
+    skb.extend_from_slice(&[0x50, 0x02]); // data offset 5, SYN
+    skb.extend_from_slice(&[200, 0]); // window
+    skb.extend_from_slice(&[0, 0]); // checksum
+    skb.extend_from_slice(&[0, 0]); // urgent
+    skb.extend_from_slice(payload);
+    let original_len = if truncated {
+        total_len as u32 + 512
+    } else {
+        total_len as u32
+    };
+    QueuedPacket {
+        ticket: 7,
+        skb,
+        original_len,
+        gso: false,
+    }
+}
+
+fn verdicts(backend: &FakeBackend) -> Vec<(u32, InlineVerdict)> {
+    backend.state.lock().unwrap().verdicts.clone()
+}
+
+// --- (a) selector plan: local scope -> INPUT/OUTPUT, forwarded -> +FORWARD ---
+
+#[test]
+fn a_local_scope_selector_plan_queues_input_and_output() {
+    let plan = SelectorPlan::build(&[inline_scope()], 100, "inst1");
+    assert_eq!(plan.required_chains(), vec!["input", "output"]);
+    let batch = plan_batch(&plan);
+    let rules: Vec<&serde_json::Value> = batch["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op.get("add").and_then(|a| a.get("rule")).is_some())
+        .collect();
+    // Two directions × two chains.
+    assert_eq!(rules.len(), 4, "{batch:#?}");
+    // Every queue expression targets the owned queue with bypass.
+    for rule in &rules {
+        let queue = rule["add"]["rule"]["expr"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(queue["queue"]["num"], 100);
+        assert_eq!(
+            queue["queue"]["flags"].as_array().unwrap(),
+            &vec![serde_json::json!("bypass")]
+        );
+    }
+    // The table is the owned one and nothing else.
+    assert_eq!(plan.table_name(), "hydra_inline_inst1");
+    assert!(
+        remove_batch("inst1")["nftables"][0]["delete"]["table"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("hydra_inline_")
+    );
+}
+
+#[test]
+fn a_forwarded_scope_selector_plan_adds_forward_chain() {
+    let mut scope = inline_scope();
+    // Standard Docker bridge address: reachable through FORWARD.
+    scope.local = "172.17.0.5".parse().unwrap();
+    let plan = SelectorPlan::build(&[scope], 100, "inst1");
+    assert_eq!(plan.required_chains(), vec!["input", "output", "forward"]);
+    let batch = plan_batch(&plan);
+    let text = serde_json::to_string(&batch).unwrap();
+    assert!(text.contains("\"forward\""));
+}
+
+// --- (b) matching payload -> drop, exactly one verdict per ticket ---
+
+#[test]
+fn b_matching_payload_drops_with_one_verdict_per_ticket() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    let verdict = engine.process_packet(tcp_packet(b"has EVILPATTERN inside", false, true));
+    assert_eq!(verdict, InlineVerdict::Drop);
+    let verdicts = verdicts(&backend);
+    assert_eq!(verdicts, vec![(7, InlineVerdict::Drop)]);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["submitted"], 1);
+    assert_eq!(counters["received"], 1);
+}
+
+// --- (c) non-matching payload -> accept ---
+
+#[test]
+fn c_non_matching_payload_accepts() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    let verdict = engine.process_packet(tcp_packet(b"harmless bytes", false, true));
+    assert_eq!(verdict, InlineVerdict::Accept);
+    assert_eq!(verdicts(&backend), vec![(7, InlineVerdict::Accept)]);
+}
+
+// --- (d) engine rules unavailable -> accept + unavailable_allow ---
+
+#[test]
+fn d_without_applied_rules_fails_open_with_counter() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(backend.clone(), None);
+    let verdict = engine.process_packet(tcp_packet(b"anything EVILPATTERN", false, true));
+    assert_eq!(verdict, InlineVerdict::Accept);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["unavailable_allow"], 1);
+    assert_eq!(counters["dropped"], 0);
+}
+
+// --- (e) admission full -> immediate fail-open disposition ---
+
+#[test]
+fn e_oversized_payload_releases_without_evaluation() {
+    let backend = FakeBackend::new();
+    // A 32-byte payload budget: the synthetic packet's 51 bytes exceed it.
+    let config = InlineEngineConfig {
+        payload_budget_bytes: 32,
+    };
+    let mut engine = InlineEngine::new(
+        Box::new(backend.clone()),
+        None,
+        vec![inline_scope()],
+        config,
+    );
+    let verdict = engine.process_packet(tcp_packet(b"EVILPATTERN", false, true));
+    assert_eq!(verdict, InlineVerdict::Accept);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["admission_full"], 1);
+    assert_eq!(counters["received"], 1);
+    // No verdict path ran: the fail-open release is the whole disposition.
+    assert_eq!(counters["submitted"], 1);
+}
+
+// --- (f) on_incomplete=deny + truncated payload -> drop ---
+
+#[test]
+fn f_truncated_payload_follows_on_incomplete_deny() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Deny)])),
+    );
+    // Truncated (original_len exceeds skb) and GSO variants both deny.
+    let truncated = tcp_packet(b"EVILPATTERN", true, true);
+    let gso = QueuedPacket {
+        ticket: 9,
+        skb: tcp_packet(b"anything", false, true).skb,
+        original_len: 10_000,
+        gso: true,
+    };
+    for packet in [truncated, gso] {
+        let verdict = engine.process_packet(packet);
+        assert_eq!(verdict, InlineVerdict::Drop);
+    }
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["incomplete_deny"], 2);
+}
+
+#[test]
+fn f_truncated_payload_with_allow_fallback_accepts() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    let verdict = engine.process_packet(tcp_packet(b"EVILPATTERN", true, true));
+    assert_eq!(verdict, InlineVerdict::Accept);
+    assert_eq!(engine.counters().snapshot()["incomplete_allow"], 1);
+}
+
+// --- (g) lifecycle: update installs, empty update removes, idempotent ---
+
+#[test]
+fn g_lifecycle_install_teardown_and_idempotent_remove() {
+    let backend = FakeBackend::with_facts(QueueFacts {
+        queue_num: 100,
+        bound: true,
+        queue_max_len: 128,
+        copy_range_bytes: 4096,
+    });
+    let lifecycle = InlineLifecycle::with_factory(
+        "inst1",
+        inline_config(),
+        Box::new({
+            let backend = backend.clone();
+            move || Box::new(backend.clone()) as Box<dyn InlineBackend>
+        }),
+    );
+    // Install one scope.
+    let facts = lifecycle.update(&[inline_scope()]).expect("install");
+    assert!(facts.bound);
+    assert_eq!(backend.state.lock().unwrap().installed_plans.len(), 1);
+    // Deactivate: remove_all ran, plans cleared.
+    lifecycle.deactivate();
+    let state = backend.state.lock().unwrap();
+    assert_eq!(state.removed, 1);
+    assert!(state.installed_plans.is_empty());
+    drop(state);
+    // Idempotent: deactivating again neither errors nor double-counts beyond
+    // the best-effort remove (the fake still counts, but update/teardown is
+    // also safe to repeat through update with an empty plan).
+    lifecycle.deactivate();
+    // Empty update is a no-op install and a valid post-teardown state.
+    lifecycle.update(&[]).expect("empty update");
+    assert!(backend.state.lock().unwrap().installed_plans.is_empty());
+}
+
+#[test]
+fn g_scope_selection_only_takes_inline_services() {
+    let services = vec![
+        scope_service(InspectionMode::Observe),
+        scope_service(InspectionMode::Inline),
+    ];
+    let scopes = InlineScope::from_plan(&services);
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].service_id, "svc");
+    assert_eq!(scopes[0].ports, vec![21080]);
+}
+
+// --- (h) compile refusals for inline-hostile rules ---
+
+#[test]
+fn h_inline_service_refuses_drop_connection_rule() {
+    let mut rule = drop_rule(InspectionFallback::Allow);
+    rule.action = hydra_domain::Action::DropConnection;
+    let service = hydra_domain::Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        }),
+        forwarding: None,
+        id: "svc".into(),
+        transport: hydra_domain::Transport::Tcp,
+        listen_address: None,
+        upstream_address: None,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+        tls: None,
+    };
+    let compiled = hydra_filter_engine::CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![rule],
+        },
+        &[service],
+    );
+    assert!(compiled.is_err(), "drop_connection must be refused inline");
+}
+
+// --- queue parser ---
+
+#[test]
+fn queue_parser_extracts_tcp_payload_and_direction() {
+    let packet = tcp_packet(b"payload!", false, true);
+    let envelope = parse_envelope(&packet.skb).unwrap();
+    assert_eq!(envelope.transport_kind, "tcp");
+    assert_eq!(envelope.dst_port, 21080);
+    assert_eq!(envelope.payload_bytes(), b"payload!");
+    assert!(!envelope.incomplete);
+}
+
+#[test]
+fn queue_parser_refuses_non_first_fragment() {
+    let mut packet = tcp_packet(b"x", false, true);
+    // Set fragment offset != 0 in the IPv4 header.
+    packet.skb[6] = 0x20;
+    packet.skb[7] = 0x01;
+    assert!(matches!(
+        parse_envelope(&packet.skb),
+        Err(ParseError::NonFirstFragment)
+    ));
+}
+
+#[test]
+fn queue_parser_refuses_truncated_headers() {
+    let packet = tcp_packet(b"payload", false, true);
+    for cut in [0usize, 10, 19, 30, 35, 39] {
+        assert!(
+            parse_envelope(&packet.skb[..cut]).is_err(),
+            "cut at {cut} must not parse"
+        );
+    }
+}
+
+#[test]
+fn queue_parser_marks_more_fragments_incomplete() {
+    let mut packet = tcp_packet(b"part", false, true);
+    packet.skb[6] = 0x20; // MF set, offset 0
+    let envelope = parse_envelope(&packet.skb).unwrap();
+    assert!(envelope.incomplete);
+}
+
+// --- scope miss ---
+
+#[test]
+fn out_of_scope_traffic_is_accepted_with_counter() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    // Destination is not the service endpoint: scope miss, accept.
+    let mut packet = tcp_packet(b"EVILPATTERN", false, true);
+    packet.skb[19] = 200; // dst 10.213.77.200
+    let verdict = engine.process_packet(packet);
+    assert_eq!(verdict, InlineVerdict::Accept);
+    assert_eq!(engine.counters().snapshot()["scope_miss"], 1);
+    let _ = backend;
+}
+
+/// Guard against accidental double-submission through the fake: exactly one
+/// verdict entry per received ticket.
+#[test]
+fn every_received_ticket_is_verdicted_exactly_once() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    for ticket in 1..=10u32 {
+        let mut packet = tcp_packet(b"EVILPATTERN", false, true);
+        packet.ticket = ticket;
+        engine.process_packet(packet);
+    }
+    let verdicts = verdicts(&backend);
+    assert_eq!(verdicts.len(), 10);
+    let mut tickets: Vec<u32> = verdicts.iter().map(|(t, _)| *t).collect();
+    tickets.sort_unstable();
+    tickets.dedup();
+    assert_eq!(tickets.len(), 10, "no ticket may be verdicted twice");
+}
