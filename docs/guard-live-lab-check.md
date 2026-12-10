@@ -1,0 +1,208 @@
+# Live A/D lab: passive defensive check
+
+Initial check: 2026-12-09, approximately 17:41–17:43 UTC, Team1 and Team2.
+For the later installation and capture result, see [Team2 Bazaar capture](#team2-bazaar-capture).
+
+## Result
+
+- Both VMs had eight running CTF containers, zero reported container restarts.
+  Only the MariaDB container exposed a Docker health result (`healthy`);
+  running status is not proof of application/checker success.
+- **Neither VM had a running `hydra-guard` process.** Team1 retained its existing
+  Core/Proxy processes; Team2 had no Hydra process. No service was started,
+  replaced, stopped or reconfigured by this check.
+- Service-container interface counters changed during a ~34-second passive
+  window. This establishes network activity, **not checker attribution,
+  successful flag put/get, application correctness or defensive filtering**.
+- Guard content filtering remains design-only. There is no implemented
+  REGEX/INLINE policy on these VMs to certify.
+- Repository exploit scripts were **not downloaded or executed**.
+
+## Observed service traffic
+
+Counter deltas are for each container's `eth0`, RX/TX packets, not captured
+application messages. They include internal traffic and potentially ARP.
+
+| Service/container | Team1 RX / TX | Team2 RX / TX |
+|---|---:|---:|
+| WoW / Northreach | 137 / 273 | 284 / 894 |
+| Vault | 2 / 2 | 2 / 2 |
+| Minerfarm | 15 / 11 | 12 / 11 |
+| Invoice frontend | 0 / 0 | 0 / 0 |
+| Invoice backend | 20 / 13 | 19 / 13 |
+| Bazaar | 27 / 20 | 25 / 20 |
+| Auto web | 102 / 120 | 101 / 114 |
+
+Window: Team1 33.914 s; Team2 33.841 s. No counter reset or PID change was
+encountered. RX/TX interface-drop deltas were zero; this is **not** an end-to-end
+packet-loss measurement. A quiet invoice frontend over this short interval does
+not prove failure.
+
+At sample A, Team2 WoW had two established TCP socket tuples; no permanent client
+identity was inferred from source ports. TCP-only socket inspection says nothing
+about Vault's UDP availability.
+
+The public repository README service ports matched the installed service family:
+Vault UDP 49374, WoW TCP 7700/7701 and HTTP 7780, Auto 17880, Minerfarm 17171,
+Bazaar 18080, Invoice 19090/19091. The actual WoW container also publishes 7781.
+Only README/service inventory was inspected; checker and exploit code was not run.
+
+## Limits and blockers
+
+1. A common gateway source address cannot distinguish scheduled checkers from
+   other traffic. Checker results need a redacted scheduler/checker status
+   artifact, not inference from packet counts or a running container.
+2. No readable conntrack proc file or installed `conntrack` tool was found.
+   Missing visibility was reported unavailable, not zero connections.
+3. There were no Hydra-named nft objects in the inspected ruleset. Naming alone
+   is not an exhaustive enforcement audit; the stronger direct observation is
+   that Guard was not running.
+4. A single `docker stats` sample showed Auto DB using approximately 108% CPU
+   on Team1 and 100% on Team2. This is a shared live workload, not an idle
+   qualification environment or a sustained CPU measurement.
+5. Prior VM evaluation still applies: Team1 unprivileged bubblewrap is blocked
+   by AppArmor; Team2 lacks bubblewrap. No security controls were weakened.
+6. There was no active benign checker run, replay, exploit execution, packet
+   payload collection, flag extraction/submission, NFQUEUE binding or BPF load.
+   No gateway/ForcAD access or checker-secret use was performed.
+
+## Evidence
+
+Read-only Docker status/ports/stats, bounded `/proc/<container-pid>/net` socket
+metadata/interface counters, and nft metadata were inspected. Raw payloads,
+container environment, application logs, URLs, credentials and flags were not
+exported. The two metadata snapshots were saved privately and downloaded:
+
+Local directory: `/tmp/opencode/guard-content-vm-probe-20261209/evidence/`.
+Remote directory on each team VM:
+`/var/tmp/hydra-content-eval-20261209-native-r1-9c2a/`.
+
+| Local file | SHA-256 |
+|---|---|
+| `team1-live-A.json` | `49d3ecfe387c811f9cc11a81949848ca305b53499468f23e4418418d12f81f84` |
+| `team1-live-B.json` | `3140baa031d3c7f5c1eca5415e09cd571bd0bf2048aa4d7ac6ba70c50be165bd` |
+| `team2-live-A.json` | `605aa8cf8060f691dc0247811dff3f0c37159b7d4daf3e28f00095b1b1020d14` |
+| `team2-live-B.json` | `2b48ca2dcd71e19435e39ef6b87f430258e3c51d4f67a0b2ff8854900fdf70a0` |
+
+Boot IDs remain those recorded in
+[`guard-content-team-vm-evaluation.md`](guard-content-team-vm-evaluation.md).
+No M3 gate or release/defense status was promoted by this check.
+
+## Team2 Bazaar capture
+
+On the operator's subsequent install request, Core and Guard were installed on
+**Team2 only** (`10.58.57.3`, kernel `6.8.0-151-generic`). Both systemd units
+were running and enabled. Guard observes Bazaar at `172.19.0.2:8080/tcp` on
+`eth0` **inside Bazaar's network namespace** (host publication `18080/tcp`).
+`bpftool net` in that namespace showed `guard_ingress` and `guard_egress`, link
+IDs 9 and 10. The host interface and the other five services were outside scope.
+
+**Live evidence:** 18:46:12–18:46:52 UTC, 40.094 s, with no requests generated
+by this check. Both samples identified the same Guard instance and spool epoch.
+
+| Measurement | Start | End | Change |
+|---|---:|---:|---:|
+| Guard durable sequence | 982 | 1,165 | +183 |
+| Core committed sequence / Guard acknowledged sequence | 982 | 1,165 | +183 |
+| Bazaar flow rows in Core | 51 | 62 | +11 |
+| Bazaar message rows in Core | 880 | 1,041 | +161 |
+| Guard dropped events | 0 | 0 | 0 |
+| Kernel previews truncated | 497 | 588 | +91 |
+
+Guard reported capture active without degradation or halt at both samples. The
+kernel also counted two ambient non-IP frames. The 91 truncated previews mean
+the stored observations cannot establish complete payload coverage. Only status,
+counts and source identity were read for verification. Checker identity and
+round success were not established. OBSERVE performed no blocking.
+
+Before the live attach, an isolated TCP echo on the same kernel returned the
+sent bytes intact; Guard reported both hooks attached and its durable sequence
+advanced from 0 to 1 at the first positive sample. During the live window Guard
+and Core averaged 0.44% and 0.64% of one vCPU, respectively; their ending cgroup
+memory readings were 5.56 and 13.82 MiB. These are short-window measurements.
+All eight team containers retained their IDs, start times and restart counts.
+
+Deployment: `hydra-guard.service`, `hydra-core.service`, `/etc/hydra/guard.toml`
+and the Core bootstrap snapshot `/etc/hydra/bazaar.json`. On service start a
+one-shot namespace resolver checks the container identity, port publication and
+interface address. If Docker recreates Bazaar independently of its systemd
+stack, restart `hydra-guard.service` to bind the replacement namespace; an
+address change requires a scope update. Reboot recovery was not exercised.
+Core's HTTPS management endpoint is loopback-only. Guard had exactly the three
+DECISIONS047 capabilities; Core had none. Mirroring, flag scanning and automatic
+submission were off.
+
+Artifacts: Guard `3302d311…`, embedded object `e0e1ccc3…`, Core `89f41a8c…`.
+The passive counter report is `live-window.json`, SHA-256
+`21346d8418d47d7cc09096ae9e36fce69561b2c2ee69dfa22fd8e0d7dad074ed`, in
+`/tmp/opencode/team2-observe-install-tCFkRh23/` locally and
+`/var/tmp/hydra-observe-install-o7gZUlc6/` on Team2. This is live capture
+evidence for one service; it does not change M3, enforcement or release status.
+
+## Team2 Bazaar node firewall
+
+On 2026-12-09 at 19:18 UTC, nftables was enforcing **one operator test rule**
+inside Bazaar's network namespace. Guard still runs in OBSERVE; this rule is
+managed by the node, independently of Core's filter list. The IPv4 input rule
+selects `eth0`, `172.19.0.2:8080/tcp`, and a TCP payload starting with the ASCII
+text `GET /?__hydra_block_probe=6f3b297a` followed by a space. It drops the
+matching packet. It does not reassemble requests or evaluate regexes. No live
+client address or production request pattern was added to the policy.
+
+| HTTP check through `10.58.57.3:18080` | Observed result |
+|---|---|
+| Exact test query, rule absent | `200` |
+| `GET /` and a one-character variation of the query, rule active | Both `200`; no counter increase |
+| Exact test query, rule active | Response timed out; drop counter advanced 0 → 6 packets by that sample |
+| Stop the firewall unit and retry the exact query | Owned table removed; `200` |
+| Start the unit again | Controls returned `200`; exact query timed out and counter advanced again |
+
+On Team2, `/etc/team2-bazaar-firewall/rules.nft` is loaded by
+`team2-bazaar-firewall.service`, enabled with `ctf-services.service`. It is a
+systemd one-shot with no resident process. To remove its table and disable startup:
+`systemctl disable --now team2-bazaar-firewall.service`. If Bazaar is independently
+recreated, recheck the namespace and attachment before relying on the rule.
+Stop/start was tested; a node reboot was not. All eight container start times and
+restart counts, Core/Guard PIDs, Bazaar's existing NAT rules and the host table
+inventory were unchanged during installation.
+
+Evidence on Team2: `/var/tmp/team2-bazaar-firewall-rbhCEsUC/verification.json`,
+SHA-256 `7e0c2b364a4b83d2eb34f471fab17a271a8b68b256e5738f4482f9f801e47da9`.
+
+## Team2 Bazaar diagnostic mirror
+
+On 2026-12-09, Core and Guard acknowledged mirror snapshot **4** (policy
+revision **2**). The enabled **Bazaar TCP metadata** policy selects both
+directions of the existing Bazaar eBPF capture on `172.19.0.2:8080/tcp`.
+Guard remains in OBSERVE. The mirror copies observation metadata, including
+the endpoints, direction, time, observed length and completeness. It omits
+payload bytes and has no external collector.
+
+| Live check | Result |
+|---|---|
+| Ordinary `GET /` through Team2 port `18080` and directly to the scoped service | Both returned `200`. The archive contained a client-to-server and a server-to-client record for the direct control's socket pair. |
+| No generated service requests, 19:48:42–19:49:27 UTC (45.059 s) | Guard's emitted count rose **76 → 255** (+179 observations); dropped mirror records stayed at **0**. |
+| Archive at the end of that window | **255** records: 106 client-to-server, 149 server-to-client. All 255 were in scope and metadata-only, **0 payload bytes**. |
+| Deployment impact | Only Guard restarted to enable its mirror worker. Core's PID, all eight container IDs/start times/restart counts, the Bazaar namespace and its firewall test rule matched the pre-change baseline. |
+
+Local archive on Team2:
+`/var/lib/hydra/guard/mirror/33f7f575-a911-4c10-b302-de6c9cac1e03/`.
+Guard owns the directory (`0700`) and files (`0600`). One worker drains a queue
+limited to 64 KiB / 64 records. The archive limits are 4 MiB, 4,096 records and
+one hour; age cleanup runs on writes. In the passive window Guard averaged
+0.44% of one vCPU and ended at 5.58 MiB cgroup memory; Core averaged 0.55%
+and ended at 48.61 MiB. These are observations at live traffic levels, not a
+saturation or reboot test.
+
+To stop new copies, an authenticated operator can turn off **Bazaar TCP metadata**
+on Core's **Mirroring** page (`/#/mirroring`). The corresponding request is
+`POST /api/v1/mirroring/policies/53c1ae00-0ff1-41ee-a4de-81812c4beb72/toggle`
+with `{"enabled":false,"expected_revision":2}`; use the current **policy**
+revision if it has since changed. This leaves eBPF observation and the separate
+firewall rule in place. The temporary setup account was deactivated; its access
+token returned `401` immediately afterwards.
+
+Aggregate evidence on Team2: `/var/tmp/team2-bazaar-mirror-w_4bbthe/`.
+`verification.json` SHA-256 `43604b0467af2377c0d77498a6314152793d3d9727f5bdfff330cb3b1d10e1c6`;
+`passive.json` SHA-256 `2afa773f9eed2c50d98e847d8179382d53932b6a8eceaa3d30175e6c7df4f3a9`.
+The mirror counts observations, not requests, checker results or blocked traffic.
