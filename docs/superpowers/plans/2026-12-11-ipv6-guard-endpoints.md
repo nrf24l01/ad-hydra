@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Allow IPv6 unicast local addresses for guard-backed services (observe + inline), both transports, both directions.
+**Goal (corrected after review):** Allow IPv6 unicast local addresses for guard-backed services in INLINE mode; IPv6 OBSERVE is refused with `capture_unavailable_for_family` (kernel capture is IPv4-only).
 
-**Architecture:** Lift two IPv6-rejecting validation gates in Guard's scope config; extend the unicast-quality check to v6 equivalents (including rejecting v4-mapped addresses, which `ip6` selectors can never match). The nft ruleset, queue envelope parser, engine scope matching, and eBPF classify already handle v6 and are verified by tests, not rewritten.
+**Architecture:** Lift two IPv6-rejecting validation gates in Guard's scope config; extend the unicast-quality check to v6 equivalents (including rejecting v4-mapped addresses, which `ip6` selectors can never match). The nft ruleset, queue envelope parser and engine scope matching already handle v6 and are verified by tests, not rewritten. The eBPF classify path is IPv4-only by design — v6 observe is gated off, not enabled (review finding; see DECISIONS059).
 
 **Tech Stack:** Rust (hydra-guard), nftables JSON (inet family), team1 lab for dry-run + live netns verification.
 
@@ -37,7 +37,7 @@
 
 - [x] **Step 1: Write the failing tests** in the existing `#[cfg(test)]` module of `scope.rs`:
   - accept: global unicast `2001:db8::10`, ULA `fd00::10` pass the guard-backend validation with tcp ports;
-  - reject: `::1` (loopback), `::` (unspecified), `ff02::1` (multicast), `fe80::1` (link-local), `::ffff:10.0.0.1` (v4-mapped) — each with code `unsupported_address`.
+  - reject: `::1` (loopback), `::` (unspecified), `ff02::1` (multicast), `fe80::1` (link-local), `::ffff:10.0.0.1` (v4-mapped), `::10.0.0.1` (v4-compatible), `fec0::10` (deprecated site-local) — each with its exact typed code (`unsupported_topology_loopback` / `unsupported_address`).
 - [x] **Step 2: Run** `cargo test -p hydra-guard --lib config::scope` — expect FAIL (v6 accepted today is rejected by the gates; new rejections missing).
 - [x] **Step 3: Implement**
   - Delete `service.local_address.is_ipv6() ||` from the persisted-scope check; update its message to "not a supported unicast IPv4 or IPv6 endpoint".

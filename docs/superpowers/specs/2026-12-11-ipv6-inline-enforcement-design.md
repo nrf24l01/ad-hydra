@@ -1,4 +1,10 @@
-# IPv6 inline enforcement and observe support — short design (2026-12-11)
+# IPv6 inline enforcement — short design (2026-12-11)
+
+> **Corrected after review (same day):** IPv6 is INLINE-only; IPv6 OBSERVE is
+> refused with `capture_unavailable_for_family` because the kernel capture
+> classifier emits IPv4 frames only (see the correction note in "Why it is
+> small" and DECISIONS059). Sections below reflect the original draft where
+> they still say "observe".
 
 ## Intent
 Guard-backed services (observe and inline) currently reject IPv6 local addresses at
@@ -60,8 +66,9 @@ The only blockers are two validation gates in `config/scope.rs` that reject
 
 ## Non-goals
 - Dual-stack services (one service, both families).
-- Kernel capture changes: capture/observe of v6 flows was already handled by the
-  eBPF side; this change only lifts the userspace validation gates.
+- Kernel capture changes: the classifier is IPv4-only by design, so v6 OBSERVE
+  is refused rather than enabled; adding v6 frame classification is a separate,
+  kernel-scoped change with its own privileged evidence.
 - host-local vantage gap (nat output DNAT) is unchanged and stays documented.
 
 ## Left to the builder
