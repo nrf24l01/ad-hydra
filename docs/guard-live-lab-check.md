@@ -427,3 +427,56 @@ clients — the threat model — are always covered).
 All test services, rules and containers removed; `bazaar-guard` re-enabled;
 no `hydra_diag`/probe tables left; only the owned `hydra_inline_<instance>`
 table remains.
+
+## Session addendum (2026-12-11, IPv6): guard services accept IPv6 unicast endpoints
+
+IPv6 local addresses were rejected at scope validation even though the nft
+ruleset already rendered `ip6` selectors, the queue parser parsed IPv6 and the
+engine matched scopes on `IpAddr` equality. The gates were lifted and the
+endpoint quality check made family-aware (rejects `::1`, `::`, `ff00::/8`,
+`fe80::/10`, and **v4-mapped** `::ffff:0:0/96` — an `ip6` selector can never
+match an IPv4 packet, so such a scope would silently never fire).
+
+### Defect found live and fixed (`95cd4b2`)
+
+The first v6 apply failed with `scope_encode_failed: IPv4 scope has non-zero
+address tail bytes`: `publish()` in the kernel backend hardcoded
+`FAMILY_IPV4` while the address bytes were family-aware, so the scope
+encoder's IPv4-tail rule rejected the 16-byte v6 address. The kernel ABI
+itself already supports IPv6 (`FAMILY_IPV6`, 16-byte addr, decode tests in
+`hydra-ebpf-common`). The family now follows the endpoint via
+`AttachPlan::scope_keys()`.
+
+### Verified live (team1, kernel 6.8, nft 1.0.9, netns vantage)
+
+The lab has no routed IPv6, so the external vantage is a temporary network
+namespace (`hydra-v6`, ULA `fd00:6176::2/64`) behind a veth whose host side
+(`fd00:6176::1/64`) hosts the fixtures — packets genuinely traverse the
+host's prerouting/output hooks. Python fixtures on the host: TCP echo 49620,
+TCP banner 49621 (`DROPMARKER999`), UDP echo 49622, UDP marker-echo 49623.
+Rule: enforce `raw.bytes regex DROPMARKER[0-9]+ → drop_packet`,
+packet_payload/both/deny. One transport per service (single-scope slice), so
+the matrix ran twice: once with the service as UDP, once as TCP.
+
+| Claim | Result |
+|---|---|
+| UDP benign datagrams delivered and echoed (before/after markers) | **PASS** |
+| UDP client→server marker never reached the fixture (`dropped`, no `LEAK` in fixture journal) | **PASS** |
+| UDP server→client marker reply never reached the client | **PASS** |
+| TCP benign connections delivered and echoed | **PASS** |
+| TCP client→server markers never reached the fixture | **PASS** (with the TCP scope active; a first run with only the UDP scope active showed the marker reaching the fixture — proving the transport scoping is real, not a silent pass-through) |
+| TCP server→client banners never reached the client | **PASS** |
+| v6 selector batch validates with `nft -j -c` (`ip6 daddr/saddr`, family-agnostic reply rule) | **PASS** |
+| Scope applied clean: `desired == applied`, `last_error: None`, `inline_counters` live | **PASS** |
+| docker `-p` v6 publishing (daemon ip6tables DNAT) | **NOT RUN** — docker's v6 port-publish needs daemon-side ip6tables configuration outside this change; host-bound v6 covers the selector semantics |
+| Global-unicast / routed v6 from a real external host | **NOT RUN** — no routed v6 in the lab; the netns vantage exercises the same hooks |
+
+Counters after the UDP matrix: `dropped: 2, accepts: 5, rule_hits: 2`, all
+failure counters 0. After the TCP matrix: `dropped: 32, accepts: 43,
+rule_hits: 34`, all failure counters 0.
+
+### Lab state after the session
+
+Test service/rule deleted; `bazaar-guard` re-enabled (`desired == applied ==
+46`, `last_error: None`); fixture unit stopped, netns and veth removed, no
+leftover nft tables.
