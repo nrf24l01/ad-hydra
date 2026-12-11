@@ -569,7 +569,7 @@ fn counter_slots_are_append_only_and_keep_abi_v1_stable() {
     }
     // Counter slots are append-only across the ABI bump; the v2 header layout
     // is unchanged from v1 (only the payload array widened).
-    assert!(ABI_VERSION >= 1);
+    const { assert!(ABI_VERSION >= 1) };
     assert_eq!(HEADER_SIZE, 80);
     assert_eq!(EVENT_SIZE, 592);
 }
