@@ -35,16 +35,16 @@
 **Interfaces:**
 - Produces: `ScopePlan`/validation accepting `IpAddr::V6` unicast endpoints; rejection code `unsupported_address` for all v6 quality violations (loopback, unspecified, multicast, link-local, v4-mapped). No signature changes.
 
-- [ ] **Step 1: Write the failing tests** in the existing `#[cfg(test)]` module of `scope.rs`:
+- [x] **Step 1: Write the failing tests** in the existing `#[cfg(test)]` module of `scope.rs`:
   - accept: global unicast `2001:db8::10`, ULA `fd00::10` pass the guard-backend validation with tcp ports;
   - reject: `::1` (loopback), `::` (unspecified), `ff02::1` (multicast), `fe80::1` (link-local), `::ffff:10.0.0.1` (v4-mapped) — each with code `unsupported_address`.
-- [ ] **Step 2: Run** `cargo test -p hydra-guard --lib config::scope` — expect FAIL (v6 accepted today is rejected by the gates; new rejections missing).
-- [ ] **Step 3: Implement**
+- [x] **Step 2: Run** `cargo test -p hydra-guard --lib config::scope` — expect FAIL (v6 accepted today is rejected by the gates; new rejections missing).
+- [x] **Step 3: Implement**
   - Delete `service.local_address.is_ipv6() ||` from the persisted-scope check; update its message to "not a supported unicast IPv4 or IPv6 endpoint".
   - Delete the `if address.is_ipv6() { ... "unsupported_address_family" ... }` block in the guard-backend check.
   - Extend the non-unicast check used in both places with a v6 arm: reject `v6.to_ipv4_mapped().is_some()` (v4-mapped). Keep the existing `is_loopback`/`is_unspecified`/`is_multicast`/`is_link_local` arms (they already cover `::1`, `::`, `ff00::/8`, `fe80::/10`; `is_link_local` already handles v6).
-- [ ] **Step 4: Run** `cargo test -p hydra-guard --lib` — all pass. Run `cargo fmt --all -- --check` and `cargo clippy --locked -p hydra-guard --all-targets -- -D warnings` — clean.
-- [ ] **Step 5: Commit** `feat(scope): accept IPv6 unicast endpoints for guard services`
+- [x] **Step 4: Run** `cargo test -p hydra-guard --lib` — all pass. Run `cargo fmt --all -- --check` and `cargo clippy --locked -p hydra-guard --all-targets -- -D warnings` — clean.
+- [x] **Step 5: Commit** `feat(scope): accept IPv6 unicast endpoints for guard services`
 
 ### Task 2: v6 selector JSON + engine v6 probes in `inline/tests.rs`
 
@@ -55,19 +55,19 @@
 - Consumes: `SelectorPlan::build`, `plan_batch`, `InlineEngine`, `udp_skb(dst_ip, …)`, `tcp_packet` helpers from tests.rs; `InlineScope { local: IpAddr }`.
 - Produces: pinned v6 selector output and engine verdicts used as regression evidence.
 
-- [ ] **Step 1: Write failing tests:**
+- [x] **Step 1: Write failing tests:**
   - a v6 scope (`local: "fd00::10"`) renders `{"payload": {"protocol": "ip6", "field": "daddr"}}` in the prerouting rule and `"ip6"` + `"saddr"` in the output rule; the reply rule is unchanged (family-agnostic) — mirror the existing bitmask-form assertions;
   - engine c2s: IPv6 UDP skb to `fd00::10:port` with a marker payload queued on queue 100 → `Drop`;
   - engine s2c: IPv6 UDP skb from the v6 service queued on queue 101 → `Drop` (queue identity, envelope addresses irrelevant).
-- [ ] **Step 2: Run** `cargo test -p hydra-guard --features kernel,inline --lib` — expect the new tests to pass (ruleset already renders v6; fix code only if a test reveals otherwise). fmt + clippy clean.
-- [ ] **Step 3: Commit** `test(inline): pin IPv6 selector rendering and engine verdicts`
+- [x] **Step 2: Run** `cargo test -p hydra-guard --features kernel,inline --lib` — expect the new tests to pass (ruleset already renders v6; fix code only if a test reveals otherwise). fmt + clippy clean.
+- [x] **Step 3: Commit** `test(inline): pin IPv6 selector rendering and engine verdicts`
 
 ### Task 3: nft dry-run of a v6 selector batch on team1
 
 **Files:** none (temporary ignored test, removed after use)
 
-- [ ] **Step 1:** Temporarily add an `#[ignore]` test that builds a v6 UDP scope plan and prints `plan_batch` JSON; run it, scp the JSON to team1 `/tmp/v6plan.json`, run `nft -j -c -f /tmp/v6plan.json` via the ssh-mcp `team1` connection — expect `NFT_DRYRUN_OK`; remove the temp test and `rm /tmp/v6plan.json` on team1.
-- [ ] **Step 2: Commit** (only if any code changed to make it validate; otherwise no commit).
+- [x] **Step 1:** Temporarily add an `#[ignore]` test that builds a v6 UDP scope plan and prints `plan_batch` JSON; run it, scp the JSON to team1 `/tmp/v6plan.json`, run `nft -j -c -f /tmp/v6plan.json` via the ssh-mcp `team1` connection — expect `NFT_DRYRUN_OK`; remove the temp test and `rm /tmp/v6plan.json` on team1.
+- [x] **Step 2: Commit** (only if any code changed to make it validate; otherwise no commit).
 
 ### Task 4: Live netns verification on team1 (user-approved vantage)
 
@@ -75,18 +75,18 @@
 
 Prereq: build release `hydra-guard` with `--features kernel,inline`, deploy to `/usr/local/bin/hydra-guard`, restart service (same procedure as earlier sessions).
 
-- [ ] **Step 1: v6 vantage netns on team1:** create `hydra-v6` netns + veth pair; host side gets ULA `fd00:6176::1/64`, netns side `fd00:6176::2/64`; `ip netns exec hydra-v6` is the external client vantage (packets traverse the host's prerouting on the veth).
-- [ ] **Step 2: v6 fixtures on the host:** TCP echo (python) bound `[fd00:6176::1]:49620` and marker-responder on `[fd00:6176::1]:49621`; UDP echo `[fd00:6176::1]:49622` and marker-echo `[fd00:6176::1]:49623` (python one-liners, deterministic).
-- [ ] **Step 3: Provision:** via Core API — disable `bazaar-guard` (single-service constraint), create `inline-v6` service (guard backend, interfaces `[v6host-if]`, local_addresses `["fd00:6176::1"]`, ports 49620–49623, inspection_mode inline) and the enforce `raw.bytes regex DROPMARKER[0-9]+ → drop_packet` packet_payload/both rule; confirm `/system/guard` desired==applied and the nft table shows `ip6 daddr fd00:6176::1` selectors.
-- [ ] **Step 4: Run the matrix from the netns** (same shape as the IPv4 session): TCP benign echo delivered; TCP c2s marker never reaches the fixture; TCP s2c banner never reaches the client; UDP benign echoed; UDP c2s marker dropped; UDP s2c marker dropped; check `inline_counters` and fixture logs. Attempt a docker `-p` v6 publish only if the daemon supports it — otherwise record NOT RUN (host-bound v6 covers the selector semantics; docker v6 DNAT needs daemon ip6tables config outside this change).
-- [ ] **Step 5: Cleanup:** delete rule, service; re-enable `bazaar-guard`; kill fixtures; `ip netns del hydra-v6`; confirm desired==applied, `last_error: None`, no leftover tables/netns.
-- [ ] **Step 6: Commit** any fixes discovered live (separate `fix(...)` commit if needed).
+- [x] **Step 1: v6 vantage netns on team1:** create `hydra-v6` netns + veth pair; host side gets ULA `fd00:6176::1/64`, netns side `fd00:6176::2/64`; `ip netns exec hydra-v6` is the external client vantage (packets traverse the host's prerouting on the veth).
+- [x] **Step 2: v6 fixtures on the host:** TCP echo (python) bound `[fd00:6176::1]:49620` and marker-responder on `[fd00:6176::1]:49621`; UDP echo `[fd00:6176::1]:49622` and marker-echo `[fd00:6176::1]:49623` (python one-liners, deterministic).
+- [x] **Step 3: Provision:** via Core API — disable `bazaar-guard` (single-service constraint), create `inline-v6` service (guard backend, interfaces `[v6host-if]`, local_addresses `["fd00:6176::1"]`, ports 49620–49623, inspection_mode inline) and the enforce `raw.bytes regex DROPMARKER[0-9]+ → drop_packet` packet_payload/both rule; confirm `/system/guard` desired==applied and the nft table shows `ip6 daddr fd00:6176::1` selectors.
+- [x] **Step 4: Run the matrix from the netns** (same shape as the IPv4 session): TCP benign echo delivered; TCP c2s marker never reaches the fixture; TCP s2c banner never reaches the client; UDP benign echoed; UDP c2s marker dropped; UDP s2c marker dropped; check `inline_counters` and fixture logs. Attempt a docker `-p` v6 publish only if the daemon supports it — otherwise record NOT RUN (host-bound v6 covers the selector semantics; docker v6 DNAT needs daemon ip6tables config outside this change).
+- [x] **Step 5: Cleanup:** delete rule, service; re-enable `bazaar-guard`; kill fixtures; `ip netns del hydra-v6`; confirm desired==applied, `last_error: None`, no leftover tables/netns.
+- [x] **Step 6: Commit** any fixes discovered live (separate `fix(...)` commit if needed).
 
 ### Task 5: Docs + decisions
 
 **Files:**
 - Modify: `docs/guard-live-lab-check.md` (v6 addendum table), `DECISIONS.md` (entry 059)
 
-- [ ] **Step 1:** Write the v6 evidence table with honest PASS/NOT RUN labels; DECISIONS059 summarizing the gate-lift, the v4-mapped rejection rationale, and live results.
-- [ ] **Step 2:** `git add -A && git commit -m "docs: IPv6 guard endpoints evidence (DECISIONS059)" && git push origin main`.
-- [ ] **Step 3:** Check CI (`gh run watch`); the known pre-existing browser-smoke failure is unrelated; the fd-flake gets one rerun before being called a failure.
+- [x] **Step 1:** Write the v6 evidence table with honest PASS/NOT RUN labels; DECISIONS059 summarizing the gate-lift, the v4-mapped rejection rationale, and live results.
+- [x] **Step 2:** `git add -A && git commit -m "docs: IPv6 guard endpoints evidence (DECISIONS059)" && git push origin main`.
+- [x] **Step 3:** Check CI (`gh run watch`); the known pre-existing browser-smoke failure is unrelated; the fd-flake gets one rerun before being called a failure.
