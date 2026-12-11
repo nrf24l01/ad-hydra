@@ -1653,3 +1653,65 @@ status note; REPOSITORY_STRUCTURE.md names the inline module.
   harness python compiles + `sh -n` clean. Pre-existing clippy baseline
   unchanged (`missing [lints]` in hydra-protocol-sdk/runtime, clamp warning in
   hydra-ebpf-common). Live privileged verification: **NOT RUN** — never PASS.
+
+## 055 — Live-lab verifier fix + operator-pipeline validation on team1 (2026-12-11)
+
+Follow-up to 054's NOT RUN table: the operator authorized live lab work on
+team1 for this session (Core+Guard scope; Proxy deprecated for this delivery).
+Evidence first, conclusions after.
+
+- **Kernel BPF_PROG_LOAD rejection — root cause and fix.** Guard apply failed
+  with `kernel_program_load: … Permission denied`; the (now-visible) verifier
+  log ended `invalid access to memory, mem_size=592 off=80 size=65535 / R3 min
+  value is outside of the allowed memory range`. Root cause chain: the
+  record-tail zero-fill (a bpf2bpf call after the `inline(never)` capture-length
+  read) makes the verifier forget a spilled scalar's refined range, so the
+  size argument of `bpf_skb_load_bytes`/`_relative` arrived unbounded
+  (`0..0xffff`) even though source-level clamps existed. LLVM had also proved
+  the explicit jump guard in `TcReader::read` dead (plain-load range
+  propagation), so guard removal + verifier forgetting combined into rejection.
+  Fix (kernel 6.8, team1-verified load+attach): `#[inline(never)]` on
+  `capture_len()` (keeps LLVM from proving the guard dead; LLVM then lowers the
+  constant-size record fill into `bpf_loop`, helper 238, now on the approved
+  helper list in `scripts/build-ebpf.sh` with rationale), an explicit jump
+  bound `size > MAX_CAPTURE_BYTES → Err` in `TcReader::read`, and a
+  guard-last branch clamp in `read_payload` mirroring `clamp_capture_bytes`
+  exactly (MIN..MAX window instead of the old `clamp(1, MAX)`; host test
+  updated to the ABI contract). `check-ebpf-b3/b5` gates still pass.
+- **Fat-error bounding.** `State::set_error` truncates to a 4 KiB prefix with
+  an explicit `[truncated N of M bytes]` marker and logs the full text
+  (previously the status reply itself exceeded Guard's 256 KiB control encode
+  budget and Core saw `OutOfRange`); `ApplyResult.error_message` (supervisor
+  error, inline activation, rule rejection) is bounded to 64 KiB via the new
+  shared `bounded_error_text` — a verifier log can no longer make the apply
+  reply undecodable. Unit tests for both.
+- **Operator pipeline proven live on team1** (fresh `install-hydra.sh` run,
+  Core+Guard active, UI at :8080): login → create guard service (`bazaar`,
+  ens18 observe, HTTP 202) → external ingress traffic visible in
+  `/traffic/flows` with byte counts → regex filter on `raw.bytes` applied
+  (HTTP 202) → `GET /system/guard` shows `applied_rules_revision` matching and
+  `rule_hits` incrementing with real traffic. Not proven this session: INLINE
+  enforcement/NFQUEUE and the harness scenario table (below); those stay NOT
+  RUN.
+- **Field finding (`raw.bytes`, not `stream.text`).** Packet-scope rules
+  evaluate `raw.bytes`; the Guard observe/inline evaluation paths populate
+  only `raw.bytes`/`raw.truncated`/`direction`. A `stream.text` regex rule
+  silently evaluates Unknown (no hit, no error) — confirmed live (no hits with
+  `stream.text`, hits with `raw.bytes`). The harness `apply_filter` now uses
+  `raw.bytes` with a comment; a UI/doc note that packet-scope rules must name
+  `raw.bytes` belongs to a future change.
+- **Capture-source finding.** Traffic from a host to its own interface IP
+  routes via loopback and never traverses ens18 TCX — local curls on team1 do
+  not produce captures; peer/laptop-side requests do. Documented in
+  `docs/guard-live-lab-check.md`.
+- **Installer.** `scripts/install-hydra.sh` gains optional `GUARD` support
+  (unit, config writer, restart/rollback paths) — exercised by the fresh team1
+  install. Probe examples (`apps/hydra-guard/examples/`) stay out of shipped
+  binaries (dev-deps only, commented).
+- **Verification:** `cargo test -p hydra-guard --features kernel,inline` 308
+  passed (one timing flake in the mirroring engine queue test observed twice,
+  passes consistently in isolation — same class as the 053 flake note); eBPF
+  host tests 48 passed; `build-ebpf.sh` clean incl. helper allow-list;
+  final object load+attach verified on team1 (kernel 6.8); pre-existing clippy
+  baseline unchanged. Harness scenario table: still NOT RUN this session
+  (harness fixes committed untested-at-runtime; re-run on team1 required).

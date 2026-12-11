@@ -235,3 +235,61 @@ the team1 VM. Until a team1 run record exists:
 
 Nothing above is a PASS. A team1 run must reproduce this table from the
 harness's own output before any scenario may be recorded as passing.
+
+## Live operator-pipeline validation (team1, 2026-12-11)
+
+Fresh install via `scripts/install-hydra.sh --archive /root/hydra-lab-install.tar.gz`
+(binaries `hydra-core`/`hydra-proxy`/`hydra-guard`, sha256-verified bundle;
+backup `/var/backups/hydra/20261211T103701Z-28cf61c9`; credentials
+`/root/hydra-install-credentials.json`). Kernel: Linux 6.8, team1.
+
+Evidence produced live this session (operator-authorized):
+
+| Step | Result |
+|---|---|
+| Installer (Core+Proxy+Guard units) | PASS — all three units `active` |
+| UI served at `https://localhost:8080` | PASS (login page; API needs `Origin: https://localhost:8080`) |
+| API login (`test1`) | PASS — access JWT 60 s |
+| Guard status via `/system/guard` | PASS — `connected: true`, `kernel_available: true`, rules/scope revisions reported |
+| Create guard service (`bazaar-guard`, ens18/10.58.57.1:18080 tcp observe) | PASS — HTTP 202, revision applied, kernel attached |
+| External ingress traffic in `/traffic/flows` | PASS — flows with client IP, ports, byte counts |
+| Add regex filter via `POST /filters` | PASS — HTTP 202, applied rules revision advanced |
+| `rule_hits` in `/system/guard` | PASS — hits increment with matching external traffic (`raw.bytes` rule) |
+| INLINE/NFQUEUE enforcement scenarios (c–j) | NOT RUN |
+| measure.py p50/p99/RSS/CPU | NOT RUN |
+| Guard attach with duplicate capture sources | NOT RUN (single service attach only, per `single_attach`) |
+
+Kernel verifier failure and fix (2026-12-11): the shipped kernel object was
+rejected at `BPF_PROG_LOAD` (`size=65535 > mem_size=592`, `R3 min value is
+outside of the allowed memory range`) after the 054 delivery — see
+DECISIONS055 for the root-cause chain and the fix. Final object verified
+`load+attach OK` for `guard_ingress` and `guard_egress` on ens18 via the
+`kernel_load_probe` on team1; capture then flowed and hits were observable.
+
+Findings recorded for future changes:
+
+- **Packet-scope rules must use `raw.bytes`.** A `stream.text` regex rule
+  applies cleanly (HTTP 202) but never hits on the Guard observe path: the
+  evaluation fields are `raw.bytes`/`raw.truncated`/`direction`. Confirmed
+  live: `stream.text` → no hits; identical pattern on `raw.bytes` → hits.
+- **Loopback traffic is invisible to the interface TCX.** Requests made on
+  team1 to `10.58.57.1:18080` route via `lo`; only traffic that actually
+  traverses `ens18` (peer host, laptop) is captured. Generating deterministic
+  test traffic therefore requires an external vantage point.
+- **Fat diagnostics on wire replies.** Before the fix, a verifier log embedded
+  in `last_error`/apply errors exceeded Guard's 256 KiB control encode budget;
+  Core reported `guard status failed: OutOfRange found 489977 bytes, limit
+  262144`. Both status (`set_error`, 4 KiB) and apply replies
+  (`bounded_error_text`, 64 KiB) are bounded now; the full text is always in
+  `journalctl -u hydra-guard`.
+- **Login/Origin.** The CSRF check rejects requests without
+  `Origin: https://localhost:8080` before credentials are evaluated; the
+  installer-credentials JSON password can be shell-mangled (`!`), so verify
+  credentials via a CLI-created operator account.
+- **team1 machine facts:** no clang (compile eBPF locally, scp the object);
+  `bpftool 7.4`; guard gRPC socket peer-auth rejects uid 0 — run status probes
+  as `runuser -u hydra-core`; direct `scp` to `/usr/local/bin` fails with
+  ETXTBSY while the unit runs — scp to `/tmp` + `install -m 0755` + restart.
+
+The 054 harness scenario table above remains the authority for INLINE
+enforcement claims and is unchanged: **NOT RUN**.
