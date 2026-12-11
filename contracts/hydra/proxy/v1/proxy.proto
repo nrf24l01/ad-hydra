@@ -621,6 +621,20 @@ message CaptureMessage {
   // independent of the parse `state` above and of any verdict/enforcement
   // outcome; partial data never supports a definitive negative inspection.
   optional CaptureCoverage coverage = 35;
+  // Additive (guard content filtering, 2026-12-10): per-message diagnostic
+  // inspection records. Only the sender that evaluated the payload fills this;
+  // a message with no evaluation sends no field. Bounded: senders cap the
+  // number of records per message.
+  repeated InspectionHit inspection_hits = 36;
+}
+
+// One diagnostic inspection record for a capture message: which rule, which
+// action, what outcome. `outcome = "unknown"` carries a bounded `reason`.
+message InspectionHit {
+  string rule_id = 1;
+  string action = 2;    // domain Action name, e.g. "alert", "drop_packet"
+  string outcome = 3;   // "hit" | "unknown"
+  string reason = 4;    // unknown-outcome reason; empty on a hit
 }
 
 // How much of the declared capture scope was actually observed.

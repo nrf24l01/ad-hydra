@@ -20,6 +20,23 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// One per-message diagnostic inspection record, attached to the capture
+/// event and surfaced by Core as `inspection.hits`. Bounded by rule count.
+#[derive(Clone, Debug)]
+pub struct HitRecord {
+    pub rule_id: String,
+    /// Domain action name (`alert`, `drop_packet`, ...).
+    pub action: String,
+    pub outcome: &'static str,
+    /// Unknown-outcome reason; empty on a hit.
+    pub reason: String,
+}
+
+impl HitRecord {
+    pub const HIT: &'static str = "hit";
+    pub const UNKNOWN: &'static str = "unknown";
+}
+
 /// The compiled snapshot Guard is currently evaluating, with its revision.
 pub struct RuleCoordinator {
     current: Mutex<Option<(u64, Arc<CompiledSnapshot>)>>,
@@ -120,17 +137,19 @@ impl RuleCoordinator {
     /// hits only increment counters, and a truncated payload counts as an
     /// unknown outcome rather than a clean negative.
     ///
-    /// `filter_type: python` rules are not evaluated by the pure engine; each
-    /// one's captured payload is handed to the bounded checker pool and the
-    /// outcome is recorded from the check task. A missing pool, missing
-    /// program, timeout or worker failure is a counted unknown — the rule's
-    /// `on_error` outcome in diagnostic form — never a silent skip.
-    pub fn evaluate_message(&self, context: &hydra_domain::EvaluationContext<'_>) {
+    /// Returns the per-message diagnostic records for rules the pure engine
+    /// decided synchronously (regex rules). Python-rule outcomes are recorded
+    /// as counters only (their checks run off-task); a truncated payload is a
+    /// global unknown counter, not a per-rule record.
+    pub fn evaluate_message(
+        &self,
+        context: &hydra_domain::EvaluationContext<'_>,
+    ) -> Vec<HitRecord> {
         let snapshot = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             match current.as_ref() {
                 Some((_, snapshot)) => snapshot.clone(),
-                None => return,
+                None => return Vec::new(),
             }
         };
         let evaluation = snapshot.evaluate(context);
@@ -142,10 +161,18 @@ impl RuleCoordinator {
         {
             self.stats.unknown("truncated_input");
         }
+        let mut records = Vec::with_capacity(evaluation.hits.len());
         for hit in &evaluation.hits {
             self.stats.hit(&hit.rule_id);
+            records.push(HitRecord {
+                rule_id: hit.rule_id.clone(),
+                action: hit.action.name().to_owned(),
+                outcome: HitRecord::HIT,
+                reason: String::new(),
+            });
         }
         self.dispatch_python(&snapshot, context);
+        records
     }
 
     /// Hand every python rule governing this message's service to the checker

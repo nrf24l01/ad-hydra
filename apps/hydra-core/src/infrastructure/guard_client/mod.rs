@@ -25,6 +25,8 @@ use tonic::{
 };
 use tower::service_fn;
 
+pub mod body;
+
 /// Connect to the Guard UDS. Failure is a normal "not installed" condition, never a control-plane
 /// failure: the caller decides whether to retry.
 pub async fn connect(socket: &Path) -> anyhow::Result<Channel> {

@@ -34,6 +34,8 @@ pub struct TruncationFlags {
     pub trailers: bool,
     pub headers: bool,
     pub fields: bool,
+    /// Diagnostic inspection records dropped by the bounded summary.
+    pub inspection: bool,
 }
 
 /// One projected message row plus what the projection dropped.
@@ -246,6 +248,13 @@ pub fn project_capture(
         "body_ref".into(),
         body_ref.map_or(Value::Null, Value::Object),
     );
+    // Additive (guard content filtering): per-message diagnostic inspection
+    // records. A sender that never evaluated the payload sends no field, so
+    // absent means "no evaluation", never "no hits". Bounded: records beyond
+    // the cap are dropped and flagged like other bounded arrays.
+    let (inspection, inspection_cut) = inspection_summary(message);
+    truncation.inspection |= inspection_cut;
+    row.insert("inspection".into(), inspection);
 
     let mut row = Value::Object(row);
     fit(&mut row, &mut truncation)?;
@@ -450,11 +459,16 @@ fn fit(row: &mut Value, truncation: &mut TruncationFlags) -> Result<(), Projecti
     set_array(row, "trailers");
     set_map(row, "fields");
     set_str(row, "preview", "");
+    truncation.inspection |= row.get("inspection").is_some_and(|value| !value.is_null());
+    if let Some(object) = row.as_object_mut() {
+        object.insert("inspection".into(), Value::Null);
+    }
     *truncation = TruncationFlags {
         preview: true,
         trailers: true,
         headers: true,
         fields: true,
+        inspection: truncation.inspection,
     };
     if fits(row)? {
         Ok(())
@@ -478,6 +492,39 @@ pub fn refit(row: &mut Value, truncation: &mut TruncationFlags) -> Result<(), Pr
     set_flag(row, "preview_truncated", truncation.preview);
     set_flag(row, "fields_truncated", truncation.fields);
     Ok(())
+}
+
+/// Maximum diagnostic records retained per message row.
+const INSPECTION_HITS_MAX: usize = 8;
+
+/// Bounded per-message inspection summary: `{"hits": [{"rule_id","action",
+/// "outcome","reason"}...]}` or `Null` when the sender sent none. Records
+/// beyond [`INSPECTION_HITS_MAX`] are dropped and reported as truncation.
+fn inspection_summary(message: &v1::CaptureMessage) -> (Value, bool) {
+    let hits = &message.inspection_hits;
+    if hits.is_empty() {
+        return (Value::Null, false);
+    }
+    let cut = hits.len() > INSPECTION_HITS_MAX;
+    let records: Vec<Value> = hits
+        .iter()
+        .take(INSPECTION_HITS_MAX)
+        .map(|hit| {
+            json!({
+                "rule_id": truncate_text(&hit.rule_id, ID_MAX),
+                "action": truncate_text(&hit.action, REASON_MAX),
+                "outcome": truncate_text(&hit.outcome, REASON_MAX),
+                "reason": truncate_text(&hit.reason, REASON_MAX),
+            })
+        })
+        .collect();
+    (
+        json!({
+            "hits": records,
+            "hits_truncated": cut,
+        }),
+        cut,
+    )
 }
 
 fn size(row: &Value) -> Result<usize, ProjectionError> {
@@ -726,6 +773,61 @@ mod tests {
                 .collect(),
         });
         message
+    }
+
+    /// Diagnostic records survive projection with their exact fields, and a
+    /// sender that sent none projects `inspection: null` — never an empty
+    /// list that would look like "evaluated, nothing hit".
+    #[test]
+    fn inspection_records_round_trip_and_absence_is_null() {
+        let mut message = capture();
+        message.inspection_hits = vec![
+            v1::InspectionHit {
+                rule_id: "flag-rule".into(),
+                action: "alert".into(),
+                outcome: "hit".into(),
+                reason: String::new(),
+            },
+            v1::InspectionHit {
+                rule_id: "slow-rule".into(),
+                action: "alert".into(),
+                outcome: "unknown".into(),
+                reason: "timeout".into(),
+            },
+        ];
+        let projected = project_capture(&event(&message), &message).unwrap();
+        let hits = projected.row["inspection"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["rule_id"], "flag-rule");
+        assert_eq!(hits[0]["action"], "alert");
+        assert_eq!(hits[0]["outcome"], "hit");
+        assert_eq!(hits[1]["reason"], "timeout");
+        assert_eq!(projected.row["inspection"]["hits_truncated"], false);
+
+        let bare = capture();
+        let projected = project_capture(&event(&bare), &bare).unwrap();
+        assert!(projected.row["inspection"].is_null());
+    }
+
+    /// The summary is bounded: records beyond the cap are dropped and the row
+    /// says so, rather than growing the stored row with traffic.
+    #[test]
+    fn inspection_records_are_bounded_and_truncation_is_reported() {
+        let mut message = capture();
+        message.inspection_hits = (0..12)
+            .map(|index| v1::InspectionHit {
+                rule_id: format!("rule-{index:02}"),
+                action: "alert".into(),
+                outcome: "hit".into(),
+                reason: String::new(),
+            })
+            .collect();
+        let projected = project_capture(&event(&message), &message).unwrap();
+        let hits = projected.row["inspection"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 8);
+        assert_eq!(hits[0]["rule_id"], "rule-00");
+        assert_eq!(projected.row["inspection"]["hits_truncated"], true);
+        assert!(projected.truncation.inspection);
     }
 
     #[test]

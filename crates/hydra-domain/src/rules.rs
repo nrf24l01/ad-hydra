@@ -145,6 +145,24 @@ pub enum Action {
         on_exceed: Box<Action>,
     },
 }
+
+impl Action {
+    /// Stable snake_case name for diagnostics and audit records; payload
+    /// details stay out of the name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Alert => "alert",
+            Self::Tag { .. } => "tag",
+            Self::Log => "log",
+            Self::Block { .. } => "block",
+            Self::DropConnection => "drop_connection",
+            Self::DropDatagram => "drop_datagram",
+            Self::DropPacket => "drop_packet",
+            Self::RateLimit { .. } => "rate_limit",
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {

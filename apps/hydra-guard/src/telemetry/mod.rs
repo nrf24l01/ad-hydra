@@ -15,6 +15,7 @@ use crate::history::{HistoryStore, ReadOutcome, StoredPreview};
 use crate::state::ids::DeterministicIdentity;
 use crate::telemetry::encode::{ClockAnchor, event_for};
 use hydra_capture::{AdmissionOutcome, CaptureSpool};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -120,9 +121,9 @@ impl CapturePipeline {
     /// Diagnostic evaluation of one flow event. Only message events carry
     /// payload; everything else is skipped. Evaluation failure must never
     /// affect publishing, so all errors are swallowed into counters.
-    fn inspect(&self, event: &FlowEvent, now_ms: u64) {
+    fn inspect(&self, event: &FlowEvent, now_ms: u64) -> Vec<crate::inspection::rules::HitRecord> {
         let FlowEvent::Message(message) = event else {
-            return;
+            return Vec::new();
         };
         let inspector = self
             .inspector
@@ -130,7 +131,7 @@ impl CapturePipeline {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(coordinator) = inspector else {
-            return;
+            return Vec::new();
         };
         let mut fields = std::collections::BTreeMap::new();
         fields.insert(
@@ -155,7 +156,7 @@ impl CapturePipeline {
             now_ms,
             safe_http: false,
         };
-        coordinator.evaluate_message(&context);
+        coordinator.evaluate_message(&context)
     }
 
     pub fn spool(&self) -> &Arc<CaptureSpool> {
@@ -187,8 +188,19 @@ impl CapturePipeline {
             events: events.len(),
             ..PublishReport::default()
         };
+        // Per-message diagnostic records from evaluation, keyed by message id
+        // and consumed by the encoder in the same pass.
+        let mut message_hits: HashMap<String, Vec<crate::inspection::rules::HitRecord>> =
+            HashMap::new();
         for event in events {
-            self.inspect(event, now_ms);
+            let records = self.inspect(event, now_ms);
+            if let FlowEvent::Message(message) = event
+                && !records.is_empty()
+            {
+                message_hits.insert(message.message_id.clone(), records);
+            }
+        }
+        for event in events {
             let ordinal = self.producer_ordinal.fetch_add(1, Ordering::Relaxed);
             let event_id = self.identity.source().event_id("flow", ordinal);
             let sequence = 0;
@@ -200,6 +212,7 @@ impl CapturePipeline {
                 epoch,
                 sequence,
                 self.preview_cap,
+                &message_hits,
             ) else {
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.dropped_flow_events = stats.dropped_flow_events.saturating_add(1);
