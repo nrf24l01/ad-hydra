@@ -20,6 +20,13 @@ use hydra_wire::guard::{
 use hydra_wire::v1::{self, ApplyResult};
 use tonic::{Request, Response, Status};
 
+/// Wire budget for `ApplyResult.error_message`: the control channel encodes at
+/// most 256 KiB per message, and a kernel load failure embeds the full BPF
+/// verifier log. 64 KiB keeps a meaningful verifier prefix while leaving the
+/// rest of the reply ample room; the full text is in the journal via
+/// `State::set_error`.
+const MAX_APPLY_ERROR_BYTES: usize = 64 * 1024;
+
 #[tonic::async_trait]
 impl GuardControl for Rpc {
     async fn get_status(
@@ -166,7 +173,10 @@ impl GuardControl for Rpc {
                                 applied_revision: self.state.applied_services_revision(),
                                 applied: false,
                                 error_code: "inline_activation_failed".into(),
-                                error_message: error.to_string(),
+                                error_message: crate::state::runtime::bounded_error_text(
+                                    error.to_string(),
+                                    MAX_APPLY_ERROR_BYTES,
+                                ),
                                 applied_at: Some(super::now()),
                             }));
                         }
@@ -185,7 +195,14 @@ impl GuardControl for Rpc {
                 applied_revision: self.state.applied_services_revision(),
                 applied: false,
                 error_code: error.code.into(),
-                error_message: error.message,
+                // Bounded: a kernel load failure embeds the full verifier log
+                // (hundreds of KiB) and would blow the 256 KiB control encode
+                // budget, turning a precise failure into an undecodable reply.
+                // The full text is already in the journal via `State::set_error`.
+                error_message: crate::state::runtime::bounded_error_text(
+                    error.message,
+                    MAX_APPLY_ERROR_BYTES,
+                ),
                 applied_at: Some(super::now()),
             })),
         }
@@ -230,7 +247,10 @@ impl GuardControl for Rpc {
                 applied_revision: rules.applied_revision(),
                 applied: false,
                 error_code: rejection.code.into(),
-                error_message: rejection.message,
+                error_message: crate::state::runtime::bounded_error_text(
+                    rejection.message,
+                    MAX_APPLY_ERROR_BYTES,
+                ),
                 applied_at: Some(super::now()),
             })),
         }

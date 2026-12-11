@@ -12,6 +12,28 @@ use crate::state::Persisted;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Bound diagnostic error text for a wire reply. Kernel attach failures can
+/// embed a full BPF verifier log (hundreds of KiB), which exceeds Guard's fixed
+/// gRPC encode budgets; the caller logs the full text where appropriate and
+/// sends only this bounded prefix. The marker states what was cut so a
+/// truncated reply is never mistaken for the whole log.
+#[must_use]
+pub fn bounded_error_text(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}… [truncated {} of {} bytes]",
+        &text[..end],
+        text.len() - max_bytes,
+        text.len()
+    )
+}
+
 pub struct State {
     pub instance_id: String,
     pub started_at: prost_types::Timestamp,
@@ -104,8 +126,19 @@ impl State {
         self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Store a bounded diagnostic error. Kernel attach failures can embed a
+    /// full BPF verifier log (hundreds of KiB); the status wire reply has a
+    /// fixed encode budget, so the stored error is truncated and the full
+    /// text is logged once instead.
     pub fn set_error(&self, error: Option<String>) {
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+        const MAX_LAST_ERROR_BYTES: usize = 4 * 1024;
+        let bounded = error.map(|text| {
+            if text.len() > MAX_LAST_ERROR_BYTES {
+                tracing::error!(target: "hydra_guard::state", full_len = text.len(), "guard error (truncated in status, full text follows)\n{text}");
+            }
+            bounded_error_text(text, MAX_LAST_ERROR_BYTES)
+        });
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = bounded;
     }
 
     pub fn last_error(&self) -> String {
@@ -246,5 +279,54 @@ mod tests {
         assert_eq!(persisted.desired_revision, 9);
         assert_eq!(persisted.applied_revision, 3);
         assert!(!persisted.cleanup_verified);
+    }
+
+    #[test]
+    fn stored_error_is_bounded_for_the_status_reply() {
+        let state = State::default_backend("instance-a");
+        // A verifier-style error far beyond the 256 KiB status encode budget.
+        let huge = "x".repeat(489_977);
+        state.set_error(Some(huge));
+        let stored = state.last_error();
+        assert!(
+            stored.len() < 8 * 1024,
+            "stored error must stay well under the status encode limit, got {}",
+            stored.len()
+        );
+        assert!(stored.contains("[truncated"));
+        // Short errors pass through unchanged.
+        state.set_error(Some("short failure".into()));
+        assert_eq!(state.last_error(), "short failure");
+        // Clearing works too.
+        state.set_error(None);
+        assert_eq!(state.last_error(), "");
+    }
+
+    #[test]
+    fn apply_error_text_is_bounded_and_reports_the_cut() {
+        // The verifier-log case: far beyond the apply reply's share of the
+        // 256 KiB control encode budget.
+        let huge = format!("kernel_program_load: {} end", "v ".repeat(60_000));
+        let bounded = super::bounded_error_text(huge.clone(), 64 * 1024);
+        assert!(
+            bounded.len() < 66 * 1024,
+            "bounded apply error must stay within budget, got {}",
+            bounded.len()
+        );
+        assert!(bounded.starts_with("kernel_program_load:"));
+        assert!(bounded.ends_with(&format!(
+            "[truncated {} of {} bytes]",
+            huge.len() - 64 * 1024,
+            huge.len()
+        )));
+        // Short text is untouched.
+        assert_eq!(
+            super::bounded_error_text("short".into(), 64 * 1024),
+            "short"
+        );
+        // The cut respects UTF-8 char boundaries.
+        let multibyte = "é".repeat(40_000);
+        let bounded = super::bounded_error_text(multibyte, 64 * 1024);
+        assert!(bounded.contains("[truncated"));
     }
 }
