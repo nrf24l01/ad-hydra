@@ -240,10 +240,21 @@ fn a_selector_plan_queues_prerouting_and_output_with_two_direction_queues() {
     // The reply rule keys on conntrack, not on any container address. nft
     // JSON encodes the original-tuple port as `{"key": "proto-dst", "dir":
     // "original"}` — the CLI spelling `ct original proto-dst` is rejected by
-    // the JSON parser (nftables 1.0.9).
+    // the JSON parser (nftables 1.0.9). `ct status` is a *bitmask*: a JSON
+    // `op ==` against `dnat` compiles to an equality test on the whole status
+    // word and never matches a live connection, so the rule must use the
+    // bitwise AND-then-equal form (`ct status & dnat == dnat`); verified
+    // live with per-rule counters (equality 0 hits, bitmask 3/3).
     let reply = &rules[1];
     let reply_text = serde_json::to_string(reply).unwrap();
-    assert!(reply_text.contains("\"dnat\""), "{reply:#?}");
+    assert!(
+        reply_text.contains(r#""left":{"&":[{"ct":{"key":"status"}},"dnat"]}"#),
+        "reply rule must use the ct status bitmask form: {reply_text}"
+    );
+    assert!(
+        !reply_text.contains(r#""left":{"ct":{"key":"status"}}"#),
+        "plain equality on the ct status bitmask never matches: {reply_text}"
+    );
     assert!(reply_text.contains("\"reply\""), "{reply:#?}");
     assert!(reply_text.contains("proto-dst"), "{reply:#?}");
     // The table is the owned one and nothing else.
@@ -606,4 +617,127 @@ fn every_received_ticket_is_verdicted_exactly_once() {
     tickets.sort_unstable();
     tickets.dedup();
     assert_eq!(tickets.len(), 10, "no ticket may be verdicted twice");
+}
+
+// --- live UDP regression probe (temporary) ---
+fn udp_skb(dst_ip: &str, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut skb = Vec::new();
+    let total_len = 20 + 8 + payload.len();
+    skb.push(0x45);
+    skb.push(0);
+    skb.extend_from_slice(&(total_len as u16).to_be_bytes());
+    skb.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+    for part in "172.17.0.5".split('.') {
+        skb.push(part.parse().unwrap());
+    }
+    for part in dst_ip.split('.') {
+        skb.push(part.parse().unwrap());
+    }
+    skb.extend_from_slice(&src_port.to_be_bytes());
+    skb.extend_from_slice(&dst_port.to_be_bytes());
+    skb.extend_from_slice(&(8 + payload.len() as u16).to_be_bytes());
+    skb.extend_from_slice(&[0, 0]); // checksum
+    skb.extend_from_slice(payload);
+    skb
+}
+
+fn udp_rule() -> Rule {
+    Rule {
+        id: "drop-marker-udp".into(),
+        service_id: "svc".into(),
+        additional_service_ids: vec![],
+        name: "drop marker udp".into(),
+        description: String::new(),
+        enabled: true,
+        mode: Mode::Enforce,
+        priority: 1,
+        expression: Expression::Predicate {
+            field: "raw.bytes".into(),
+            op: Comparison::Regex,
+            value: FieldValue::String("DROPMARKER[0-9]+".into()),
+        },
+        action: hydra_domain::Action::DropPacket,
+        backend: "userspace".into(),
+        expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: Some(InspectionSpec {
+            version: 1,
+            scope: InspectionScope::PacketPayload,
+            direction: InspectionDirection::Both,
+            on_incomplete: InspectionFallback::Deny,
+            on_error: InspectionFallback::Allow,
+            window_bytes: None,
+        }),
+    }
+}
+
+fn udp_engine() -> InlineEngine {
+    let snapshot = RuleSnapshot {
+        revision: 1,
+        rules: vec![udp_rule()],
+    };
+    let service = hydra_domain::Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["ens18".into()],
+            local_addresses: vec!["10.58.57.1".parse().unwrap()],
+            service_ports: vec![49422, 49423],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        }),
+        forwarding: None,
+        id: "svc".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: None,
+        upstream_address: None,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+        tls: None,
+    };
+    let compiled = Arc::new(
+        hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
+            .expect("udp rules compile"),
+    );
+    let coordinator = crate::inspection::rules::RuleCoordinator::new();
+    coordinator.apply_for_test(compiled);
+    InlineEngine::new(
+        Box::new(FakeBackend::new()),
+        Some(Arc::new(coordinator)),
+        vec![InlineScope {
+            service_id: "svc".into(),
+            transport: Transport::Udp,
+            local: "10.58.57.1".parse().unwrap(),
+            ports: vec![49422, 49423],
+        }],
+        InlineEngineConfig::from_config(&inline_config()),
+    )
+}
+
+#[test]
+fn probe_udp_c2s_marker_dropped() {
+    let mut engine = udp_engine();
+    let packet = QueuedPacket {
+        ticket: 1,
+        queue_num: 100,
+        skb: udp_skb("10.58.57.1", 34567, 49422, b"py DROPMARKER555\n"),
+        original_len: 20 + 8 + 17,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+}
+
+#[test]
+fn probe_udp_s2c_marker_dropped() {
+    let mut engine = udp_engine();
+    // Reply-direction: container 172.17.0.5:49423 -> client 10.58.57.0:34567,
+    // queued on the reply queue (queue identity decides the direction).
+    let packet = QueuedPacket {
+        ticket: 2,
+        queue_num: 101,
+        skb: udp_skb("10.58.57.0", 49423, 34567, b"DROPMARKER888-iso-mark-1\n"),
+        original_len: 20 + 8 + 26,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
 }

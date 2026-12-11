@@ -329,7 +329,7 @@ Follow-up to the section above. Same session, same authorization, same host
    admission_full, verdict_errors, queue_overflow), projected through Core's
    `GuardView` into `/system/guard` and the regenerated OpenAPI snapshot.
 
-### Deployment finding (recorded, not fixed)
+### Deployment finding (recorded, superseded later the same day)
 
 **A DNAT'd service cannot be enforced by the INLINE input hook.** UDP/49374 is
 published by docker-proxy: prerouting DNATs to the container address, so at the
@@ -341,7 +341,89 @@ must bind inline-enforced services on the host address, not behind a local
 DNAT/port-publish; this constraint needs a prerouting-hook design change to
 lift and is documented, not silently ignored.
 
+> **Superseded (2026-12-11, final):** the prerouting-hook design change was
+> implemented and verified — see the docker `-p` addendum below. docker
+> `-p`-published services are now enforceable in both directions.
+
 ### Lab state after the session
 
 Test services/rules deleted; `bazaar-guard` (TCP/18080 observe) recreated and
 applied clean (`desired == applied`, `last_error: None`); test fixtures removed.
+
+## Session addendum (2026-12-11, final): docker `-p` INLINE enforcement via pre-DNAT prerouting
+
+Implements the approved design
+(`docs/superpowers/specs/2026-12-11-docker-p-inline-enforcement-design.md`):
+inline enforcement moves from the input hook to a **pre-DNAT prerouting
+queue** (priority `dstnat - 10` = −110) plus a conntrack reply selector, so
+docker `-p`-published services are enforceable with the service configured as
+host IP + published port. Two queues: `queue_start` (client→service) and
+`queue_start + 1` (service→client); direction attribution is by queue
+identity, never tuple guessing. A locally generated service reply (host-bound
+services) is covered by an `output` chain at priority `filter + 10`.
+
+### Defect found live: nft JSON `ct status == dnat` never matches
+
+The first live activation failed twice, both caught by honest failure paths:
+
+1. **nft JSON rejects the CLI ct tuple spelling.** `ct original proto-dst` is
+   valid CLI but the JSON parser rejects it ("Unknown ct key"); the JSON
+   encoding is `{"key": "proto-dst", "dir": "original"}` (nftables 1.0.9,
+   kernel 6.8). Fixed in `82be3e4`; the batch was dry-run validated with
+   `nft -j -c` on the lab host before deployment.
+2. **The JSON equality form of `ct status` never matches a live connection.**
+   With the batch finally applying, external clients could still receive
+   server→client marker payloads from docker containers. Per-rule counters on
+   a diagnostic chain at the same priority proved it: the JSON
+   `{"op": "==", "left": {"ct": {"key": "status"}}, "right": "dnat"}` compiles
+   to an *equality* test against the whole status bitmask — but every live
+   connection carries additional status bits (confirmed, seen-reply), so it
+   matched **0** reply packets while the CLI form (`ct status dnat`, a bitmask
+   test) matched 3/3. `nft monitor trace` showed the reply traversing the
+   Guard chain straight to `policy accept`. The JSON encoding of the bitmask
+   test is `{"op": "==", "left": {"&": [{"ct": {"key": "status"}}, "dnat"]},
+   "right": "dnat"}` (renders as `ct status & dnat == dnat`). Fixed and
+   deployed.
+
+Diagnosis method (kept for the record): `/proc/net/netfilter/nfnetlink_queue`
+shows per-queue delivered counts (a queue that never received a packet rules
+out engine bugs), and `nft monitor trace` with a `meta nftrace set 1`
+witness rule at −111 shows every chain/rule evaluation.
+
+### Verified live (team1, kernel 6.8, nftables 1.0.9, external vantage laptop 10.58.57.0)
+
+docker `-p` fixtures on `10.58.57.1`: TCP echo 49420, TCP banner 49421
+(`DROPMARKER999`), UDP echo 49422, UDP marker-echo 49423. Rule: enforce
+`raw.bytes regex DROPMARKER[0-9]+ → drop_packet`, inspection
+`packet_payload/both/deny`.
+
+| Claim | Result |
+|---|---|
+| TCP benign echo through docker `-p` delivered | **PASS** |
+| TCP client→server marker never reached the container (`docker logs` clean, `dropped` counter) | **PASS** |
+| TCP server→client banner never reached the client | **PASS** (via the `output` chain — docker's userland proxy terminates published TCP locally; the prerouting reply rule is transport-independent and was proven on UDP) |
+| UDP benign datagram delivered and echoed | **PASS** |
+| UDP client→server marker never reached the container (`docker logs` 0 markers, `dropped` incremented) | **PASS** |
+| UDP server→client marker reply never reached the client (after the `ct status` fix; **leaked before the fix**) | **PASS** |
+| Engine unit probes: UDP reply skb queued on the reply queue is dropped; c2s skb scoped by envelope | **PASS** (313 lib tests with `--features kernel,inline`) |
+| Whole selector batch validates with `nft -j -c` on the lab host | **PASS** |
+
+Counters after the UDP matrix (`/system/guard`): `dropped: 3, accepts: 8,
+rule_hits: 4`, `scope_miss/incomplete/unavailable/parse_failed/
+admission_full/verdict_errors/queue_overflow` all 0.
+
+### Constraint experienced live
+
+The capture slice observes exactly one enabled service (`unsupported_scope`
+rejection with two enabled guard services), so INLINE verification required
+temporarily disabling `bazaar-guard`; it was re-enabled afterwards and the
+system applied clean (`desired == applied == 39`, `last_error: None`). The
+documented nat-output gap remains: a **host-local** client to a docker `-p`
+service is DNAT'd in nat output and never traverses prerouting (external
+clients — the threat model — are always covered).
+
+### Lab state after the session
+
+All test services, rules and containers removed; `bazaar-guard` re-enabled;
+no `hydra_diag`/probe tables left; only the owned `hydra_inline_<instance>`
+table remains.

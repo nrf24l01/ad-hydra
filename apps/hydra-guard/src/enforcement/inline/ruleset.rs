@@ -238,10 +238,18 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
                                 "right": transport,
                             }
                         }),
+                        // `ct status` is a bitmask. The nft JSON parser turns
+                        // `op == "dnat"` into an *equality* test against the
+                        // full status word, which never matches a live
+                        // connection (confirmed/seen-reply bits are always
+                        // set too). The bitwise AND-then-equal form is the
+                        // JSON encoding of the CLI's `ct status dnat` mask
+                        // test; found live on nftables 1.0.9, verified with
+                        // counters and packet traces on the lab host.
                         json!({
                             "match": {
                                 "op": "==",
-                                "left": {"ct": {"key": "status"}},
+                                "left": {"&": [{"ct": {"key": "status"}}, "dnat"]},
                                 "right": "dnat",
                             }
                         }),
