@@ -293,3 +293,55 @@ Findings recorded for future changes:
 
 The 054 harness scenario table above remains the authority for INLINE
 enforcement claims and is unchanged: **NOT RUN**.
+
+## Session addendum (2026-12-11, later): UDP capture, INLINE enforcement and the inline-defect chain
+
+Follow-up to the section above. Same session, same authorization, same host
+(kernel `6.8.0-155-generic`). External vantage point: the operator's laptop
+(`10.58.57.0`); team1-local requests still never traverse `ens18`.
+
+### Verified live
+
+| Claim | Method | Result |
+|---|---|---|
+| UDP capture (Core flows) | `vault-guard` UDP/49374 observe on ens18; datagrams from laptop | **PASS** — kernel counters advance (`durable_seq` +~2/datagram), flows stored and served: `transport=2`, client IP/ports, `bytes_client_to_server: 17` per 17-byte datagram. Use `GET /traffic/flows?transport=2&limit=…` (numeric `transport`, 2 = UDP). |
+| TCP INLINE drop | `echo` fixture on `10.58.57.1:18099`, inline service, enforce `raw.bytes regex DROPMARKER[0-9]+ → drop_packet` | **PASS** — benign line delivered; `DROPMARKER31337` never reached the fixture; `inline_counters.dropped` 7 (SYN/data/ACK all dropped), `rule_hits` incremented. |
+| UDP INLINE drop | host-bound UDP echo on `10.58.57.1:49400`, inline service, enforce `UDPMARKER[0-9]+ → drop_packet` | **PASS** — benign datagram delivered and echoed; `UDPMARKER888` never reached the listener; `inline_counters.dropped` 1; echo absent on the client. |
+| INLINE fail-open visibility | new `InlineCounters` on the wire (below) | **PASS** — `/system/guard` exposes `inline_counters`; the live test that exposed the defect chain read `unavailable_allow: 20` directly. |
+| INLINE survives a Guard restart | restart `hydra-guard`, no Core action | **PASS** after fix — journal: `inline re-activated from last-good plan queue=100`, queue bound immediately. Before the fix the queue stayed unbound (stale nft table, empty `nfnetlink_queue`) until the next revision change. |
+| Kernel 6.8 | team1 only | **PASS**. Kernel 7.x: **NOT RUN** (no accessible 7.x host; team2 SSH password rejected). |
+
+### Defects found live and fixed (see DECISIONS056)
+
+1. **INLINE rules were never wired into the decision engine.** `InlineLifecycle::update()`
+   built the engine with `rules: None`, so every queued packet fail-opened with
+   `unavailable_allow`. Shadow-mode hits looked healthy, so nothing surfaced — the
+   counters made it visible, the fix passes the `RuleCoordinator` into the engine.
+2. **A Guard restart silently deactivated INLINE.** Last-good state restores
+   `applied_revision == desired`, Core skips the apply, and the queue was never
+   re-bound. Startup now re-activates INLINE from the last-good plan (journal line
+   above); the rule snapshot is NOT restored from disk — Core pushes it because a
+   fresh process reports `applied_rules_revision = 0`, and until it arrives packets
+   fail open, counted as `unavailable_allow`.
+3. **INLINE counters were invisible.** Additive wire change `guard.proto`:
+   `InlineCounters inline_counters = 18` on `GuardStatus` (dropped, accepts,
+   scope_miss, incomplete_allow/deny, unavailable_allow, parse_failed_allow,
+   admission_full, verdict_errors, queue_overflow), projected through Core's
+   `GuardView` into `/system/guard` and the regenerated OpenAPI snapshot.
+
+### Deployment finding (recorded, not fixed)
+
+**A DNAT'd service cannot be enforced by the INLINE input hook.** UDP/49374 is
+published by docker-proxy: prerouting DNATs to the container address, so at the
+input hook `ip daddr 10.58.57.1 udp dport 49374` no longer matches and the
+datagram bypasses the queue entirely (kernel capture still observed it; hits
+were counted by the observe path, but no verdict ever applied). The verified
+UDP drop used a host-bound listener (`10.58.57.1:49400`, no DNAT). Operators
+must bind inline-enforced services on the host address, not behind a local
+DNAT/port-publish; this constraint needs a prerouting-hook design change to
+lift and is documented, not silently ignored.
+
+### Lab state after the session
+
+Test services/rules deleted; `bazaar-guard` (TCP/18080 observe) recreated and
+applied clean (`desired == applied`, `last_error: None`); test fixtures removed.

@@ -1715,3 +1715,55 @@ Evidence first, conclusions after.
   final object load+attach verified on team1 (kernel 6.8); pre-existing clippy
   baseline unchanged. Harness scenario table: still NOT RUN this session
   (harness fixes committed untested-at-runtime; re-run on team1 required).
+### 056 — INLINE enforcement was silently fail-open: rule wiring, restart reactivation, visible counters (2026-12-11)
+
+Live UDP/INLINE verification on team1 exposed a defect chain behind an
+apparently healthy shadow-mode picture. All three fixes are in this session's
+commits and live-verified.
+
+- **Rule wiring (the real bug).** `InlineLifecycle::update()` constructed the
+  decision engine with `rules: None` — the engine's `decide` reads
+  `self.rules.compiled()` per packet, so *every* packet took the
+  `unavailable_allow` fail-open path. INLINE enforcement had never worked in
+  any deployment; nothing surfaced because shadow-mode hits came from the
+  observe path and looked healthy. Fix: `InlineLifecycle` carries a
+  `OnceLock<Arc<RuleCoordinator>>`, attached once in `app.rs` (the coordinator
+  exists from `Rpc::new`), and `update()` passes it into every engine. An
+  engine built before attachment still fail-opens, now measurably.
+- **Restart reactivation.** Guard's last-good restore re-applies the capture
+  snapshot with the *stored* `applied_revision`, so Core's `needs_apply` gate
+  sees nothing to do after a Guard restart and the INLINE queue was never
+  re-bound — enforcement silently dead until the next revision change, with a
+  stale nft table still visible. Fix: `app.rs` startup re-activates INLINE
+  from the last-good plan right after the capture apply (`inline re-activated
+  from last-good plan`). The rule snapshot is deliberately not restored from
+  disk: a fresh process reports `applied_rules_revision = 0`, Core's existing
+  reconcile pushes the rules, and until then packets fail open, counted.
+- **Counters on the wire.** `guard.proto` gains additive
+  `InlineCounters inline_counters = 18` on `GuardStatus` (field numbers after
+  the existing 17, no reuse), projected through Core `GuardView` →
+  `/system/guard` → regenerated `contracts/openapi.yaml`. Every accept reason
+  is counted separately so a fail-open is never silent again; this counter
+  line is what exposed the wiring bug during the live run.
+- **Installer completeness (operator requirement: the install finishes with a
+  working system).** `scripts/install-hydra.sh` now installs `nftables`
+  (required by the INLINE NFQUEUE selectors), writes `[inline] enabled=true`
+  into the generated `guard.toml`, and verifies the shipped guard bundle
+  before enabling it: `hydra-guard --check` (new) prints
+  `kernel_capture=<bool> inline_enforcement=<bool>` from build features before
+  any config validation, and the installer `require`s kernel capture plus a
+  successful config check, refusing an install whose guard binary cannot
+  observe or enforce. `hydra-guard` default features are unchanged.
+- **Deployment finding (documented, not fixed here):** a DNAT'd service
+  (docker-proxy port publish) is invisible to the INLINE input-hook selectors
+  — prerouting rewrites the destination before the input hook, so the queue
+  rule never matches. Kernel capture still observes; no verdict applies. The
+  verified UDP drop used a host-bound listener. Lifting this needs a
+  prerouting-hook design change; operators must bind inline-enforced services
+  on the host address. Recorded in `docs/guard-live-lab-check.md`.
+- **Live results (team1, kernel 6.8.0-155):** TCP capture PASS, UDP capture
+  PASS (flows API `transport=2`), TCP INLINE drop PASS (`dropped: 7`, fixture
+  never received the marker), UDP INLINE drop PASS (`dropped: 1`, listener
+  never received the datagram), restart reactivation PASS. Kernel 7.x and
+  team2 remain NOT RUN (no accessible host). Lab restored to the
+  operator-pipeline state afterwards.
