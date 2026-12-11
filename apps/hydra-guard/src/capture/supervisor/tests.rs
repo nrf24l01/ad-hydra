@@ -60,6 +60,7 @@ fn validated(port: u16, revision: u64) -> ValidatedSnapshot {
                 interface: "lab0".into(),
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![port],
+                inspection_mode: hydra_domain::InspectionMode::Observe,
             }],
         },
     }

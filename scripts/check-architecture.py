@@ -17,10 +17,13 @@ allowed = {
     'hydra-ebpf-common': set(),
     # Shared bounded durable capture spool. Depends only on the wire contract and serialization.
     'hydra-capture': {'hydra-wire'},
+    # Shared bounded sandboxed checker subprocess pool: a Proxy-side capability,
+    # no data-plane state, no networking, no storage.
+    'hydra-request-checkers': set(),
     'hydra-core': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine'},
-    'hydra-proxy': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-protocol-runtime', 'hydra-protocol-sdk', 'hydra-capture'},
+    'hydra-proxy': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-protocol-runtime', 'hydra-protocol-sdk', 'hydra-capture', 'hydra-request-checkers'},
     # Guard shares domain/wire/ABI/capture with Proxy but never imports Proxy or Core.
-    'hydra-guard': {'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-ebpf-common', 'hydra-capture'},
+    'hydra-guard': {'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-ebpf-common', 'hydra-capture', 'hydra-request-checkers'},
 }
 for package in metadata['packages']:
     name = package['name']

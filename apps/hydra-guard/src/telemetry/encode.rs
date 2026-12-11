@@ -80,6 +80,10 @@ pub enum ConversionError {
 
 /// Convert one flow event into the wire envelope. `service_id` is always copied
 /// from the flow event, never from client input.
+///
+/// `message_hits` carries the per-message diagnostic inspection records the
+/// rule coordinator produced for message events, keyed by message id; a
+/// message with no evaluation carries no records.
 pub fn event_for(
     flow_event: &FlowEvent,
     anchor: &ClockAnchor,
@@ -87,12 +91,25 @@ pub fn event_for(
     epoch: &str,
     sequence: u64,
     preview_cap: usize,
+    message_hits: &std::collections::HashMap<String, Vec<crate::inspection::rules::HitRecord>>,
 ) -> Option<v1::Event> {
     let payload = match flow_event {
         FlowEvent::Opened(opened) => v1::event::Payload::FlowOpened(flow_opened(opened)),
         FlowEvent::Closed(closed) => v1::event::Payload::FlowClosed(flow_closed(closed)),
         FlowEvent::Message(message) => {
-            v1::event::Payload::Capture(message_to_proto(message, anchor, preview_cap))
+            let mut wire = message_to_proto(message, anchor, preview_cap);
+            if let Some(records) = message_hits.get(&message.message_id) {
+                wire.inspection_hits = records
+                    .iter()
+                    .map(|record| v1::InspectionHit {
+                        rule_id: record.rule_id.clone(),
+                        action: record.action.clone(),
+                        outcome: record.outcome.to_owned(),
+                        reason: record.reason.clone(),
+                    })
+                    .collect();
+            }
+            v1::event::Payload::Capture(wire)
         }
         FlowEvent::Loss(loss) => v1::event::Payload::Loss(loss_to_proto(loss, epoch)),
         FlowEvent::Dropped(_) => return None,
@@ -558,12 +575,95 @@ mod tests {
             0,
             1_000_000_000,
         ));
-        let event = event_for(&opened[0], &anchor(), "e1", "epoch", 0, 128).unwrap();
+        let event = event_for(
+            &opened[0],
+            &anchor(),
+            "e1",
+            "epoch",
+            0,
+            128,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(event.service_id, "svc");
         assert!(matches!(
             event.payload,
             Some(v1::event::Payload::FlowOpened(_))
         ));
         assert_eq!(event.spool_epoch_id, "epoch");
+    }
+
+    /// A message event with diagnostic records carries them on the wire
+    /// envelope; a message with no records sends none (absent means "no
+    /// evaluation", never "no hits").
+    #[test]
+    fn message_events_carry_their_inspection_records() {
+        use crate::inspection::rules::HitRecord;
+        let mut table = crate::flows::FlowTable::new(
+            Arc::new(crate::flows::key::CountingIdentity::new()),
+            crate::flows::Limits::default(),
+        )
+        .unwrap();
+        table.observe(observation(
+            Transport::Tcp,
+            Direction::ClientToServer,
+            crate::flows::TCP_FLAG_SYN,
+            1000,
+            &[],
+            0,
+            1_000_000_000,
+        ));
+        let events = table.observe(observation(
+            Transport::Tcp,
+            Direction::ClientToServer,
+            crate::flows::TCP_FLAG_ACK,
+            1001,
+            b"PING",
+            4,
+            1_001_000_000,
+        ));
+        let message = messages(events).remove(0);
+        let mut hits = std::collections::HashMap::new();
+        hits.insert(
+            message.message_id.clone(),
+            vec![HitRecord {
+                rule_id: "flag-rule".into(),
+                action: "alert".into(),
+                outcome: HitRecord::HIT,
+                reason: String::new(),
+            }],
+        );
+        let event = event_for(
+            &FlowEvent::Message(message.clone()),
+            &anchor(),
+            "e2",
+            "epoch",
+            1,
+            128,
+            &hits,
+        )
+        .unwrap();
+        let v1::event::Payload::Capture(capture) = event.payload.unwrap() else {
+            panic!("expected a capture message");
+        };
+        assert_eq!(capture.inspection_hits.len(), 1);
+        assert_eq!(capture.inspection_hits[0].rule_id, "flag-rule");
+        assert_eq!(capture.inspection_hits[0].outcome, "hit");
+
+        // Without records the field is absent, not an empty list.
+        let bare = event_for(
+            &FlowEvent::Message(message),
+            &anchor(),
+            "e3",
+            "epoch",
+            2,
+            128,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let v1::event::Payload::Capture(bare) = bare.payload.unwrap() else {
+            panic!("expected a capture message");
+        };
+        assert!(bare.inspection_hits.is_empty());
     }
 }

@@ -14,10 +14,13 @@ use utoipa::ToSchema;
 
 /// Requested inspection mode. `strict_response` is accepted by the schema so an operator's
 /// intent can be refused with a clear reason instead of a generic parse failure.
+/// `inline` (NFQUEUE packet enforcement) is accepted the same way: the Guard
+/// applies it only when its build advertises the mode.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectionModeInput {
     Observe,
+    Inline,
     Shadow,
     Fast,
     StrictResponse,
@@ -27,6 +30,7 @@ impl From<InspectionModeInput> for InspectionMode {
     fn from(value: InspectionModeInput) -> Self {
         match value {
             InspectionModeInput::Observe => Self::Observe,
+            InspectionModeInput::Inline => Self::Inline,
             InspectionModeInput::Shadow => Self::Shadow,
             InspectionModeInput::Fast => Self::Fast,
             InspectionModeInput::StrictResponse => Self::StrictResponse,

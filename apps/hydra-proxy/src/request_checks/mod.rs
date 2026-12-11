@@ -10,17 +10,9 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Mutex, RwLock},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout, Command},
-};
-
-const MAX_REQUEST: usize = 1024 * 1024;
-const RESTART_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +43,15 @@ pub(crate) enum Runtime {
     Wasm,
 }
 
+impl Runtime {
+    fn spawn_runtime(self) -> hydra_request_checkers::Runtime {
+        match self {
+            Self::Python => hydra_request_checkers::Runtime::Python,
+            Self::Wasm => hydra_request_checkers::Runtime::Wasm,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Checks {
     current: RwLock<settings::Applied>,
@@ -73,13 +74,7 @@ pub(super) struct Checker {
     state: PathBuf,
     pub(super) managed: bool,
     retired: std::sync::atomic::AtomicBool,
-    worker: tokio::sync::Mutex<WorkerSlot>,
-}
-
-#[derive(Default)]
-struct WorkerSlot {
-    process: Option<Worker>,
-    retry_after: Option<Instant>,
+    worker: hydra_request_checkers::CheckerSupervisor,
 }
 
 impl Checks {
@@ -306,172 +301,34 @@ pub(crate) fn validate_id(id: &str) -> anyhow::Result<()> {
 
 impl Checker {
     async fn check(&self, bytes: &[u8], timeout_ms: u64) -> Result<bool, &'static str> {
-        if bytes.len() > MAX_REQUEST {
-            return Err("request exceeds input limit");
-        }
-        let mut slot = self.worker.try_lock().map_err(|_| "worker busy")?;
-        if slot.retry_after.is_some_and(|retry| Instant::now() < retry) {
-            return Err("worker restarting");
-        }
-        // Removing the worker from the slot ensures cancellation drops the child
-        // instead of allowing the next request to consume an abandoned decision.
-        slot.retry_after = Some(Instant::now() + RESTART_DELAY);
-        let mut worker = match slot.process.take() {
-            Some(worker) => worker,
-            None => Worker::start(&self.policy, &self.state)
-                .map_err(|_| "could not start isolated worker")?,
+        let options = hydra_request_checkers::SpawnOptions {
+            script: self.policy.script.clone(),
+            state: self.state.clone(),
+            runtime: self.policy.runtime.spawn_runtime(),
         };
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), worker.decide(bytes)).await {
-            Ok(Ok(allow)) => {
-                slot.retry_after = None;
-                slot.process = Some(worker);
-                Ok(allow)
-            }
-            Ok(Err(_)) => Err("worker exited or returned an invalid decision"),
-            Err(_) => Err("worker timed out"),
-        }
+        self.worker
+            .decide(&options, bytes, Duration::from_millis(timeout_ms))
+            .await
+            .map_err(|error| match error {
+                hydra_request_checkers::SupervisorError::Oversize => "request exceeds input limit",
+                hydra_request_checkers::SupervisorError::Busy => "worker busy",
+                hydra_request_checkers::SupervisorError::Restarting => "worker restarting",
+                hydra_request_checkers::SupervisorError::SpawnFailed => {
+                    "could not start isolated worker"
+                }
+                hydra_request_checkers::SupervisorError::WorkerExited => {
+                    "worker exited or returned an invalid decision"
+                }
+                hydra_request_checkers::SupervisorError::TimedOut => "worker timed out",
+            })
     }
-}
-
-struct Worker {
-    _process: Child,
-    input: ChildStdin,
-    output: ChildStdout,
-}
-
-impl Worker {
-    fn start(config: &Config, state: &Path) -> io::Result<Self> {
-        let mut command = Command::new("/usr/bin/bwrap");
-        command
-            .env_clear()
-            .args([
-                "--unshare-all",
-                "--unshare-user",
-                "--disable-userns",
-                "--cap-drop",
-                "ALL",
-                "--die-with-parent",
-                "--new-session",
-            ])
-            .args(["--dev", "/dev", "--dir", "/usr/bin"])
-            .args(["--ro-bind", "/usr/lib", "/usr/lib"])
-            .args(["--ro-bind-try", "/usr/lib64", "/usr/lib64"])
-            .args(["--ro-bind-try", "/lib", "/lib"])
-            .args(["--ro-bind-try", "/lib64", "/lib64"])
-            .arg("--ro-bind")
-            .arg(&config.script)
-            .arg("/checker")
-            .arg("--bind")
-            .arg(state)
-            .arg("/state");
-        match config.runtime {
-            Runtime::Python => {
-                command.args([
-                    "--ro-bind",
-                    "/usr/bin/python3",
-                    "/usr/bin/python3",
-                    "--remount-ro",
-                    "/",
-                    "--chdir",
-                    "/state",
-                    "--",
-                    "/usr/bin/python3",
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-u",
-                    "-c",
-                    include_str!("worker.py"),
-                ]);
-            }
-            Runtime::Wasm => add_wasm_command(&mut command)?,
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut process = command.spawn()?;
-        let input = process
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing checker stdin"))?;
-        let output = process
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing checker stdout"))?;
-        Ok(Self {
-            _process: process,
-            input,
-            output,
-        })
-    }
-
-    async fn decide(&mut self, bytes: &[u8]) -> io::Result<bool> {
-        self.input.write_u32(bytes.len() as u32).await?;
-        self.input.write_all(bytes).await?;
-        match self.output.read_u8().await? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(io::Error::other("invalid checker decision")),
-        }
-    }
-}
-
-fn add_wasm_command(command: &mut Command) -> io::Result<()> {
-    let runtime = std::env::var_os("HYDRA_WASMTIME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            ["/usr/bin/wasmtime", "/usr/local/bin/wasmtime"]
-                .into_iter()
-                .map(PathBuf::from)
-                .find(|path| path.is_file())
-        })
-        .filter(|path| path.is_absolute() && path.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Wasmtime runtime unavailable"))?;
-    command
-        .arg("--ro-bind")
-        .arg(runtime)
-        .arg("/usr/bin/wasmtime")
-        .args([
-            "--ro-bind",
-            "/usr/bin/prlimit",
-            "/usr/bin/prlimit",
-            "--remount-ro",
-            "/",
-            "--chdir",
-            "/state",
-            "--",
-            "/usr/bin/prlimit",
-            "--fsize=4194304:4194304",
-            "--nofile=128:128",
-            "--",
-            "/usr/bin/wasmtime",
-            "run",
-            "-C",
-            "cache=n",
-            "-C",
-            "parallel-compilation=n",
-            "-S",
-            "inherit-network=n",
-            "-W",
-            "max-memory-size=67108864",
-            "-W",
-            "max-memories=1",
-            "-W",
-            "max-tables=4",
-            "-W",
-            "fuel=500000000",
-            "--dir",
-            "/state",
-            "/checker",
-        ]);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use tokio::process::Command;
 
     #[test]
     fn managed_python_programs_commit_revision_and_survive_restart() {

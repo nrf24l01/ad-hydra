@@ -3452,6 +3452,14 @@ components:
         expression:
           type: object
           description: Expression AST supports all/any/not/predicate and {direction, scoped}; scoped conditions are inapplicable outside their direction, even under NOT.
+        filter_type:
+          type:
+          - string
+          - 'null'
+        inspection:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/FilterInspectionInput'
         mode:
           type: string
         name:
@@ -3462,6 +3470,39 @@ components:
           minimum: 0
         service_id:
           type: string
+      additionalProperties: false
+    FilterInspectionInput:
+      type: object
+      description: |-
+        API shape of the content-inspection parameters; converted to the domain
+        spec after validation. Kept separate from the domain type so the domain
+        stays free of schema annotations.
+      required:
+      - version
+      - scope
+      - on_incomplete
+      - on_error
+      properties:
+        direction:
+          type:
+          - string
+          - 'null'
+        on_error:
+          type: string
+        on_incomplete:
+          type: string
+        scope:
+          type: string
+        version:
+          type: integer
+          format: int32
+          minimum: 0
+        window_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
       additionalProperties: false
     FilterPreviewInput:
       type: object
@@ -3896,6 +3937,9 @@ components:
       - desired_revision
       - applied_revision
       - supported_inspection_modes
+      - applied_rules_revision
+      - rule_hits
+      - rule_unknown
       - kernel_available
       - build_version
       - active_flows
@@ -3911,6 +3955,16 @@ components:
           type: integer
           format: int64
           description: The revision the Guard itself last reported applying. Never derived from `desired` here.
+          minimum: 0
+        applied_rules_revision:
+          type: integer
+          format: int64
+          description: |-
+            Bounded cumulative per-rule counters as last reported by Guard. `rule_hits`
+            counts applied-rule evaluation hits (an enforcement action or recorded
+            evaluation, per the Guard's own counting); `rule_unknown` counts checker
+            timeouts/unavailable outcomes that fell back per policy. Both are bounded by
+            active rule membership and are measurements, never enforcement state.
           minimum: 0
         build_version:
           type: string
@@ -3932,6 +3986,14 @@ components:
           minimum: 0
         epoch_id:
           type: string
+        inline_counters:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/InlineCountersView'
+            description: |-
+              Cumulative INLINE packet-decision counters, present only when the Guard
+              reported them (an inline-capable build with a live activation history).
+              Every accept reason is counted separately so a fail-open is observable.
         installed:
           type: boolean
           description: |-
@@ -3951,6 +4013,22 @@ components:
           type: integer
           format: int64
           minimum: 0
+        rule_hits:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
+        rule_unknown:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
         supported_inspection_modes:
           type: array
           items:
@@ -4070,13 +4148,74 @@ components:
           type: integer
           format: int32
           minimum: 0
+    InlineCountersView:
+      type: object
+      description: |-
+        Cumulative INLINE packet-decision counters as last reported by Guard.
+        All fields are measurements of the Guard process since start; a zero is a
+        measured zero, an absent message is `None`.
+      required:
+      - dropped
+      - accepts
+      - scope_miss
+      - incomplete_allow
+      - incomplete_deny
+      - unavailable_allow
+      - parse_failed_allow
+      - admission_full
+      - verdict_errors
+      - queue_overflow
+      properties:
+        accepts:
+          type: integer
+          format: int64
+          minimum: 0
+        admission_full:
+          type: integer
+          format: int64
+          minimum: 0
+        dropped:
+          type: integer
+          format: int64
+          minimum: 0
+        incomplete_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        incomplete_deny:
+          type: integer
+          format: int64
+          minimum: 0
+        parse_failed_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        queue_overflow:
+          type: integer
+          format: int64
+          minimum: 0
+        scope_miss:
+          type: integer
+          format: int64
+          minimum: 0
+        unavailable_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        verdict_errors:
+          type: integer
+          format: int64
+          minimum: 0
     InspectionModeInput:
       type: string
       description: |-
         Requested inspection mode. `strict_response` is accepted by the schema so an operator's
         intent can be refused with a clear reason instead of a generic parse failure.
+        `inline` (NFQUEUE packet enforcement) is accepted the same way: the Guard
+        applies it only when its build advertises the mode.
       enum:
       - observe
+      - inline
       - shadow
       - fast
       - strict_response

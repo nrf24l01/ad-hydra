@@ -56,6 +56,15 @@ pub struct Rpc {
     /// Capture lifecycle owner. The service snapshot handler goes through it so
     /// the kernel scope, userspace index and drain task change together.
     pub supervisor: Option<Arc<CaptureSupervisor>>,
+    /// Applied rule snapshot coordinator. `None` until the app constructs it;
+    /// rule applies are then refused instead of recorded as applied.
+    pub rules: Option<Arc<crate::inspection::rules::RuleCoordinator>>,
+    /// INLINE packet decision lifecycle. `None` unless the build has the
+    /// `inline` feature and `[inline].enabled` is set.
+    pub inline: Option<Arc<crate::enforcement::inline::lifecycle::InlineLifecycle>>,
+    /// Whether the compiled inline decision path is enabled by configuration.
+    /// Snapshot validation refuses INLINE services otherwise.
+    pub inline_enabled: bool,
 }
 
 impl Rpc {
@@ -70,6 +79,9 @@ impl Rpc {
             mirror: None,
             live: None,
             supervisor: None,
+            rules: None,
+            inline: None,
+            inline_enabled: false,
         }
     }
 
@@ -81,7 +93,11 @@ impl Rpc {
     ) -> Self {
         self.spool = Some(spool);
         self.spool_path = Some(spool_path);
-        self.pipeline = Some(pipeline);
+        self.pipeline = Some(pipeline.clone());
+        self.rules = Some(Arc::new(crate::inspection::rules::RuleCoordinator::new()));
+        if let Some(rules) = self.rules.as_ref() {
+            pipeline.set_inspector(rules.clone());
+        }
         self
     }
 

@@ -9,14 +9,19 @@ default = []
 # Adds the Aya loader and the embedded kernel object. The ordinary build needs
 # no BPF object, nightly toolchain, root or attached interface.
 kernel = ["dep:aya"]
+# Adds the NFQUEUE INLINE packet decision path (pure-Rust nfq netlink client).
+# The ordinary build has no queue worker and refuses INLINE services.
+inline = ["dep:nfq"]
 
 
 [dependencies]
 anyhow.workspace = true
+hydra-request-checkers.workspace = true
 clap.workspace = true
 hydra-capture.workspace = true
 hydra-domain.workspace = true
 hydra-ebpf-common.workspace = true
+hydra-filter-engine.workspace = true
 hydra-wire.workspace = true
 nix = { workspace = true, features = ["user", "time", "socket", "poll"] }
 prost.workspace = true
@@ -37,10 +42,18 @@ uuid = { workspace = true, features = ["v5"] }
 version = "0.16"
 optional = true
 
+[dependencies.nfq]
+version = "0.2"
+optional = true
+
 [dev-dependencies]
 hydra-capture = { workspace = true, features = ["test-support"] }
 prost-types.workspace = true
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+# Only for examples/guard_status_probe.rs: a UDS tonic channel is built from a
+# tower service_fn + hyper_util TokioIo; not used by the Guard binary itself.
+hyper-util = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
 
 [lints]

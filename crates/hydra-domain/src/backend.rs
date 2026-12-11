@@ -54,6 +54,9 @@ pub enum InspectionMode {
     Fast,
     /// Held-response suppression. **Unavailable**: no scope has passed the acceptance gates.
     StrictResponse,
+    /// Synchronous NFQUEUE packet INLINE enforcement inside hydra-guard.
+    /// Packet/datagram scopes only; never claims first-response prevention.
+    Inline,
 }
 
 impl InspectionMode {
@@ -63,6 +66,7 @@ impl InspectionMode {
             Self::Shadow => "shadow",
             Self::Fast => "fast",
             Self::StrictResponse => "strict_response",
+            Self::Inline => "inline",
         }
     }
 
@@ -147,11 +151,23 @@ impl Capability {
             Capability::CaptureCompleteness,
             Capability::SynchronousEnforcement,
         ];
+        // Packet INLINE holds each queued packet in userspace before release:
+        // byte regex on packet payload/datagram scopes plus synchronous
+        // packet-level enforcement. Stream/message guarantees are absent.
+        const GUARD_INLINE: &[Capability] = &[
+            Capability::PacketMetadata,
+            Capability::PacketLocalLiteral,
+            Capability::StreamRegex,
+            Capability::DiagnosticTag,
+            Capability::CaptureCompleteness,
+            Capability::SynchronousEnforcement,
+        ];
         match (kind, mode) {
             (BackendKind::Proxy, _) => PROXY,
             (BackendKind::Guard, Some(InspectionMode::Observe)) => GUARD_OBSERVE,
             (BackendKind::Guard, Some(InspectionMode::Shadow)) => GUARD_SHADOW,
             (BackendKind::Guard, Some(InspectionMode::Fast)) => GUARD_FAST,
+            (BackendKind::Guard, Some(InspectionMode::Inline)) => GUARD_INLINE,
             // STRICT_RESPONSE is intentionally identical to observation: it suppresses nothing
             // until the first-response/persistent-session/fault gates actually pass.
             (BackendKind::Guard, Some(InspectionMode::StrictResponse)) => GUARD_OBSERVE,

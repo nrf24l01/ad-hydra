@@ -214,6 +214,8 @@ async fn combined_snapshot_moves_dependent_rules_and_service_together() {
         action: hydra_domain::Action::Log,
         backend: "userspace".into(),
         expires_at_ms: None,
+        filter_type: hydra_domain::FilterType::default(),
+        inspection: None,
     };
     state
         .apply_config(

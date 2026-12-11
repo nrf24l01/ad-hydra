@@ -103,7 +103,13 @@ pub async fn build_with_kernel_factory(
     // last-known-good plan. It is fully revalidated; a stale/tampered plan is
     // refused rather than attached.
     let startup = if !config.snapshot.services.is_empty() {
-        Some(validate_domain(&config.snapshot).map_err(anyhow::Error::msg)?)
+        Some(
+            validate_domain(
+                &config.snapshot,
+                config.inline.enabled && cfg!(feature = "inline"),
+            )
+            .map_err(anyhow::Error::msg)?,
+        )
     } else if let Some(persisted) = persisted.as_ref() {
         let plan = persisted.to_plan().map_err(anyhow::Error::msg)?;
         if plan.is_empty() {
@@ -210,6 +216,25 @@ pub async fn build_with_kernel_factory(
             config.capture.preview_bytes as usize,
         ));
         rpc = rpc.with_capture(spool, spool_config.path, capture.clone());
+        // Python checker pool: constructed only when the operator configured a
+        // program root. A python rule without a pool is a counted unknown, so
+        // a disabled pool never silently skips rules.
+        if config.capture.python.enabled() {
+            let root = config.capture.python.program_root.clone();
+            crate::inspection::python::prepare_program_root(&root).map_err(anyhow::Error::msg)?;
+            let pool = Arc::new(
+                crate::inspection::python::PythonPool::new(
+                    crate::inspection::python::PythonPoolConfig {
+                        program_root: root,
+                        deadline_ms: config.capture.python.deadline_ms,
+                    },
+                )
+                .map_err(anyhow::Error::msg)?,
+            );
+            if let Some(rules) = rpc.rules.as_ref() {
+                rules.set_python_pool(pool);
+            }
+        }
 
         let resolve: InterfaceResolver = Arc::new(crate::capture::supervisor::interface_index);
         let sup = CaptureSupervisor::new(
@@ -224,6 +249,25 @@ pub async fn build_with_kernel_factory(
         rpc = rpc.with_supervisor(sup.clone());
         supervisor = Some(sup);
         pipeline = Some(capture);
+    }
+    // INLINE packet enforcement: constructed only when the build has the
+    // feature and the operator enabled it. The worker runs for the process
+    // lifetime; it idles while no activation exists.
+    if config.inline.enabled && cfg!(feature = "inline") {
+        let instance = state.instance_id.clone();
+        let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::new(
+            &instance,
+            config.inline.clone(),
+        );
+        // The inline engine evaluates packets against the live rule snapshot;
+        // without the coordinator every packet would fail open with
+        // `unavailable_allow` (visible in the status counters).
+        if let Some(rules) = rpc.rules.as_ref() {
+            lifecycle.set_rules(rules.clone());
+        }
+        crate::enforcement::inline::lifecycle::spawn_worker(lifecycle.clone());
+        rpc.inline = Some(lifecycle);
+        rpc.inline_enabled = true;
     }
     Ok(Runtime {
         state,
@@ -291,6 +335,26 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
                     "startup capture did not attach; Guard serves control only"
                 );
                 runtime.state.set_error(Some(error.to_string()));
+            }
+        }
+        // Re-activate INLINE from the same last-good plan. The last-known-good
+        // state keeps the applied services revision, so Core's reconcile sees
+        // nothing to re-apply and without this the enforced queues would stay
+        // unbound until the next revision change. The rule snapshot is not
+        // restored here; it arrives from Core (whose reconcile pushes it
+        // because the fresh process reports an empty rule revision) and until
+        // then packets fail open, counted as `unavailable_allow`.
+        if let Some(inline) = runtime.rpc.inline.as_ref() {
+            let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
+            match inline.update(&scopes) {
+                Ok(facts) if facts.bound => {
+                    tracing::info!(
+                        queue = facts.queue_num,
+                        "inline re-activated from last-good plan"
+                    )
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "inline startup activation failed"),
             }
         }
     }
@@ -490,6 +554,7 @@ mod tests {
                     interface: "lab0".into(),
                     local_address: "10.213.77.1".parse().unwrap(),
                     ports: vec![21080],
+                    inspection_mode: hydra_domain::InspectionMode::Observe,
                 }],
             },
         };

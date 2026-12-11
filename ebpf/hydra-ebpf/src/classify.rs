@@ -7,9 +7,9 @@
 //! decision logic runs here.
 
 use hydra_ebpf_common::{
-    ABI_VERSION, COUNTER_AMBIENT_NON_IP, COUNTER_UNSUPPORTED_SHAPE, CaptureEvent, CaptureHeader,
-    DIRECTION_INGRESS, FAMILY_IPV4, KIND_CAPTURE, MAX_CAPTURE_BYTES, MAX_SCOPES, SCOPE_WORDS,
-    ScopeKey, TRANSPORT_TCP, TRANSPORT_UDP, scope_words,
+    ABI_VERSION, COUNTER_AMBIENT_NON_IP, COUNTER_UNSUPPORTED_SHAPE, CaptureHeader,
+    DIRECTION_INGRESS, FAMILY_IPV4, HEADER_SIZE, KIND_CAPTURE, MAX_CAPTURE_BYTES, MAX_SCOPES,
+    MIN_CAPTURE_BYTES, SCOPE_WORDS, ScopeKey, TRANSPORT_TCP, TRANSPORT_UDP, scope_words,
 };
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -30,11 +30,11 @@ const UDP_HEADER_LEN: usize = 8;
 /// 320 leaves bounded headroom for an opaque link layer; the retry never asks
 /// for more than this, and never more than the packet length. A layout that
 /// still does not fit fails closed, exactly like any other nonlinear read.
-pub const MAX_PULL_BYTES: usize = 320;
+pub const MAX_PULL_BYTES: usize = 704;
 
 // Compile-time contract: the bound must cover the largest supported headers and
 // the full preview, and must not grow silently.
-const _: () = assert!(MAX_PULL_BYTES == 320);
+const _: () = assert!(MAX_PULL_BYTES == 704);
 const _: () = assert!(MAX_PULL_BYTES >= 18 + 60 + 60 + MAX_CAPTURE_BYTES);
 
 /// Packet bytes could not be read at the requested offset.
@@ -411,6 +411,9 @@ pub fn scope_table_contains(table: &[u64], count: u32, key: &ScopeKey) -> bool {
 ///
 /// # Errors
 ///
+/// The destination is any buffer of at least [`MAX_CAPTURE_BYTES`] bytes; in
+/// production it is the payload tail of a reserved ring slot.
+///
 /// Returns [`ReadError`] when the payload read (including the single bounded
 /// egress retry) fails, or the computed size exceeds the buffer. The caller
 /// emits no record then.
@@ -418,14 +421,30 @@ pub fn read_payload<R: PacketReader>(
     reader: &R,
     packet: &Packet,
     direction: u8,
-    payload: &mut [u8; MAX_CAPTURE_BYTES],
+    capture_len: usize,
+    payload: &mut [u8],
 ) -> Result<usize, ReadError> {
     let payload_len = usize::from(packet.payload_len);
     if payload_len == 0 {
         return Ok(0);
     }
-    // `payload_len >= 1` here, so `size >= 1`; the constant cap keeps it bounded.
-    let size = payload_len.min(MAX_CAPTURE_BYTES);
+    // The configured length is defensively clamped again here: the verifier
+    // needs the read size provably bounded by the destination, so no caller
+    // (map value, future caller, test) can produce an unbounded read.
+    // Explicit branches, not `usize::clamp`: the select-based form loses the
+    // upper bound across the scope-loop's verifier state pruning (observed on
+    // kernel 6.8: the `min` select below then runs with an unbounded operand
+    // and BPF_PROG_LOAD fails with `size=65535 > mem_size=592`). The same
+    // guard-last reasoning as `clamp_capture_bytes` applies.
+    let mut capture_len = capture_len;
+    if capture_len > MAX_CAPTURE_BYTES {
+        capture_len = MAX_CAPTURE_BYTES;
+    }
+    if capture_len < MIN_CAPTURE_BYTES {
+        capture_len = MIN_CAPTURE_BYTES;
+    }
+    // `payload_len >= 1` here, so `size >= 1`; the clamped cap keeps it bounded.
+    let size = payload_len.min(capture_len);
     let absolute = packet.l3_offset + usize::from(packet.payload_offset);
     let Some(destination) = payload.get_mut(..size) else {
         return Err(ReadError);
@@ -450,61 +469,58 @@ pub fn read_payload<R: PacketReader>(
     Ok(read.min(size))
 }
 
-/// Build the ABI record from classified metadata and a bounded payload preview.
+/// Write one capture record header into the reserved ring slot.
 ///
-/// `captured_len` is clamped to [`MAX_CAPTURE_BYTES`] and to the original
-/// payload length, so unused preview bytes stay zero and truncation is derived
-/// only from lengths.
-#[must_use]
-pub fn build_event(
+/// With the ABI v2 preview the record no longer fits on the 512-byte BPF
+/// stack, so the caller reserves exactly `EVENT_SIZE` ring bytes, clears the
+/// payload tail, and reads the preview into `slot[HEADER_SIZE..]` with
+/// [`read_payload`]. This function only stamps the 80-byte header (a
+/// stack-sized value) at the front of the slot; it never touches the payload
+/// bytes, which are already in place.
+///
+/// `captured_len` is clamped to the configured `capture_len` and to the
+/// original payload length, so the stamped `captured_len` never claims bytes
+/// the record does not hold and truncation is derived only from lengths.
+pub fn write_event(
+    slot: &mut [u8],
     packet: &Packet,
     direction: u8,
     ifindex: u32,
     timestamp_ns: u64,
     cpu: u32,
-    payload: &[u8; MAX_CAPTURE_BYTES],
+    capture_len: usize,
     captured_len: usize,
-) -> CaptureEvent {
+) {
     let captured = captured_len
-        .min(MAX_CAPTURE_BYTES)
+        .min(capture_len.clamp(1, MAX_CAPTURE_BYTES))
         .min(usize::from(packet.payload_len));
-    let event = CaptureEvent {
-        header: CaptureHeader {
-            abi_version: ABI_VERSION,
-            kind: KIND_CAPTURE,
-            transport: packet.transport,
-            direction,
-            family: packet.family,
-            tcp_flags: packet.tcp_flags,
-            reserved: 0,
-            ifindex,
-            src_port: packet.src_port,
-            dst_port: packet.dst_port,
-            src_addr: packet.src_addr,
-            dst_addr: packet.dst_addr,
-            seq: packet.seq,
-            ack: packet.ack,
-            captured_len: captured as u16,
-            original_len: packet.original_len,
-            payload_offset: packet.payload_offset,
-            payload_len: packet.payload_len,
-            timestamp_ns,
-            cpu,
-            reserved2: 0,
-        },
-        bytes: *payload,
+    // An 80-byte header is a stack-sized value; the payload lives in the ring
+    // slot itself, never on the stack.
+    let header = CaptureHeader {
+        abi_version: ABI_VERSION,
+        kind: KIND_CAPTURE,
+        transport: packet.transport,
+        direction,
+        family: packet.family,
+        tcp_flags: packet.tcp_flags,
+        reserved: 0,
+        ifindex,
+        src_port: packet.src_port,
+        dst_port: packet.dst_port,
+        src_addr: packet.src_addr,
+        dst_addr: packet.dst_addr,
+        seq: packet.seq,
+        ack: packet.ack,
+        captured_len: captured as u16,
+        original_len: packet.original_len,
+        payload_offset: packet.payload_offset,
+        payload_len: packet.payload_len,
+        timestamp_ns,
+        cpu,
+        reserved2: 0,
     };
-    // `bytes: *payload` copies the full 128-byte preview with a constant-size
-    // array copy. The write range is compile-time bounded to
-    // `0..MAX_CAPTURE_BYTES`, so the kernel verifier proves every store is in
-    // bounds regardless of the runtime `captured` value. The original
-    // `while index < captured` loop was lowered by LLVM into a variable-length
-    // `memcpy`, whose length the verifier could not bound to the 128-byte
-    // destination, so it rejected the stack write (team1 run 3, `invalid write to
-    // stack R5 off=0 size=1`). `payload` is zero-filled beyond `captured` by
-    // `read_payload`, so copying all 128 bytes preserves the "zero after captured"
-    // guarantee; `captured_len` metadata is set from the clamped `captured` above.
-    event
+    let (header_out, _) = slot.split_at_mut(HEADER_SIZE);
+    header_out.copy_from_slice(&header.to_wire());
 }
 
 #[cfg(test)]
@@ -516,14 +532,28 @@ mod tests {
     //! interface.
 
     use hydra_ebpf_common::{
-        DIRECTION_EGRESS, DIRECTION_INGRESS, FAMILY_IPV4, MAX_CAPTURE_BYTES, TRANSPORT_TCP,
-        TRANSPORT_UDP, encode_scope_table,
+        CaptureEvent, DIRECTION_EGRESS, DIRECTION_INGRESS, EVENT_SIZE, FAMILY_IPV4,
+        HEADER_SIZE, MAX_CAPTURE_BYTES, MIN_CAPTURE_BYTES, TRANSPORT_TCP, TRANSPORT_UDP, decode,
+        encode_scope_table,
     };
+
+    /// Build a record slot whose payload tail holds `payload` (zero beyond it,
+    /// mirroring the cleared reservation).
+    fn slot_with(payload: &[u8]) -> [u8; EVENT_SIZE] {
+        let mut slot = [0u8; EVENT_SIZE];
+        slot[HEADER_SIZE..HEADER_SIZE + payload.len()].copy_from_slice(payload);
+        slot
+    }
+
+    /// Decode a stamped slot for assertions.
+    fn decoded(slot: &[u8; EVENT_SIZE]) -> hydra_ebpf_common::DecodedCapture<'_> {
+        decode(slot).expect("stamped record must decode")
+    }
     use std::cell::{Cell, RefCell};
 
     use super::{
-        ClassifyError, MAX_PULL_BYTES, Packet, PacketReader, ReadError, build_event, classify,
-        read_payload, scope_key, scope_table_contains,
+        ClassifyError, MAX_PULL_BYTES, Packet, PacketReader, ReadError, classify, read_payload,
+        scope_key, scope_table_contains, write_event,
     };
 
     struct SliceReader<'a>(&'a [u8]);
@@ -1046,15 +1076,19 @@ mod tests {
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte = index as u8;
         }
-        let event = build_event(&packet, DIRECTION_INGRESS, 12, 99, 3, &payload, 128);
+        // payload is index-as-u8, 512 bytes; captured is the first 128.
+        let payload: [u8; MAX_CAPTURE_BYTES] = core::array::from_fn(|i| i as u8);
+        let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_INGRESS, 12, 99, 3, MAX_CAPTURE_BYTES, 128);
 
-        assert_eq!(event.header.captured_len, 128);
-        assert_eq!(event.header.payload_len, 200);
-        assert_eq!(event.header.original_len, 240);
-        assert_eq!(event.header.payload_offset, 40);
-        assert_eq!(event.bytes[0], 0);
-        assert_eq!(event.bytes[127], 127);
-        assert!(event.header.captured_len < event.header.payload_len);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 128);
+        assert_eq!(event.header().payload_len, 200);
+        assert_eq!(event.header().original_len, 240);
+        assert_eq!(event.header().payload_offset, 40);
+        assert_eq!(event.payload()[0], 0);
+        assert_eq!(event.payload()[127], 127);
+        assert!(event.is_truncated());
     }
 
     #[test]
@@ -1064,19 +1098,28 @@ mod tests {
         // real payload is zero beyond `captured`; model that contract here.
         let mut payload = [0u8; MAX_CAPTURE_BYTES];
         payload[..4].copy_from_slice(&[0xAB; 4]);
-        let event = build_event(&packet, DIRECTION_INGRESS, 12, 1, 0, &payload, 400);
-        assert_eq!(event.header.captured_len, 4);
-        assert_eq!(&event.bytes[..4], &[0xAB; 4]);
-        assert!(event.bytes[4..].iter().all(|&b| b == 0));
+        let payload: [u8; MAX_CAPTURE_BYTES] = {
+            let mut b = [0u8; MAX_CAPTURE_BYTES];
+            b[..4].copy_from_slice(&[0xAB; 4]);
+            b
+        };
+        let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_INGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, 400);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 4);
+        assert_eq!(&event.payload()[..4], &[0xAB; 4]);
+        assert!(slot[HEADER_SIZE + 4..].iter().all(|&b| b == 0));
 
         let empty = packet_with_payload(0);
         // For a zero-length payload `read_payload` returns 0 without touching the
-        // buffer, and the production caller passes a zeroed buffer; model that.
+        // buffer, and the production caller passes a cleared buffer; model that.
         let zero_payload = [0u8; MAX_CAPTURE_BYTES];
-        let event = build_event(&empty, DIRECTION_EGRESS, 12, 1, 0, &zero_payload, 128);
-        assert_eq!(event.header.captured_len, 0);
-        assert!(event.bytes.iter().all(|&b| b == 0));
-        assert_eq!(event.header.original_len, event.header.payload_offset);
+        let mut slot = slot_with(&zero_payload);
+        write_event(&mut slot, &empty, DIRECTION_EGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, 128);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 0);
+        assert!(slot[HEADER_SIZE..].iter().all(|&b| b == 0));
+        assert_eq!(event.header().original_len, event.header().payload_offset);
     }
 
     #[test]
@@ -1089,32 +1132,35 @@ mod tests {
             (1, 200, 1),
             (127, 200, 127),
             (128, 200, 128),
-            (129, 200, 128),
-            (u16::MAX as usize, u16::MAX, 128),
+            (129, 200, 129),
+            (511, 200, 200), // clamped by payload_len
+            (512, 200, 200),
+            (513, 200, 200), // clamped by capture_len, not the ABI cap
+            (u16::MAX as usize, 600, 512), // clamped to the ABI cap
             (128, 4, 4), // clamped by payload_len
         ] {
             let packet = packet_with_payload(payload_len);
-            let mut payload = [0u8; MAX_CAPTURE_BYTES];
-            for (index, byte) in payload.iter_mut().enumerate() {
-                *byte = (index as u8).wrapping_add(1);
-            }
-            let event = build_event(&packet, DIRECTION_INGRESS, 12, 7, 5, &payload, captured_in);
+            let payload: [u8; MAX_CAPTURE_BYTES] =
+                core::array::from_fn(|index| (index as u8).wrapping_add(1));
+            let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_INGRESS, 12, 7, 5, MAX_CAPTURE_BYTES, captured_in);
+            let event = decoded(&slot);
             assert_eq!(
-                event.header.captured_len, expect_captured,
+                event.header().captured_len, expect_captured,
                 "cap {captured_in} plen {payload_len}"
             );
             assert!(
-                event.header.captured_len <= MAX_CAPTURE_BYTES as u16,
-                "captured_len must be <= 128"
+                event.header().captured_len <= MAX_CAPTURE_BYTES as u16,
+                "captured_len must be <= 512"
             );
             assert!(
-                event.header.captured_len <= event.header.payload_len,
+                event.header().captured_len <= event.header().payload_len,
                 "captured_len must be <= payload_len"
             );
-            // `bytes` is the full preview copied verbatim (payload is zero beyond
-            // captured by read_payload; here it is deliberately non-zero, so we
-            // assert the copy is verbatim, not a zero fill).
-            assert_eq!(event.bytes, payload);
+            // The stamped metadata is the only thing write_event touches: the
+            // payload tail (deliberately non-zero beyond captured here) is
+            // untouched, and the decode sees exactly the captured prefix.
+            assert_eq!(slot[HEADER_SIZE..], payload);
         }
     }
 
@@ -1146,10 +1192,12 @@ mod tests {
         assert_eq!(packet.original_len, 28);
 
         let payload = [0u8; MAX_CAPTURE_BYTES];
-        let event = build_event(&packet, DIRECTION_EGRESS, 12, 1, 0, &payload, 128);
-        assert_eq!(event.header.captured_len, 0);
-        assert_eq!(event.header.payload_len, 0);
-        assert_eq!(event.header.original_len, event.header.payload_offset);
+        let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, 128);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 0);
+        assert_eq!(event.header().payload_len, 0);
+        assert_eq!(event.header().original_len, event.header().payload_offset);
     }
 
     #[test]
@@ -1161,9 +1209,11 @@ mod tests {
         assert_eq!(packet.original_len, 32);
 
         let payload = [0xAB; MAX_CAPTURE_BYTES];
-        let event = build_event(&packet, DIRECTION_EGRESS, 12, 1, 0, &payload, 128);
-        assert_eq!(event.header.captured_len, 4);
-        assert_eq!(&event.bytes[..4], &[0xAB; 4]);
+        let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, 128);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 4);
+        assert_eq!(&event.payload()[..4], &[0xAB; 4]);
     }
 
     #[test]
@@ -1391,7 +1441,7 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("valid egress udp");
         assert_eq!(packet.payload_len, 4);
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
         assert_eq!(captured, 4);
         assert_eq!(&buf[..4], b"PING");
         // No padded bytes captured.
@@ -1405,7 +1455,7 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("valid egress zero udp");
         assert_eq!(packet.payload_len, 0);
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
         assert_eq!(captured, 0);
         assert!(buf.iter().all(|&b| b == 0));
     }
@@ -1417,7 +1467,7 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("valid egress tcp");
         assert_eq!(packet.payload_len, 2);
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
         assert_eq!(captured, 2);
         assert_eq!(&buf[..2], b"HI");
     }
@@ -1431,7 +1481,7 @@ mod tests {
         assert_eq!(packet.payload_len, 4);
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
-            read_payload(&reader, &packet, DIRECTION_INGRESS, &mut buf).expect("read"),
+            read_payload(&reader, &packet, DIRECTION_INGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read"),
             4
         );
         assert_eq!(&buf[..4], b"PING");
@@ -1442,14 +1492,14 @@ mod tests {
         assert_eq!(packet0.payload_len, 0);
         let mut buf0 = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
-            read_payload(&reader0, &packet0, DIRECTION_INGRESS, &mut buf0).expect("read"),
+            read_payload(&reader0, &packet0, DIRECTION_INGRESS, MAX_CAPTURE_BYTES, &mut buf0).expect("read"),
             0
         );
     }
 
     #[test]
-    fn egress_payload_boundary_127_128_129() {
-        for (len, expected) in [(127usize, 127usize), (128, 128), (129, 128)] {
+    fn egress_payload_boundary_511_512_513() {
+        for (len, expected) in [(511usize, 511usize), (512, 512), (513, 512)] {
             let payload = vec![0x5A_u8; len];
             let frame = egress_udp_full(&payload, None);
             let reader = FrameReader::egress(&frame, L2);
@@ -1457,7 +1507,7 @@ mod tests {
             assert_eq!(packet.payload_len as usize, len);
             let mut buf = [0u8; MAX_CAPTURE_BYTES];
             let captured =
-                read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
+                read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
             assert_eq!(captured, expected, "len {len}");
             assert!(buf[..captured].iter().all(|&b| b == 0x5A));
             // Truncation is a length property only.
@@ -1475,7 +1525,7 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("valid padded udp");
         assert_eq!(packet.payload_len, 4);
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
         assert_eq!(captured, 4);
         assert_eq!(&buf[..4], b"PING");
         assert!(
@@ -1488,37 +1538,42 @@ mod tests {
     fn full_pipeline_zero_fills_event_bytes_beyond_captured() {
         // End-to-end: a padded 4-byte UDP frame whose bytes past the payload are
         // non-zero. read_payload zeroes the preview and fills only `captured`;
-        // build_event copies the full 128-byte preview, so event.bytes must hold
-        // the 4 payload bytes and zero beyond, with a 208-byte wire record.
+        // the record payload must hold the 4 payload bytes and zero beyond, in an
+        // EVENT_SIZE (592) byte wire record.
         let mut frame = egress_udp_full(b"PING", Some(60));
         for byte in &mut frame[L2 + 20 + 8 + 4..] {
             *byte = 0xEE; // padding after the datagram, must not be captured
         }
         let reader = FrameReader::egress(&frame, L2);
         let packet = classify(&reader, DIRECTION_EGRESS).expect("valid padded udp");
-        let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("read");
-        let event = build_event(&packet, DIRECTION_EGRESS, 12, 99, 7, &buf, captured);
+        let mut slot = [0u8; EVENT_SIZE];
+        let captured = read_payload(
+            &reader,
+            &packet,
+            DIRECTION_EGRESS,
+            MAX_CAPTURE_BYTES,
+            &mut slot[HEADER_SIZE..],
+        )
+        .expect("read");
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 12, 99, 7, MAX_CAPTURE_BYTES, captured);
 
-        assert_eq!(event.header.captured_len, 4);
-        assert_eq!(&event.bytes[..4], b"PING");
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 4);
+        assert_eq!(event.payload(), b"PING");
         assert!(
-            event.bytes[4..].iter().all(|&b| b == 0),
+            slot[HEADER_SIZE + 4..].iter().all(|&b| b == 0),
             "bytes after captured must be zero"
         );
-        // The wire record is exactly 208 bytes; decode round-trips.
-        let wire = event.to_wire();
-        assert_eq!(wire.len(), 208);
-        let decoded = hydra_ebpf_common::decode(&wire).expect("decode");
-        assert_eq!(decoded.payload(), b"PING");
+        assert_eq!(slot.len(), hydra_ebpf_common::EVENT_SIZE);
     }
 
     #[test]
-    fn build_event_sets_header_fields() {
+    fn write_event_sets_header_fields() {
         let packet = packet_with_payload(4);
         let payload = [0x11u8; MAX_CAPTURE_BYTES];
-        let event = build_event(&packet, DIRECTION_EGRESS, 9, 12345, 6, &payload, 4);
-        let header = &event.header;
+        let mut slot = slot_with(&payload);
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 9, 12345, 6, MAX_CAPTURE_BYTES, 4);
+        let header = decoded(&slot).header().clone();
         assert_eq!(header.abi_version, hydra_ebpf_common::ABI_VERSION);
         assert_eq!(header.kind, hydra_ebpf_common::KIND_CAPTURE);
         assert_eq!(header.transport, packet.transport);
@@ -1694,9 +1749,12 @@ mod tests {
         for (len, expected) in [
             (127usize, 127usize),
             (128, 128),
-            (129, 128),
-            (200, 128),
-            (400, 128),
+            (129, 129),
+            (200, 200),
+            (400, 400),
+            (511, 511),
+            (512, 512),
+            (513, 512),
         ] {
             let payload: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
             let frame = egress_tcp_full(&payload, None);
@@ -1705,7 +1763,7 @@ mod tests {
             assert_eq!(packet.payload_len as usize, len);
 
             let mut buf = [0u8; MAX_CAPTURE_BYTES];
-            let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf)
+            let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf)
                 .expect("one bounded pull makes the payload readable");
             assert_eq!(captured, expected, "len {len}");
             assert_eq!(reader.pulls(), 1, "exactly one pull, len {len}");
@@ -1738,7 +1796,7 @@ mod tests {
         assert_eq!(packet.payload_len, 4);
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf)
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf)
             .expect("pull makes the short payload readable");
         assert_eq!(captured, 4);
         assert_eq!(&buf[..4], &payload);
@@ -1757,17 +1815,24 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("zero-payload TCP shape");
         assert_eq!(packet.payload_len, 0);
 
-        let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf)
-            .expect("zero payload needs no read");
+        let mut slot = [0u8; EVENT_SIZE];
+        let captured = read_payload(
+            &reader,
+            &packet,
+            DIRECTION_EGRESS,
+            MAX_CAPTURE_BYTES,
+            &mut slot[HEADER_SIZE..],
+        )
+        .expect("zero payload needs no read");
         assert_eq!(captured, 0);
         assert_eq!(reader.pulls(), 0, "zero payload must not pull");
         assert_eq!(reader.reads_at(40), 0, "zero payload must not read");
 
-        let event = build_event(&packet, DIRECTION_EGRESS, 12, 1, 0, &buf, captured);
-        assert_eq!(event.header.captured_len, 0);
-        assert_eq!(event.header.payload_len, 0);
-        assert!(event.bytes.iter().all(|&b| b == 0));
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, captured);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 0);
+        assert_eq!(event.header().payload_len, 0);
+        assert!(slot[HEADER_SIZE..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1780,11 +1845,11 @@ mod tests {
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
         let captured =
-            read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf).expect("linear read");
-        assert_eq!(captured, 128);
+            read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("linear read");
+        assert_eq!(captured, 200);
         assert_eq!(reader.pulls(), 0, "linear payload must not pull");
         assert_eq!(reader.reads_at(40), 1);
-        assert_eq!(&buf[..128], &payload[..128]);
+        assert_eq!(&buf[..200], &payload[..200]);
     }
 
     #[test]
@@ -1796,7 +1861,7 @@ mod tests {
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
-            read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf),
+            read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf),
             Err(ReadError)
         );
         assert_eq!(reader.pulls(), 1);
@@ -1813,7 +1878,7 @@ mod tests {
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
-            read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf),
+            read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf),
             Err(ReadError)
         );
         assert_eq!(reader.pulls(), 1);
@@ -1835,7 +1900,7 @@ mod tests {
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
-            read_payload(&reader, &packet, DIRECTION_INGRESS, &mut buf),
+            read_payload(&reader, &packet, DIRECTION_INGRESS, MAX_CAPTURE_BYTES, &mut buf),
             Err(ReadError)
         );
         assert_eq!(reader.pulls(), 0, "ingress must never pull");
@@ -1851,9 +1916,9 @@ mod tests {
         let packet = classify(&reader, DIRECTION_EGRESS).expect("headers are linear");
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf)
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf)
             .expect("one pull and one retry");
-        assert_eq!(captured, 128);
+        assert_eq!(captured, 200);
         assert_eq!(
             reader.bytes_before_pull().as_deref(),
             Some(original.as_slice()),
@@ -1864,8 +1929,8 @@ mod tests {
             Some(original.as_slice()),
             "pull must not change packet bytes (after)"
         );
-        assert_eq!(&buf[..128], &payload[..128]);
-        assert!(buf[128..].iter().all(|&b| b == 0));
+        assert_eq!(&buf[..200], &payload[..200]);
+        assert!(buf[200..].iter().all(|&b| b == 0));
         assert_eq!(
             reader.reads_at(40),
             2,
@@ -1873,10 +1938,13 @@ mod tests {
         );
         assert_eq!(reader.pulls(), 1);
 
-        let event = build_event(&packet, DIRECTION_EGRESS, 12, 1, 0, &buf, captured);
-        assert_eq!(event.header.captured_len, 128);
-        assert_eq!(&event.bytes[..128], &payload[..128]);
-        assert!(event.bytes[128..].iter().all(|&b| b == 0));
+        let mut slot = [0u8; EVENT_SIZE];
+        slot[HEADER_SIZE..HEADER_SIZE + 200].copy_from_slice(&payload);
+        write_event(&mut slot, &packet, DIRECTION_EGRESS, 12, 1, 0, MAX_CAPTURE_BYTES, captured);
+        let event = decoded(&slot);
+        assert_eq!(event.header().captured_len, 200);
+        assert_eq!(event.payload(), &payload[..200]);
+        assert!(slot[HEADER_SIZE + 200..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1902,7 +1970,7 @@ mod tests {
         assert_eq!(packet.payload_len, 128);
 
         let mut buf = [0u8; MAX_CAPTURE_BYTES];
-        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, &mut buf)
+        let captured = read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf)
             .expect("max header payload fits the bounded pull");
         assert_eq!(captured, 128);
         assert_eq!(reader.pull_requests(), vec![frame.len()]);
@@ -1926,4 +1994,80 @@ mod tests {
         assert_eq!(reader.read(40, &mut buf[..1]), Ok(1));
         let _ = packet;
     }
+
+    #[test]
+    fn configured_capture_length_below_the_abi_cap_truncates_the_read() {
+        // capture_len 64 configured: a 600-byte payload reads exactly the
+        // configured prefix, never more. Truncation stays a length property.
+        let payload: Vec<u8> = (0..600).map(|index| (index % 251) as u8).collect();
+        let frame = egress_udp_full(&payload, None);
+        let reader = FrameReader::egress(&frame, L2);
+        let packet = classify(&reader, DIRECTION_EGRESS).expect("valid udp");
+        assert_eq!(packet.payload_len as usize, 600);
+        let mut buf = [0u8; MAX_CAPTURE_BYTES];
+        let captured =
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 64, &mut buf).expect("read");
+        assert_eq!(captured, 64);
+        assert_eq!(buf[..64], payload[..64]);
+        assert!(buf[64..].iter().all(|&b| b == 0));
+
+        // write_event refuses to stamp beyond the configured length even if a
+        // caller passes a larger captured value.
+        let mut slot = [0u8; EVENT_SIZE];
+        write_event(
+            &mut slot,
+            &packet,
+            DIRECTION_EGRESS,
+            12,
+            1,
+            0,
+            64,
+            600, // over-configured captured value
+        );
+        assert_eq!(decoded(&slot).header().captured_len, 64);
+    }
+
+    #[test]
+    fn configured_capture_length_at_the_abi_cap_captures_512() {
+        let payload: Vec<u8> = (0..600).map(|index| (index % 251) as u8).collect();
+        let frame = egress_udp_full(&payload, None);
+        let reader = FrameReader::egress(&frame, L2);
+        let packet = classify(&reader, DIRECTION_EGRESS).expect("valid udp");
+        let mut buf = [0u8; MAX_CAPTURE_BYTES];
+        let captured =
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 512, &mut buf).expect("read");
+        assert_eq!(captured, 512);
+        assert_eq!(buf[..512], payload[..512]);
+    }
+
+    #[test]
+    fn out_of_range_configured_lengths_are_defensively_clamped() {
+        // The kernel clamps the CONFIG value before calling; read_payload
+        // clamps again so no caller can widen the read.
+        let payload = vec![0x41_u8; 300];
+        let frame = egress_udp_full(&payload, None);
+        let reader = FrameReader::egress(&frame, L2);
+        let packet = classify(&reader, DIRECTION_EGRESS).expect("valid udp");
+        let mut small = [0u8; MAX_CAPTURE_BYTES];
+        assert_eq!(
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 0, &mut small).expect("read"),
+            MIN_CAPTURE_BYTES,
+            "capture_len 0 clamps to the published MIN, never disables the read"
+        );
+        // A below-MIN value clamps up to MIN, matching `clamp_capture_bytes`.
+        let mut tiny = [0u8; MAX_CAPTURE_BYTES];
+        assert_eq!(
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 7, &mut tiny).expect("read"),
+            MIN_CAPTURE_BYTES,
+        );
+        let mut large = [0u8; MAX_CAPTURE_BYTES];
+        assert_eq!(
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 4096, &mut large).expect("read"),
+            300,
+            "capture_len above the ABI cap clamps to MAX_CAPTURE_BYTES"
+        );
+        assert_eq!(&large[..300], &payload[..300]);
+    }
+
 }
+

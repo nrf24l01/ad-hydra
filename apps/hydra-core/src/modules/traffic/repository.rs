@@ -20,6 +20,9 @@ pub struct Traffic {
     pub(crate) streams: Arc<Semaphore>,
     pub(crate) searches: Arc<Semaphore>,
     pub(crate) live: Arc<LiveSockets>,
+    /// Guard diagnostics socket for guard-captured body reads. `None` (and an
+    /// absent Guard) is an honest `unavailable`, never a proxy fallback.
+    pub(crate) guard_socket: Option<PathBuf>,
     runtime: Arc<Runtime>,
     /// Bounded capture-consumer wall-clock probe. Default OFF; owned per instance
     /// (never a process-wide static) so two instances cannot share counters.
@@ -228,6 +231,7 @@ impl Traffic {
             streams: Arc::new(Semaphore::new(16)),
             searches: Arc::new(Semaphore::new(2)),
             live: Arc::new(LiveSockets::default()),
+            guard_socket: None,
             runtime: Arc::new(Runtime::default()),
             consumer_probe:
                 crate::modules::traffic::ingest::consumer_probe::ConsumerProbe::disabled(),
@@ -293,6 +297,13 @@ impl Traffic {
     }
     pub(crate) fn proxy_socket(&self) -> Option<&std::path::Path> {
         self.runtime.socket.as_deref()
+    }
+    /// Attach the Guard diagnostics socket used for guard-captured body reads.
+    /// Guard body reads without a socket are an honest `unavailable`, never a
+    /// proxy fallback.
+    pub fn with_guard_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.guard_socket = Some(socket.into());
+        self
     }
     /// Redacted metadata only; called after durable critical finding commit.
     pub fn flag_detected(&self, flow: &str, service: &str) {
@@ -1613,6 +1624,7 @@ fn encode_capture_row(mut row: Value) -> anyhow::Result<String> {
         trailers: row["trailers_truncated"].as_bool().unwrap_or(false),
         headers: row["headers_truncated"].as_bool().unwrap_or(false),
         fields: row["fields_truncated"].as_bool().unwrap_or(false),
+        inspection: row["inspection_hits_truncated"].as_bool().unwrap_or(false),
     };
     if super::ingest::projection::refit(&mut row, &mut truncation).is_err() {
         // Unreachable for a projected row (identities are capped at 128 bytes).
@@ -1628,6 +1640,7 @@ fn encode_capture_row(mut row: Value) -> anyhow::Result<String> {
             trailers: true,
             headers: true,
             fields: true,
+            inspection: true,
         };
         super::ingest::projection::refit(&mut row, &mut truncation)
             .map_err(|error| anyhow::anyhow!("capture row cannot be stored: {error}"))?;

@@ -1594,7 +1594,181 @@ reused.
   with this change. It is a pre-existing timing flake in WebSocket pause/resume,
   not a regression from forwarding, and it is not fixed here.
 
-## 054 — Farm is host-only: sandbox removed, global Python launcher (`uv` | `system`) (2026-12-11, operator)
+## 054 — Guard defensive capture + content filtering delivery: INLINE semantics, checker-store deviation, NOT RUN disclosures (2026-12-10)
+
+Delivers the approved plan
+[`docs/superpowers/plans/2026-12-10-guard-capture-filtering.md`](superpowers/plans/2026-12-10-guard-capture-filtering.md)
+(Tasks 1–10) for authorized A/D CTF use. Commits in order: `42d8216` (domain
+inspection model + guard ABI v2 capture), `85ef935`, `1d8a31d` (stream-window
+accumulation), `b1a0190` (per-direction stream window), `cff638c` (NFQUEUE
+INLINE enforcement, Task 6), `5ca283d` (shared `hydra-request-checkers` crate +
+guard python continuation, Task 7), `606d673` (Core Traffic Explorer
+integration, Task 8), `7b619fd` (frontend, Task 9), `1de0288` (operator lab,
+Task 10). SPEC §15 gains the INLINE wording; the audit doc gains a delivery
+status note; REPOSITORY_STRUCTURE.md names the inline module.
+
+- **NFQUEUE approval (user, 2026-12-09/10):** "NFQUEUE explicitly in scope;
+  no additional backends" means no new standalone data-plane
+  architectures/processes — INLINE stays inside `hydra-guard`. Implementation:
+  `apps/hydra-guard/src/enforcement/inline/` behind the `inline` cargo feature,
+  an owned `hydra_inline_<instance>` nft table, lease-counter installation with
+  a 3 s TTL/500 ms refresh and a read-tolerant steal check, single blocking
+  verdict worker, GSO on, non-blocking queue, idempotent teardown, honest
+  `kernel_overflow` counting (fail-open-on-full deliberately left off).
+  Kernel decisions apply only to later packets; split TCP messages may pass;
+  previously delivered bytes are never recalled. The UI shows the
+  packet-vs-message guarantee beside INLINE rules, and `drop_packet` is
+  offered only for guard-inline services.
+- **Deviation — guard-local python program store:** plan Task 7 anticipated
+  distributing checker programs to Guard over RPC. Implemented instead: Guard
+  resolves `filter_type: python` rules to `<program_root>/<rule_id>.py` from a
+  guard-local store (`[capture.python] program_root`), because no Core→Guard
+  program distribution RPC exists and adding one was out of this delivery's
+  scope. The `hydra-request-checkers` crate reuses the exact proxy
+  `worker.py` (verbatim `include_str!`), the exact bwrap sandbox invocation
+  and length-prefixed IPC, so the checker contract is one implementation used
+  by both planes. Distribution stays a future change, not silently promised.
+- **Local-test authorization (dated, narrow):** the operator authorized a
+  local synthetic fixture *lab harness* (`tests/operator/guard-filtering/`)
+  to be *written and committed*, not executed: the dated restriction in
+  `docs/multi-backend-progress.md` §1 still forbids starting Hydra or capture
+  fixtures on the dev host, so the harness runs team1-only and every scenario
+  is recorded NOT RUN in `docs/guard-live-lab-check.md`. Pure config-render
+  and parser smoke checks of the harness were run locally and involve no
+  Hydra process.
+- **Contracts:** `proxy.proto` gains additive `CaptureMessage.inspection_hits`
+  (field 36) + `InspectionHit`; `guard.proto` keeps reusing the canonical
+  shapes; `openapi.yaml` regenerated (inspection-mode enum gains `inline`);
+  frontend generated types refreshed. Proxy protobuf descriptors and field
+  numbers 1–35 unchanged.
+- **What is NOT claimed:** no live NFQUEUE scenario has passed anywhere yet
+  (root-required; team1-only). The `kernel_overflow` counter is implemented
+  and counted but not observable via `GET /system/guard` (GuardStatus carries
+  rule counters only) — a known wire-contract gap for a future change, stated
+  in the harness report rather than faked. `measure.py` results do not exist
+  yet; no p50/p99/RSS/CPU number may be quoted from this delivery.
+- **Verification:** workspace `cargo test` 1605 passed / 0 failed (Task 8),
+  bun 355 tests pass (Task 9), `scripts/check-contracts.sh` OK,
+  `scripts/check-architecture.py` OK with the `hydra-request-checkers` edges,
+  harness python compiles + `sh -n` clean. Pre-existing clippy baseline
+  unchanged (`missing [lints]` in hydra-protocol-sdk/runtime, clamp warning in
+  hydra-ebpf-common). Live privileged verification: **NOT RUN** — never PASS.
+
+## 055 — Live-lab verifier fix + operator-pipeline validation on team1 (2026-12-11)
+
+Follow-up to 054's NOT RUN table: the operator authorized live lab work on
+team1 for this session (Core+Guard scope; Proxy deprecated for this delivery).
+Evidence first, conclusions after.
+
+- **Kernel BPF_PROG_LOAD rejection — root cause and fix.** Guard apply failed
+  with `kernel_program_load: … Permission denied`; the (now-visible) verifier
+  log ended `invalid access to memory, mem_size=592 off=80 size=65535 / R3 min
+  value is outside of the allowed memory range`. Root cause chain: the
+  record-tail zero-fill (a bpf2bpf call after the `inline(never)` capture-length
+  read) makes the verifier forget a spilled scalar's refined range, so the
+  size argument of `bpf_skb_load_bytes`/`_relative` arrived unbounded
+  (`0..0xffff`) even though source-level clamps existed. LLVM had also proved
+  the explicit jump guard in `TcReader::read` dead (plain-load range
+  propagation), so guard removal + verifier forgetting combined into rejection.
+  Fix (kernel 6.8, team1-verified load+attach): `#[inline(never)]` on
+  `capture_len()` (keeps LLVM from proving the guard dead; LLVM then lowers the
+  constant-size record fill into `bpf_loop`, helper 238, now on the approved
+  helper list in `scripts/build-ebpf.sh` with rationale), an explicit jump
+  bound `size > MAX_CAPTURE_BYTES → Err` in `TcReader::read`, and a
+  guard-last branch clamp in `read_payload` mirroring `clamp_capture_bytes`
+  exactly (MIN..MAX window instead of the old `clamp(1, MAX)`; host test
+  updated to the ABI contract). `check-ebpf-b3/b5` gates still pass.
+- **Fat-error bounding.** `State::set_error` truncates to a 4 KiB prefix with
+  an explicit `[truncated N of M bytes]` marker and logs the full text
+  (previously the status reply itself exceeded Guard's 256 KiB control encode
+  budget and Core saw `OutOfRange`); `ApplyResult.error_message` (supervisor
+  error, inline activation, rule rejection) is bounded to 64 KiB via the new
+  shared `bounded_error_text` — a verifier log can no longer make the apply
+  reply undecodable. Unit tests for both.
+- **Operator pipeline proven live on team1** (fresh `install-hydra.sh` run,
+  Core+Guard active, UI at :8080): login → create guard service (`bazaar`,
+  ens18 observe, HTTP 202) → external ingress traffic visible in
+  `/traffic/flows` with byte counts → regex filter on `raw.bytes` applied
+  (HTTP 202) → `GET /system/guard` shows `applied_rules_revision` matching and
+  `rule_hits` incrementing with real traffic. Not proven this session: INLINE
+  enforcement/NFQUEUE and the harness scenario table (below); those stay NOT
+  RUN.
+- **Field finding (`raw.bytes`, not `stream.text`).** Packet-scope rules
+  evaluate `raw.bytes`; the Guard observe/inline evaluation paths populate
+  only `raw.bytes`/`raw.truncated`/`direction`. A `stream.text` regex rule
+  silently evaluates Unknown (no hit, no error) — confirmed live (no hits with
+  `stream.text`, hits with `raw.bytes`). The harness `apply_filter` now uses
+  `raw.bytes` with a comment; a UI/doc note that packet-scope rules must name
+  `raw.bytes` belongs to a future change.
+- **Capture-source finding.** Traffic from a host to its own interface IP
+  routes via loopback and never traverses ens18 TCX — local curls on team1 do
+  not produce captures; peer/laptop-side requests do. Documented in
+  `docs/guard-live-lab-check.md`.
+- **Installer.** `scripts/install-hydra.sh` gains optional `GUARD` support
+  (unit, config writer, restart/rollback paths) — exercised by the fresh team1
+  install. Probe examples (`apps/hydra-guard/examples/`) stay out of shipped
+  binaries (dev-deps only, commented).
+- **Verification:** `cargo test -p hydra-guard --features kernel,inline` 308
+  passed (one timing flake in the mirroring engine queue test observed twice,
+  passes consistently in isolation — same class as the 053 flake note); eBPF
+  host tests 48 passed; `build-ebpf.sh` clean incl. helper allow-list;
+  final object load+attach verified on team1 (kernel 6.8); pre-existing clippy
+  baseline unchanged. Harness scenario table: still NOT RUN this session
+  (harness fixes committed untested-at-runtime; re-run on team1 required).
+### 056 — INLINE enforcement was silently fail-open: rule wiring, restart reactivation, visible counters (2026-12-11)
+
+Live UDP/INLINE verification on team1 exposed a defect chain behind an
+apparently healthy shadow-mode picture. All three fixes are in this session's
+commits and live-verified.
+
+- **Rule wiring (the real bug).** `InlineLifecycle::update()` constructed the
+  decision engine with `rules: None` — the engine's `decide` reads
+  `self.rules.compiled()` per packet, so *every* packet took the
+  `unavailable_allow` fail-open path. INLINE enforcement had never worked in
+  any deployment; nothing surfaced because shadow-mode hits came from the
+  observe path and looked healthy. Fix: `InlineLifecycle` carries a
+  `OnceLock<Arc<RuleCoordinator>>`, attached once in `app.rs` (the coordinator
+  exists from `Rpc::new`), and `update()` passes it into every engine. An
+  engine built before attachment still fail-opens, now measurably.
+- **Restart reactivation.** Guard's last-good restore re-applies the capture
+  snapshot with the *stored* `applied_revision`, so Core's `needs_apply` gate
+  sees nothing to do after a Guard restart and the INLINE queue was never
+  re-bound — enforcement silently dead until the next revision change, with a
+  stale nft table still visible. Fix: `app.rs` startup re-activates INLINE
+  from the last-good plan right after the capture apply (`inline re-activated
+  from last-good plan`). The rule snapshot is deliberately not restored from
+  disk: a fresh process reports `applied_rules_revision = 0`, Core's existing
+  reconcile pushes the rules, and until then packets fail open, counted.
+- **Counters on the wire.** `guard.proto` gains additive
+  `InlineCounters inline_counters = 18` on `GuardStatus` (field numbers after
+  the existing 17, no reuse), projected through Core `GuardView` →
+  `/system/guard` → regenerated `contracts/openapi.yaml`. Every accept reason
+  is counted separately so a fail-open is never silent again; this counter
+  line is what exposed the wiring bug during the live run.
+- **Installer completeness (operator requirement: the install finishes with a
+  working system).** `scripts/install-hydra.sh` now installs `nftables`
+  (required by the INLINE NFQUEUE selectors), writes `[inline] enabled=true`
+  into the generated `guard.toml`, and verifies the shipped guard bundle
+  before enabling it: `hydra-guard --check` (new) prints
+  `kernel_capture=<bool> inline_enforcement=<bool>` from build features before
+  any config validation, and the installer `require`s kernel capture plus a
+  successful config check, refusing an install whose guard binary cannot
+  observe or enforce. `hydra-guard` default features are unchanged.
+- **Deployment finding (documented, not fixed here):** a DNAT'd service
+  (docker-proxy port publish) is invisible to the INLINE input-hook selectors
+  — prerouting rewrites the destination before the input hook, so the queue
+  rule never matches. Kernel capture still observes; no verdict applies. The
+  verified UDP drop used a host-bound listener. Lifting this needs a
+  prerouting-hook design change; operators must bind inline-enforced services
+  on the host address. Recorded in `docs/guard-live-lab-check.md`.
+- **Live results (team1, kernel 6.8.0-155):** TCP capture PASS, UDP capture
+  PASS (flows API `transport=2`), TCP INLINE drop PASS (`dropped: 7`, fixture
+  never received the marker), UDP INLINE drop PASS (`dropped: 1`, listener
+  never received the datagram), restart reactivation PASS. Kernel 7.x and
+  team2 remain NOT RUN (no accessible host). Lab restored to the
+  operator-pipeline state afterwards.
+
+## 057 — Farm is host-only: sandbox removed, global Python launcher (`uv` | `system`) (2026-12-11, operator)
 - **Decision:** explicit user direction ("remove sandbox, run all on host just as childs, add select uv or bare python", requirements must work for Python too). The bwrap/cgroup sandbox execution mode is removed from the product. Farm exploits and the Python flag submitter run as ordinary host child processes of Core's OS user — the only execution mode. A global `host_runtime.python_runtime` selector chooses `uv` (default; per-run resolution, unchanged command line) or `system` (bare `<system_python> -u exploit.py` with dependencies pre-installed by Core).
 - **System launcher requirements:** listed packages install once via `<system_python> -m pip install --target <work_dir>/pylibs …` (pip cache `<work_dir>/pip-cache`), tracked by a sha256 marker (`.hydra-packages`) so unchanged lists skip pip and changed lists reinstall; runs get `PYTHONPATH=<work_dir>/pylibs`. Dependency preparation stays inside the attempt/run timeout. Missing pip fails explicitly. Same package validation (≤32 entries) applies to both launchers.
 - **Compatibility:** legacy `operations.json` containing `execution_mode`/`sandbox` still boots (fields parse-and-drop, dropped on next save; `Settings` lost `deny_unknown_fields`). Manifest `memory_mib`/`cpu_percent` remain in the schema (validated, unused) because stored run rows contain them. `SettingsView.sandbox_configured` became `host_runtime_configured`.

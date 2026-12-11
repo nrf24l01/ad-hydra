@@ -11,7 +11,7 @@
  * row, so this module never invents one current mode for the whole Guard.
  */
 
-export const INSPECTION_MODES = ['observe', 'shadow', 'fast', 'strict_response'] as const
+export const INSPECTION_MODES = ['observe', 'inline', 'shadow', 'fast', 'strict_response'] as const
 
 export type InspectionMode = (typeof INSPECTION_MODES)[number]
 
@@ -37,6 +37,7 @@ export interface GuardModeOption {
 
 const MODE_LABELS: Record<InspectionMode, string> = {
   observe: 'Observe (report only)',
+  inline: 'Inline (NFQUEUE packet enforcement)',
   shadow: 'Shadow (hypothetical verdicts, no blocking)',
   fast: 'Fast (supported packet/network enforcement)',
   strict_response: 'Strict response (held-response suppression)',
@@ -44,6 +45,7 @@ const MODE_LABELS: Record<InspectionMode, string> = {
 
 const MODE_OFF_REASONS: Record<InspectionMode, string> = {
   observe: 'Observe reports captured traffic only; it does not block.',
+  inline: 'INLINE is disabled: the installed Guard build does not advertise NFQUEUE packet enforcement.',
   shadow: 'SHADOW is disabled: the installed Guard build does not advertise hypothetical verdicts.',
   fast: 'FAST is disabled: packet-level enforcement has not passed its gates in the installed build.',
   strict_response:
@@ -52,6 +54,7 @@ const MODE_OFF_REASONS: Record<InspectionMode, string> = {
 
 const MODE_ON_REASONS: Record<InspectionMode, string> = {
   observe: 'Observation only: captured traffic is reported, never blocked.',
+  inline: 'The installed build advertises synchronous NFQUEUE packet drops; packets are dropped before delivery, but already-delivered bytes are never recalled.',
   shadow: 'The installed build advertises hypothetical verdicts; no packet is blocked.',
   fast: 'The installed build advertises packet-level enforcement for supported predicates only.',
   strict_response:
@@ -141,8 +144,7 @@ export function guardModeOptions(
   })
 }
 
-/** Short, truthful status line. Never describes observation as blocking. */
-export function guardStatusLabel(status: GuardCapability | undefined): string {
+/** Short, truthful status line. Never describes observation as blocking. */export function guardStatusLabel(status: GuardCapability | undefined): string {
   if (!status) return 'Guard status unavailable'
   if (!status.installed) return 'Guard is not installed in this build'
   if (!status.connected) return 'Guard is installed but not connected'

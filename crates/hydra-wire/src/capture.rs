@@ -131,6 +131,11 @@ pub fn to_proto(message: &CaptureMessage) -> v1::CaptureMessage {
         durable_prefix: Some(message.counters.durable_prefix),
         parsed_through: Some(message.counters.parsed_through),
         coverage: message.coverage.as_ref().map(to_proto_coverage),
+        // Inspection records are attached by the producer that evaluated the
+        // payload (Guard), never inferred by the shared converter: a converter
+        // that filled this would fabricate evaluation results for producers
+        // that never ran any rules.
+        inspection_hits: Vec::new(),
     }
 }
 

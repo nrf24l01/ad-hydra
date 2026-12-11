@@ -22,6 +22,7 @@ use hydra_wire::v1;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::json;
+use std::path::Path as StdPath;
 use utoipa::IntoParams;
 
 /// Default page size for a body read.
@@ -214,6 +215,10 @@ struct BodyTarget {
     flow_id: String,
     reference_message_id: String,
     generation: u64,
+    /// Producing data plane, resolved from the message's spool epoch via the
+    /// `capture_source` registry. The default is `proxy` so pre-M2 rows (and
+    /// rows whose epoch is unknown) keep their exact meaning.
+    producer: &'static str,
 }
 
 fn wire_actor(actor: &audit::Actor) -> v1::Actor {
@@ -279,6 +284,12 @@ impl Traffic {
         {
             return Err(BodyError::GenerationMismatch);
         }
+        // Provenance routing: the producing data plane serves its own bytes.
+        if target.producer == "guard" {
+            return self
+                .fetch_guard_chunk(&target, generation, offset, limit, actor, request_id)
+                .await;
+        }
         let socket = self
             .proxy_socket()
             .map(std::path::Path::to_path_buf)
@@ -303,6 +314,43 @@ impl Traffic {
         validate_reply(reply, generation, offset, limit)
     }
 
+    /// Body fetch for a guard-produced message: same request shape, guard
+    /// socket, same reply validation. A guard that is absent or unreachable is
+    /// an honest `unavailable` — never a silent proxy fallback.
+    async fn fetch_guard_chunk(
+        &self,
+        target: &BodyTarget,
+        generation: Option<u64>,
+        offset: u64,
+        limit: u32,
+        actor: &audit::Actor,
+        request_id: &str,
+    ) -> Result<BodyChunk, BodyError> {
+        let socket = self
+            .guard_socket
+            .as_deref()
+            .map(StdPath::to_path_buf)
+            .ok_or(BodyError::Unavailable("guard_unavailable"))?;
+        let channel = crate::infrastructure::guard_client::connect(&socket)
+            .await
+            .map_err(|_| BodyError::Unavailable("guard_unavailable"))?;
+        let reply = crate::infrastructure::guard_client::body::capture_body(
+            channel,
+            v1::GetCaptureBodyRequest {
+                flow_id: target.flow_id.clone(),
+                message_id: target.reference_message_id.clone(),
+                generation,
+                offset,
+                limit,
+                actor: Some(wire_actor(actor)),
+                request_id: request_id.to_owned(),
+            },
+        )
+        .await
+        .map_err(proxy_error)?;
+        validate_reply(reply, generation, offset, limit)
+    }
+
     async fn body_target(&self, id: &str) -> Result<BodyTarget, BodyError> {
         let target = id.to_owned();
         let row = self
@@ -311,7 +359,7 @@ impl Traffic {
             .run(move |db| {
                 Ok(db
                     .query_row(
-                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len'),json_extract(data,'$.parse_state'),json_extract(data,'$.reason'),json_extract(data,'$.capture_incomplete'),json_extract(data,'$.retention_state') FROM traffic_messages WHERE id=?1",
+                        "SELECT flow_id,service_id,json_extract(data,'$.body_ref.message_id'),json_extract(data,'$.body_ref.generation'),json_extract(data,'$.body_ref.prefix_len'),json_extract(data,'$.parse_state'),json_extract(data,'$.reason'),json_extract(data,'$.capture_incomplete'),json_extract(data,'$.retention_state'),json_extract(data,'$.spool_epoch_id') FROM traffic_messages WHERE id=?1",
                         [&target],
                         |r| {
                             Ok((
@@ -324,6 +372,7 @@ impl Traffic {
                                 r.get::<_, Option<String>>(6)?,
                                 r.get::<_, Option<bool>>(7)?,
                                 r.get::<_, Option<String>>(8)?,
+                                r.get::<_, Option<String>>(9)?,
                             ))
                         },
                     )
@@ -342,6 +391,7 @@ impl Traffic {
             reason,
             capture_incomplete,
             retention_state,
+            spool_epoch,
         ) = row;
         // A row without a raw reference is not one condition but three, and the
         // row itself says which. Reporting them all the same way is what made a
@@ -383,10 +433,37 @@ impl Traffic {
         if parsed.flow_id != flow_id {
             return Err(BodyError::Unavailable("body_ref_flow"));
         }
+        // Provenance: the spool epoch names the data plane that produced the
+        // bytes. An unknown epoch defaults to `proxy` so pre-M2 rows keep
+        // their exact meaning.
+        let producer = match spool_epoch.clone() {
+            Some(epoch) if !epoch.is_empty() => {
+                let kind = self
+                    .auth
+                    .db
+                    .run(move |db| {
+                        Ok(db
+                            .query_row(
+                                "SELECT backend_kind FROM capture_source WHERE epoch=?1",
+                                [epoch],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?)
+                    })
+                    .await
+                    .map_err(|_| BodyError::Unavailable("row_lookup"))?;
+                match kind.as_deref() {
+                    Some("guard") => "guard",
+                    _ => "proxy",
+                }
+            }
+            _ => "proxy",
+        };
         Ok(BodyTarget {
             flow_id,
             reference_message_id,
             generation,
+            producer,
         })
     }
 
@@ -631,6 +708,7 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use hydra_wire::hydra::guard::v1 as guard;
     use hydra_wire::v1::{
         self as proto,
         event::Payload,
@@ -731,6 +809,164 @@ mod tests {
 
     fn actor() -> audit::Actor {
         audit::Actor::user("user-1".into())
+    }
+
+    /// The guard side of the routing test: serves one binary page with NUL and
+    /// 0xFF bytes so the byte-exactness of the guard path is proven too.
+    struct GuardBody {
+        data: Vec<u8>,
+    }
+
+    #[tonic::async_trait]
+    impl guard::guard_diagnostics_server::GuardDiagnostics for GuardBody {
+        async fn get_flow_history(
+            &self,
+            _: RpcRequest<v1::GetFlowHistoryRequest>,
+        ) -> Result<RpcResponse<v1::GetFlowHistoryReply>, Status> {
+            Err(Status::unimplemented("unused in this test"))
+        }
+        async fn get_capture_body(
+            &self,
+            request: RpcRequest<v1::GetCaptureBodyRequest>,
+        ) -> Result<RpcResponse<v1::GetCaptureBodyReply>, Status> {
+            let request = request.into_inner();
+            assert_eq!(request.flow_id, "gflow");
+            assert_eq!(request.offset, 0);
+            Ok(RpcResponse::new(v1::GetCaptureBodyReply {
+                data: self.data.clone(),
+                total_len: self.data.len() as u64,
+                generation: request.generation.unwrap_or(27),
+                eof: true,
+                placement: "ram".into(),
+                state: "final".into(),
+                reason: String::new(),
+            }))
+        }
+    }
+
+    /// Seed one guard-produced capture row via the durable path: the batch's
+    /// `CaptureSource::guard` stamps the row's epoch and registers the epoch as
+    /// guard-backed in `capture_source`, which is the provenance the body route
+    /// resolves.
+    async fn seeded_guard(path: &std::path::Path, payload: &[u8]) -> Traffic {
+        let db = Database::open(path.join("db")).await.unwrap();
+        let crypto = Crypto::load(&path.join("key")).unwrap();
+        let traffic = Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
+            .await
+            .unwrap();
+        let mut message = crate::modules::traffic::ingest::tests::capture_message("gflow", 4, 1);
+        if let Some(preview) = message.preview.as_mut_slice().first_mut() {
+            *preview = payload[0];
+        }
+        message.preview = payload.to_vec();
+        let event =
+            crate::modules::traffic::ingest::tests::capture_event("e1", "gflow", "gsvc", message);
+        let mut event = event;
+        event.capture_sequence = 5;
+        event.spool_epoch_id = "guard-epoch".into();
+        traffic
+            .commit_durable(crate::modules::traffic::DurableBatch {
+                source: crate::modules::traffic::CaptureSource::guard("guard-1"),
+                epoch: "guard-epoch".into(),
+                through_sequence: 5,
+                events: vec![event],
+                losses: Vec::new(),
+            })
+            .await
+            .unwrap();
+        traffic
+    }
+
+    /// A guard-produced message routes its body read through the Guard
+    /// diagnostics socket — never the proxy — and a proxy-produced row keeps
+    /// the proxy path. Provenance comes from the row's spool epoch in
+    /// `capture_source`, not from the current service registry.
+    #[tokio::test]
+    async fn guard_provenance_routes_the_body_through_the_guard_client() {
+        let payload: &[u8] = b"\x00\xffGUARD-FLAG-01\x00tail";
+        let (_traffic, path) = setup().await;
+        let traffic = seeded_guard(&path, payload).await;
+        let (server, guard_socket) = tokio::sync::oneshot::channel::<PathBuf>();
+        tokio::spawn(async move {
+            let socket =
+                std::env::temp_dir().join(format!("hydra-guard-body-{}", uuid::Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            server.send(socket.clone()).unwrap();
+            tonic::transport::Server::builder()
+                .add_service(
+                    guard::guard_diagnostics_server::GuardDiagnosticsServer::new(GuardBody {
+                        data: payload.to_vec(),
+                    }),
+                )
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let guard_socket = guard_socket.await.unwrap();
+        let traffic = traffic.with_guard_socket(&guard_socket);
+
+        // Guard-produced row: served from the guard, bytes exact (binary-safe).
+        let chunk = traffic
+            .capture_body(
+                "gflow:2:1".into(),
+                Some(27),
+                0,
+                DEFAULT_BODY_LIMIT,
+                actor(),
+                "req-guard".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk.data, payload, "guard bytes must round-trip exactly");
+        assert!(chunk.eof);
+        assert_eq!(chunk.generation, 27);
+    }
+
+    /// A guard-produced message without a reachable Guard is honestly
+    /// unavailable, never silently served from (or mapped onto) the proxy path.
+    #[tokio::test]
+    async fn guard_body_without_a_guard_is_unavailable_not_a_proxy_fallback() {
+        let (_traffic, path) = setup().await;
+        let traffic = seeded_guard(&path, b"abc").await;
+        let error = traffic
+            .capture_body(
+                "gflow:2:1".into(),
+                Some(27),
+                0,
+                DEFAULT_BODY_LIMIT,
+                actor(),
+                "req-no-guard".into(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, BodyError::Unavailable("guard_unavailable"));
+    }
+
+    /// A proxy-produced row keeps the exact proxy routing (unreachable proxy,
+    /// no guard socket configured: proxy_unavailable, not guard_unavailable).
+    #[tokio::test]
+    async fn proxy_provenance_keeps_the_proxy_path() {
+        let (traffic, _path) = setup().await;
+        // Legacy ingest path: no epoch stamp, unknown provenance -> proxy.
+        traffic
+            .ingest(proto::EventBatch {
+                events: vec![capture_event()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let error = traffic
+            .capture_body(
+                "flow:1:0".into(),
+                Some(10),
+                0,
+                DEFAULT_BODY_LIMIT,
+                actor(),
+                "req-proxy".into(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, BodyError::Unavailable("proxy_unavailable"));
     }
 
     /// A transient store condition must never be reported as permanent loss.

@@ -1052,7 +1052,11 @@ dependencies = [
  "hydra-capture",
  "hydra-domain",
  "hydra-ebpf-common",
+ "hydra-filter-engine",
+ "hydra-request-checkers",
  "hydra-wire",
+ "hyper-util",
+ "nfq",
  "nix",
  "prost",
  "prost-types",
@@ -1064,6 +1068,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1103,6 +1108,7 @@ dependencies = [
  "hydra-filter-engine",
  "hydra-protocol-runtime",
  "hydra-protocol-sdk",
+ "hydra-request-checkers",
  "hydra-rewrite",
  "hydra-wire",
  "nix",
@@ -1124,6 +1130,14 @@ dependencies = [
  "uuid",
  "wat",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "hydra-request-checkers"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1525,6 +1539,18 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
+
+[[package]]
+name = "nfq"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36d0d229b49eb06057d61a09d7bcba023e31920530ddd00031d6ce6d256ccfe"
+dependencies = [
+ "bytes",
+ "libc",
+ "rustix",
+ "zerocopy",
+]
 
 [[package]]
 name = "nix"

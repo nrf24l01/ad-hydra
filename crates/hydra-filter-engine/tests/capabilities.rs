@@ -66,6 +66,8 @@ fn rule(service_id: &str, action: Action) -> Rule {
         backend: "userspace".into(),
         additional_service_ids: Vec::new(),
         expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None,
     }
 }
 
@@ -252,4 +254,26 @@ fn a_rule_shared_between_two_guard_services_is_still_accepted() {
         compile(&services, vec![shared]).is_ok(),
         "guard-only shared rules remain expressible"
     );
+}
+
+// --- Task 2: DropPacket is Guard-only synchronous enforcement (2026-12-10) ---
+
+#[test]
+fn drop_packet_is_rejected_for_proxy_backend() {
+    let proxy_service = service("p");
+    assert!(matches!(
+        proxy_service.backend_kind(),
+        hydra_domain::BackendKind::Proxy
+    ));
+    let snapshot = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![rule("p", hydra_domain::Action::DropPacket)],
+        },
+        &[proxy_service],
+    );
+    match snapshot {
+        Err(e) => println!("drop_packet proxy error: {e}"),
+        Ok(_) => panic!("proxy backend cannot synchronously drop packets"),
+    }
 }

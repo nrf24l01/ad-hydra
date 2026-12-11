@@ -45,6 +45,7 @@ impl From<&Backend> for v1::ServiceBackend {
             Some(InspectionMode::Shadow) => v1::InspectionMode::Shadow as i32,
             Some(InspectionMode::Fast) => v1::InspectionMode::Fast as i32,
             Some(InspectionMode::StrictResponse) => v1::InspectionMode::StrictResponse as i32,
+            Some(InspectionMode::Inline) => v1::InspectionMode::Inline as i32,
         };
         Self {
             kind: match backend.kind() {
@@ -78,6 +79,7 @@ impl TryFrom<&v1::ServiceBackend> for Backend {
             Ok(v1::InspectionMode::Shadow) => Some(InspectionMode::Shadow),
             Ok(v1::InspectionMode::Fast) => Some(InspectionMode::Fast),
             Ok(v1::InspectionMode::StrictResponse) => Some(InspectionMode::StrictResponse),
+            Ok(v1::InspectionMode::Inline) => Some(InspectionMode::Inline),
             Err(_) => return Err("invalid inspection mode".into()),
         };
         match v1::BackendKind::try_from(backend.kind) {

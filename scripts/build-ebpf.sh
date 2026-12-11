@@ -166,13 +166,17 @@ PY
 
 # Verify the object only calls approved helpers: map lookup/update (1/2), ktime
 # (5), CPU id (8), skb load bytes (26), skb pull data (39, bounded egress payload
-# retry), skb load bytes relative (68) and ringbuf reserve/submit (131/132). No
-# store, adjust, redirect, clone or inject helper.
+# retry), skb load bytes relative (68), ringbuf reserve/submit (131/132), ringbuf
+# discard (133, a failed payload read discards its reservation) and bpf_loop
+# (238, only emitted for the constant-iteration record fill — a bounded loop the
+# kernel verifier checks against its iteration argument; it is not a packet,
+# socket or map mutation helper). No store, adjust, redirect, clone or inject
+# helper.
 helper_ids="$(llvm-objdump -d --no-show-raw-insn "$out_obj" \
     | grep -oE 'call 0x[0-9a-f]+' | awk '{print $2}' | sort -u)"
 for id in $helper_ids; do
     case "$id" in
-        0x1|0x2|0x5|0x8|0x1a|0x27|0x44|0x83|0x84) ;;
+        0x1|0x2|0x5|0x8|0x1a|0x27|0x44|0x83|0x84|0x85|0xee) ;;
         *) fail "unexpected helper call $id in object (only approved read/counter/ring helpers allowed)" ;;
     esac
 done

@@ -13,6 +13,7 @@ hydra-compression.workspace = true
 hydra-domain.workspace = true
 hydra-wire.workspace = true
 hydra-filter-engine.workspace = true
+hydra-request-checkers.workspace = true
 hydra-protocol-runtime.workspace = true
 hydra-protocol-sdk.workspace = true
 nix = { workspace = true, features = ["net"] }

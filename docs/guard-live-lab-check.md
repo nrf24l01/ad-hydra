@@ -206,3 +206,142 @@ Aggregate evidence on Team2: `/var/tmp/team2-bazaar-mirror-w_4bbthe/`.
 `verification.json` SHA-256 `43604b0467af2377c0d77498a6314152793d3d9727f5bdfff330cb3b1d10e1c6`;
 `passive.json` SHA-256 `2afa773f9eed2c50d98e847d8179382d53932b6a8eceaa3d30175e6c7df4f3a9`.
 The mirror counts observations, not requests, checker results or blocked traffic.
+
+## Guard content-filtering harness (2026-12-10 delivery)
+
+The operator harness for defensive capture and content filtering lives in
+`tests/operator/guard-filtering/` (`run_tests.sh` plus the scenario, failure
+and measurement suites described in its README). It starts a lab-only
+Core+Guard pair with two synthetic echo fixtures and produces its own evidence.
+
+**Status: harness written; scenario execution NOT RUN.** The dated operator
+restriction in `docs/multi-backend-progress.md` §1 forbids starting Hydra or
+capture fixtures on this dev host; runtime verification is authorized only on
+the team1 VM. Until a team1 run record exists:
+
+| Scenario | Result |
+|---|---|
+| a — TCP/UDP synthetic traffic visible in Traffic Explorer | NOT RUN |
+| b — binary (NUL/0xFF) payload hex-exact via capture-body API | NOT RUN |
+| c — NFQUEUE drop of a matching TCP packet (service never receives it) | NOT RUN (needs root + `inline` build) |
+| d — matching UDP datagram dropped | NOT RUN |
+| e — split-TCP pattern passes (documented packet-scope limitation) | NOT RUN |
+| f — python checker fallback counted as unknown (`on_error=allow` passes) | NOT RUN |
+| g — queue exhaustion fails open; service stays reachable | NOT RUN; the `kernel_overflow` counter is additionally **not observable** via `GET /system/guard` (GuardStatus carries rule counters only) — a wire-contract gap, recorded as such |
+| h — `kill -9` Guard: selectors gone, service reachable ≤5 s | NOT RUN |
+| i — live rule enable/disable without Guard restart | NOT RUN |
+| j — Docker FORWARD-scope filtering | NOT RUN (needs docker on the target host) |
+| measure.py — capture-only vs observe-eval vs INLINE p50/p99, RSS, CPU (60 s × 3) | NOT RUN |
+
+Nothing above is a PASS. A team1 run must reproduce this table from the
+harness's own output before any scenario may be recorded as passing.
+
+## Live operator-pipeline validation (team1, 2026-12-11)
+
+Fresh install via `scripts/install-hydra.sh --archive /root/hydra-lab-install.tar.gz`
+(binaries `hydra-core`/`hydra-proxy`/`hydra-guard`, sha256-verified bundle;
+backup `/var/backups/hydra/20261211T103701Z-28cf61c9`; credentials
+`/root/hydra-install-credentials.json`). Kernel: Linux 6.8, team1.
+
+Evidence produced live this session (operator-authorized):
+
+| Step | Result |
+|---|---|
+| Installer (Core+Proxy+Guard units) | PASS — all three units `active` |
+| UI served at `https://localhost:8080` | PASS (login page; API needs `Origin: https://localhost:8080`) |
+| API login (`test1`) | PASS — access JWT 60 s |
+| Guard status via `/system/guard` | PASS — `connected: true`, `kernel_available: true`, rules/scope revisions reported |
+| Create guard service (`bazaar-guard`, ens18/10.58.57.1:18080 tcp observe) | PASS — HTTP 202, revision applied, kernel attached |
+| External ingress traffic in `/traffic/flows` | PASS — flows with client IP, ports, byte counts |
+| Add regex filter via `POST /filters` | PASS — HTTP 202, applied rules revision advanced |
+| `rule_hits` in `/system/guard` | PASS — hits increment with matching external traffic (`raw.bytes` rule) |
+| INLINE/NFQUEUE enforcement scenarios (c–j) | NOT RUN |
+| measure.py p50/p99/RSS/CPU | NOT RUN |
+| Guard attach with duplicate capture sources | NOT RUN (single service attach only, per `single_attach`) |
+
+Kernel verifier failure and fix (2026-12-11): the shipped kernel object was
+rejected at `BPF_PROG_LOAD` (`size=65535 > mem_size=592`, `R3 min value is
+outside of the allowed memory range`) after the 054 delivery — see
+DECISIONS055 for the root-cause chain and the fix. Final object verified
+`load+attach OK` for `guard_ingress` and `guard_egress` on ens18 via the
+`kernel_load_probe` on team1; capture then flowed and hits were observable.
+
+Findings recorded for future changes:
+
+- **Packet-scope rules must use `raw.bytes`.** A `stream.text` regex rule
+  applies cleanly (HTTP 202) but never hits on the Guard observe path: the
+  evaluation fields are `raw.bytes`/`raw.truncated`/`direction`. Confirmed
+  live: `stream.text` → no hits; identical pattern on `raw.bytes` → hits.
+- **Loopback traffic is invisible to the interface TCX.** Requests made on
+  team1 to `10.58.57.1:18080` route via `lo`; only traffic that actually
+  traverses `ens18` (peer host, laptop) is captured. Generating deterministic
+  test traffic therefore requires an external vantage point.
+- **Fat diagnostics on wire replies.** Before the fix, a verifier log embedded
+  in `last_error`/apply errors exceeded Guard's 256 KiB control encode budget;
+  Core reported `guard status failed: OutOfRange found 489977 bytes, limit
+  262144`. Both status (`set_error`, 4 KiB) and apply replies
+  (`bounded_error_text`, 64 KiB) are bounded now; the full text is always in
+  `journalctl -u hydra-guard`.
+- **Login/Origin.** The CSRF check rejects requests without
+  `Origin: https://localhost:8080` before credentials are evaluated; the
+  installer-credentials JSON password can be shell-mangled (`!`), so verify
+  credentials via a CLI-created operator account.
+- **team1 machine facts:** no clang (compile eBPF locally, scp the object);
+  `bpftool 7.4`; guard gRPC socket peer-auth rejects uid 0 — run status probes
+  as `runuser -u hydra-core`; direct `scp` to `/usr/local/bin` fails with
+  ETXTBSY while the unit runs — scp to `/tmp` + `install -m 0755` + restart.
+
+The 054 harness scenario table above remains the authority for INLINE
+enforcement claims and is unchanged: **NOT RUN**.
+
+## Session addendum (2026-12-11, later): UDP capture, INLINE enforcement and the inline-defect chain
+
+Follow-up to the section above. Same session, same authorization, same host
+(kernel `6.8.0-155-generic`). External vantage point: the operator's laptop
+(`10.58.57.0`); team1-local requests still never traverse `ens18`.
+
+### Verified live
+
+| Claim | Method | Result |
+|---|---|---|
+| UDP capture (Core flows) | `vault-guard` UDP/49374 observe on ens18; datagrams from laptop | **PASS** — kernel counters advance (`durable_seq` +~2/datagram), flows stored and served: `transport=2`, client IP/ports, `bytes_client_to_server: 17` per 17-byte datagram. Use `GET /traffic/flows?transport=2&limit=…` (numeric `transport`, 2 = UDP). |
+| TCP INLINE drop | `echo` fixture on `10.58.57.1:18099`, inline service, enforce `raw.bytes regex DROPMARKER[0-9]+ → drop_packet` | **PASS** — benign line delivered; `DROPMARKER31337` never reached the fixture; `inline_counters.dropped` 7 (SYN/data/ACK all dropped), `rule_hits` incremented. |
+| UDP INLINE drop | host-bound UDP echo on `10.58.57.1:49400`, inline service, enforce `UDPMARKER[0-9]+ → drop_packet` | **PASS** — benign datagram delivered and echoed; `UDPMARKER888` never reached the listener; `inline_counters.dropped` 1; echo absent on the client. |
+| INLINE fail-open visibility | new `InlineCounters` on the wire (below) | **PASS** — `/system/guard` exposes `inline_counters`; the live test that exposed the defect chain read `unavailable_allow: 20` directly. |
+| INLINE survives a Guard restart | restart `hydra-guard`, no Core action | **PASS** after fix — journal: `inline re-activated from last-good plan queue=100`, queue bound immediately. Before the fix the queue stayed unbound (stale nft table, empty `nfnetlink_queue`) until the next revision change. |
+| Kernel 6.8 | team1 only | **PASS**. Kernel 7.x: **NOT RUN** (no accessible 7.x host; team2 SSH password rejected). |
+
+### Defects found live and fixed (see DECISIONS056)
+
+1. **INLINE rules were never wired into the decision engine.** `InlineLifecycle::update()`
+   built the engine with `rules: None`, so every queued packet fail-opened with
+   `unavailable_allow`. Shadow-mode hits looked healthy, so nothing surfaced — the
+   counters made it visible, the fix passes the `RuleCoordinator` into the engine.
+2. **A Guard restart silently deactivated INLINE.** Last-good state restores
+   `applied_revision == desired`, Core skips the apply, and the queue was never
+   re-bound. Startup now re-activates INLINE from the last-good plan (journal line
+   above); the rule snapshot is NOT restored from disk — Core pushes it because a
+   fresh process reports `applied_rules_revision = 0`, and until it arrives packets
+   fail open, counted as `unavailable_allow`.
+3. **INLINE counters were invisible.** Additive wire change `guard.proto`:
+   `InlineCounters inline_counters = 18` on `GuardStatus` (dropped, accepts,
+   scope_miss, incomplete_allow/deny, unavailable_allow, parse_failed_allow,
+   admission_full, verdict_errors, queue_overflow), projected through Core's
+   `GuardView` into `/system/guard` and the regenerated OpenAPI snapshot.
+
+### Deployment finding (recorded, not fixed)
+
+**A DNAT'd service cannot be enforced by the INLINE input hook.** UDP/49374 is
+published by docker-proxy: prerouting DNATs to the container address, so at the
+input hook `ip daddr 10.58.57.1 udp dport 49374` no longer matches and the
+datagram bypasses the queue entirely (kernel capture still observed it; hits
+were counted by the observe path, but no verdict ever applied). The verified
+UDP drop used a host-bound listener (`10.58.57.1:49400`, no DNAT). Operators
+must bind inline-enforced services on the host address, not behind a local
+DNAT/port-publish; this constraint needs a prerouting-hook design change to
+lift and is documented, not silently ignored.
+
+### Lab state after the session
+
+Test services/rules deleted; `bazaar-guard` (TCP/18080 observe) recreated and
+applied clean (`desired == applied`, `last_error: None`); test fixtures removed.

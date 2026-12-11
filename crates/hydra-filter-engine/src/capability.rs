@@ -6,7 +6,8 @@
 
 use crate::{CompileError, invalid};
 use hydra_domain::{
-    Action, BackendKind, Capability, Expression, InspectionMode, Mode, Rule, Service,
+    Action, BackendKind, Capability, Expression, InspectionMode, InspectionScope, Mode, Rule,
+    Service,
 };
 
 /// Fields whose value is available from packet metadata alone, without reconstructing a stream.
@@ -36,7 +37,12 @@ fn needs_stream(expression: &Expression) -> bool {
 fn is_enforcing(action: &Action) -> bool {
     matches!(
         action,
-        Action::Block { .. } | Action::DropConnection | Action::DropDatagram
+        Action::Block { .. }
+            | Action::DropConnection
+            | Action::DropDatagram
+            // Packet INLINE drop: only a backend with synchronous enforcement
+            // can honour it; asynchronous observation may never pretend to.
+            | Action::DropPacket
     )
 }
 
@@ -66,6 +72,12 @@ fn required(rule: &Rule, service: &Service) -> Vec<Capability> {
             BackendKind::Guard => Capability::SynchronousEnforcement,
         });
     }
+    // DropPacket is only meaningful where a packet can be held and dropped in
+    // the kernel path. Buffered proxy enforcement forwards whole messages and
+    // can never promise a packet-level drop, whatever its other capabilities.
+    if rule.mode == Mode::Enforce && matches!(enforcement, Action::DropPacket) {
+        required.push(Capability::SynchronousEnforcement);
+    }
     required
 }
 
@@ -88,6 +100,30 @@ pub(crate) fn validate(rule: &Rule, service: &Service) -> Result<(), CompileErro
             rule.id,
             mode.as_str()
         )));
+    }
+    // INLINE is packet-level by construction: one queued packet can be
+    // dropped, but the connection cannot be terminated and stream-scope bytes
+    // are never the bytes of this packet. Refusing these combinations keeps an
+    // applied inline snapshot honest instead of silently downgrading actions.
+    if service.inspection_mode() == Some(InspectionMode::Inline) {
+        if matches!(enforcement(&rule.action), Action::DropConnection) {
+            return Err(invalid(&format!(
+                "filter {} requires drop_connection, which inline packet enforcement cannot \
+                 honour: dropping one packet never terminates a TCP connection",
+                rule.id
+            )));
+        }
+        let stream_scoped = rule
+            .inspection
+            .as_ref()
+            .is_some_and(|spec| matches!(spec.scope, InspectionScope::StreamWindow));
+        if rule.mode == Mode::Enforce && is_enforcing(enforcement(&rule.action)) && stream_scoped {
+            return Err(invalid(&format!(
+                "filter {} enforces from a stream-window scope, which inline packet enforcement \
+                 cannot honour synchronously: the window is not the bytes of the queued packet",
+                rule.id
+            )));
+        }
     }
     let available = service.backend.capabilities();
     for capability in required(rule, service) {

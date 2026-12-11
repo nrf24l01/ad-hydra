@@ -186,7 +186,8 @@ pub async fn run() -> anyhow::Result<()> {
             .await?;
             let mut traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
-                .with_runtime(args.socket.clone(), settings.flag_pattern.clone());
+                .with_runtime(args.socket.clone(), settings.flag_pattern.clone())
+                .with_guard_socket(args.guard_socket.clone());
             // r12: one bounded capture-consumer probe for the whole process, read
             // from `HYDRA_CONSUMER_PROBE` exactly once. Deliberately NOT the r11
             // `HYDRA_CAPTURE_PROBE_PATH` switch, which also enables `IngestTrace`

@@ -34,6 +34,11 @@ service GuardControl {
   // shape (including the additive `ServiceConfig.backend` field 11) so one
   // snapshot type describes both data planes.
   rpc ApplyServiceSnapshot(hydra.proxy.v1.ApplyServiceSnapshotRequest) returns (hydra.proxy.v1.ApplyResult);
+  // Replace the desired rule snapshot. The request reuses the proxy rule
+  // shape (including the additive filter_type/inspection fields) so one rule
+  // model serves both data planes. Rules are compiled against the *applied*
+  // service scope; a rule naming an unknown or non-guard service is refused.
+  rpc ApplyRuleSnapshot(hydra.proxy.v1.ApplyRuleSnapshotRequest) returns (hydra.proxy.v1.ApplyResult);
   // Replace the desired mirror snapshot (diagnostics only, default off).
   rpc ApplyMirrorSnapshot(MirrorApplyRequest) returns (hydra.proxy.v1.ApplyResult);
   // Applied mirror revision plus bounded per-policy counters.
@@ -132,6 +137,32 @@ message GuardStatus {
   // applied toggle state, not the policy revision.
   bool mirror_enabled = 13;
   string build_version = 14;
+  // Additive (guard content filtering, 2026-12-10): the rule snapshot this
+  // Guard actually applied, and cumulative per-rule hit counters bounded by
+  // active rule membership. 0 means no rule snapshot has been applied.
+  uint64 applied_rules_revision = 15;
+  map<string, uint64> rule_hits = 16;
+  map<string, uint64> rule_unknown = 17;
+  // Additive (2026-12-11): cumulative INLINE decision counters. Absent when
+  // this build has no inline enforcement. These make an enforced drop — and
+  // every fail-open accept reason — observable instead of inferred.
+  InlineCounters inline_counters = 18;
+}
+
+// Cumulative INLINE packet-decision counters since process start. Each accept
+// reason is counted separately so a fail-open is never silent.
+message InlineCounters {
+  uint64 dropped = 1;
+  uint64 accepts = 2;
+  uint64 scope_miss = 3;
+  uint64 incomplete_allow = 4;
+  uint64 incomplete_deny = 5;
+  uint64 unavailable_allow = 6;
+  uint64 parse_failed_allow = 7;
+  uint64 admission_full = 8;
+  uint64 verdict_errors = 9;
+  // Packets the kernel dropped from a full queue before userspace saw them.
+  uint64 queue_overflow = 10;
 }
 
 // ---------------------------------------------------------------------------

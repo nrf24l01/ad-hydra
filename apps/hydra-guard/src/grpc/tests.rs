@@ -47,6 +47,9 @@ fn rpc() -> Rpc {
         mirror: None,
         live: None,
         supervisor: None,
+        rules: None,
+        inline: None,
+        inline_enabled: false,
     }
 }
 
@@ -512,6 +515,7 @@ async fn userspace_drain_loss_is_surfaced_in_status() {
             interface: "lab0".into(),
             local_address: "10.213.77.1".parse().unwrap(),
             ports: vec![21080],
+            inspection_mode: hydra_domain::InspectionMode::Observe,
         }],
     }
     .index(&std::collections::HashMap::from([(

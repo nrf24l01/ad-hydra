@@ -28,6 +28,18 @@ pub struct GuardView {
     /// Only modes this Guard build actually advertises. `strict_response` is never present until its
     /// acceptance gates pass.
     pub supported_inspection_modes: Vec<String>,
+    /// Bounded cumulative per-rule counters as last reported by Guard. `rule_hits`
+    /// counts applied-rule evaluation hits (an enforcement action or recorded
+    /// evaluation, per the Guard's own counting); `rule_unknown` counts checker
+    /// timeouts/unavailable outcomes that fell back per policy. Both are bounded by
+    /// active rule membership and are measurements, never enforcement state.
+    pub applied_rules_revision: u64,
+    pub rule_hits: std::collections::BTreeMap<String, u64>,
+    pub rule_unknown: std::collections::BTreeMap<String, u64>,
+    /// Cumulative INLINE packet-decision counters, present only when the Guard
+    /// reported them (an inline-capable build with a live activation history).
+    /// Every accept reason is counted separately so a fail-open is observable.
+    pub inline_counters: Option<InlineCountersView>,
     pub kernel_available: bool,
     pub build_version: String,
     pub active_flows: u64,
@@ -90,6 +102,10 @@ impl GuardView {
             epoch_id: status.epoch_id,
             desired_revision,
             applied_revision: status.applied_services_revision,
+            applied_rules_revision: status.applied_rules_revision,
+            rule_hits: status.rule_hits.into_iter().collect(),
+            rule_unknown: status.rule_unknown.into_iter().collect(),
+            inline_counters: status.inline_counters.map(InlineCountersView::from_status),
             supported_inspection_modes: status
                 .supported_inspection_modes
                 .iter()
@@ -114,6 +130,40 @@ impl GuardView {
             last_error: (!status.last_error.is_empty()).then_some(status.last_error),
             mirror_enabled: status.mirror_enabled,
             capture: status.capture.map(GuardCaptureStatusView::from_status),
+        }
+    }
+}
+
+/// Cumulative INLINE packet-decision counters as last reported by Guard.
+/// All fields are measurements of the Guard process since start; a zero is a
+/// measured zero, an absent message is `None`.
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
+pub struct InlineCountersView {
+    pub dropped: u64,
+    pub accepts: u64,
+    pub scope_miss: u64,
+    pub incomplete_allow: u64,
+    pub incomplete_deny: u64,
+    pub unavailable_allow: u64,
+    pub parse_failed_allow: u64,
+    pub admission_full: u64,
+    pub verdict_errors: u64,
+    pub queue_overflow: u64,
+}
+
+impl InlineCountersView {
+    pub fn from_status(status: hydra_wire::hydra::guard::v1::InlineCounters) -> Self {
+        Self {
+            dropped: status.dropped,
+            accepts: status.accepts,
+            scope_miss: status.scope_miss,
+            incomplete_allow: status.incomplete_allow,
+            incomplete_deny: status.incomplete_deny,
+            unavailable_allow: status.unavailable_allow,
+            parse_failed_allow: status.parse_failed_allow,
+            admission_full: status.admission_full,
+            verdict_errors: status.verdict_errors,
+            queue_overflow: status.queue_overflow,
         }
     }
 }

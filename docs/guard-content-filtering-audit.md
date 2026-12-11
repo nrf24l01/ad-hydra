@@ -2,6 +2,16 @@
 
 Date: 2026-12-09. Status: audit only; implementation and technology selection pending.
 
+**Update 2026-12-10:** the follow-up design was approved and delivered under
+`docs/superpowers/plans/2026-12-10-guard-capture-filtering.md` (commits for
+Tasks 1–10 listed in `DECISIONS.md`). The audit's checklist below is therefore
+historical: the shared engine, stream-window scopes, guard INLINE behind the
+`inline` feature, python checker continuation, Core/UI integration and the
+operator harness all exist in the tree now. What has **not** happened yet is
+the authorized runtime acceptance: every live NFQUEUE/scenario result remains
+NOT RUN (root + team1-only; see `docs/guard-live-lab-check.md`). The original
+audit text follows unchanged.
+
 Follow-up design: [`docs/superpowers/specs/2026-12-09-guard-content-filtering-design.md`](superpowers/specs/2026-12-09-guard-content-filtering-design.md).
 The shared-engine approach is user-approved; the complete design awaits approval.
 The follow-up inspection is grounded at `942d7c6`, after the existing Guard work

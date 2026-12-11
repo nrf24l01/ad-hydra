@@ -1,5 +1,6 @@
 use crate::*;
-use regex::{Regex, RegexBuilder};
+use regex::bytes::Regex as ByteRegex;
+use regex::bytes::RegexBuilder as ByteRegexBuilder;
 use std::{cmp::Ordering, collections::BTreeMap};
 #[derive(Debug)]
 pub(crate) enum CompiledExpression {
@@ -14,7 +15,7 @@ pub(crate) enum CompiledExpression {
         field: String,
         op: Comparison,
         value: FieldValue,
-        regex: Option<Regex>,
+        regex: Option<ByteRegex>,
     },
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -70,8 +71,24 @@ impl CompiledExpression {
                         if pattern.len() > MAX_PATTERN_BYTES {
                             return Err(invalid("regex pattern exceeds 1024 bytes"));
                         }
+                        // Byte-oriented matching for both string and binary
+                        // haystacks: `regex::bytes` treats a &str haystack
+                        // identically to the string engine for valid UTF-8.
+                        //
+                        // hydra_bytes_v1 lowering: in a Unicode regex, `\xff`
+                        // denotes U+00FF (two UTF-8 bytes). When a pattern
+                        // escapes a byte >= 0x80 it means that single raw byte,
+                        // so the dialect lowers the whole pattern to byte
+                        // semantics with `(?-u:...)`. Patterns mixing raw-byte
+                        // escapes with Unicode classes are rejected by the
+                        // compiler instead of being silently weakened.
+                        let lowered = if has_high_byte_escape(pattern) {
+                            format!("(?-u:{pattern})")
+                        } else {
+                            pattern.clone()
+                        };
                         Some(
-                            RegexBuilder::new(pattern)
+                            ByteRegexBuilder::new(&lowered)
                                 .size_limit(MAX_REGEX_COMPILED_BYTES)
                                 .dfa_size_limit(MAX_REGEX_COMPILED_BYTES)
                                 .build()
@@ -159,6 +176,18 @@ impl CompiledExpression {
                 if !bounded_with(actual, 1, &mut 0, MAX_EVALUATED_FIELD_BYTES) {
                     return Truth::Unknown;
                 }
+                // Incomplete capture over raw content: per the inspection
+                // contract, bytes never inspected cannot produce a definitive
+                // negative, and arbitrary regex over a prefix cannot produce a
+                // definitive positive (anchors, prefix context). Literal
+                // contains/prefix positives remain conclusive — the bytes were
+                // really observed. This applies only to the `raw.bytes` field;
+                // decoded fields carry their own completeness semantics.
+                let incomplete_raw = field == "raw.bytes"
+                    && matches!(fields.get("raw.truncated"), Some(FieldValue::Bool(true)));
+                if incomplete_raw && matches!(op, Comparison::Regex) {
+                    return Truth::Unknown;
+                }
                 let result = match op {
                     Comparison::Eq | Comparison::Ne => {
                         if std::mem::discriminant(actual) != std::mem::discriminant(value) {
@@ -180,7 +209,10 @@ impl CompiledExpression {
                         _ => return Truth::Unknown,
                     },
                     Comparison::Regex => match actual {
-                        FieldValue::String(a) => regex.as_ref().is_some_and(|r| r.is_match(a)),
+                        FieldValue::String(a) => {
+                            regex.as_ref().is_some_and(|r| r.is_match(a.as_bytes()))
+                        }
+                        FieldValue::Bytes(a) => regex.as_ref().is_some_and(|r| r.is_match(a)),
                         _ => return Truth::Unknown,
                     },
                     Comparison::Gt | Comparison::Lt => {
@@ -214,11 +246,38 @@ impl CompiledExpression {
                         if *op == Comparison::In { found } else { !found }
                     }
                 };
-                if result { Truth::Yes } else { Truth::No }
+                if result {
+                    Truth::Yes
+                } else if incomplete_raw && matches!(op, Comparison::Contains | Comparison::Prefix)
+                {
+                    // The unseen bytes could still contain the literal.
+                    Truth::Unknown
+                } else {
+                    Truth::No
+                }
             }
         }
     }
 }
+/// True when a pattern escapes a raw byte >= 0x80 (`\xff`), which in
+/// hydra_bytes_v1 denotes that single byte, not the Unicode scalar.
+fn has_high_byte_escape(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i] == b'\\'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'x')
+            && bytes[i + 2].is_ascii_hexdigit()
+            && bytes[i + 3].is_ascii_hexdigit()
+        {
+            let value = u8::from_str_radix(&pattern[i + 2..i + 4], 16).unwrap_or(0);
+            if value >= 0x80 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn lookup<'a>(fields: &'a BTreeMap<String, FieldValue>, path: &str) -> Option<&'a FieldValue> {
     // Parser events may expose flat canonical paths or nested typed objects.
     if let Some(value) = fields.get(path) {
