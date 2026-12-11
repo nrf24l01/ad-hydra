@@ -28,6 +28,14 @@ pub struct GuardView {
     /// Only modes this Guard build actually advertises. `strict_response` is never present until its
     /// acceptance gates pass.
     pub supported_inspection_modes: Vec<String>,
+    /// Bounded cumulative per-rule counters as last reported by Guard. `rule_hits`
+    /// counts applied-rule evaluation hits (an enforcement action or recorded
+    /// evaluation, per the Guard's own counting); `rule_unknown` counts checker
+    /// timeouts/unavailable outcomes that fell back per policy. Both are bounded by
+    /// active rule membership and are measurements, never enforcement state.
+    pub applied_rules_revision: u64,
+    pub rule_hits: std::collections::BTreeMap<String, u64>,
+    pub rule_unknown: std::collections::BTreeMap<String, u64>,
     pub kernel_available: bool,
     pub build_version: String,
     pub active_flows: u64,
@@ -90,6 +98,9 @@ impl GuardView {
             epoch_id: status.epoch_id,
             desired_revision,
             applied_revision: status.applied_services_revision,
+            applied_rules_revision: status.applied_rules_revision,
+            rule_hits: status.rule_hits.into_iter().collect(),
+            rule_unknown: status.rule_unknown.into_iter().collect(),
             supported_inspection_modes: status
                 .supported_inspection_modes
                 .iter()
