@@ -5,7 +5,7 @@ use hydra_wire::hydra::guard::v1 as guard;
 use hyper_util::rt::TokioIo;
 use std::time::Duration;
 use tokio::net::UnixStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Endpoint;
 use tower::service_fn;
 
 #[tokio::main]
@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         println!("last_error (first 2000 chars):");
         println!(
             "{}",
-            &status.last_error.chars().take(2000).collect::<String>()
+            status.last_error.chars().take(2000).collect::<String>()
         );
     }
     Ok(())

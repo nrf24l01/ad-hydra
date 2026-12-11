@@ -132,6 +132,10 @@ pub const CONFIG_CAPTURE_BYTES: u32 = 0;
 /// read size's lower bound stays provably >= 1.
 #[inline(always)]
 #[must_use]
+// `manual_clamp` is deliberate: `usize::clamp` lets LLVM compute `min(raw, MAX)`
+// before the lower-bound guard, which severs the verifier refinement chain this
+// shape exists to preserve (see the doc comment above and check-ebpf-b3.py).
+#[allow(clippy::manual_clamp)]
 pub fn clamp_capture_bytes(raw: u64) -> usize {
     let mut len = usize::try_from(raw).unwrap_or(MAX_CAPTURE_BYTES);
     if len > MAX_CAPTURE_BYTES {
