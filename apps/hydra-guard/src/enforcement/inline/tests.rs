@@ -741,3 +741,140 @@ fn probe_udp_s2c_marker_dropped() {
     };
     assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
 }
+
+// --- IPv6: selector rendering and engine verdicts must be family-agnostic ---
+
+/// A minimal IPv6 UDP packet (40-byte fixed header + 8-byte UDP header).
+fn udp6_skb(dst_ip: &str, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut skb = Vec::new();
+    let payload_len = 8 + payload.len();
+    skb.extend_from_slice(&[0x60, 0, 0, 0]); // version 6, no flow label
+    skb.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    skb.push(17); // next header: UDP
+    skb.push(64); // hop limit
+    let src: std::net::Ipv6Addr = "2001:db8::20".parse().unwrap();
+    let dst: std::net::Ipv6Addr = dst_ip.parse().unwrap();
+    skb.extend_from_slice(&src.octets());
+    skb.extend_from_slice(&dst.octets());
+    skb.extend_from_slice(&src_port.to_be_bytes());
+    skb.extend_from_slice(&dst_port.to_be_bytes());
+    skb.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    skb.extend_from_slice(&[0, 0]); // checksum (engine does not verify)
+    skb.extend_from_slice(payload);
+    skb
+}
+
+fn udp6_engine(local: &str) -> InlineEngine {
+    let snapshot = RuleSnapshot {
+        revision: 1,
+        rules: vec![udp_rule()],
+    };
+    let service = hydra_domain::Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["ens18".into()],
+            local_addresses: vec![local.parse().unwrap()],
+            service_ports: vec![49422, 49423],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        }),
+        forwarding: None,
+        id: "svc".into(),
+        transport: hydra_domain::Transport::Udp,
+        listen_address: None,
+        upstream_address: None,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+        tls: None,
+    };
+    let compiled = Arc::new(
+        hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
+            .expect("udp rules compile"),
+    );
+    let coordinator = crate::inspection::rules::RuleCoordinator::new();
+    coordinator.apply_for_test(compiled);
+    InlineEngine::new(
+        Box::new(FakeBackend::new()),
+        Some(Arc::new(coordinator)),
+        vec![InlineScope {
+            service_id: "svc".into(),
+            transport: Transport::Udp,
+            local: local.parse().unwrap(),
+            ports: vec![49422, 49423],
+        }],
+        InlineEngineConfig::from_config(&inline_config()),
+    )
+}
+
+#[test]
+fn ipv6_scope_renders_ip6_payload_selectors_in_both_chains() {
+    let scopes = vec![InlineScope {
+        service_id: "svc6".into(),
+        transport: Transport::Udp,
+        local: "fd00::10".parse().unwrap(),
+        ports: vec![49422, 49423],
+    }];
+    let plan = SelectorPlan::build(&scopes, 100, "inst6");
+    let batch = plan_batch(&plan);
+    let rules: Vec<&serde_json::Value> = batch["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op.get("add").and_then(|a| a.get("rule")).is_some())
+        .collect();
+    let prerouting = rules
+        .iter()
+        .find(|r| r["add"]["rule"]["chain"] == "prerouting")
+        .expect("prerouting selector");
+    let text = serde_json::to_string(prerouting).unwrap();
+    assert!(text.contains(r#""protocol":"ip6""#), "{text}");
+    assert!(text.contains(r#""field":"daddr""#), "{text}");
+    let output = rules
+        .iter()
+        .find(|r| r["add"]["rule"]["chain"] == "output")
+        .expect("output selector");
+    let text = serde_json::to_string(output).unwrap();
+    assert!(text.contains(r#""protocol":"ip6""#), "{text}");
+    assert!(text.contains(r#""field":"saddr""#), "{text}");
+    // The conntrack reply rule stays family-agnostic (no ip/ip6 payload match).
+    let reply = rules
+        .iter()
+        .find(|r| {
+            serde_json::to_string(r)
+                .unwrap()
+                .contains("reply-direction")
+        })
+        .expect("reply selector");
+    let text = serde_json::to_string(reply).unwrap();
+    assert!(!text.contains(r#""protocol":"ip6""#), "{text}");
+    assert!(text.contains("proto-dst"), "{text}");
+}
+
+#[test]
+fn probe_udp6_c2s_marker_dropped() {
+    let mut engine = udp6_engine("fd00::10");
+    let packet = QueuedPacket {
+        ticket: 1,
+        queue_num: 100,
+        skb: udp6_skb("fd00::10", 34567, 49422, b"py DROPMARKER555\n"),
+        original_len: 40 + 8 + 17,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+}
+
+#[test]
+fn probe_udp6_s2c_marker_dropped() {
+    let mut engine = udp6_engine("fd00::10");
+    // Reply-direction on queue identity: the envelope's addresses are the
+    // service and the client, attributed without address matching.
+    let packet = QueuedPacket {
+        ticket: 2,
+        queue_num: 101,
+        skb: udp6_skb("2001:db8::20", 49423, 34567, b"DROPMARKER888-iso-mark-1\n"),
+        original_len: 40 + 8 + 26,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+}
