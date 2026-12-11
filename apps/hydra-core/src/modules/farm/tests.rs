@@ -100,7 +100,7 @@ async fn persisted_queue_audit_idempotency_and_fail_closed() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             assert_eq!(status, "failed");
-            assert!(String::from_utf8(super::runtimes::decode_log(&err)?).unwrap().contains("sandbox prerequisites"));
+            assert!(String::from_utf8(super::runtimes::decode_log(&err)?).unwrap().contains("host runtime not configured"));
             let n: i64 = db.query_row(
                 "SELECT count(*) FROM audit WHERE actor_id='operator' AND action LIKE 'farm.%'",
                 [],

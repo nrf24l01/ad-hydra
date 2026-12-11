@@ -317,6 +317,7 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::operations::PythonRuntime;
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture(script: &[u8]) -> (Directory, HostRuntimeSettings) {
@@ -335,6 +336,8 @@ mod tests {
         drop(file);
         let settings = HostRuntimeSettings {
             uv,
+            python_runtime: PythonRuntime::Uv,
+            system_python: "/usr/bin/python3".into(),
             work_dir: directory.join("work"),
         };
         (Directory(directory), settings)

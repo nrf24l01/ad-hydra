@@ -1,6 +1,6 @@
 //! Validated execution and checker configuration, loaded at startup from the operator file.
 use crate::{
-    infrastructure::{db::Database, sandbox},
+    infrastructure::db::Database,
     modules::{farm, flags},
 };
 use serde::{Deserialize, Serialize};
@@ -8,12 +8,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default = "hydra_domain::history::default_per_service_mib")]
     pub traffic_history_per_service_mib: u32,
@@ -24,9 +22,7 @@ pub struct Settings {
     #[serde(default)]
     pub auto_submit_captured: bool,
     pub checker: Option<Checker>,
-    pub sandbox: Option<SandboxSettings>,
     #[serde(default)]
-    pub execution_mode: ExecutionMode,
     pub host_runtime: Option<HostRuntimeSettings>,
     /// Operator-approved mirror collector allowlist (never from HTTP). Empty approves no collector;
     /// managed-archive destinations remain usable. A policy or request body can never widen it.
@@ -41,8 +37,6 @@ impl Default for Settings {
             flag_pattern: default_flag_pattern(),
             auto_submit_captured: false,
             checker: None,
-            sandbox: None,
-            execution_mode: ExecutionMode::default(),
             host_runtime: None,
             mirror_allowlist: hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
         }
@@ -65,12 +59,15 @@ mod flag_pattern_defaults {
         assert_eq!(custom.flag_pattern.as_deref(), Some("CUSTOM_[0-9]+"));
     }
 }
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
+pub enum PythonRuntime {
     #[default]
-    Sandbox,
-    Host,
+    Uv,
+    System,
+}
+fn default_system_python() -> PathBuf {
+    PathBuf::from("/usr/bin/python3")
 }
 #[derive(Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +75,11 @@ pub struct HostRuntimeSettings {
     #[serde(default = "default_uv")]
     #[schema(value_type = String)]
     pub uv: PathBuf,
+    #[serde(default)]
+    pub python_runtime: PythonRuntime,
+    #[serde(default = "default_system_python")]
+    #[schema(value_type = String)]
+    pub system_python: PathBuf,
     #[schema(value_type = String)]
     pub work_dir: PathBuf,
 }
@@ -110,21 +112,6 @@ pub enum Checker {
         address: SocketAddr,
         secret: Option<String>,
     },
-}
-#[derive(Clone, Deserialize, Serialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SandboxSettings {
-    #[schema(value_type = String)]
-    pub delegated_cgroup: PathBuf,
-    #[schema(value_type = String)]
-    pub runtime_dir: PathBuf,
-    #[schema(value_type = String)]
-    pub bwrap: PathBuf,
-    #[schema(value_type = String)]
-    pub ip: PathBuf,
-    #[serde(default = "default_uv")]
-    #[schema(value_type = String)]
-    pub uv: PathBuf,
 }
 fn default_uv() -> PathBuf {
     "/usr/bin/uv".into()
@@ -192,9 +179,7 @@ impl Settings {
     pub fn flags(&self) -> flags::Settings {
         flags::Settings {
             pattern: self.flag_pattern.clone(),
-            script_runtime: (self.execution_mode == ExecutionMode::Host)
-                .then(|| self.host_runtime.clone())
-                .flatten(),
+            script_runtime: self.host_runtime.clone(),
             auto_submit_captured: self.auto_submit_captured,
             checker: self.checker.as_ref().map(|c| match c {
                 Checker::Https {
@@ -244,9 +229,7 @@ impl Settings {
     }
 }
 pub struct Runner {
-    pub settings: Option<SandboxSettings>,
     pub flags: flags::Flags,
-    pub execution_mode: ExecutionMode,
     pub host_runtime: Option<HostRuntimeSettings>,
     pub db: Database,
 }
@@ -257,271 +240,27 @@ impl farm::Runner for Runner {
         cancel: CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<farm::RunOutput>> + Send>>
     {
-        let settings = self.settings.clone();
+        let settings = self.host_runtime.clone();
         let flags = self.flags.clone();
-        if self.execution_mode == ExecutionMode::Host {
-            let settings = self.host_runtime.clone();
-            let db = self.db.clone();
-            return Box::pin(async move {
-                let settings =
-                    settings.ok_or_else(|| anyhow::anyhow!("host runtime not configured"))?;
-                crate::infrastructure::host_process::run(settings, job, cancel, flags, db).await
-            });
-        }
         let db = self.db.clone();
         Box::pin(async move {
-            let settings = settings
-                .ok_or_else(|| anyhow::anyhow!("sandbox not configured; execution refused"))?;
-            anyhow::ensure!(!job.targets.is_empty(), "job has no targets");
-            let endpoints = job
-                .targets
-                .iter()
-                .map(|t| {
-                    Ok(sandbox::Endpoint {
-                        id: t.id.clone(),
-                        address: SocketAddr::new(t.host.parse()?, t.port),
-                        transport: t.transport.clone(),
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let targets = endpoints.iter().map(|e| e.address).collect::<Vec<_>>();
-            let sandbox = sandbox::Sandbox::new(sandbox::Config {
-                delegated_cgroup: settings.delegated_cgroup,
-                runtime_dir: settings.runtime_dir.clone(),
-                bwrap: settings.bwrap,
-                ip: settings.ip,
-                uv: settings.uv,
-                helper: std::env::current_exe()?,
-                allowlist: targets.clone(),
-            })?;
-            let source = settings
-                .runtime_dir
-                .join(format!("source-{}", uuid::Uuid::new_v4()));
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new().mode(0o700).create(&source)?;
-            struct Cleanup(PathBuf);
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let _cleanup = Cleanup(source.clone());
-            let bytes = tokio::fs::read(&job.artifact).await?;
-            anyhow::ensure!(
-                !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024,
-                "invalid immutable artifact"
-            );
-            let entrypoint = "exploit";
-            std::fs::write(source.join(entrypoint), bytes)?;
-            std::fs::set_permissions(
-                source.join(entrypoint),
-                std::fs::Permissions::from_mode(0o500),
-            )?;
-            let mut output = farm::RunOutput {
-                status: "succeeded".into(),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                exit_code: Some(0),
-            };
-            let batches = if job.manifest.mode == "batch" {
-                vec![endpoints]
-            } else {
-                endpoints.into_iter().map(|e| vec![e]).collect()
-            };
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(job.manifest.timeout_seconds);
-            for endpoints in batches {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    output.status = "timeout".into();
-                    break;
-                }
-                let address = endpoints[0].address;
-                let target_id = endpoints[0].id.clone();
-                if cancel.is_cancelled() {
-                    output.status = "cancelled".into();
-                    break;
-                }
-                let label = if job.manifest.mode == "batch" {
-                    format!(
-                        "\n[batch targets={}]\n",
-                        endpoints
-                            .iter()
-                            .map(|e| e.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )
-                } else {
-                    let target = job
-                        .targets
-                        .iter()
-                        .find(|t| t.id == target_id)
-                        .ok_or_else(|| anyhow::anyhow!("target missing"))?;
-                    format!(
-                        "\n[target id={} name={:?} host={} port={}]\n",
-                        target.id, target.name, target.host, target.port
-                    )
-                };
-                for stream in ["stdout", "stderr"] {
-                    farm::runtimes::chunks::append(&db, &job.run_id, stream, label.as_bytes())
-                        .await?;
-                }
-                append_bounded(&mut output.stdout, label.as_bytes());
-                append_bounded(&mut output.stderr, label.as_bytes());
-                let (result_target, scope) = if job.manifest.mode == "batch" {
-                    ("", "batch")
-                } else {
-                    (target_id.as_str(), "per_target")
-                };
-                farm::process_results::started(&db, &job.run_id, result_target, scope).await?;
-                let result = sandbox
-                    .run(
-                        sandbox::Job {
-                            source_dir: source.clone(),
-                            entrypoint: entrypoint.into(),
-                            runtime: match job.manifest.runtime.as_str() {
-                                "python" => sandbox::Runtime::Python,
-                                "shell" => sandbox::Runtime::Shell,
-                                _ => sandbox::Runtime::Elf,
-                            },
-                            python_packages: job.manifest.python_packages.clone(),
-                            python_environment_key: format!("{}:{}", job.exploit_id, job.version),
-                            target: address,
-                            endpoints,
-                            timeout: remaining,
-                            memory_bytes: job.manifest.memory_mib * 1024 * 1024,
-                            cpu_millis_per_second: job.manifest.cpu_percent * 10,
-                            pids: 32,
-                        },
-                        cancel.clone(),
-                    )
-                    .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        farm::process_results::finished(
-                            &db,
-                            &job.run_id,
-                            result_target,
-                            "failed",
-                            None,
-                        )
-                        .await?;
-                        return Err(error.into());
-                    }
-                };
-                farm::process_results::finished(
-                    &db,
-                    &job.run_id,
-                    result_target,
-                    sandbox_outcome_state(&result),
-                    result.exit_code,
-                )
-                .await?;
-                persist_worker_output(
-                    &db,
-                    &job.run_id,
-                    &result.stdout,
-                    &result.stderr,
-                    result.stdout_lost_bytes,
-                    result.stderr_lost_bytes,
-                )
-                .await?;
-                let captures = if job.manifest.mode == "batch" {
-                    batch_captures(&flags, &result.stdout, &job.targets)?
-                        .into_iter()
-                        .chain(batch_captures(&flags, &result.stderr, &job.targets)?)
-                        .collect::<Vec<_>>()
-                } else {
-                    flags
-                        .extract(&result.stdout)?
-                        .into_iter()
-                        .chain(flags.extract(&result.stderr)?)
-                        .map(|value| (target_id.clone(), value))
-                        .collect()
-                };
-                for (target_id, value) in captures {
-                    flags
-                        .record_farm_captured(
-                            value,
-                            target_id,
-                            job.run_id.clone(),
-                            job.initiated_by.clone(),
-                        )
-                        .await?;
-                }
-                output.exit_code = result.exit_code;
-                if !result.success {
-                    output.status = if result.cancelled {
-                        "cancelled"
-                    } else if result.timed_out {
-                        "timeout"
-                    } else {
-                        "failed"
-                    }
-                    .into();
-                }
-                append_bounded(&mut output.stdout, &result.stdout);
-                append_bounded(&mut output.stderr, &result.stderr);
-                if result.stdout_lost_bytes > 0 || result.stderr_lost_bytes > 0 {
-                    append_bounded(&mut output.stderr, b"\n[worker output truncated]\n");
-                }
-                if result.cancelled {
-                    break;
-                }
-            }
-            Ok(output)
+            let settings =
+                settings.ok_or_else(|| anyhow::anyhow!("host runtime not configured"))?;
+            crate::infrastructure::host_process::run(settings, job, cancel, flags, db).await
         })
     }
 }
-fn sandbox_outcome_state(result: &sandbox::RunOutcome) -> &'static str {
-    if result.cancelled {
-        "cancelled"
-    } else if result.timed_out {
-        "timeout"
-    } else if result.success {
-        "succeeded"
-    } else {
-        "failed"
-    }
-}
-async fn persist_worker_output(
-    db: &Database,
-    id: &str,
-    stdout: &[u8],
-    stderr: &[u8],
-    stdout_lost: u64,
-    stderr_lost: u64,
-) -> anyhow::Result<()> {
-    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
-        for chunk in bytes.chunks(32768) {
-            farm::runtimes::chunks::append(db, id, stream, chunk).await?;
-        }
-    }
-    if stdout_lost > 0 || stderr_lost > 0 {
-        let marker = format!(
-            "\n[worker output lost: stdout_bytes={stdout_lost} stderr_bytes={stderr_lost}]\n"
-        );
-        farm::runtimes::chunks::append(db, id, "stderr", marker.as_bytes()).await?;
-    }
-    Ok(())
-}
-
 pub(crate) fn append_bounded(to: &mut Vec<u8>, bytes: &[u8]) {
     let limit = farm::runtimes::chunks::PREVIEW_BYTES;
     let n = limit.saturating_sub(to.len()).min(bytes.len());
     to.extend_from_slice(&bytes[..n]);
 }
 pub fn runner(
-    settings: Option<SandboxSettings>,
-    execution_mode: ExecutionMode,
     host_runtime: Option<HostRuntimeSettings>,
     flags: flags::Flags,
     db: Database,
 ) -> Arc<dyn farm::Runner> {
     Arc::new(Runner {
-        settings,
-        execution_mode,
         host_runtime,
         flags,
         db,
@@ -562,27 +301,6 @@ pub(crate) fn batch_captures(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn sandbox_attempt_state_uses_its_actual_result() {
-        let mut result = sandbox::RunOutcome {
-            success: true,
-            exit_code: Some(0),
-            timed_out: false,
-            cancelled: false,
-            stdout: vec![],
-            stderr: vec![],
-            stdout_lost_bytes: 0,
-            stderr_lost_bytes: 0,
-        };
-        assert_eq!(sandbox_outcome_state(&result), "succeeded");
-        result.success = false;
-        result.exit_code = Some(7);
-        assert_eq!(sandbox_outcome_state(&result), "failed");
-        result.timed_out = true;
-        assert_eq!(sandbox_outcome_state(&result), "timeout");
-        result.cancelled = true;
-        assert_eq!(sandbox_outcome_state(&result), "cancelled");
-    }
     #[tokio::test]
     async fn batch_flags_require_full_match_and_selected_target() {
         use crate::{
@@ -632,60 +350,6 @@ FLAG_UNATTRIBUTED
         drop(flags);
         std::fs::remove_dir_all(directory).unwrap();
     }
-    #[tokio::test]
-    async fn sandbox_result_persistence_preserves_multiple_large_targets_and_loss_markers() {
-        use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!("hydra-worker-log-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap();
-        let db = Database::open(path.join("db")).await.unwrap();
-        db.migrate(
-            16,
-            include_str!("../../../../migrations/0016_farm_catalog_logs.sql"),
-        )
-        .await
-        .unwrap();
-        db.migrate(
-            20,
-            include_str!("../../../../migrations/0020_farm_stream_logs.sql"),
-        )
-        .await
-        .unwrap();
-        db.run(|db|{db.execute("INSERT INTO farm_runs(id,exploit_id,version,manifest,target_ids,initiated_by,status,created_at) VALUES('r','e','v','{}','[]','a','running',0)",[])?;Ok(())}).await.unwrap();
-        persist_worker_output(&db, "r", &vec![b'A'; 70000], b"first", 0, 0)
-            .await
-            .unwrap();
-        persist_worker_output(&db, "r", &vec![b'B'; 70000], b"second", 12, 34)
-            .await
-            .unwrap();
-        let actor = crate::modules::audit::Actor::user("a".into());
-        let page = farm::runtimes::chunks::page(
-            &db,
-            actor.clone(),
-            "r".into(),
-            "stdout".into(),
-            69995,
-            16,
-        )
-        .await
-        .unwrap();
-        assert_eq!(page["text"], "AAAAABBBBBBBBBBB");
-        assert_eq!(page["end_offset"], 140000);
-        let page = farm::runtimes::chunks::page(&db, actor, "r".into(), "stderr".into(), 0, 65536)
-            .await
-            .unwrap();
-        assert!(
-            page["text"]
-                .as_str()
-                .unwrap()
-                .contains("firstsecond\n[worker output lost: stdout_bytes=12 stderr_bytes=34]")
-        );
-        drop(db);
-        std::fs::remove_dir_all(path).unwrap();
-    }
-
     #[test]
     fn aggregate_output_loss_is_explicit_and_bounded() {
         let mut output = Vec::new();
@@ -693,5 +357,36 @@ FLAG_UNATTRIBUTED
         append_bounded(&mut output, b"extra");
         assert_eq!(output.len(), farm::runtimes::chunks::PREVIEW_BYTES);
         assert!(output.iter().all(|b| *b == b'x'));
+    }
+
+    #[test]
+    fn legacy_config_with_deprecated_fields_still_parses() {
+        let json = r#"{"traffic_history_per_service_mib":64,"execution_mode":"sandbox","sandbox":{"delegated_cgroup":"/x","runtime_dir":"/y","bwrap":"/b","ip":"/i","uv":"/u"},"flag_pattern":"[A-Z0-9]{31}=","auto_submit_captured":false}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.traffic_history_per_service_mib, 64);
+        assert_eq!(settings.flag_pattern.as_deref(), Some("[A-Z0-9]{31}="));
+        assert!(!settings.auto_submit_captured);
+    }
+
+    #[test]
+    fn host_runtime_defaults_to_uv_launcher() {
+        let json = r#"{"host_runtime":{"uv":"/usr/bin/uv","work_dir":"/var/lib/hydra-core/farm-host"}}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        let host = settings.host_runtime.unwrap();
+        assert_eq!(host.python_runtime, PythonRuntime::Uv);
+        assert_eq!(host.system_python, PathBuf::from("/usr/bin/python3"));
+        assert_eq!(host.uv, PathBuf::from("/usr/bin/uv"));
+    }
+
+    #[test]
+    fn system_launcher_round_trips() {
+        let json = r#"{"host_runtime":{"uv":"/usr/bin/uv","work_dir":"/w","python_runtime":"system","system_python":"/opt/py/bin/python3"}}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        let host = settings.host_runtime.unwrap();
+        assert_eq!(host.python_runtime, PythonRuntime::System);
+        assert_eq!(host.system_python, PathBuf::from("/opt/py/bin/python3"));
+        let rendered = serde_json::to_value(&host).unwrap();
+        assert_eq!(rendered["python_runtime"], "system");
+        assert_eq!(rendered["system_python"], "/opt/py/bin/python3");
     }
 }

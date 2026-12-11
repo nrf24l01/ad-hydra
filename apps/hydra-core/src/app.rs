@@ -52,17 +52,6 @@ enum Command {
         #[arg(long, requires = "tls_cert")]
         tls_key: Option<PathBuf>,
     },
-    #[command(hide = true)]
-    SandboxChild {
-        cgroup: PathBuf,
-        bwrap: PathBuf,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<std::ffi::OsString>,
-    },
-    #[command(hide = true)]
-    SandboxBridge {
-        config: String,
-    },
     Openapi,
     Events {
         #[arg(long, default_value_t = 2)]
@@ -79,16 +68,6 @@ enum CreateCommand {
 pub async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::SandboxChild {
-            cgroup,
-            bwrap,
-            args,
-        } => crate::infrastructure::sandbox::worker_child(&cgroup, &bwrap, &args)?,
-        Command::SandboxBridge { config } => {
-            let code =
-                crate::infrastructure::sandbox::bridge(serde_json::from_str(&config)?).await?;
-            std::process::exit(code);
-        }
         Command::Create {
             command: CreateCommand::User { username, password },
         } => {
@@ -193,9 +172,7 @@ pub async fn run() -> anyhow::Result<()> {
                     .unwrap_or(std::path::Path::new("."))
                     .join("exploits"),
                 crate::infrastructure::operations::runner(
-                    settings.sandbox,
-                    settings.execution_mode,
-                    settings.host_runtime,
+                    settings.host_runtime.clone(),
                     flags.clone(),
                     auth.db.clone(),
                 ),

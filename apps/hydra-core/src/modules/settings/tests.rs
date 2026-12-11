@@ -126,25 +126,38 @@ fn invalid_updates_leave_actual_file_unchanged() {
         Err(file::SaveError::Invalid(_))
     ));
     config.flag_pattern = None;
-    config.execution_mode = operations::ExecutionMode::Host;
-    assert!(matches!(
-        fixture.store().save(&revision, &config),
-        Err(file::SaveError::Invalid(_))
-    ));
     config.host_runtime = Some(operations::HostRuntimeSettings {
         uv: "relative".into(),
+        python_runtime: operations::PythonRuntime::System,
+        system_python: "/usr/bin/python3".into(),
         work_dir: "/tmp/work".into(),
     });
     assert!(matches!(
         fixture.store().save(&revision, &config),
         Err(file::SaveError::Invalid(_))
     ));
+    config.host_runtime.as_mut().unwrap().uv = "/usr/bin/uv".into();
+    config.host_runtime.as_mut().unwrap().system_python = "relative-py".into();
+    assert!(matches!(
+        fixture.store().save(&revision, &config),
+        Err(file::SaveError::Invalid(_))
+    ));
     assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
-    // Unknown fields are rejected rather than lost when saving a known DTO.
+    // Unknown operator-file fields parse-and-drop: the store opens them for
+    // compatibility with pre-migration files, and the next save drops them.
     let mut raw: serde_json::Value = serde_json::from_slice(&before).unwrap();
     raw["unknown_future_secret"] = serde_json::json!("must-not-drop");
     std::fs::write(&fixture.path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    assert!(fixture.store_checked().is_err());
+    let store = fixture.store_checked().unwrap();
+    let (revision, config) = store
+        .read()
+        .unwrap()
+        .map(|saved| (saved.revision, EditableConfig::redacted(&saved.settings).unwrap()))
+        .unwrap();
+    store.save(&revision, &config).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+    assert!(saved.get("unknown_future_secret").is_none());
 }
 impl Fixture {
     fn store_checked(&self) -> anyhow::Result<file::ConfigFile> {

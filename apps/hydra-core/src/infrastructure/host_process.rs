@@ -398,6 +398,7 @@ fn extract_output(flags: &flags::Flags, bytes: &[u8]) -> anyhow::Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::operations::PythonRuntime;
     use crate::{infrastructure::crypto::Crypto, modules::auth::AuthState};
 
     async fn fixture(
@@ -480,6 +481,8 @@ mod tests {
         };
         let settings = HostRuntimeSettings {
             uv: "/usr/bin/uv".into(),
+            python_runtime: PythonRuntime::Uv,
+            system_python: "/usr/bin/python3".into(),
             work_dir: directory.join("runtime"),
         };
         (Directory(directory), settings, job, flags, db)

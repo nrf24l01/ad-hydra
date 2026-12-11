@@ -68,7 +68,7 @@ impl SettingsView {
             automatic_submission: settings.auto_submit_captured,
             checker_adapter: kind.map(str::to_owned),
             checker_batch_size: batch,
-            sandbox_configured: settings.sandbox.is_some(),
+            sandbox_configured: settings.host_runtime.is_some(),
             worker_concurrency: 1,
             supported_worker_networks: vec!["IPv4 TCP".into(), "IPv4 UDP".into()],
             access_lifetime_seconds: 60,

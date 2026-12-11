@@ -103,7 +103,7 @@ impl Runner for UnavailableRunner {
         _: Job,
         _: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<RunOutput>> + Send>> {
-        Box::pin(async { anyhow::bail!("sandbox prerequisites unavailable") })
+        Box::pin(async { anyhow::bail!("host runtime not configured") })
     }
 }
 #[derive(Clone)]
