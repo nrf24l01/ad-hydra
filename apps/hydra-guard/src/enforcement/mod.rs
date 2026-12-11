@@ -79,6 +79,34 @@ impl AttachPlan {
     pub fn transport_number(&self) -> u8 {
         self.transport.number()
     }
+
+    /// The kernel scope keys for this plan: one per configured port, each
+    /// carrying the address family of the endpoint. The address bytes are
+    /// family-aware (v4 in the first four bytes with a zero tail, v6 in all
+    /// sixteen), so the family must follow the endpoint — a v6 endpoint with
+    /// a hardcoded IPv4 family is rejected by the scope encoder as a
+    /// non-zero IPv4 tail (found live: `scope_encode_failed` on the lab
+    /// host's v6 netns test).
+    pub fn scope_keys(&self) -> Vec<hydra_ebpf_common::ScopeKey> {
+        let (family, addr) = match self.local_address {
+            std::net::IpAddr::V4(v4) => {
+                let mut bytes = [0u8; 16];
+                bytes[..4].copy_from_slice(&v4.octets());
+                (hydra_ebpf_common::FAMILY_IPV4, bytes)
+            }
+            std::net::IpAddr::V6(v6) => (hydra_ebpf_common::FAMILY_IPV6, v6.octets()),
+        };
+        self.ports
+            .iter()
+            .map(|port| hydra_ebpf_common::ScopeKey {
+                ifindex: self.ifindex,
+                port: *port,
+                family,
+                transport: self.transport_number(),
+                addr,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,4 +253,36 @@ impl KernelBackend for UnavailableBackend {
     }
 
     fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_keys_carry_the_address_family_of_the_endpoint() {
+        let mut plan = AttachPlan {
+            service_id: "svc".into(),
+            interface: "lab0".into(),
+            ifindex: 7,
+            local_address: "fd00::10".parse().unwrap(),
+            ports: vec![49422],
+            transport: crate::flows::Transport::Udp,
+            mode: Mode::Observe,
+        };
+        let keys = plan.scope_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].family, hydra_ebpf_common::FAMILY_IPV6);
+        let v6 = match plan.local_address {
+            std::net::IpAddr::V6(v6) => v6,
+            _ => unreachable!(),
+        };
+        assert_eq!(keys[0].addr, v6.octets());
+        // A v4 endpoint keeps the v4 family and a zero tail.
+        plan.local_address = "10.213.77.1".parse().unwrap();
+        let keys = plan.scope_keys();
+        assert_eq!(keys[0].family, hydra_ebpf_common::FAMILY_IPV4);
+        assert!(keys[0].addr[4..].iter().all(|&b| b == 0));
+        assert_eq!(keys[0].addr[..4], [10, 213, 77, 1]);
+    }
 }

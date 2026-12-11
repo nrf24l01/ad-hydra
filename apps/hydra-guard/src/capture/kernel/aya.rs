@@ -183,25 +183,8 @@ impl AyaKernel {
             .as_mut()
             .ok_or_else(|| KernelError::new("kernel_load_failed", "no object loaded"))?;
         let ifindex = plan.ifindex;
-        let address = match plan.local_address {
-            std::net::IpAddr::V4(v4) => {
-                let mut bytes = [0u8; 16];
-                bytes[..4].copy_from_slice(&v4.octets());
-                bytes
-            }
-            std::net::IpAddr::V6(v6) => v6.octets(),
-        };
-        let scopes: Vec<hydra_ebpf_common::ScopeKey> = plan
-            .ports
-            .iter()
-            .map(|port| hydra_ebpf_common::ScopeKey {
-                ifindex,
-                port: *port,
-                family: hydra_ebpf_common::FAMILY_IPV4,
-                transport: plan.transport_number(),
-                addr: address,
-            })
-            .collect();
+        let scopes = plan.scope_keys();
+        debug_assert!(scopes.iter().all(|key| key.ifindex == ifindex));
         let (table, count) = hydra_ebpf_common::encode_scope_table(&scopes)
             .map_err(|error| KernelError::new("scope_encode_failed", error.to_string()))?;
         // Publish order is part of the kernel contract
