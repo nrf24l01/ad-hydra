@@ -312,3 +312,21 @@ fn rule_inspection_accessor_returns_the_spec() {
     assert_eq!(inspection.scope, InspectionScope::PacketPayload);
     assert!(compiled.rule_inspection("missing").is_none());
 }
+
+#[test]
+fn rule_action_accessor_returns_the_action() {
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![packet_rule(
+                "drop-evil",
+                contains(b"evil"),
+                Action::DropPacket,
+            )],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    assert_eq!(compiled.rule_action("drop-evil"), Some(Action::DropPacket));
+    assert_eq!(compiled.rule_action("missing"), None);
+}

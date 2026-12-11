@@ -61,6 +61,16 @@ impl CompiledSnapshot {
             .and_then(|c| c.rule.inspection.clone())
     }
 
+    /// The configured action of one compiled rule, for callers that map a
+    /// checker-decided match onto a verdict themselves (packet INLINE, where
+    /// Python rules are never evaluated by the pure engine).
+    pub fn rule_action(&self, rule_id: &str) -> Option<hydra_domain::Action> {
+        self.rules
+            .iter()
+            .find(|c| c.rule.id == rule_id)
+            .map(|c| c.rule.action.clone())
+    }
+
     /// The IDs of enabled Python rules in this snapshot. The pure engine never
     /// evaluates them; the host runs them through a confined checker worker.
     pub fn python_rule_ids(&self) -> impl Iterator<Item = &str> + '_ {
