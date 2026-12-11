@@ -381,6 +381,18 @@ impl Config {
                 "[inline].enabled requires a build with the inline feature"
             ));
         }
+        if self.inline.enabled && !self.capture.enabled {
+            // The inline engine's rule coordinator and checker pool are built
+            // with the capture pipeline; without them every governing python
+            // rule would decide from `no_pool` (fail-open or a fail-closed
+            // blackhole) and every regex packet would fail open as
+            // `unavailable_allow`. Refuse the combination instead of running
+            // a silently inert or blackholing data plane.
+            return Err(anyhow::anyhow!(
+                "[inline].enabled requires [capture].enabled: the inline rule \
+                 coordinator and checker pool are built with the capture pipeline"
+            ));
+        }
         if self.mirror.enabled {
             // The engine's archive root is its own managed directory; the trust
             // config must not silently point somewhere else.
@@ -507,5 +519,41 @@ mod tests {
         assert!(config.validate().is_err());
         config.kernel.expected_object_sha256 = Some("a".repeat(64));
         assert!(config.validate().is_ok());
+    }
+
+    #[cfg(feature = "inline")]
+    #[test]
+    fn inline_requires_the_capture_pipeline() {
+        // Without the capture pipeline there is no rule coordinator and no
+        // checker pool: every governing python rule would decide from
+        // `no_pool` and every regex packet would fail open as
+        // `unavailable_allow`. The combination is refused, not degraded.
+        let config = Config {
+            inline: InlineConfig {
+                enabled: true,
+                ..InlineConfig::default()
+            },
+            capture: CaptureConfig {
+                enabled: false,
+                ..CaptureConfig::default()
+            },
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("[inline].enabled requires [capture].enabled"),
+            "{error}"
+        );
+        // Capture enabled stays valid (bounds permitting).
+        let config = Config {
+            inline: InlineConfig {
+                enabled: true,
+                ..InlineConfig::default()
+            },
+            ..Config::default()
+        };
+        config.validate().expect("inline with capture is valid");
     }
 }

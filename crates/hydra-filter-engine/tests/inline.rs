@@ -6,7 +6,7 @@
 //! DropPacket as a packet action, and the inline compile refusals.
 
 use hydra_domain::{
-    Backend, Comparison, Expression, FieldValue, GuardBackend, InspectionDirection,
+    Backend, Comparison, Expression, FieldValue, FilterType, GuardBackend, InspectionDirection,
     InspectionFallback, InspectionScope, InspectionSpec, Mode, Service, Transport,
 };
 use hydra_filter_engine::*;
@@ -329,4 +329,209 @@ fn rule_action_accessor_returns_the_action() {
     .unwrap();
     assert_eq!(compiled.rule_action("drop-evil"), Some(Action::DropPacket));
     assert_eq!(compiled.rule_action("missing"), None);
+}
+
+// --- python packet candidates: the verdict path's gate set ---
+
+fn python_candidate(
+    id: &str,
+    mode: Mode,
+    action: Action,
+    expires_at_ms: Option<u64>,
+    inspection: Option<InspectionSpec>,
+) -> Rule {
+    Rule {
+        id: id.into(),
+        service_id: "svc".into(),
+        additional_service_ids: vec![],
+        name: id.into(),
+        description: String::new(),
+        enabled: true,
+        mode,
+        priority: 1,
+        expression: contains(b"evil"),
+        action,
+        backend: "userspace".into(),
+        expires_at_ms,
+        filter_type: FilterType::Python,
+        inspection,
+    }
+}
+
+fn candidate_ids(compiled: &CompiledSnapshot, context: &EvaluationContext<'_>) -> Vec<String> {
+    compiled
+        .python_rule_ids_for_packet(context)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn python_packet_candidates_exclude_shadow_rules() {
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![
+                python_candidate(
+                    "py-shadow",
+                    Mode::Shadow,
+                    Action::DropPacket,
+                    None,
+                    spec(
+                        InspectionScope::PacketPayload,
+                        InspectionDirection::Both,
+                        InspectionFallback::Allow,
+                    ),
+                ),
+                python_candidate(
+                    "py-enforce",
+                    Mode::Enforce,
+                    Action::DropPacket,
+                    None,
+                    spec(
+                        InspectionScope::PacketPayload,
+                        InspectionDirection::Both,
+                        InspectionFallback::Allow,
+                    ),
+                ),
+            ],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    let context = packet_context(b"evil", false, "client_to_server");
+    // A shadow rule must never reach a verdict: the packet path consults
+    // only enforce rules, whatever the telemetry path records.
+    assert_eq!(candidate_ids(&compiled, &context), vec!["py-enforce"]);
+    // The telemetry accessor stays mode-agnostic: shadow python rules are
+    // still dispatched for capture-path statistics.
+    assert_eq!(
+        compiled.python_rule_ids_for("svc", &Transport::Tcp).len(),
+        2
+    );
+}
+
+#[test]
+fn python_packet_candidates_exclude_expired_rules() {
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![python_candidate(
+                "py-expired",
+                Mode::Enforce,
+                Action::DropPacket,
+                Some(50),
+                spec(
+                    InspectionScope::PacketPayload,
+                    InspectionDirection::Both,
+                    InspectionFallback::Allow,
+                ),
+            )],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    assert!(
+        candidate_ids(
+            &compiled,
+            &packet_context(b"evil", false, "client_to_server")
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn python_packet_candidates_respect_inspection_direction() {
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![python_candidate(
+                "py-c2s",
+                Mode::Enforce,
+                Action::DropPacket,
+                None,
+                spec(
+                    InspectionScope::PacketPayload,
+                    InspectionDirection::ClientToServer,
+                    InspectionFallback::Allow,
+                ),
+            )],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    assert_eq!(
+        candidate_ids(
+            &compiled,
+            &packet_context(b"evil", false, "client_to_server")
+        ),
+        vec!["py-c2s"]
+    );
+    assert!(
+        candidate_ids(
+            &compiled,
+            &packet_context(b"evil", false, "server_to_client")
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn python_packet_candidates_exclude_stream_window_scope() {
+    // Enforce + stream-window + a *non-enforcing* action compiles (the
+    // capability refusal only covers enforcing actions) — exactly the shape
+    // whose Unknown fallback could otherwise drop a packet from a scope the
+    // platform refuses to enforce synchronously.
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![python_candidate(
+                "py-stream",
+                Mode::Enforce,
+                Action::Alert,
+                None,
+                spec(
+                    InspectionScope::StreamWindow,
+                    InspectionDirection::Both,
+                    InspectionFallback::Deny,
+                ),
+            )],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    assert!(
+        candidate_ids(
+            &compiled,
+            &packet_context(b"evil", false, "client_to_server")
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn python_packet_candidates_include_legacy_specless_rules() {
+    // A python rule without an inspection spec has legacy field semantics,
+    // like the regex packet path: packet-decidable in both directions.
+    let compiled = CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![python_candidate(
+                "py-legacy",
+                Mode::Enforce,
+                Action::DropPacket,
+                None,
+                None,
+            )],
+        },
+        &[inline_service()],
+    )
+    .unwrap();
+    assert_eq!(
+        candidate_ids(
+            &compiled,
+            &packet_context(b"evil", false, "server_to_client")
+        ),
+        vec!["py-legacy"]
+    );
 }

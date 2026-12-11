@@ -315,10 +315,10 @@ mod real {
                 } else {
                     self.reply_queue.as_mut()
                 };
-                if let Some(queue) = queue {
-                    if let Err(error) = queue.verdict(message) {
-                        tracing::debug!(%error, "nfqueue drain verdict failed");
-                    }
+                if let Some(queue) = queue
+                    && let Err(error) = queue.verdict(message)
+                {
+                    tracing::debug!(%error, "nfqueue drain verdict failed");
                 }
             }
             self.pending.clear();

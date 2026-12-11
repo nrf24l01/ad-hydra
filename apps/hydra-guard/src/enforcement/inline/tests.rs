@@ -1318,3 +1318,160 @@ fn python_timeout_is_unknown_and_takes_the_rule_disposition() {
     drop(release);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A python rule with explicit mode/expiry/scope/direction overrides; the
+/// `python_rule` helper above pins the common enforce/both/packet shape.
+#[allow(clippy::too_many_arguments)]
+fn python_rule_variant(
+    id: &str,
+    mode: hydra_domain::Mode,
+    action: hydra_domain::Action,
+    on_error: InspectionFallback,
+    expires_at_ms: Option<u64>,
+    scope: InspectionScope,
+    direction: InspectionDirection,
+) -> Rule {
+    let mut rule = python_rule(id, 1, action, on_error);
+    rule.mode = mode;
+    rule.expires_at_ms = expires_at_ms;
+    if let Some(spec) = rule.inspection.as_mut() {
+        spec.scope = scope;
+        spec.direction = direction;
+    }
+    rule
+}
+
+#[test]
+fn shadow_python_rule_never_reaches_a_verdict() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    // A shadow rule labelled observe-only with a matching program: the held
+    // packet must never be dropped (or hit-counted) by the verdict path —
+    // with the deny fallback it would fail closed if consulted.
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule_variant(
+            "py-shadow",
+            hydra_domain::Mode::Shadow,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+            None,
+            InspectionScope::PacketPayload,
+            InspectionDirection::Both,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(11)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-shadow"), None);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expired_python_rule_does_not_enforce() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    // An expired enforce rule with a matching program and deny fallback: the
+    // regex path honours expiry; the python verdict path must too.
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule_variant(
+            "py-expired",
+            hydra_domain::Mode::Enforce,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+            Some(1),
+            InspectionScope::PacketPayload,
+            InspectionDirection::Both,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(12)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-expired"), None);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_rule_respects_inspection_direction() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    // A client-to-server-only python rule must not decide a reply-queue
+    // (server-to-client) packet, exactly like the regex packet path.
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule_variant(
+            "py-c2s",
+            hydra_domain::Mode::Enforce,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+            None,
+            InspectionScope::PacketPayload,
+            InspectionDirection::ClientToServer,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(reply_packet(PYMARKER)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-c2s"), None);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stream_window_python_rule_is_not_packet_decided() {
+    // Enforce + stream-window + a non-enforcing action compiles, but one
+    // queued packet is not the window's bytes: the verdict path must not
+    // consult it, so its deny fallback can never drop a packet.
+    let (mut engine, coordinator) = py_engine_no_pool(vec![python_rule_variant(
+        "py-stream",
+        hydra_domain::Mode::Enforce,
+        hydra_domain::Action::Alert,
+        InspectionFallback::Deny,
+        None,
+        InspectionScope::StreamWindow,
+        InspectionDirection::Both,
+    )]);
+    assert_eq!(
+        engine.process_packet(marker_packet(13)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(
+        coordinator.stats().to_maps().1.get("py-stream:no_pool"),
+        None
+    );
+}

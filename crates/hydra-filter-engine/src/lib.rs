@@ -96,6 +96,33 @@ impl CompiledSnapshot {
             .collect()
     }
 
+    /// The ids of enabled **enforce** Python rules that govern one queued
+    /// packet: the same gates as the regex packet path — service/transport,
+    /// expiry, inspection scope and direction — plus `mode == Enforce`. A
+    /// shadow rule must never reach a verdict, an expired rule must never
+    /// enforce, and a stream-window scope cannot be decided from one packet's
+    /// bytes. The telemetry path keeps the mode-agnostic
+    /// [`Self::python_rule_ids_for`]; only this accessor may feed a verdict.
+    pub fn python_rule_ids_for_packet(&self, context: &EvaluationContext<'_>) -> Vec<&str> {
+        self.rules
+            .iter()
+            .filter(|c| {
+                c.rule.enabled
+                    && c.rule.mode == Mode::Enforce
+                    && c.rule.filter_type == FilterType::Python
+                    && c.services.get(context.service_id) == Some(&context.transport)
+                    && !c.rule.expires_at_ms.is_some_and(|t| context.now_ms >= t)
+            })
+            .filter(|c| {
+                c.rule
+                    .inspection
+                    .as_ref()
+                    .is_none_or(|spec| inspection_spec_applies_to_packet(spec, context))
+            })
+            .map(|c| c.rule.id.as_str())
+            .collect()
+    }
+
     pub fn compile(snapshot: RuleSnapshot, services: &[Service]) -> Result<Self, CompileError> {
         if snapshot.rules.len() > MAX_RULES {
             return Err(invalid("rule count exceeds 256"));
@@ -233,31 +260,7 @@ impl CompiledSnapshot {
         let Some(spec) = compiled.rule.inspection.as_ref() else {
             return true; // legacy field semantics are packet-decidable
         };
-        if matches!(spec.scope, InspectionScope::StreamWindow) {
-            return false;
-        }
-        if matches!(spec.direction, InspectionDirection::Both) {
-            return true;
-        }
-        let direction = match context.fields.get("direction") {
-            Some(FieldValue::String(s)) if s == "client_to_server" => {
-                Some(InspectionDirection::ClientToServer)
-            }
-            Some(FieldValue::String(s)) if s == "server_to_client" => {
-                Some(InspectionDirection::ServerToClient)
-            }
-            _ => None,
-        };
-        match (spec.direction, direction) {
-            (_, None) => true, // no direction known: the spec cannot exclude
-            (InspectionDirection::ClientToServer, Some(d)) => {
-                d == InspectionDirection::ClientToServer
-            }
-            (InspectionDirection::ServerToClient, Some(d)) => {
-                d == InspectionDirection::ServerToClient
-            }
-            (InspectionDirection::Both, _) => true,
-        }
+        inspection_spec_applies_to_packet(spec, context)
     }
     /// The strictest `on_incomplete` disposition among the enabled inline
     /// rules that govern one queued packet with an incomplete payload. The
@@ -386,6 +389,37 @@ impl CompiledSnapshot {
             }
         }
         result
+    }
+}
+/// Whether one inspection spec's scope and direction can be decided from a
+/// single queued packet's fields. Shared by the regex packet path
+/// (`packet_applicable`) and the python verdict path
+/// (`python_rule_ids_for_packet`): both must apply the same packet-level
+/// applicability, differing only in the python exclusion.
+fn inspection_spec_applies_to_packet(
+    spec: &hydra_domain::InspectionSpec,
+    context: &EvaluationContext<'_>,
+) -> bool {
+    if matches!(spec.scope, InspectionScope::StreamWindow) {
+        return false;
+    }
+    if matches!(spec.direction, InspectionDirection::Both) {
+        return true;
+    }
+    let direction = match context.fields.get("direction") {
+        Some(FieldValue::String(s)) if s == "client_to_server" => {
+            Some(InspectionDirection::ClientToServer)
+        }
+        Some(FieldValue::String(s)) if s == "server_to_client" => {
+            Some(InspectionDirection::ServerToClient)
+        }
+        _ => None,
+    };
+    match (spec.direction, direction) {
+        (_, None) => true, // no direction known: the spec cannot exclude
+        (InspectionDirection::ClientToServer, Some(d)) => d == InspectionDirection::ClientToServer,
+        (InspectionDirection::ServerToClient, Some(d)) => d == InspectionDirection::ServerToClient,
+        (InspectionDirection::Both, _) => true,
     }
 }
 fn references_size(expression: &Expression) -> bool {

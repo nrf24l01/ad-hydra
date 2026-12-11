@@ -32,7 +32,7 @@ mod tests;
 use crate::config::scope::ScopeService;
 use crate::inspection::rules::RuleCoordinator;
 use backend::{InlineBackend, InlineError, InlineVerdict, QueueFacts};
-use hydra_domain::{FieldValue, Mode};
+use hydra_domain::FieldValue;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -351,7 +351,11 @@ impl InlineEngine {
         snapshot: &hydra_filter_engine::CompiledSnapshot,
         context: &hydra_domain::EvaluationContext<'_>,
     ) -> InlineVerdict {
-        let rule_ids = snapshot.python_rule_ids_for(context.service_id, &context.transport);
+        // Only enforce rules that still govern *this packet* may decide:
+        // mode/expiry/scope/direction gating matches the regex packet path
+        // (`python_rule_ids_for_packet`). The telemetry path's mode-agnostic
+        // accessor (`python_rule_ids_for`) must never feed a verdict.
+        let rule_ids = snapshot.python_rule_ids_for_packet(context);
         if rule_ids.is_empty() {
             return InlineVerdict::Accept;
         }
@@ -506,10 +510,4 @@ fn evaluation_fields(
         FieldValue::String(envelope.transport_kind.to_owned()),
     );
     fields
-}
-
-/// True when a rule may act (enforce) under its mode. Kept beside the engine
-/// for the worker's guard against shadow rules reaching a verdict path.
-pub fn is_enforce(mode: Mode) -> bool {
-    mode == Mode::Enforce
 }
