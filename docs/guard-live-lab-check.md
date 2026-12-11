@@ -428,14 +428,22 @@ All test services, rules and containers removed; `bazaar-guard` re-enabled;
 no `hydra_diag`/probe tables left; only the owned `hydra_inline_<instance>`
 table remains.
 
-## Session addendum (2026-12-11, IPv6): guard services accept IPv6 unicast endpoints
+## Session addendum (2026-12-11, IPv6): guard INLINE accepts IPv6 unicast endpoints
 
 IPv6 local addresses were rejected at scope validation even though the nft
 ruleset already rendered `ip6` selectors, the queue parser parsed IPv6 and the
 engine matched scopes on `IpAddr` equality. The gates were lifted and the
 endpoint quality check made family-aware (rejects `::1`, `::`, `ff00::/8`,
-`fe80::/10`, and **v4-mapped** `::ffff:0:0/96` — an `ip6` selector can never
-match an IPv4 packet, so such a scope would silently never fire).
+`fe80::/10`, the deprecated `::/96` v4-embedded classes and `fec0::/10`).
+
+**IPv6 is INLINE-only (corrected after review):** the kernel capture
+classifier emits IPv4 frames exclusively (`0x86dd` → `NotIpv4`, counted as
+ambient non-IP traffic that by design never reads as capture loss), so IPv6 +
+OBSERVE would apply cleanly and silently observe nothing. It is refused with
+the typed code `capture_unavailable_for_family`. INLINE enforcement runs
+through the nft selectors (family-independent), so it stays available; its
+Guard flow telemetry and mirroring remain IPv4-only until the classifier
+emits v6 frames.
 
 ### Defect found live and fixed (`95cd4b2`)
 
@@ -468,6 +476,8 @@ the matrix ran twice: once with the service as UDP, once as TCP.
 | TCP server→client banners never reached the client | **PASS** |
 | v6 selector batch validates with `nft -j -c` (`ip6 daddr/saddr`, family-agnostic reply rule) | **PASS** |
 | Scope applied clean: `desired == applied`, `last_error: None`, `inline_counters` live | **PASS** |
+| IPv6 + OBSERVE refused with `capture_unavailable_for_family` (kernel capture is IPv4-only; added after review) | **PASS** (unit) |
+| IPv6 capture / flows / mirror for an INLINE v6 service | **NOT SUPPORTED** — kernel classifier emits IPv4 only; enforcement is unaffected, telemetry stays IPv4-only |
 | docker `-p` v6 publishing (daemon ip6tables DNAT) | **NOT RUN** — docker's v6 port-publish needs daemon-side ip6tables configuration outside this change; host-bound v6 covers the selector semantics |
 | Global-unicast / routed v6 from a real external host | **NOT RUN** — no routed v6 in the lab; the netns vantage exercises the same hooks |
 

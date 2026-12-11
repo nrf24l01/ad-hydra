@@ -204,8 +204,11 @@ catch this.
 - Egress `bpf_skb_load_bytes_relative` is linear-only; nonlinear/GSO egress
   payload reads can fail. This is already outside the claimed scope (GSO not
   claimed) and must be measured on team1.
-- Not supported/not claimed by this unit: IPv6 capture (kernel emits IPv4 only;
-  the Guard config rejects IPv6), multiple VLAN tags, fragments, non-TCP/UDP,
+- Not supported/not claimed by this unit: IPv6 **capture** (kernel emits IPv4
+  only; as of DECISIONS059 the Guard config accepts IPv6 for INLINE
+  enforcement — whose nft selectors are family-independent — but still refuses
+  IPv6 OBSERVE with `capture_unavailable_for_family`, so no IPv6 service is
+  ever silently blind), multiple VLAN tags, fragments, non-TCP/UDP,
   Docker/bridge/DNAT, multiple NICs, loopback, STRICT_RESPONSE/SHADOW/FAST
   decision paths, mirroring. No protocol/parser behavior is in the kernel.
 

@@ -717,29 +717,43 @@ fn udp_engine() -> InlineEngine {
 #[test]
 fn probe_udp_c2s_marker_dropped() {
     let mut engine = udp_engine();
+    let payload = b"py DROPMARKER555\n";
     let packet = QueuedPacket {
         ticket: 1,
         queue_num: 100,
-        skb: udp_skb("10.58.57.1", 34567, 49422, b"py DROPMARKER555\n"),
-        original_len: 20 + 8 + 17,
+        skb: udp_skb("10.58.57.1", 34567, 49422, payload),
+        original_len: (20 + 8 + payload.len()) as u32,
         gso: false,
     };
     assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["incomplete_deny"], 0);
+    assert_eq!(counters["dropped"], 1);
 }
 
 #[test]
 fn probe_udp_s2c_marker_dropped() {
     let mut engine = udp_engine();
     // Reply-direction: container 172.17.0.5:49423 -> client 10.58.57.0:34567,
-    // queued on the reply queue (queue identity decides the direction).
+    // queued on the reply queue (queue identity decides the direction). The
+    // length must match the skb exactly: a shorter-than-claimed packet is
+    // typed incomplete and would take the on_incomplete path instead of the
+    // regex deciding (review finding on the v6 delivery).
+    let payload = b"DROPMARKER888-iso-mark-1\n";
     let packet = QueuedPacket {
         ticket: 2,
         queue_num: 101,
-        skb: udp_skb("10.58.57.0", 49423, 34567, b"DROPMARKER888-iso-mark-1\n"),
-        original_len: 20 + 8 + 26,
+        skb: udp_skb("10.58.57.0", 49423, 34567, payload),
+        original_len: (20 + 8 + payload.len()) as u32,
         gso: false,
     };
     assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(
+        counters["incomplete_deny"], 0,
+        "must drop via the regex, not on_incomplete"
+    );
+    assert_eq!(counters["dropped"], 1);
 }
 
 // --- IPv6: selector rendering and engine verdicts must be family-agnostic ---
@@ -854,27 +868,39 @@ fn ipv6_scope_renders_ip6_payload_selectors_in_both_chains() {
 #[test]
 fn probe_udp6_c2s_marker_dropped() {
     let mut engine = udp6_engine("fd00::10");
+    let payload = b"py DROPMARKER555\n";
     let packet = QueuedPacket {
         ticket: 1,
         queue_num: 100,
-        skb: udp6_skb("fd00::10", 34567, 49422, b"py DROPMARKER555\n"),
-        original_len: 40 + 8 + 17,
+        skb: udp6_skb("fd00::10", 34567, 49422, payload),
+        original_len: (40 + 8 + payload.len()) as u32,
         gso: false,
     };
     assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["incomplete_deny"], 0);
+    assert_eq!(counters["dropped"], 1);
 }
 
 #[test]
 fn probe_udp6_s2c_marker_dropped() {
     let mut engine = udp6_engine("fd00::10");
     // Reply-direction on queue identity: the envelope's addresses are the
-    // service and the client, attributed without address matching.
+    // service and the client, attributed without address matching. Exact
+    // lengths so the regex decides, not the incomplete path.
+    let payload = b"DROPMARKER888-iso-mark-1\n";
     let packet = QueuedPacket {
         ticket: 2,
         queue_num: 101,
-        skb: udp6_skb("2001:db8::20", 49423, 34567, b"DROPMARKER888-iso-mark-1\n"),
-        original_len: 40 + 8 + 26,
+        skb: udp6_skb("2001:db8::20", 49423, 34567, payload),
+        original_len: (40 + 8 + payload.len()) as u32,
         gso: false,
     };
     assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(
+        counters["incomplete_deny"], 0,
+        "must drop via the regex, not on_incomplete"
+    );
+    assert_eq!(counters["dropped"], 1);
 }

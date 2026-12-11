@@ -132,11 +132,18 @@ absent Guard is "not installed", never a fabricated connected backend.
 
 The real path is `Backend::validate()` → `GuardBackend::validate()` in `crates/hydra-domain/src/backend.rs`, plus `ServiceSnapshot::validate()` →
 `validate_guard_service()` in `crates/hydra-domain/src/lib.rs`; those already reject empty names, unspecified/multicast addresses, port `0`, missing/unavailable
-modes and duplicate Guard scope. M2 **extends the same function** (no parallel validator) with typed codes: `IpAddr::V6` → `unsupported_address_family`;
-`is_loopback()` → `unsupported_topology_loopback`; `is_link_local()`/`is_broadcast()` → `unsupported_address`; `interfaces.len() != 1` →
+modes and duplicate Guard scope. M2 **extends the same function** (no parallel validator) with typed codes: `is_loopback()` → `unsupported_topology_loopback`;
+`is_link_local()`/`is_broadcast()` → `unsupported_address`; `interfaces.len() != 1` →
 `unsupported_topology_interfaces` (`MAX_GUARD_INTERFACES = 8` stays the future bound); unknown `inspection_mode` → `unsupported_mode`. Guard re-runs it before
 attach, returns `ApplyResult{applied:false, error_code}` and never widens scope. Tests: one per refusal plus the accepted single-veth IPv4 shape, through the
 production function.
+
+> **Superseded (2026-12-11, DECISIONS059):** the planned `IpAddr::V6` →
+> `unsupported_address_family` refusal was implemented the other way — IPv6
+> unicast endpoints are accepted for INLINE enforcement (the nft selectors and
+> the kernel scope ABI are family-aware), while IPv6 OBSERVE is refused with
+> `capture_unavailable_for_family` because the kernel capture classifier emits
+> IPv4 frames only. The remaining codes are unchanged.
 
 ## 9. Smallest runnable slice, acceptance, and non-overlapping task split
 

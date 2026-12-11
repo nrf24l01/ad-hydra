@@ -11,7 +11,15 @@ Recon showed the v6 path largely exists:
   and the conntrack reply rule is family-agnostic (`inet` table, `meta l4proto`,
   `ct original proto-dst`).
 - The queue envelope parser parses IPv6 (`parse_ipv6`).
-- The eBPF classify path already handles `0x86dd` frames; scope words round-trip v6.
+- The kernel scope ABI round-trips v6 (`hydra-ebpf-common::scope`).
+
+**Corrected during review:** the original recon claimed "the eBPF classify path
+already handles `0x86dd` frames" — false; the kernel classifier answers IPv6
+with `NotIpv4` (ambient, never capture loss). Consequence adopted: IPv6 is
+enabled for **INLINE only** (whose enforcement runs through nft, not the
+classifier); IPv6 OBSERVE is refused with `capture_unavailable_for_family`
+instead of silently observing nothing. Inline v6 flow telemetry/mirroring
+remain IPv4-only until the classifier emits v6 frames.
 
 The only blockers are two validation gates in `config/scope.rs` that reject
 `is_ipv6()` outright.

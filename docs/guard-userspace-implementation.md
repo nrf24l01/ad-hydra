@@ -45,7 +45,7 @@ no migration and never imports `hydra-core` or `hydra-proxy`.
 | Area | Behaviour | Evidence |
 |---|---|---|
 | Config | TOML+JSON, unknown keys rejected, every bound validated, checked-in example parsed by a test | `config::tests::*` |
-| Topology | one IPv4 unicast service on one interface, OBSERVE; loopback/IPv6/link-local/broadcast/multicast/multi-interface refused with typed codes | `config::scope::tests::*` |
+| Topology | one unicast service on one interface: IPv4 OBSERVE or INLINE, IPv6 INLINE only (kernel capture is IPv4-only); loopback/link-local/broadcast/multicast/v4-embedded/IPv6-OBSERVE/multi-interface refused with typed codes | `config::scope::tests::*` |
 | Modes | `observe` accepted; `shadow`/`fast`/`strict_response`/unspecified refused, never downgraded | `inspection::tests::*`, `grpc::snapshot::tests::*` |
 | Flow identity | deterministic UUIDv5 over instance+epoch+tuple+generation; stable on replay | `state::ids::tests::*` |
 | Flow tracking | SYN start, retransmit ignore, overlap trim, bounded out-of-order (32/64 KiB), proven gap loss, FIN/RST close, idle expiry, tuple reuse → new generation, 256-flow bound | `flows::tests::*` |
