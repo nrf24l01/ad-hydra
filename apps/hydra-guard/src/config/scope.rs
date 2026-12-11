@@ -112,17 +112,17 @@ impl ScopePlan {
                     "persisted service ports must be non-empty and non-zero",
                 ));
             }
-            if service.local_address.is_ipv6()
-                || service.local_address.is_loopback()
+            if service.local_address.is_loopback()
                 || service.local_address.is_unspecified()
                 || service.local_address.is_multicast()
                 || is_link_local(service.local_address)
                 || is_broadcast(service.local_address)
+                || is_v4_mapped(service.local_address)
             {
                 return Err(ScopeRejection::new(
                     "unsupported_address",
                     format!(
-                        "persisted address {} is not a supported unicast IPv4 endpoint",
+                        "persisted address {} is not a supported unicast IPv4 or IPv6 endpoint",
                         service.local_address
                     ),
                 ));
@@ -318,12 +318,6 @@ pub fn validate_scope(
             ));
         }
         let address = guard.local_addresses[0];
-        if address.is_ipv6() {
-            return Err(ScopeRejection::new(
-                "unsupported_address_family",
-                format!("service {} uses IPv6; only IPv4 is supported", service.id),
-            ));
-        }
         if address.is_loopback() {
             return Err(ScopeRejection::new(
                 "unsupported_topology_loopback",
@@ -337,6 +331,7 @@ pub fn validate_scope(
             || address.is_multicast()
             || is_link_local(address)
             || is_broadcast(address)
+            || is_v4_mapped(address)
         {
             return Err(ScopeRejection::new(
                 "unsupported_address",
@@ -397,6 +392,16 @@ fn is_broadcast(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => v4.is_broadcast(),
         IpAddr::V6(_) => false,
+    }
+}
+
+/// An IPv4-mapped IPv6 address (`::ffff:0:0/96`) never matches an `ip6`
+/// payload selector on the wire — IPv4 packets arrive as `ip` — so a scope
+/// with such an address would silently never fire.
+fn is_v4_mapped(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
     }
 }
 
@@ -481,9 +486,64 @@ mod tests {
     }
 
     #[test]
+    fn accepts_unicast_ipv6_endpoints() {
+        for address in [
+            IpAddr::V6("2001:db8::10".parse().unwrap()),
+            IpAddr::V6("fd00::10".parse().unwrap()),
+        ] {
+            let mut service = guard_service();
+            service.backend = Backend::Guard(GuardBackend {
+                interfaces: vec!["lab0".into()],
+                local_addresses: vec![address],
+                service_ports: vec![21080],
+                inspection_mode: Some(InspectionMode::Observe),
+                on_unavailable: Default::default(),
+            });
+            let plan = validate_scope(&snapshot(service), false).unwrap();
+            assert_eq!(plan.services.len(), 1);
+            assert_eq!(plan.services[0].local_address, address);
+        }
+    }
+
+    #[test]
+    fn refuses_ipv6_quality_violations() {
+        for address in [
+            // loopback
+            IpAddr::V6("::1".parse().unwrap()),
+            // unspecified
+            IpAddr::V6("::".parse().unwrap()),
+            // multicast
+            IpAddr::V6("ff02::1".parse().unwrap()),
+            // link-local
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            // v4-mapped: `ip6` selectors never match IPv4 packets, so such a
+            // scope would silently never fire
+            IpAddr::V6("::ffff:10.0.0.1".parse().unwrap()),
+        ] {
+            let mut service = guard_service();
+            service.backend = Backend::Guard(GuardBackend {
+                interfaces: vec!["lab0".into()],
+                local_addresses: vec![address],
+                service_ports: vec![21080],
+                inspection_mode: Some(InspectionMode::Observe),
+                on_unavailable: Default::default(),
+            });
+            let error = validate_scope(&snapshot(service), false).unwrap_err();
+            // `::1` (and v4 loopback) hit the dedicated loopback gate before
+            // the general unicast-quality check; everything else lands on
+            // `unsupported_address`.
+            let expected = if address.is_loopback() {
+                "unsupported_topology_loopback"
+            } else {
+                "unsupported_address"
+            };
+            assert_eq!(error.code, expected, "{address}: {error:?}");
+        }
+    }
+
+    #[test]
     fn refuses_ipv6_loopback_and_non_unicast() {
         for address in [
-            IpAddr::V6("2001:db8::1".parse().unwrap()),
             IpAddr::V4("127.0.0.1".parse().unwrap()),
             IpAddr::V4("0.0.0.0".parse().unwrap()),
             IpAddr::V4("224.0.0.1".parse().unwrap()),
