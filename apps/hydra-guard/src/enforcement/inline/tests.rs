@@ -237,12 +237,15 @@ fn a_selector_plan_queues_prerouting_and_output_with_two_direction_queues() {
     };
     assert_eq!(priority("prerouting"), -110);
     assert_eq!(priority("output"), 10);
-    // The reply rule keys on conntrack, not on any container address.
+    // The reply rule keys on conntrack, not on any container address. nft
+    // JSON encodes the original-tuple port as `{"key": "proto-dst", "dir":
+    // "original"}` — the CLI spelling `ct original proto-dst` is rejected by
+    // the JSON parser (nftables 1.0.9).
     let reply = &rules[1];
     let reply_text = serde_json::to_string(reply).unwrap();
-    assert!(reply_text.contains("dnat"), "{reply:#?}");
-    assert!(reply_text.contains("reply"), "{reply:#?}");
-    assert!(reply_text.contains("original proto-dst"), "{reply:#?}");
+    assert!(reply_text.contains("\"dnat\""), "{reply:#?}");
+    assert!(reply_text.contains("\"reply\""), "{reply:#?}");
+    assert!(reply_text.contains("proto-dst"), "{reply:#?}");
     // The table is the owned one and nothing else.
     assert_eq!(plan.table_name(), "hydra_inline_inst1");
     assert!(

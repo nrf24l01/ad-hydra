@@ -255,7 +255,7 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
                         json!({
                             "match": {
                                 "op": "==",
-                                "left": {"ct": {"key": "original proto-dst"}},
+                                "left": {"ct": {"key": "proto-dst", "dir": "original"}},
                                 "right": {"set": ports},
                             }
                         }),
