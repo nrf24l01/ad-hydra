@@ -1593,3 +1593,63 @@ reused.
   `942d7c6` in a detached worktree (same test, same assertion) versus **1 of 4**
   with this change. It is a pre-existing timing flake in WebSocket pause/resume,
   not a regression from forwarding, and it is not fixed here.
+
+## 054 — Guard defensive capture + content filtering delivery: INLINE semantics, checker-store deviation, NOT RUN disclosures (2026-12-10)
+
+Delivers the approved plan
+[`docs/superpowers/plans/2026-12-10-guard-capture-filtering.md`](superpowers/plans/2026-12-10-guard-capture-filtering.md)
+(Tasks 1–10) for authorized A/D CTF use. Commits in order: `42d8216` (domain
+inspection model + guard ABI v2 capture), `85ef935`, `1d8a31d` (stream-window
+accumulation), `b1a0190` (per-direction stream window), `cff638c` (NFQUEUE
+INLINE enforcement, Task 6), `5ca283d` (shared `hydra-request-checkers` crate +
+guard python continuation, Task 7), `606d673` (Core Traffic Explorer
+integration, Task 8), `7b619fd` (frontend, Task 9), `1de0288` (operator lab,
+Task 10). SPEC §15 gains the INLINE wording; the audit doc gains a delivery
+status note; REPOSITORY_STRUCTURE.md names the inline module.
+
+- **NFQUEUE approval (user, 2026-12-09/10):** "NFQUEUE explicitly in scope;
+  no additional backends" means no new standalone data-plane
+  architectures/processes — INLINE stays inside `hydra-guard`. Implementation:
+  `apps/hydra-guard/src/enforcement/inline/` behind the `inline` cargo feature,
+  an owned `hydra_inline_<instance>` nft table, lease-counter installation with
+  a 3 s TTL/500 ms refresh and a read-tolerant steal check, single blocking
+  verdict worker, GSO on, non-blocking queue, idempotent teardown, honest
+  `kernel_overflow` counting (fail-open-on-full deliberately left off).
+  Kernel decisions apply only to later packets; split TCP messages may pass;
+  previously delivered bytes are never recalled. The UI shows the
+  packet-vs-message guarantee beside INLINE rules, and `drop_packet` is
+  offered only for guard-inline services.
+- **Deviation — guard-local python program store:** plan Task 7 anticipated
+  distributing checker programs to Guard over RPC. Implemented instead: Guard
+  resolves `filter_type: python` rules to `<program_root>/<rule_id>.py` from a
+  guard-local store (`[capture.python] program_root`), because no Core→Guard
+  program distribution RPC exists and adding one was out of this delivery's
+  scope. The `hydra-request-checkers` crate reuses the exact proxy
+  `worker.py` (verbatim `include_str!`), the exact bwrap sandbox invocation
+  and length-prefixed IPC, so the checker contract is one implementation used
+  by both planes. Distribution stays a future change, not silently promised.
+- **Local-test authorization (dated, narrow):** the operator authorized a
+  local synthetic fixture *lab harness* (`tests/operator/guard-filtering/`)
+  to be *written and committed*, not executed: the dated restriction in
+  `docs/multi-backend-progress.md` §1 still forbids starting Hydra or capture
+  fixtures on the dev host, so the harness runs team1-only and every scenario
+  is recorded NOT RUN in `docs/guard-live-lab-check.md`. Pure config-render
+  and parser smoke checks of the harness were run locally and involve no
+  Hydra process.
+- **Contracts:** `proxy.proto` gains additive `CaptureMessage.inspection_hits`
+  (field 36) + `InspectionHit`; `guard.proto` keeps reusing the canonical
+  shapes; `openapi.yaml` regenerated (inspection-mode enum gains `inline`);
+  frontend generated types refreshed. Proxy protobuf descriptors and field
+  numbers 1–35 unchanged.
+- **What is NOT claimed:** no live NFQUEUE scenario has passed anywhere yet
+  (root-required; team1-only). The `kernel_overflow` counter is implemented
+  and counted but not observable via `GET /system/guard` (GuardStatus carries
+  rule counters only) — a known wire-contract gap for a future change, stated
+  in the harness report rather than faked. `measure.py` results do not exist
+  yet; no p50/p99/RSS/CPU number may be quoted from this delivery.
+- **Verification:** workspace `cargo test` 1605 passed / 0 failed (Task 8),
+  bun 355 tests pass (Task 9), `scripts/check-contracts.sh` OK,
+  `scripts/check-architecture.py` OK with the `hydra-request-checkers` edges,
+  harness python compiles + `sh -n` clean. Pre-existing clippy baseline
+  unchanged (`missing [lints]` in hydra-protocol-sdk/runtime, clamp warning in
+  hydra-ebpf-common). Live privileged verification: **NOT RUN** — never PASS.
