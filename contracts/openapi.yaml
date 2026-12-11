@@ -3949,6 +3949,9 @@ components:
       - desired_revision
       - applied_revision
       - supported_inspection_modes
+      - applied_rules_revision
+      - rule_hits
+      - rule_unknown
       - kernel_available
       - build_version
       - active_flows
@@ -3964,6 +3967,16 @@ components:
           type: integer
           format: int64
           description: The revision the Guard itself last reported applying. Never derived from `desired` here.
+          minimum: 0
+        applied_rules_revision:
+          type: integer
+          format: int64
+          description: |-
+            Bounded cumulative per-rule counters as last reported by Guard. `rule_hits`
+            counts applied-rule evaluation hits (an enforcement action or recorded
+            evaluation, per the Guard's own counting); `rule_unknown` counts checker
+            timeouts/unavailable outcomes that fell back per policy. Both are bounded by
+            active rule membership and are measurements, never enforcement state.
           minimum: 0
         build_version:
           type: string
@@ -4004,6 +4017,22 @@ components:
           type: integer
           format: int64
           minimum: 0
+        rule_hits:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
+        rule_unknown:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
         supported_inspection_modes:
           type: array
           items:
