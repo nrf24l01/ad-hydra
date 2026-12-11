@@ -165,6 +165,32 @@ impl PythonPool {
     }
 }
 
+/// A pool handle plus the runtime handle needed to run its async `check`
+/// from a plain (non-runtime) thread. The INLINE worker is a std thread, so
+/// the blocking call needs the runtime captured where the pool is attached.
+///
+/// Caller contract: `check_blocking` must never be called from a thread that
+/// is *inside* the captured runtime (it would panic, not deadlock); the
+/// inline worker thread and sync tests are plain threads, which is the
+/// intended call site.
+#[derive(Clone)]
+pub struct PythonChecker {
+    pub pool: Arc<PythonPool>,
+    pub handle: Option<tokio::runtime::Handle>,
+}
+
+impl PythonChecker {
+    /// Run one check to completion, bounded by the pool's per-check deadline.
+    /// A missing runtime handle means the pool cannot be reached for blocking
+    /// calls at all — a typed `Unknown("no_pool")`, never a silent skip.
+    pub fn check_blocking(&self, rule_id: &str, payload: &[u8]) -> PythonOutcome {
+        match &self.handle {
+            Some(handle) => handle.block_on(self.pool.check(rule_id, payload)),
+            None => PythonOutcome::Unknown("no_pool"),
+        }
+    }
+}
+
 /// Ensure the program root is a private directory owned by this process.
 pub fn prepare_program_root(root: &Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -266,5 +292,83 @@ mod tests {
         assert!(base(0).validate().is_err());
         assert!(base(1001).validate().is_err());
         assert!(base(20).validate().is_ok());
+    }
+
+    #[test]
+    fn check_blocking_without_a_runtime_handle_is_unknown_no_pool() {
+        let root = std::env::temp_dir().join(format!("hydra-py-nb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let checker = PythonChecker {
+            pool: Arc::new(pool(&root)),
+            handle: None,
+        };
+        // The caller contract is "never call from a runtime worker thread";
+        // a missing handle means the pool is unreachable for blocking calls,
+        // which is a typed unknown, not a silent skip.
+        assert_eq!(
+            checker.check_blocking("absent-rule", b"x"),
+            PythonOutcome::Unknown("no_pool")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_blocking_runs_the_program_off_the_calling_thread() {
+        if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+            eprintln!("Skipping: sandbox unavailable.");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("hydra-py-blk-{}", uuid::Uuid::new_v4()));
+        prepare_program_root(&root).unwrap();
+        std::fs::write(
+            root.join("flag-rule.py"),
+            "def check(request):\n    return b'FLAGAB12CD99' in request\n",
+        )
+        .unwrap();
+        // Production shape: the guard runs a multi-thread runtime for the
+        // whole process lifetime; the pool's worker tasks are driven there
+        // while the inline worker thread blocks on the handle.
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let handle = runtime.handle().clone();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let keeper = std::thread::spawn({
+            let handle = handle.clone();
+            move || {
+                handle.block_on(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = shutdown_rx.recv();
+                    })
+                    .await
+                    .ok();
+                });
+            }
+        });
+        let checker = PythonChecker {
+            pool: Arc::new(pool(&root)),
+            handle: Some(handle),
+        };
+        // The inline worker is a plain std thread; mirror that here.
+        let results = std::thread::spawn(move || {
+            [
+                checker.check_blocking("flag-rule", b"prefix FLAGAB12CD99 suffix"),
+                checker.check_blocking("flag-rule", b"nothing here"),
+                checker.check_blocking("absent-rule", b"x"),
+            ]
+        })
+        .join()
+        .unwrap();
+        // Release the keeper, let it exit block_on, then retire the runtime.
+        drop(shutdown_tx);
+        keeper.join().unwrap();
+        assert_eq!(results[0], PythonOutcome::Match);
+        assert_eq!(results[1], PythonOutcome::NoMatch);
+        assert_eq!(results[2], PythonOutcome::Unknown("no_program"));
+        std::fs::remove_dir_all(root).unwrap();
+        drop(runtime);
     }
 }

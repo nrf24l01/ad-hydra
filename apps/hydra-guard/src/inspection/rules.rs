@@ -44,10 +44,10 @@ pub struct RuleCoordinator {
     /// Bumped on every applied snapshot; python check tasks compare against
     /// it before recording so a replaced snapshot never receives stale counts.
     generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Bounded python checker pool for `filter_type: python` rules. `None`
-    /// disables execution: python rules then evaluate to Unknown (counted per
-    /// rule), never silently skipped.
-    python: std::sync::Mutex<Option<Arc<crate::inspection::python::PythonPool>>>,
+    /// Bounded python checker pool handle for `filter_type: python` rules.
+    /// `None` disables execution: python rules then evaluate to Unknown
+    /// (counted per rule), never silently skipped.
+    python: std::sync::Mutex<Option<crate::inspection::python::PythonChecker>>,
 }
 
 impl RuleCoordinator {
@@ -60,9 +60,23 @@ impl RuleCoordinator {
         }
     }
 
-    /// Attach the python checker pool. Idempotent; the last pool wins.
+    /// Attach the python checker pool. Idempotent; the last pool wins. The
+    /// runtime handle is captured here — the call site runs inside the
+    /// runtime (`main.rs` blocks on the whole app), so the INLINE worker's
+    /// plain thread can later run checks to completion via `block_on`.
     pub fn set_python_pool(&self, pool: Arc<crate::inspection::python::PythonPool>) {
-        *self.python.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+        let handle = tokio::runtime::Handle::try_current().ok();
+        *self.python.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(crate::inspection::python::PythonChecker { pool, handle });
+    }
+
+    /// A clonable blocking-checker handle for the INLINE packet path. `None`
+    /// means no pool was configured: python rules stay counted unknowns.
+    pub fn python_checker(&self) -> Option<crate::inspection::python::PythonChecker> {
+        self.python
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Publish an already-compiled snapshot (tests and the inline engine
@@ -199,7 +213,8 @@ impl RuleCoordinator {
             .python
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .as_ref()
+            .map(|checker| Arc::clone(&checker.pool));
         let generation = Arc::clone(&self.generation);
         let spawn_generation = generation.load(std::sync::atomic::Ordering::Relaxed);
         let stats = Arc::clone(&self.stats);
@@ -487,6 +502,44 @@ mod tests {
         let (hits, unknown) = coordinator.stats().to_maps();
         assert_eq!(hits.get("flag-rule"), Some(&1));
         assert_eq!(unknown.get("flag-rule"), None, "{unknown:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The INLINE worker reaches the pool through `python_checker`, which
+    /// must carry the runtime handle captured at attach time so its blocking
+    /// checks run on the plain worker thread.
+    #[test]
+    fn python_checker_is_none_without_a_pool_and_captures_the_runtime_handle() {
+        let coordinator = RuleCoordinator::new();
+        assert!(coordinator.python_checker().is_none());
+        let root = std::env::temp_dir().join(format!("hydra-rules-ck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let checker = runtime.block_on(async {
+            coordinator.set_python_pool(Arc::new(
+                crate::inspection::python::PythonPool::new(
+                    crate::inspection::python::PythonPoolConfig {
+                        program_root: root.clone(),
+                        deadline_ms: 500,
+                    },
+                )
+                .unwrap(),
+            ));
+            coordinator.python_checker().expect("checker attached")
+        });
+        // A missing program is a typed unknown through the blocking path —
+        // proving the handle is usable from a plain (non-runtime) thread.
+        let outcome = std::thread::spawn(move || checker.check_blocking("absent-rule", b"x"))
+            .join()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::inspection::python::PythonOutcome::Unknown("no_program")
+        );
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         std::fs::remove_dir_all(root).unwrap();
     }
 
