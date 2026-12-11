@@ -114,14 +114,17 @@ if [[ "$mode" == install ]]; then
     command -v "$command" >/dev/null || missing=true
   done
   if command -v python3 >/dev/null && ! python3 -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")' >/dev/null 2>&1; then missing=true; fi
+  if command -v nft >/dev/null; then :; else missing=true; fi
   if [[ "$missing" == true ]]; then
     if command -v apt-get >/dev/null; then
       apt-get update
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 bubblewrap libseccomp2 curl openssl ca-certificates passwd util-linux
+      # nft is required by the Guard INLINE enforcement path: without it the
+      # NFQUEUE selectors cannot be installed and enforced services fail.
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 bubblewrap libseccomp2 curl openssl ca-certificates passwd util-linux nftables
     elif command -v dnf >/dev/null; then
-      dnf install -y python3 bubblewrap libseccomp curl openssl ca-certificates shadow-utils util-linux
+      dnf install -y python3 bubblewrap libseccomp curl openssl ca-certificates shadow-utils util-linux nftables
     else
-      echo 'Install python3, bubblewrap, libseccomp, curl, openssl, ca-certificates and shadow/util-linux tools first.' >&2; exit 1
+      echo 'Install python3, bubblewrap, libseccomp, curl, openssl, ca-certificates, nftables and shadow/util-linux tools first.' >&2; exit 1
     fi
   fi
 fi
@@ -578,6 +581,12 @@ def guard_config(core_uid):
         "\n"
         "[capture]\n"
         'spool_path="/var/lib/hydra-guard/spool"\n'
+        "\n"
+        "# INLINE enforcement on by default so an enforced service works the\n"
+        "# moment the install finishes; the guard unit runs as root and the\n"
+        "# queue/nft state is created per activation, never globally.\n"
+        "[inline]\n"
+        "enabled=true\n"
     )
 PROXY_UNIT='''[Unit]
 Description=Hydra TCP/UDP data plane
@@ -713,6 +722,14 @@ def install(bundle,directory):
         if guard_in_bundle:
             write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
             write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
+            # A guard bundle that cannot capture is an install that finishes
+            # without a working data plane. Verify the shipped binary before
+            # enabling it: --check prints its build capabilities first, then
+            # validates the config (which enables inline enforcement).
+            check=run('/usr/local/bin/hydra-guard','--check','--config',str(ROOT/'guard.toml'),check=False)
+            report('guard capabilities: '+(check.stdout.strip() or 'unreported'))
+            require('kernel_capture=True' in check.stdout,'Guard bundle lacks kernel capture support (rebuild with the kernel feature)')
+            require('inline_enforcement=True' in check.stdout and check.returncode==0,'Guard bundle/config cannot enforce INLINE (rebuild with the inline feature)')
         users=0
         if database.exists():
             with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True) as connection:
