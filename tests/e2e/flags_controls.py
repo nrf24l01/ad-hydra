@@ -22,7 +22,7 @@ class FlagControls(unittest.TestCase):
             origin = 'https://localhost:' + str(port())
             address = origin.rsplit(':', 1)[1]
             operations = root / 'operations.json'
-            operations.write_text(json.dumps({'execution_mode':'host', 'host_runtime':{'uv':uv,'work_dir':str(root/'runtime')},'flag_pattern':r'FLAG\{[^}]+\}'}))
+            operations.write_text(json.dumps({'host_runtime':{'uv':uv,'work_dir':str(root/'runtime')},'flag_pattern':r'FLAG\{[^}]+\}'}))
             operations.chmod(0o600)
             (root/'proxy.json').write_text(json.dumps({'socket':str(root/'proxy.sock'),'state_file':str(root/'snapshot.json')}))
             args=[str(BIN/'hydra-core'),'--database',str(root/'db'),'--key',str(root/'key'),'--socket',str(root/'proxy.sock')]
