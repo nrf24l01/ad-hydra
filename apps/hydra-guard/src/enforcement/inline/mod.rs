@@ -106,6 +106,12 @@ pub struct InlineCounters {
     pub unavailable_allow: AtomicU64,
     pub incomplete_deny: AtomicU64,
     pub incomplete_allow: AtomicU64,
+    /// Packets released fail-open because a governing python rule's checker
+    /// answered Unknown and the rule's `on_error` is allow. Never silent.
+    pub checker_fail_allow: AtomicU64,
+    /// Packets dropped fail-closed because a governing python rule's checker
+    /// answered Unknown and the rule's `on_error` is deny.
+    pub checker_fail_deny: AtomicU64,
     pub dropped: AtomicU64,
     pub accepted: AtomicU64,
     pub submitted: AtomicU64,
@@ -139,6 +145,14 @@ impl InlineCounters {
             (
                 "incomplete_allow",
                 self.incomplete_allow.load(Ordering::Relaxed),
+            ),
+            (
+                "checker_fail_allow",
+                self.checker_fail_allow.load(Ordering::Relaxed),
+            ),
+            (
+                "checker_fail_deny",
+                self.checker_fail_deny.load(Ordering::Relaxed),
             ),
             ("dropped", self.dropped.load(Ordering::Relaxed)),
             ("accepted", self.accepted.load(Ordering::Relaxed)),
@@ -307,12 +321,87 @@ impl InlineEngine {
                 stats.hit(&hit.rule_id);
             }
         }
-        match evaluation.action {
-            Some(hydra_domain::Action::DropPacket) if evaluation.hits.iter().any(|h| h.blocked) => {
-                InlineVerdict::Drop
-            }
-            _ => InlineVerdict::Accept,
+        if let Some(hydra_domain::Action::DropPacket) = evaluation.action
+            && evaluation.hits.iter().any(|h| h.blocked)
+        {
+            return InlineVerdict::Drop;
         }
+        if evaluation.action.is_some() {
+            // A terminal regex decision (explicit allow, or a drop action the
+            // packet path cannot enforce) ends evaluation: python rules run
+            // only when no regex rule decided, preserving precedence.
+            return InlineVerdict::Accept;
+        }
+        self.decide_python(&snapshot, &context)
+    }
+
+    /// Decide by the snapshot's python rules when the pure engine made no
+    /// terminal decision. Blocking by design: the worker thread is held for
+    /// at most `governing rules × pool deadline`; packets arriving meanwhile
+    /// wait in the kernel queue, whose length is bounded and whose overflow
+    /// is counted (`kernel_overflow`).
+    ///
+    /// A checker Match maps onto the rule's action exactly like a regex hit;
+    /// NoMatch continues to the next rule; any Unknown (timeout, missing
+    /// program, pool unavailable, spawn failure) applies that rule's
+    /// `inspection.on_error` disposition and is always counted — a fail-open
+    /// release is never silent.
+    fn decide_python(
+        &self,
+        snapshot: &hydra_filter_engine::CompiledSnapshot,
+        context: &hydra_domain::EvaluationContext<'_>,
+    ) -> InlineVerdict {
+        let rule_ids = snapshot.python_rule_ids_for(context.service_id, &context.transport);
+        if rule_ids.is_empty() {
+            return InlineVerdict::Accept;
+        }
+        let payload = match context.fields.get("raw.bytes") {
+            Some(hydra_domain::FieldValue::Bytes(bytes)) => bytes.as_slice(),
+            _ => return InlineVerdict::Accept,
+        };
+        let stats = self.rules.as_ref().map(|rules| rules.stats());
+        // A missing coordinator or pool is the capture path's `no_pool`
+        // unknown; the first governing rule's disposition still decides and
+        // counts, so a disabled pool never silently skips rules.
+        let checker = self.rules.as_ref().and_then(|rules| rules.python_checker());
+        for rule_id in rule_ids {
+            let outcome = match checker.as_ref() {
+                Some(checker) => checker.check_blocking(rule_id, payload),
+                None => crate::inspection::python::PythonOutcome::Unknown("no_pool"),
+            };
+            match outcome {
+                crate::inspection::python::PythonOutcome::Match => {
+                    if let Some(stats) = stats.as_ref() {
+                        stats.hit(rule_id);
+                    }
+                    // First match decides, identical to the regex mapping.
+                    return match snapshot.rule_action(rule_id) {
+                        Some(hydra_domain::Action::DropPacket) => InlineVerdict::Drop,
+                        _ => InlineVerdict::Accept,
+                    };
+                }
+                crate::inspection::python::PythonOutcome::NoMatch => {}
+                crate::inspection::python::PythonOutcome::Unknown(reason) => {
+                    if let Some(stats) = stats.as_ref() {
+                        stats.unknown(&format!("{rule_id}:{reason}"));
+                    }
+                    let deny = snapshot.rule_inspection(rule_id).is_some_and(|spec| {
+                        spec.on_error == hydra_domain::InspectionFallback::Deny
+                    });
+                    if deny {
+                        self.counters
+                            .checker_fail_deny
+                            .fetch_add(1, Ordering::Relaxed);
+                        return InlineVerdict::Drop;
+                    }
+                    self.counters
+                        .checker_fail_allow
+                        .fetch_add(1, Ordering::Relaxed);
+                    return InlineVerdict::Accept;
+                }
+            }
+        }
+        InlineVerdict::Accept
     }
 
     /// Match the envelope to one INLINE scope in the client-to-service

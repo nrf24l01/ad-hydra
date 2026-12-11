@@ -113,6 +113,8 @@ impl GuardControl for Rpc {
                     admission_full: counters.get("admission_full").copied().unwrap_or(0),
                     verdict_errors: counters.get("verdict_errors").copied().unwrap_or(0),
                     queue_overflow: counters.get("kernel_overflow").copied().unwrap_or(0),
+                    checker_fail_allow: counters.get("checker_fail_allow").copied().unwrap_or(0),
+                    checker_fail_deny: counters.get("checker_fail_deny").copied().unwrap_or(0),
                 }),
             kernel_available: kernel.available,
             capture: Some(capture_status),

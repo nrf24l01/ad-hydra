@@ -149,6 +149,8 @@ pub struct InlineCountersView {
     pub admission_full: u64,
     pub verdict_errors: u64,
     pub queue_overflow: u64,
+    pub checker_fail_allow: u64,
+    pub checker_fail_deny: u64,
 }
 
 impl InlineCountersView {
@@ -164,6 +166,8 @@ impl InlineCountersView {
             admission_full: status.admission_full,
             verdict_errors: status.verdict_errors,
             queue_overflow: status.queue_overflow,
+            checker_fail_allow: status.checker_fail_allow,
+            checker_fail_deny: status.checker_fail_deny,
         }
     }
 }

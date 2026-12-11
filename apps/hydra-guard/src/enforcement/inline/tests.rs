@@ -904,3 +904,417 @@ fn probe_udp6_s2c_marker_dropped() {
     );
     assert_eq!(counters["dropped"], 1);
 }
+
+// --- Python-decided inline drop (held verdict) ---
+//
+// Python rules are skipped by the pure engine; the INLINE path consults the
+// bounded checker pool for them. A checker Match maps onto the rule's action,
+// a NoMatch continues, and any Unknown (timeout, no program, no pool, spawn
+// failure) applies the rule's `inspection.on_error` disposition and is always
+// counted: `checker_fail_allow` / `checker_fail_deny` — a fail-open is never
+// silent.
+
+const PYMARKER: &[u8] = b"PYMARKER-777";
+
+fn flag_program() -> &'static str {
+    "def check(request):\n    return b'PYMARKER-777' in request\n"
+}
+
+fn slow_program() -> &'static str {
+    "import time\ndef check(request):\n    time.sleep(1)\n    return False\n"
+}
+
+/// A python rule for the inline scope. The expression is never evaluated by
+/// the pure engine; it only has to compile.
+fn python_rule(
+    id: &str,
+    priority: u32,
+    action: hydra_domain::Action,
+    on_error: InspectionFallback,
+) -> Rule {
+    Rule {
+        id: id.into(),
+        service_id: "svc".into(),
+        additional_service_ids: vec![],
+        name: "python rule".into(),
+        description: String::new(),
+        enabled: true,
+        mode: Mode::Enforce,
+        priority,
+        expression: Expression::Predicate {
+            field: "raw.bytes".into(),
+            op: Comparison::Contains,
+            value: FieldValue::Bytes(PYMARKER.to_vec()),
+        },
+        action,
+        backend: "userspace".into(),
+        expires_at_ms: None,
+        filter_type: hydra_domain::FilterType::Python,
+        inspection: Some(InspectionSpec {
+            version: 1,
+            scope: InspectionScope::PacketPayload,
+            direction: InspectionDirection::Both,
+            on_incomplete: InspectionFallback::Allow,
+            on_error,
+            window_bytes: None,
+        }),
+    }
+}
+
+/// An allow rule whose predicate matches the marker, mirroring `drop_rule`.
+fn allow_rule() -> Rule {
+    let mut rule = drop_rule(InspectionFallback::Allow);
+    rule.id = "allow-flag".into();
+    rule.action = hydra_domain::Action::Allow;
+    if let Expression::Predicate { value, .. } = &mut rule.expression {
+        *value = FieldValue::Bytes(PYMARKER.to_vec());
+    }
+    rule
+}
+
+/// Everything a pool-backed python test must keep alive and clean up: the
+/// engine, the coordinator (for stats assertions) and the runtime keeper.
+type PyFixture = (
+    InlineEngine,
+    Arc<crate::inspection::rules::RuleCoordinator>,
+    std::sync::mpsc::Sender<()>,
+    std::path::PathBuf,
+);
+
+/// An engine over the given rules with an attached checker pool whose runtime
+/// handle is captured inside a live multi-thread runtime — the production
+/// shape (the app's runtime lives for the whole process; the plain-thread
+/// worker blocks on its handle). Dropping the receiver releases the keeper.
+fn py_engine(rules: Vec<Rule>, program: Option<&str>, deadline_ms: u64) -> PyFixture {
+    let root = std::env::temp_dir().join(format!("hydra-inline-py-{}", uuid::Uuid::new_v4()));
+    crate::inspection::python::prepare_program_root(&root).unwrap();
+    if let Some(source) = program {
+        // The same source serves every rule in these tests; each rule id gets
+        // its own program file, as Core's provisioning does.
+        for rule in &rules {
+            std::fs::write(root.join(format!("{}.py", rule.id)), source).unwrap();
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let coordinator = Arc::new(crate::inspection::rules::RuleCoordinator::new());
+    let pool = Arc::new(
+        crate::inspection::python::PythonPool::new(crate::inspection::python::PythonPoolConfig {
+            program_root: root.clone(),
+            deadline_ms,
+        })
+        .unwrap(),
+    );
+    // Attach from inside the runtime so the blocking-checker handle carries
+    // the runtime handle, exactly like the app's construction in app.rs.
+    runtime.block_on(async {
+        coordinator.set_python_pool(pool);
+    });
+    coordinator.apply_for_test(compile_rules(rules));
+    let engine = InlineEngine::new(
+        Box::new(FakeBackend::new()),
+        Some(Arc::clone(&coordinator)),
+        vec![inline_scope()],
+        InlineEngineConfig::from_config(&inline_config()),
+    );
+    // Keep the runtime (and its blocking-pool workers) alive until the test
+    // drops the sender: the keeper's blocking task parks on recv() until
+    // every sender is gone, then block_on returns and the runtime retires.
+    let (release_tx, keeper_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = keeper_rx.recv();
+            })
+            .await;
+        });
+    });
+    (engine, coordinator, release_tx, root)
+}
+
+/// An engine whose coordinator has NO checker pool: python rules must still
+/// produce counted verdicts via the rule's own disposition.
+fn py_engine_no_pool(
+    rules: Vec<Rule>,
+) -> (InlineEngine, Arc<crate::inspection::rules::RuleCoordinator>) {
+    let coordinator = Arc::new(crate::inspection::rules::RuleCoordinator::new());
+    coordinator.apply_for_test(compile_rules(rules));
+    let engine = InlineEngine::new(
+        Box::new(FakeBackend::new()),
+        Some(Arc::clone(&coordinator)),
+        vec![inline_scope()],
+        InlineEngineConfig::from_config(&inline_config()),
+    );
+    (engine, coordinator)
+}
+
+fn marker_packet(ticket: u32) -> QueuedPacket {
+    let mut packet = tcp_packet(PYMARKER, false, true);
+    packet.ticket = ticket;
+    packet
+}
+
+#[test]
+fn python_match_with_drop_packet_drops_and_records_the_hit() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-drop",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Allow,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    assert_eq!(engine.process_packet(marker_packet(1)), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_allow"], 0);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-drop"), Some(&1));
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_no_match_accepts_and_counts_nothing() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-drop",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    // A payload without the marker: the program says NoMatch -> Accept even
+    // though the rule's fail disposition is deny.
+    let mut packet = tcp_packet(b"benign payload bytes", false, true);
+    packet.ticket = 2;
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Accept);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-drop"), None);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_unknown_with_allow_fallback_accepts_and_counts() {
+    // No program provisioned: the pool answers Unknown("no_program") without
+    // spawning anything, so this runs everywhere.
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-drop",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Allow,
+        )],
+        None,
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(3)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["checker_fail_allow"], 1);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(
+        coordinator.stats().to_maps().1.get("py-drop:no_program"),
+        Some(&1)
+    );
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_unknown_with_deny_fallback_drops_and_counts() {
+    let (mut engine, _coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-drop",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+        )],
+        None,
+        500,
+    );
+    assert_eq!(engine.process_packet(marker_packet(4)), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_deny"], 1);
+    assert_eq!(counters["checker_fail_allow"], 0);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn regex_drop_wins_before_python_is_consulted() {
+    // A matching regex DropPacket rule decides on its own; the python rule
+    // (deny disposition, would drop too) must never even be consulted.
+    let rules = vec![
+        drop_rule(InspectionFallback::Allow),
+        python_rule(
+            "py-drop",
+            2,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+        ),
+    ];
+    let (mut engine, _coordinator) = py_engine_no_pool(rules);
+    // A payload the regex rule matches (the python predicate would not).
+    let mut packet = tcp_packet(b"xx EVILPATTERN yy", false, true);
+    packet.ticket = 5;
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(counters["checker_fail_allow"], 0);
+}
+
+#[test]
+fn python_match_with_a_non_drop_action_accepts() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-alert",
+            1,
+            hydra_domain::Action::Alert,
+            InspectionFallback::Allow,
+        )],
+        Some(flag_program()),
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(6)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    // The match is still recorded, like the capture path records it.
+    assert_eq!(coordinator.stats().to_maps().0.get("py-alert"), Some(&1));
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_rules_without_a_pool_apply_the_rule_disposition() {
+    // Allow disposition: the packet is released, but never silently.
+    let (mut engine, _) = py_engine_no_pool(vec![python_rule(
+        "py-drop",
+        1,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Allow,
+    )]);
+    assert_eq!(
+        engine.process_packet(marker_packet(7)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["checker_fail_allow"], 1);
+    // Deny disposition: fail closed.
+    let (mut engine, _) = py_engine_no_pool(vec![python_rule(
+        "py-drop",
+        1,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Deny,
+    )]);
+    assert_eq!(engine.process_packet(marker_packet(8)), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_deny"], 1);
+}
+
+#[test]
+fn regex_explicit_allow_stops_python_evaluation() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    // A matching enforce Allow rule is terminal in the pure engine; the
+    // python rule must not run afterwards (a matching program would record a
+    // hit — assert it stays unrecorded).
+    let rules = vec![
+        allow_rule(),
+        python_rule(
+            "py-drop",
+            2,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+        ),
+    ];
+    let (mut engine, coordinator, release, root) = py_engine(rules, Some(flag_program()), 500);
+    assert_eq!(
+        engine.process_packet(marker_packet(9)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["checker_fail_deny"], 0);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-drop"), None);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_timeout_is_unknown_and_takes_the_rule_disposition() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    // The program sleeps past the deadline: the pool folds that into a typed
+    // Unknown("timeout") and the rule's deny disposition drops the packet.
+    let (mut engine, coordinator, release, root) = py_engine(
+        vec![python_rule(
+            "py-slow",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Deny,
+        )],
+        Some(slow_program()),
+        200,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(10)),
+        InlineVerdict::Drop
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_deny"], 1);
+    let (_, unknown) = coordinator.stats().to_maps();
+    assert!(
+        unknown.keys().any(|key| key.starts_with("py-slow:")),
+        "timeout must be recorded as a rule unknown: {unknown:?}"
+    );
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}

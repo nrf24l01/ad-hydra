@@ -4165,12 +4165,22 @@ components:
       - admission_full
       - verdict_errors
       - queue_overflow
+      - checker_fail_allow
+      - checker_fail_deny
       properties:
         accepts:
           type: integer
           format: int64
           minimum: 0
         admission_full:
+          type: integer
+          format: int64
+          minimum: 0
+        checker_fail_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        checker_fail_deny:
           type: integer
           format: int64
           minimum: 0

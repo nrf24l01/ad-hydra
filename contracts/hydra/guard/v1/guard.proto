@@ -163,6 +163,10 @@ message InlineCounters {
   uint64 verdict_errors = 9;
   // Packets the kernel dropped from a full queue before userspace saw them.
   uint64 queue_overflow = 10;
+  // Checker Unknown with the rule's on_error = allow: released, never silent.
+  uint64 checker_fail_allow = 11;
+  // Checker Unknown with the rule's on_error = deny: dropped fail-closed.
+  uint64 checker_fail_deny = 12;
 }
 
 // ---------------------------------------------------------------------------
