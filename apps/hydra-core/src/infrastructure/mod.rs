@@ -10,6 +10,7 @@ pub mod operations;
 
 pub mod maintenance;
 
+pub(crate) mod host_packages;
 pub(crate) mod host_process;
 
 pub(crate) mod submitter_process;
