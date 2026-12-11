@@ -376,13 +376,16 @@ mod tests {
             .mode(0o700)
             .create(&directory)
             .unwrap();
-        // Fake python: the pip path sleeps long past the deadline, then marks
-        // completion. A surviving process would write the marker.
+        // Fake python: the pip path spawns a background grandchild (same
+        // process group) that writes the marker after 3 s, then the direct
+        // child sleeps past any kill. kill_on_drop alone would SIGKILL only
+        // the direct child and let the grandchild fire; the process-group
+        // guard must take both down.
         let python = directory.join("python");
         std::fs::write(
             &python,
             format!(
-                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; sleep 30; echo done >> {0}/pip-done; exec true; fi\nexec true\n",
+                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; ( sleep 3; echo done >> {0}/pip-done ) & sleep 30; exec true; fi\nexec true\n",
                 directory.display()
             ),
         )
@@ -415,7 +418,13 @@ mod tests {
         assert!(std::fs::read_to_string(directory.join("pip-invocations"))
             .unwrap()
             .contains("invoked"));
-        assert!(!directory.join("pip-done").exists(), "pip group must be killed");
+        // Outlive the grandchild's write delay: a surviving group member
+        // would have created the marker by now.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        assert!(
+            !directory.join("pip-done").exists(),
+            "pip process group (including grandchildren) must be killed"
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -431,7 +440,7 @@ mod tests {
         std::fs::write(
             &python,
             format!(
-                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; sleep 30; echo done >> {0}/pip-done; exec true; fi\nexec true\n",
+                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; ( sleep 3; echo done >> {0}/pip-done ) & sleep 30; exec true; fi\nexec true\n",
                 directory.display()
             ),
         )
@@ -451,6 +460,9 @@ mod tests {
             result.err().unwrap().to_string().contains("timed out"),
             "deadline overrun must be reported as timeout"
         );
+        // Outlive the grandchild's write delay: a survivor would have created
+        // the marker by now if only the direct child had been killed.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
         assert!(
             !directory.join("pip-done").exists(),
             "pip group must be killed, not left running"
