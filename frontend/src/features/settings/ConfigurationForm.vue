@@ -6,12 +6,8 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select'
 import CheckerSettings from './CheckerSettings.vue'
 const model = defineModel<EditableConfig>({ required: true })
-function execution(value: unknown) {
-  model.value.execution_mode = value === 'host' ? 'host' : 'sandbox'
-  if (value === 'host' && !model.value.host_runtime) model.value.host_runtime = { uv: '/usr/local/bin/uv', work_dir: '/var/lib/hydra/host-runs' }
-}
-function sandbox(value: boolean | 'indeterminate') {
-  model.value.sandbox = value ? { delegated_cgroup: '/sys/fs/cgroup/hydra', runtime_dir: '/run/hydra/workers', bwrap: '/usr/bin/bwrap', ip: '/usr/sbin/ip', uv: '/usr/local/bin/uv' } : null
+function hostRuntime(value: boolean | 'indeterminate') {
+  model.value.host_runtime = value ? { uv: '/usr/local/bin/uv', python_runtime: 'uv', system_python: '/usr/bin/python3', work_dir: '/var/lib/hydra-core/farm-host' } : null
 }
 </script>
 <template>
@@ -23,15 +19,14 @@ function sandbox(value: boolean | 'indeterminate') {
     <CheckerSettings v-model="model.checker" />
     <fieldset class="space-y-3 rounded-md border p-4">
       <legend class="px-1 font-medium">Exploit execution</legend>
-      <Label for="settings-execution">Execution mode</Label><Select :model-value="model.execution_mode" @update:model-value="execution"><SelectTrigger id="settings-execution"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="sandbox">Sandbox</SelectItem><SelectItem value="host">Host child processes</SelectItem></SelectContent></Select>
-      <p v-if="model.execution_mode === 'host'" class="text-sm text-muted-foreground">Uploaded code runs with Core's host permissions. Use trusted competition code.</p>
+      <div class="flex items-center gap-2"><Checkbox id="settings-host" :model-value="!!model.host_runtime" @update:model-value="hostRuntime" /><Label for="settings-host">Run exploits as host child processes</Label></div>
+      <p class="text-sm text-muted-foreground">Uploaded code runs with Core's host permissions. Use trusted competition code.</p>
       <template v-if="model.host_runtime">
-        <Label for="settings-host-uv">Host uv executable</Label><Input id="settings-host-uv" v-model="model.host_runtime.uv" required />
+        <Label for="settings-host-uv">uv executable</Label><Input id="settings-host-uv" v-model="model.host_runtime.uv" required />
+        <Label for="settings-python-runtime">Python launcher</Label><Select :model-value="model.host_runtime.python_runtime" @update:model-value="model.host_runtime.python_runtime = $event === 'system' ? 'system' : 'uv'"><SelectTrigger id="settings-python-runtime"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="uv">uv (resolves dependencies per run)</SelectItem><SelectItem value="system">System python (uses pre-installed packages)</SelectItem></SelectContent></Select>
+        <Label for="settings-system-python">System python executable</Label><Input id="settings-system-python" v-model="model.host_runtime.system_python" required />
         <Label for="settings-host-work">Host working directory</Label><Input id="settings-host-work" v-model="model.host_runtime.work_dir" required />
-      </template>
-      <div class="flex items-center gap-2"><Checkbox id="settings-sandbox" :model-value="!!model.sandbox" @update:model-value="sandbox" /><Label for="settings-sandbox">Configure sandbox runtime</Label></div>
-      <template v-if="model.sandbox">
-        <div v-for="field in (['delegated_cgroup','runtime_dir','bwrap','ip','uv'] as const)" :key="field"><Label :for="`sandbox-${field}`">{{field.replaceAll('_',' ')}}</Label><Input :id="`sandbox-${field}`" v-model="model.sandbox[field]" required /></div>
+        <p class="text-sm text-muted-foreground">With the system launcher, listed Python packages are installed once by Core into a private directory under the working directory (needs pip) and reused by later runs.</p>
       </template>
     </fieldset>
   </div>

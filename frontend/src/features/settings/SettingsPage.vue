@@ -25,7 +25,7 @@ const rows = computed(() => settings.value ? [
   { key: 'Automatic captured submission', value: String(settings.value.automatic_submission) },
   { key: 'Checker', value: settings.value.checker_adapter || 'Not configured' },
   { key: 'Checker batch size', value: String(settings.value.checker_batch_size) },
-  { key: 'Sandbox configured', value: `${settings.value.sandbox_configured} (runs validate prerequisites)` },
+  { key: 'Host execution configured', value: `${settings.value.host_runtime_configured} (exploits run as host children)` },
   { key: 'Worker concurrency', value: String(settings.value.worker_concurrency) },
   { key: 'Worker networks', value: settings.value.supported_worker_networks.join(', ') },
   { key: 'Access token lifetime', value: `${settings.value.access_lifetime_seconds} seconds` },
