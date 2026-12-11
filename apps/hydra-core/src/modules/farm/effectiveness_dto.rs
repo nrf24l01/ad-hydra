@@ -39,7 +39,7 @@ pub struct EffectivenessLatestRun {
     pub finished_at: Option<i64>,
     pub exit_code: Option<i32>,
     pub process_status: Option<String>,
-    /// Milliseconds since Unix epoch; sandbox attempts include setup.
+    /// Milliseconds since Unix epoch; per-target host attempt start.
     pub process_started_at: Option<i64>,
     pub process_finished_at: Option<i64>,
     pub process_exit_code: Option<i32>,

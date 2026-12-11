@@ -25,21 +25,15 @@ systemctl daemon-reload
 systemctl enable --now hydra-proxy.service hydra-core.service
 ```
 
-Do not enable exploit execution until a writable cgroup subtree with cpu/memory/pids controllers has been delegated and provisioned. These baseline units deliberately leave operations sandbox configuration null. A supported deployment must place Core in a supervisor leaf, enable the delegated subtree controllers outside the application, allow unprivileged user namespaces, and grant Core write access to its own job subtree. Set a short private runtime directory such as `/run/hydra-core/jobs` (create0700). Consult `docs/sandbox-integration.md`; setting a path in JSON alone does not establish delegation. Missing prerequisites produce failed runs.
+Exploits run as ordinary host child processes of Core's OS user; there is no sandbox mode to provision. To enable exploit execution, set a `host_runtime` block in `operations.json` (see [Farm](../docs/farm.md#host-process-execution)): an absolute private work directory such as `/var/lib/hydra-core/farm-host` (Core creates it mode 0700), an absolute `uv` path, and the launcher choice (`python_runtime`: `uv` or `system`, plus the absolute `system_python` path for the latter). No cgroup delegation, user-namespace setup, or broker configuration is required. Without `host_runtime`, run attempts fail closed with a clear "host runtime not configured" error.
 
 Stop Core for backup, then archive the whole `/var/lib/hydra-core` directory preserving modes/ownership. Archive `/var/lib/hydra-proxy` separately. Core signing key and flag database are secrets. Restore matching state/key files together; do not replace Proxy state while it is running. Proxy's private directory includes completed zstd stream-history records (and backward-readable legacy gzip records) and one-shot samples; keep its owner/mode intact. In-progress history is held in memory and is not recovered after restart. A normal Proxy restart preserves completed history.
 
-For Python workers install a trusted `uv` release, system Python and CA certificates.
-Set `sandbox.uv` to its absolute executable path if it is not `/usr/bin/uv`. First-run
-wheel preparation requires HTTPS/DNS access to PyPI; exploit execution itself remains
-offline apart from its explicit target broker. Keep the short private runtime directory
-on persistent storage when exact resolved Python environments must survive restarts,
-and provision a filesystem quota if a hard disk cap is required. See
-[Python preparation limits](../docs/sandbox-integration.md#python-packages-and-uv).
+For Python workers install a trusted `uv` release (for the `uv` launcher), system Python and CA certificates. Set `host_runtime.uv` to its absolute executable path if it is not `/usr/bin/uv`; for the `system` launcher set `host_runtime.system_python` and ensure `pip` is available for that interpreter. First-run wheel preparation requires HTTPS/DNS access to PyPI; exploit execution itself remains offline apart from its explicit target broker. Keep the private work directory on persistent storage when resolved Python environments must survive restarts, and provision a filesystem quota if a hard disk cap is required. See [Python launchers](../docs/farm.md#python-and-command-arguments).
 
 ## Farm host runner
 
-Host execution is an explicit alternative to the default sandbox mode. Configure it as described in [Farm](../docs/farm.md#host-process-execution); host jobs run with Core's OS-user and systemd permissions. Python uses uv, a persistent host-runner home/cache and a temporary run directory. See the Farm guide for the actual storage scope. Traffic checkers are a separate Proxy feature with their own networkless `/state` mounts; see [request checker storage](../docs/REQUEST_CHECKERS.md#where-files-are-stored).
+Host execution is the only mode. Configure it as described in [Farm](../docs/farm.md#host-process-execution); host jobs run with Core's OS-user and systemd permissions. Python uses the selected launcher (`uv`, or system python with Core-managed packages), a persistent host-runner home/cache and a temporary run directory. See the Farm guide for the actual storage scope. Traffic checkers are a separate Proxy feature with their own networkless `/state` mounts; see [request checker storage](../docs/REQUEST_CHECKERS.md#where-files-are-stored).
 
 The [installer guide](../docs/INSTALL.md) is the reference for standard generated units and `/etc/hydra/core-settings/operations.json`. The hand-installed example above deliberately uses `/etc/hydra/operations.json`; always inspect the active unit arguments to find the effective path before backup or recovery.
 

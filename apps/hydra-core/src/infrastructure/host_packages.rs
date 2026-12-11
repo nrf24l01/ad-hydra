@@ -2,16 +2,34 @@
 //! installed by a bounded Core child, so bare-python runs start without network
 //! resolution. The uv launcher does its own resolution and never calls this.
 use super::operations::{HostRuntimeSettings, PythonRuntime};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 const MARKER_FILE: &str = ".hydra-packages";
 
-fn package_digest(packages: &[String]) -> String {
+// Farm runs and submitter batches share one pylibs tree; two pip installs
+// racing on the same --target would interleave files. Serialize installs.
+static INSTALL_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::const_new(()));
+
+struct ProcessGroup(i32);
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = killpg(Pid::from_raw(self.0), Signal::SIGKILL);
+    }
+}
+
+fn package_digest(system_python: &Path, packages: &[String]) -> String {
     let mut joined = packages.to_vec();
     joined.sort();
-    joined.join("\n");
+    joined.push(system_python.display().to_string());
     let mut hasher = Sha256::new();
     hasher.update(joined.join("\n").as_bytes());
     format!("{:x}", hasher.finalize())
@@ -23,11 +41,14 @@ pub fn pylibs_directory(work_dir: &Path) -> PathBuf {
 
 /// Ensure the persistent pip `--target` tree matches `packages`, installing
 /// through `<system_python> -m pip` when the marker does not match. Empty
-/// packages never spawn pip. Returns the directory to expose as PYTHONPATH.
+/// packages never spawn pip. The install is serialized across callers sharing
+/// a work directory, and the pip process group is killed on deadline, cancel,
+/// or drop. Returns the directory to expose as PYTHONPATH.
 pub(crate) async fn ensure_installed(
     settings: &HostRuntimeSettings,
     packages: &[String],
     deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<PathBuf> {
     let pylibs = pylibs_directory(&settings.work_dir);
     if packages.is_empty() {
@@ -37,7 +58,13 @@ pub(crate) async fn ensure_installed(
         settings.system_python.is_absolute(),
         "system_python path must be absolute"
     );
-    let marker = package_digest(packages);
+    let marker = package_digest(&settings.system_python, packages);
+    if std::fs::read_to_string(pylibs.join(MARKER_FILE)).is_ok_and(|saved| saved == marker) {
+        return Ok(pylibs);
+    }
+    let _install = INSTALL_LOCK.lock().await;
+    // Re-check under the lock: another caller may have installed this exact
+    // list while we waited.
     if std::fs::read_to_string(pylibs.join(MARKER_FILE)).is_ok_and(|saved| saved == marker) {
         return Ok(pylibs);
     }
@@ -52,49 +79,107 @@ pub(crate) async fn ensure_installed(
         .mode(0o700)
         .recursive(true)
         .create(&cache)?;
+    let home = settings.work_dir.join("home");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&home)?;
     let mut command = Command::new(&settings.system_python);
     command
         .arg("-m")
         .arg("pip")
         .arg("--disable-pip-version-check")
-        .arg("--no-cache-dir")
         .arg("install")
         .arg("--target")
         .arg(&pylibs)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", settings.work_dir.join("home"))
+        .env("HOME", &home)
         .env("PIP_CACHE_DIR", &cache)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("pip install failed to start via {}: {e}", settings.system_python.display()))?;
+    let mut child = command.spawn().map_err(|e| {
+        anyhow::anyhow!(
+            "pip install failed to start via {}: {e}",
+            settings.system_python.display()
+        )
+    })?;
+    // Kills the whole group (pip plus build-isolation grandchildren) when this
+    // scope exits on any path, including ?-propagated errors.
+    let group = ProcessGroup(
+        child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("pip child pid missing"))? as i32,
+    );
     let mut out_pipe = child.stdout.take().unwrap();
     let mut err_pipe = child.stderr.take().unwrap();
-    let reader = tokio::spawn(async move {
+    // Drain both pipes concurrently so a chatty stderr cannot wedge a run
+    // behind an open stdout pipe.
+    let out_reader = tokio::spawn(async move {
         let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut out_pipe, &mut stdout).await;
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut stderr).await;
-        (stdout, stderr)
+        stdout
     });
-    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-        Ok(status) => status?,
-        Err(_) => anyhow::bail!("pip install timed out"),
+    let err_reader = tokio::spawn(async move {
+        let mut stderr = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut stderr).await;
+        stderr
+    });
+    enum Outcome {
+        Done(std::process::ExitStatus),
+        Cancelled,
+        TimedOut,
+    }
+    let outcome = tokio::select! {
+        _ = cancel.cancelled() => Outcome::Cancelled,
+        _ = tokio::time::sleep_until(deadline) => Outcome::TimedOut,
+        status = child.wait() => Outcome::Done(status?),
     };
-    let (_, stderr) = reader.await.unwrap_or_default();
-    anyhow::ensure!(
-        status.success(),
-        "pip install failed ({}): {}",
-        status,
-        String::from_utf8_lossy(&stderr).chars().rev().take(1024).collect::<String>().chars().rev().collect::<String>()
-    );
-    std::fs::write(pylibs.join(MARKER_FILE), &marker)?;
-    Ok(pylibs)
+    match outcome {
+        Outcome::Done(status) => {
+            // The group guard drops on every path below; keep it alive through
+            // the pipe reads so teardown happens after the readers finish.
+            let stderr = err_reader
+                .await
+                .unwrap_or_default();
+            let _ = out_reader.await;
+            anyhow::ensure!(
+                status.success(),
+                "pip install failed ({}): {}",
+                status,
+                String::from_utf8_lossy(&stderr)
+                    .chars()
+                    .rev()
+                    .take(1024)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+            std::fs::write(pylibs.join(MARKER_FILE), &marker)?;
+            drop(group);
+            Ok(pylibs)
+        }
+        Outcome::Cancelled => {
+            // Dropping `group` kills pip and its children; wait so no zombie
+            // or half-installed tree is left behind.
+            drop(group);
+            let _ = child.wait().await;
+            let _ = err_reader.await;
+            let _ = out_reader.await;
+            anyhow::bail!("pip install cancelled")
+        }
+        Outcome::TimedOut => {
+            drop(group);
+            let _ = child.wait().await;
+            let _ = err_reader.await;
+            let _ = out_reader.await;
+            anyhow::bail!("pip install timed out")
+        }
+    }
 }
 
 /// Build the exploit command for the configured Python launcher. Returns the
@@ -134,6 +219,7 @@ pub(crate) fn python_command(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+    use tokio_util::sync::CancellationToken;
 
     fn settings_with(work_dir: &Path, system_python: &Path) -> HostRuntimeSettings {
         HostRuntimeSettings {
@@ -218,9 +304,14 @@ mod tests {
             .create(&directory)
             .unwrap();
         let settings = settings_with(&directory, Path::new("/nonexistent/python"));
-        let pylibs = ensure_installed(&settings, &[], tokio::time::Instant::now() + std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
+        let pylibs = ensure_installed(
+            &settings,
+            &[],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(pylibs, pylibs_directory(&directory));
         assert!(!pylibs.join(MARKER_FILE).exists());
         std::fs::remove_dir_all(&directory).unwrap();
@@ -249,7 +340,10 @@ mod tests {
         let settings = settings_with(&directory, &python);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let packages = vec!["requests".to_string(), "idna==3.10".to_string()];
-        let pylibs = ensure_installed(&settings, &packages, deadline).await.unwrap();
+        let cancel = CancellationToken::new();
+        let pylibs = ensure_installed(&settings, &packages, deadline, &cancel)
+            .await
+            .unwrap();
         assert_eq!(pylibs, pylibs_directory(&directory));
         assert!(pylibs.join(MARKER_FILE).is_file());
         assert_eq!(
@@ -257,25 +351,125 @@ mod tests {
             "invoked\n"
         );
         // Same list: marker matches, pip is not invoked again.
-        ensure_installed(&settings, &packages, deadline).await.unwrap();
+        ensure_installed(&settings, &packages, deadline, &cancel)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(directory.join("pip-invocations")).unwrap(),
             "invoked\n"
         );
         // Changed list reinstalls.
         let changed = vec!["requests".to_string()];
-        ensure_installed(&settings, &changed, deadline).await.unwrap();
+        ensure_installed(&settings, &changed, deadline, &cancel)
+            .await
+            .unwrap();
         let invocations = std::fs::read_to_string(directory.join("pip-invocations")).unwrap();
         assert_eq!(invocations.lines().count(), 2);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    #[tokio::test]
+    async fn cancel_during_install_kills_pip_and_reports_cancelled() {
+        let directory =
+            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        // Fake python: the pip path sleeps long past the deadline, then marks
+        // completion. A surviving process would write the marker.
+        let python = directory.join("python");
+        std::fs::write(
+            &python,
+            format!(
+                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; sleep 30; echo done >> {0}/pip-done; exec true; fi\nexec true\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = settings_with(&directory, &python);
+        let cancel = CancellationToken::new();
+        let started = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                cancel.cancel();
+            }
+        });
+        let started_at = std::time::Instant::now();
+        let result = ensure_installed(
+            &settings,
+            &["requests".to_string()],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .await;
+        started.await.unwrap();
+        assert!(result.is_err());
+        assert!(
+            started_at.elapsed() < std::time::Duration::from_secs(20),
+            "cancel must abort promptly"
+        );
+        assert!(std::fs::read_to_string(directory.join("pip-invocations"))
+            .unwrap()
+            .contains("invoked"));
+        assert!(!directory.join("pip-done").exists(), "pip group must be killed");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_install_kills_the_pip_process_group() {
+        let directory =
+            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let python = directory.join("python");
+        std::fs::write(
+            &python,
+            format!(
+                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; sleep 30; echo done >> {0}/pip-done; exec true; fi\nexec true\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = settings_with(&directory, &python);
+        let result = ensure_installed(
+            &settings,
+            &["requests".to_string()],
+            tokio::time::Instant::now() + std::time::Duration::from_millis(400),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            result.err().unwrap().to_string().contains("timed out"),
+            "deadline overrun must be reported as timeout"
+        );
+        assert!(
+            !directory.join("pip-done").exists(),
+            "pip group must be killed, not left running"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn digest_is_order_independent() {
-        let a = package_digest(&["requests".into(), "idna==3.10".into()]);
-        let b = package_digest(&["idna==3.10".into(), "requests".into()]);
-        let c = package_digest(&["requests".into()]);
+        let python = Path::new("/usr/bin/python3");
+        let a = package_digest(python, &["requests".into(), "idna==3.10".into()]);
+        let b = package_digest(python, &["idna==3.10".into(), "requests".into()]);
+        let c = package_digest(python, &["requests".into()]);
+        let d = package_digest(
+            Path::new("/opt/py/bin/python3"),
+            &["requests".into(), "idna==3.10".into()],
+        );
         assert_eq!(a, b);
         assert_ne!(a, c);
+        assert_ne!(a, d, "switching interpreters must invalidate the marker");
     }
 }

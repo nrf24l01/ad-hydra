@@ -43,7 +43,7 @@ of them. Nothing here relaxes 8 s metadata / 15 s median / 60 s ceiling / 90 s p
 | F6 | Streams rows + raw bytes | flow/message rows visible; body pages exact | `tests/e2e/streams_workspace.py`; `GET /api/v1/traffic/messages/{id}/body` | F1 |
 | F7 | Bounded-loss honesty | loss counters explained, no silent gap | status counters + `docs/telemetry-counters.md` | C |
 | F8 | WASM plugin reload + unknown passthrough | plugin activates; malformed WASM does not crash; unknown protocols pass unchanged | `plugins/examples/length-prefixed` build + UI activate; `tests/e2e/http_filters.py` | F1 |
-| F9 | Farm/flag/sandbox regression (existing, not new) | opt-in farm run extracts + submits to fake checker; own_exposed not auto-submitted | `tests/e2e/flags_controls.py`, `tests/e2e/farm_execution.py` | F1, sandbox cgroup |
+| F9 | Farm/flag regression (existing, not new) | farm run extracts + submits to fake checker; own_exposed not auto-submitted | `tests/e2e/flags_controls.py`, `tests/e2e/farm_host.py` | F1 |
 | F10 | Persistence/restart/shutdown/memory | config survives restart, clean shutdown, RSS inside limits | `visible_traffic_release.py --restart`; `systemctl restart`; RSS from C | F1 |
 | F11 | UI truthfulness | unsupported Guard/strict actions rejected with structured error, not shown as available | UI Services backend field + API 4xx | F1 |
 | F12 | Browser workspace | one page socket, live bytes on select, flag as text | `python3 tests/e2e/browser_streams_workspace.py` (needs chromium) | F1 |
@@ -88,7 +88,7 @@ The UI/API must reject these truthfully; do not enable or advertise them.
 `config/proxy.example.json` + `config/operations.example.json`, the two systemd units, and the
 commands in `docs/INSTALL.md` / `deploy/README.md`. No Node runtime and no permanent Docker on the
 deployment host. Secrets stay out of argv, env, logs and telemetry; the S3 installer reads them on
-stdin. State: sandbox requires delegated cgroup/uv; in-progress Proxy history is not recovered
+stdin. State: farm execution requires a configured host_runtime (work dir/uv or system python); in-progress Proxy history is not recovered
 after restart; live ingest is best-effort and may drop a flush under database saturation.
 
 Reviewer note: no code, config, README, build, Cargo, Hydra, fixture, network, SSH or Git operation

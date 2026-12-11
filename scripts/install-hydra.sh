@@ -452,7 +452,7 @@ def proxy_config(core_uid):
     },indent=2)+'\n'
 
 def operations_config(uv_path):
-    return json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'sandbox':None,'execution_mode':'sandbox','host_runtime':{'uv':uv_path,'work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
+    return json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'host_runtime':{'uv':uv_path,'python_runtime':'uv','system_python':'/usr/bin/python3','work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
 
 def render_config(directory):
     """Render the generated files for review; never mutate host state."""

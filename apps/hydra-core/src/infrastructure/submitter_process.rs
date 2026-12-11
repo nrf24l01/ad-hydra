@@ -242,14 +242,25 @@ async fn run_inner(
     // inside the attempt timeout either way.
     let deadline = tokio::time::Instant::now() + timeout;
     let pylibs = if settings.python_runtime == PythonRuntime::System && !packages.is_empty() {
-        Some(
-            crate::infrastructure::host_packages::ensure_installed(
-                &settings,
-                &packages,
-                deadline,
-            )
-            .await?,
+        match crate::infrastructure::host_packages::ensure_installed(
+            &settings,
+            &packages,
+            deadline,
+            &cancel,
         )
+        .await
+        {
+            Ok(pylibs) => Some(pylibs),
+            // Cancellation during preparation is a cancelled submission, not
+            // a failure; the batch will be retried by the dispatch policy.
+            Err(_) if cancel.is_cancelled() => {
+                return Ok(ScriptOutput {
+                    cancelled: true,
+                    ..ScriptOutput::empty()
+                });
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };

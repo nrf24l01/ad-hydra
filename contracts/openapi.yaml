@@ -3214,7 +3214,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: Milliseconds since Unix epoch; sandbox attempts include setup.
+          description: Milliseconds since Unix epoch; per-target host attempt start.
         process_status:
           type:
           - string
