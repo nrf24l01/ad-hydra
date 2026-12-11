@@ -13,6 +13,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub struct QueuedPacket {
     /// Kernel packet id. Exactly one verdict must be submitted per ticket.
     pub ticket: u32,
+    /// The NFQUEUE number the packet arrived on. Queue identity decides
+    /// direction attribution: `queue_start` carries client-to-service
+    /// packets, `queue_start + 1` carries service-to-client packets, so a
+    /// client's ephemeral source port colliding with a service port can
+    /// never mis-attribute an evaluation.
+    pub queue_num: u16,
     /// The network-layer bytes the kernel copied (bounded by the queue copy
     /// range; shorter than `original_len` means truncation).
     pub skb: Vec<u8>,

@@ -35,8 +35,11 @@ impl InlineVerdict {
 /// Facts of a live or probed queue, reported honestly to status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueFacts {
+    /// The client-to-service direction queue (`queue_start`).
     pub queue_num: u16,
-    /// The queue had a bound listener when facts were taken.
+    /// The service-to-client direction queue (`queue_start + 1`).
+    pub reply_queue_num: u16,
+    /// The queues had a bound listener when facts were taken.
     pub bound: bool,
     pub queue_max_len: u32,
     pub copy_range_bytes: u32,
@@ -92,23 +95,28 @@ mod real {
     use nfq::{Message, Queue, Verdict};
     use std::collections::VecDeque;
 
-    /// Real NFQUEUE backend. One instance binds one queue number over a
-    /// netlink socket (pure Rust `nfq` crate; no libnetfilter_queue linkage).
+    /// Real NFQUEUE backend. Each direction binds its own NFQUEUE number on
+    /// a dedicated netlink socket (pure Rust `nfq` crate; no
+    /// libnetfilter_queue linkage): `queue_start` for client-to-service
+    /// packets, `queue_start + 1` for service-to-client packets.
     ///
     /// Selector installation goes through the nft ruleset in
     /// [`super::super::ruleset`], which writes only the owned
     /// `hydra_inline_<instance>` table.
     pub struct NfqBackend {
         queue_num: u16,
+        reply_queue_num: u16,
         queue_max_len: u32,
         copy_range_bytes: u32,
         instance: String,
         queue: Option<Queue>,
-        /// Messages received but not yet verdict-completed. In practice at
+        reply_queue: Option<Queue>,
+        /// Messages received but not yet verdict-completed, each tagged with
+        /// the queue socket its verdict must be submitted on. In practice at
         /// most one is outstanding (the worker submits before the next recv),
         /// but the buffer also holds messages whose verdict failed, so a
         /// retry cannot double-submit: a completed id is never re-queued.
-        pending: VecDeque<Message>,
+        pending: VecDeque<(u16, Message)>,
         installed: bool,
     }
 
@@ -116,72 +124,114 @@ mod real {
         pub fn new(instance: &str, config: &InlineConfig) -> Self {
             Self {
                 queue_num: config.queue_start,
+                // `inline.queue_start` is validated <= 65534, so the reply
+                // queue always exists; saturate defensively rather than wrap.
+                reply_queue_num: config.queue_start.saturating_add(1),
                 queue_max_len: config.queue_len_default,
                 copy_range_bytes: config.copy_range_bytes.min(u16::MAX as u32) as u16 as u32,
                 instance: instance.to_owned(),
                 queue: None,
+                reply_queue: None,
                 pending: VecDeque::new(),
                 installed: false,
             }
         }
 
-        fn bind_queue(&mut self) -> Result<&mut Queue, InlineError> {
-            if self.queue.is_none() {
-                let mut queue = Queue::open().map_err(|error| {
+        /// Open and configure one queue socket for a direction. The nft
+        /// rules carry the `bypass` flag for the no-listener case;
+        /// fail-open-on-full is intentionally *not* set: a full queue must
+        /// surface as an honest admission counter in Guard status, not as
+        /// invisible kernel relief. The worker releases packets fast enough
+        /// that the 128-entry default bound is the real backstop.
+        fn open_queue(&self, queue_num: u16) -> Result<Queue, InlineError> {
+            let mut queue = Queue::open().map_err(|error| {
+                InlineError::new("queue_open_failed", format!("nfqueue {queue_num}: {error}"))
+            })?;
+            queue.bind(queue_num).map_err(|error| {
+                InlineError::new("queue_bind_failed", format!("nfqueue {queue_num}: {error}"))
+            })?;
+            queue
+                .set_copy_range(queue_num, self.copy_range_bytes as u16)
+                .map_err(|error| {
                     InlineError::new(
-                        "queue_open_failed",
-                        format!("nfqueue {}: {error}", self.queue_num),
+                        "queue_config_failed",
+                        format!("copy range {}: {error}", self.copy_range_bytes),
                     )
                 })?;
-                queue.bind(self.queue_num).map_err(|error| {
+            queue
+                .set_queue_max_len(queue_num, self.queue_max_len)
+                .map_err(|error| {
                     InlineError::new(
-                        "queue_bind_failed",
-                        format!("nfqueue {}: {error}", self.queue_num),
+                        "queue_config_failed",
+                        format!("max len {}: {error}", self.queue_max_len),
                     )
                 })?;
-                queue
-                    .set_copy_range(self.queue_num, self.copy_range_bytes as u16)
-                    .map_err(|error| {
-                        InlineError::new(
-                            "queue_config_failed",
-                            format!("copy range {}: {error}", self.copy_range_bytes),
-                        )
-                    })?;
-                queue
-                    .set_queue_max_len(self.queue_num, self.queue_max_len)
-                    .map_err(|error| {
-                        InlineError::new(
-                            "queue_config_failed",
-                            format!("max len {}: {error}", self.queue_max_len),
-                        )
-                    })?;
-                // The nft rules carry the `bypass` flag for the no-listener case;
-                // fail-open-on-full is intentionally *not* set here: a full queue
-                // must surface as an honest admission counter in Guard status, not
-                // as invisible kernel relief. The worker releases packets fast
-                // enough that the 128-entry default bound is the real backstop.
-                queue
-                    .set_fail_open(self.queue_num, false)
-                    .map_err(|error| {
-                        InlineError::new("queue_config_failed", format!("fail open: {error}"))
-                    })?;
-                queue.set_recv_gso(self.queue_num, true).map_err(|error| {
-                    InlineError::new("queue_config_failed", format!("gso: {error}"))
-                })?;
-                queue.set_nonblocking(true);
-                self.queue = Some(queue);
+            queue.set_fail_open(queue_num, false).map_err(|error| {
+                InlineError::new("queue_config_failed", format!("fail open: {error}"))
+            })?;
+            queue.set_recv_gso(queue_num, true).map_err(|error| {
+                InlineError::new("queue_config_failed", format!("gso: {error}"))
+            })?;
+            queue.set_nonblocking(true);
+            Ok(queue)
+        }
+
+        /// Open and bind one direction's socket if it is not bound yet.
+        fn bind_one(&mut self, queue_num: u16) -> Result<(), InlineError> {
+            if queue_num == self.queue_num {
+                if self.queue.is_none() {
+                    self.queue = Some(self.open_queue(queue_num)?);
+                }
+            } else if self.reply_queue.is_none() {
+                self.reply_queue = Some(self.open_queue(queue_num)?);
             }
-            self.queue
-                .as_mut()
-                .ok_or_else(|| InlineError::new("not_bound", "queue socket is not open"))
+            Ok(())
+        }
+
+        /// The socket owning `queue_num`.
+        fn queue_mut(&mut self, queue_num: u16) -> Result<&mut Queue, InlineError> {
+            let socket = if queue_num == self.queue_num {
+                self.queue.as_mut()
+            } else {
+                self.reply_queue.as_mut()
+            };
+            socket.ok_or_else(|| InlineError::new("not_bound", "queue socket is not open"))
+        }
+
+        /// Read one message from one non-blocking queue socket.
+        fn recv_from(queue: &mut Queue, queue_num: u16) -> Result<Option<Message>, InlineError> {
+            match queue.recv() {
+                Ok(message) => Ok(Some(message)),
+                // Non-blocking socket with nothing queued.
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ENOSPC as i32) => {
+                    // Kernel queue full: the packet was already dropped by
+                    // the kernel queue-length bound. Report honestly; the
+                    // nft `bypass` flag does not cover this case, so this
+                    // is a real loss of a queued packet's verdict.
+                    Err(InlineError::new(
+                        "queue_overflow",
+                        format!("kernel queue {queue_num} full; packet lost before userspace"),
+                    ))
+                }
+                Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EINTR as i32) => {
+                    Ok(None)
+                }
+                Err(error) => Err(InlineError::new(
+                    "queue_recv_failed",
+                    format!("nfqueue recv: {error}"),
+                )),
+            }
         }
     }
 
     impl InlineBackend for NfqBackend {
         fn probe(&mut self) -> Result<QueueFacts, InlineError> {
-            self.bind_queue()?;
+            self.bind_one(self.queue_num)?;
+            self.bind_one(self.reply_queue_num)?;
             Ok(QueueFacts {
                 queue_num: self.queue_num,
+                reply_queue_num: self.reply_queue_num,
                 bound: true,
                 queue_max_len: self.queue_max_len,
                 copy_range_bytes: self.copy_range_bytes,
@@ -200,46 +250,26 @@ mod real {
         }
 
         fn recv(&mut self) -> Result<Option<QueuedPacket>, InlineError> {
-            let queue = self.bind_queue()?;
-            loop {
-                match queue.recv() {
-                    Ok(message) => {
-                        let packet = QueuedPacket {
-                            ticket: message.get_packet_id(),
-                            skb: message.get_payload().to_vec(),
-                            original_len: message.get_original_len() as u32,
-                            gso: message.is_seg_offloaded(),
-                        };
-                        self.pending.push_back(message);
-                        return Ok(Some(packet));
-                    }
-                    // Non-blocking socket with nothing queued.
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Ok(None);
-                    }
-                    Err(error)
-                        if error.raw_os_error() == Some(nix::errno::Errno::ENOSPC as i32) =>
-                    {
-                        // Kernel queue full: the packet was already dropped by
-                        // the kernel queue-length bound. Report honestly; the
-                        // nft `bypass` flag does not cover this case, so this
-                        // is a real loss of a queued packet's verdict.
-                        return Err(InlineError::new(
-                            "queue_overflow",
-                            "kernel queue full; packet lost before userspace",
-                        ));
-                    }
-                    Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EINTR as i32) => {
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(InlineError::new(
-                            "queue_recv_failed",
-                            format!("nfqueue recv: {error}"),
-                        ));
-                    }
-                }
+            // Alternating reads keep neither direction starved; both sockets
+            // are non-blocking, so an empty direction costs one WouldBlock.
+            let numbers = [self.queue_num, self.reply_queue_num];
+            for queue_num in numbers {
+                self.bind_one(queue_num)?;
+                let socket = self.queue_mut(queue_num)?;
+                let Some(message) = Self::recv_from(socket, queue_num)? else {
+                    continue;
+                };
+                let packet = QueuedPacket {
+                    ticket: message.get_packet_id(),
+                    queue_num,
+                    skb: message.get_payload().to_vec(),
+                    original_len: message.get_original_len() as u32,
+                    gso: message.is_seg_offloaded(),
+                };
+                self.pending.push_back((queue_num, message));
+                return Ok(Some(packet));
             }
+            Ok(None)
         }
 
         fn verdict(&mut self, ticket: u32, verdict: InlineVerdict) -> Result<(), InlineError> {
@@ -252,19 +282,24 @@ mod real {
             let position = self
                 .pending
                 .iter()
-                .position(|message| message.get_packet_id() == ticket)
+                .position(|(_, message)| message.get_packet_id() == ticket)
                 .ok_or_else(|| {
                     InlineError::new(
                         "unknown_ticket",
                         format!("no pending message for ticket {ticket}"),
                     )
                 })?;
-            let mut message = self.pending.remove(position).unwrap();
+            let (queue_num, mut message) = self.pending.remove(position).unwrap();
             message.set_verdict(nfq_verdict);
-            let queue = self
-                .queue
-                .as_mut()
-                .ok_or_else(|| InlineError::new("not_bound", "queue socket is not open"))?;
+            let queue = match queue_num {
+                num if num == self.queue_num => self
+                    .queue
+                    .as_mut()
+                    .ok_or_else(|| InlineError::new("not_bound", "queue socket is not open"))?,
+                _ => self.reply_queue.as_mut().ok_or_else(|| {
+                    InlineError::new("not_bound", "reply queue socket is not open")
+                })?,
+            };
             queue.verdict(message).map_err(|error| {
                 InlineError::new("verdict_failed", format!("nfqueue verdict: {error}"))
             })
@@ -273,9 +308,14 @@ mod real {
         fn remove_all(&mut self) -> Result<(), InlineError> {
             // Release any pending messages as accepts so the kernel does not
             // wait on verdicts for packets we will never evaluate.
-            if let Some(queue) = self.queue.as_mut() {
-                while let Some(mut message) = self.pending.pop_front() {
-                    message.set_verdict(Verdict::Accept);
+            while let Some((queue_num, mut message)) = self.pending.pop_front() {
+                message.set_verdict(Verdict::Accept);
+                let queue = if queue_num == self.queue_num {
+                    self.queue.as_mut()
+                } else {
+                    self.reply_queue.as_mut()
+                };
+                if let Some(queue) = queue {
                     if let Err(error) = queue.verdict(message) {
                         tracing::debug!(%error, "nfqueue drain verdict failed");
                     }
@@ -288,6 +328,9 @@ mod real {
             }
             if let Some(mut queue) = self.queue.take() {
                 let _ = queue.unbind(self.queue_num);
+            }
+            if let Some(mut queue) = self.reply_queue.take() {
+                let _ = queue.unbind(self.reply_queue_num);
             }
             Ok(())
         }
@@ -348,6 +391,7 @@ pub(crate) mod fake {
             self.gate()?;
             Ok(self.facts.unwrap_or(QueueFacts {
                 queue_num: 100,
+                reply_queue_num: 101,
                 bound: false,
                 queue_max_len: 128,
                 copy_range_bytes: 4096,

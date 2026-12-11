@@ -157,44 +157,92 @@ fn tcp_packet(payload: &[u8], truncated: bool, to_local: bool) -> QueuedPacket {
     };
     QueuedPacket {
         ticket: 7,
+        // Primary (client-to-service) queue; `inline.queue_start` default.
+        queue_num: 100,
         skb,
         original_len,
         gso: false,
     }
 }
 
+/// A service-to-client packet as the reply-direction selectors queue it:
+/// the source is the service endpoint and it arrives on the reply queue.
+/// The nft rule already scoped it, so the envelope addresses may be
+/// anything (here the container's bridge address).
+fn reply_packet(payload: &[u8]) -> QueuedPacket {
+    let mut packet = tcp_packet(payload, false, false);
+    packet.queue_num = 101;
+    packet
+}
+
 fn verdicts(backend: &FakeBackend) -> Vec<(u32, InlineVerdict)> {
     backend.state.lock().unwrap().verdicts.clone()
 }
 
-// --- (a) selector plan: local scope -> INPUT/OUTPUT, forwarded -> +FORWARD ---
+// --- (a) selector plan: prerouting (pre-DNAT) + output, two directions ---
 
 #[test]
-fn a_local_scope_selector_plan_queues_input_and_output() {
+fn a_selector_plan_queues_prerouting_and_output_with_two_direction_queues() {
     let plan = SelectorPlan::build(&[inline_scope()], 100, "inst1");
-    assert_eq!(plan.required_chains(), vec!["input", "output"]);
+    assert_eq!(plan.required_chains(), vec!["prerouting", "output"]);
+    assert_eq!(plan.reply_queue_num, 101);
     let batch = plan_batch(&plan);
+    // One client-to-service, one conntrack-reply, one local service-reply rule.
     let rules: Vec<&serde_json::Value> = batch["nftables"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|op| op.get("add").and_then(|a| a.get("rule")).is_some())
         .collect();
-    // Two directions × two chains.
-    assert_eq!(rules.len(), 4, "{batch:#?}");
-    // Every queue expression targets the owned queue with bypass.
-    for rule in &rules {
-        let queue = rule["add"]["rule"]["expr"]
+    assert_eq!(rules.len(), 3, "{batch:#?}");
+    let queue_num = |rule: &serde_json::Value| {
+        rule["add"]["rule"]["expr"]
             .as_array()
             .unwrap()
             .last()
-            .unwrap();
-        assert_eq!(queue["queue"]["num"], 100);
+            .unwrap()["queue"]["num"]
+            .clone()
+    };
+    for rule in &rules {
         assert_eq!(
-            queue["queue"]["flags"].as_array().unwrap(),
-            &vec![serde_json::json!("bypass")]
+            rule["add"]["rule"]["expr"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["queue"]["flags"],
+            serde_json::json!(["bypass"]),
+            "{rule:#?}"
         );
     }
+    // Direction attribution by queue identity: client-to-service on the
+    // primary queue, both reply-direction rules on the reply queue.
+    assert_eq!(queue_num(rules[0]), 100);
+    assert_eq!(queue_num(rules[1]), 101);
+    assert_eq!(queue_num(rules[2]), 101);
+    // The prerouting chain is pre-DNAT: before Docker's dstnat (-100) and
+    // after conntrack (-200); output stays below the standard filter hooks.
+    let chains: Vec<&serde_json::Value> = batch["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op.get("add").and_then(|a| a.get("chain")).is_some())
+        .collect();
+    let priority = |name: &str| {
+        chains
+            .iter()
+            .find(|c| c["add"]["chain"]["name"] == name)
+            .expect("chain present")["add"]["chain"]["prio"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(priority("prerouting"), -110);
+    assert_eq!(priority("output"), 10);
+    // The reply rule keys on conntrack, not on any container address.
+    let reply = &rules[1];
+    let reply_text = serde_json::to_string(reply).unwrap();
+    assert!(reply_text.contains("dnat"), "{reply:#?}");
+    assert!(reply_text.contains("reply"), "{reply:#?}");
+    assert!(reply_text.contains("original proto-dst"), "{reply:#?}");
     // The table is the owned one and nothing else.
     assert_eq!(plan.table_name(), "hydra_inline_inst1");
     assert!(
@@ -206,15 +254,20 @@ fn a_local_scope_selector_plan_queues_input_and_output() {
 }
 
 #[test]
-fn a_forwarded_scope_selector_plan_adds_forward_chain() {
+fn a_selector_plan_scope_matches_a_docker_published_service() {
+    // The operator configures exactly what docker -p publishes: the host
+    // address and the published port. No container knowledge anywhere.
     let mut scope = inline_scope();
-    // Standard Docker bridge address: reachable through FORWARD.
-    scope.local = "172.17.0.5".parse().unwrap();
+    scope.local = "10.58.57.1".parse().unwrap();
+    scope.ports = vec![49374];
     let plan = SelectorPlan::build(&[scope], 100, "inst1");
-    assert_eq!(plan.required_chains(), vec!["input", "output", "forward"]);
     let batch = plan_batch(&plan);
     let text = serde_json::to_string(&batch).unwrap();
-    assert!(text.contains("\"forward\""));
+    assert!(text.contains("10.58.57.1"));
+    assert!(text.contains("49374"));
+    // No container address and no forward/input chain appears.
+    assert!(!text.contains("\"forward\""));
+    assert!(!text.contains("\"input\""));
 }
 
 // --- (b) matching payload -> drop, exactly one verdict per ticket ---
@@ -270,6 +323,8 @@ fn e_oversized_payload_releases_without_evaluation() {
     let backend = FakeBackend::new();
     // A 32-byte payload budget: the synthetic packet's 51 bytes exceed it.
     let config = InlineEngineConfig {
+        queue_num: 100,
+        reply_queue_num: 101,
         payload_budget_bytes: 32,
     };
     let mut engine = InlineEngine::new(
@@ -300,6 +355,7 @@ fn f_truncated_payload_follows_on_incomplete_deny() {
     let truncated = tcp_packet(b"EVILPATTERN", true, true);
     let gso = QueuedPacket {
         ticket: 9,
+        queue_num: 100,
         skb: tcp_packet(b"anything", false, true).skb,
         original_len: 10_000,
         gso: true,
@@ -327,9 +383,31 @@ fn f_truncated_payload_with_allow_fallback_accepts() {
 // --- (g) lifecycle: update installs, empty update removes, idempotent ---
 
 #[test]
+fn g_lifecycle_refuses_more_than_one_inline_scope() {
+    let backend = FakeBackend::new();
+    let lifecycle = InlineLifecycle::with_factory(
+        "inst1",
+        inline_config(),
+        Box::new({
+            let backend = backend.clone();
+            move || Box::new(backend.clone()) as Box<dyn InlineBackend>
+        }),
+    );
+    let mut second = inline_scope();
+    second.service_id = "svc2".into();
+    let error = lifecycle
+        .update(&[inline_scope(), second])
+        .expect_err("reply-direction attribution needs exactly one scope");
+    assert_eq!(error.code, "too_many_inline_scopes");
+    // Nothing was installed: the refusal precedes any backend touch.
+    assert!(backend.state.lock().unwrap().installed_plans.is_empty());
+}
+
+#[test]
 fn g_lifecycle_install_teardown_and_idempotent_remove() {
     let backend = FakeBackend::with_facts(QueueFacts {
         queue_num: 100,
+        reply_queue_num: 101,
         bound: true,
         queue_max_len: 128,
         copy_range_bytes: 4096,
@@ -467,6 +545,42 @@ fn out_of_scope_traffic_is_accepted_with_counter() {
     assert_eq!(verdict, InlineVerdict::Accept);
     assert_eq!(engine.counters().snapshot()["scope_miss"], 1);
     let _ = backend;
+}
+
+// --- direction attribution by queue identity ---
+
+#[test]
+fn reply_queue_packet_is_attributed_without_address_matching() {
+    let backend = FakeBackend::new();
+    let mut engine = engine_with(
+        backend.clone(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    // A docker container's reply: its source is the container's bridge
+    // address, which no configured scope contains. The nft reply selector
+    // already scoped the packet, so the engine must evaluate it for the
+    // single active scope instead of dropping it as a scope miss.
+    let verdict = engine.process_packet(reply_packet(b"EVILPATTERN response"));
+    assert_eq!(verdict, InlineVerdict::Drop);
+    assert_eq!(engine.counters().snapshot()["scope_miss"], 0);
+}
+
+#[test]
+fn reply_queue_packet_with_multiple_scopes_is_a_scope_miss() {
+    // Defence in depth: without the single-scope activation invariant the
+    // engine must still never guess a scope for reply-direction packets.
+    let backend = FakeBackend::new();
+    let mut second = inline_scope();
+    second.service_id = "svc2".into();
+    let mut engine = InlineEngine::new(
+        Box::new(backend.clone()),
+        None,
+        vec![inline_scope(), second],
+        InlineEngineConfig::from_config(&inline_config()),
+    );
+    let verdict = engine.process_packet(reply_packet(b"EVILPATTERN"));
+    assert_eq!(verdict, InlineVerdict::Accept);
+    assert_eq!(engine.counters().snapshot()["scope_miss"], 1);
 }
 
 /// Guard against accidental double-submission through the fake: exactly one

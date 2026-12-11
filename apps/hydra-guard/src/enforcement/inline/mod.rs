@@ -38,9 +38,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Hard bound: at most two queues are evaluated concurrently. One queue serves
-/// every selector in this slice; the bound documents the maximum a future
-/// split (local vs forwarded) may create.
+/// Hard bound: at most two queues are evaluated concurrently. One queue
+/// serves the client-to-service selectors and one the service-to-client
+/// selectors; the bound documents the maximum the two-direction slice uses.
 pub const MAX_CONCURRENT_QUEUES: usize = 2;
 
 /// One scoped service selector inside the queue worker.
@@ -72,6 +72,11 @@ impl InlineScope {
 /// Engine bounds, mirrored from the validated `[inline]` configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InlineEngineConfig {
+    /// The client-to-service direction queue (`queue_start`). Queue identity
+    /// decides direction attribution, so the engine must know both numbers.
+    pub queue_num: u16,
+    /// The service-to-client direction queue (`queue_start + 1`).
+    pub reply_queue_num: u16,
     /// Total payload bytes a single admitted packet may occupy. A packet whose
     /// payload exceeds this is released immediately (fail-open) and counted:
     /// evaluating it could not be bounded, so no expression outcome over it
@@ -83,6 +88,8 @@ pub struct InlineEngineConfig {
 impl InlineEngineConfig {
     pub fn from_config(config: &crate::config::InlineConfig) -> Self {
         Self {
+            queue_num: config.queue_start,
+            reply_queue_num: config.queue_start.saturating_add(1),
             payload_budget_bytes: config.payload_budget_bytes,
         }
     }
@@ -224,9 +231,32 @@ impl InlineEngine {
                 return InlineVerdict::Accept;
             }
         };
-        let Some((scope, direction)) = self.match_scope(&envelope) else {
-            self.counters.scope_miss.fetch_add(1, Ordering::Relaxed);
-            return InlineVerdict::Accept;
+        let (scope, direction) = if packet.queue_num == self.config.reply_queue_num {
+            // Reply-direction packets were scoped by their nft selectors (a
+            // conntrack reply of a DNAT'd connection, or a locally generated
+            // service reply): attribute them to the single active scope
+            // without envelope address matching. Activation enforces exactly
+            // one scope, so queue identity is unambiguous.
+            let scope = if self.scopes.len() == 1 {
+                Some(&self.scopes[0])
+            } else {
+                None
+            };
+            match scope {
+                Some(scope) => (scope, crate::flows::Direction::ServerToClient),
+                None => {
+                    self.counters.scope_miss.fetch_add(1, Ordering::Relaxed);
+                    return InlineVerdict::Accept;
+                }
+            }
+        } else {
+            match self.match_scope_to_local(&envelope) {
+                Some(matched) => matched,
+                None => {
+                    self.counters.scope_miss.fetch_add(1, Ordering::Relaxed);
+                    return InlineVerdict::Accept;
+                }
+            }
         };
 
         let incomplete =
@@ -285,9 +315,12 @@ impl InlineEngine {
         }
     }
 
-    /// Match the envelope to one INLINE scope. Direction is relative to the
-    /// service local address, exactly like the capture index.
-    fn match_scope(
+    /// Match the envelope to one INLINE scope in the client-to-service
+    /// direction: the queued packet's destination must be the configured
+    /// service endpoint. Service-to-client packets arrive on the dedicated
+    /// reply queue and are attributed without address matching, so a client
+    /// ephemeral source port can never collide into a scope.
+    fn match_scope_to_local(
         &self,
         envelope: &queue::PacketEnvelope,
     ) -> Option<(&InlineScope, crate::flows::Direction)> {
@@ -297,9 +330,6 @@ impl InlineEngine {
             }
             if envelope.dst == scope.local && scope.ports.contains(&envelope.dst_port) {
                 return Some((scope, crate::flows::Direction::ClientToServer));
-            }
-            if envelope.src == scope.local && scope.ports.contains(&envelope.src_port) {
-                return Some((scope, crate::flows::Direction::ServerToClient));
             }
         }
         None

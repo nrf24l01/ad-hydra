@@ -6,15 +6,15 @@
 //! crashed Guard leaves a stale lease that a replacement steals only after
 //! the TTL passes, so two live instances can never both hold the queue.
 //!
-//! The worker is deliberately single-threaded and bounded: one queue, one
-//! loop, verdict submitted before the next recv. Under overload the kernel
-//! queue bound (128 by default) back-pressures and packets are lost at the
-//! queue with the `kernel_overflow` counter — an honest loss, never an
-//! unbounded in-flight set.
+//! The worker is deliberately single-threaded and bounded: two direction
+//! queues, one loop, verdict submitted before the next recv. Under overload
+//! the kernel queue bound (128 by default) back-pressures and packets are
+//! lost at the queue with the `kernel_overflow` counter — an honest loss,
+//! never an unbounded in-flight set.
 
 use super::backend::{InlineBackend, InlineError, QueueFacts};
 use super::ruleset::{self, SelectorPlan};
-use super::{InlineEngine, InlineEngineConfig, InlineScope, MAX_CONCURRENT_QUEUES};
+use super::{InlineEngine, InlineEngineConfig, InlineScope};
 use crate::config::InlineConfig;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,16 +114,18 @@ impl InlineLifecycle {
         if scopes.is_empty() {
             return Ok(QueueFacts {
                 queue_num: state.queue_num,
+                reply_queue_num: self.queue_cfg.queue_start.saturating_add(1),
                 bound: false,
                 queue_max_len: self.queue_cfg.queue_len_default,
                 copy_range_bytes: self.queue_cfg.copy_range_bytes.min(u16::MAX as u32),
             });
         }
-        if scopes.len() > MAX_CONCURRENT_QUEUES {
+        if scopes.len() > 1 {
             return Err(InlineError::new(
                 "too_many_inline_scopes",
                 format!(
-                    "at most {MAX_CONCURRENT_QUEUES} inline scopes per activation; got {}",
+                    "exactly one inline scope per activation is supported (reply-direction \
+                     packets are attributed to the single scope by queue identity); got {}",
                     scopes.len()
                 ),
             ));
@@ -284,6 +286,7 @@ impl InlineLifecycle {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.engine.as_ref().map(|_engine| QueueFacts {
             queue_num: state.queue_num,
+            reply_queue_num: self.queue_cfg.queue_start.saturating_add(1),
             bound: true,
             queue_max_len: self.queue_cfg.queue_len_default,
             copy_range_bytes: self.queue_cfg.copy_range_bytes.min(u16::MAX as u32),

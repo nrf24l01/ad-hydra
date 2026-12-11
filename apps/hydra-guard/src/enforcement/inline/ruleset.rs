@@ -3,21 +3,38 @@
 //! Guard owns exactly one table, `hydra_inline_<instance>`. It never touches
 //! qdiscs, routes, foreign tables or any firewall state outside that table.
 //! Rules queue only explicitly configured local addresses, transports and
-//! ports into an owned NFQUEUE number with the `bypass` flag: a queue without
-//! a userspace listener accepts traffic rather than blackholing it.
+//! ports into two owned NFQUEUE numbers with the `bypass` flag: a queue
+//! without a userspace listener accepts traffic rather than blackholing it.
+//!
+//! Hook selection is deliberately **pre-DNAT**. The `prerouting` chain runs
+//! at priority -110 (before Docker's DNAT at -100), so a packet sent to a
+//! docker-published port (`docker -p`) is still carrying the configured host
+//! address and published port when it is queued. The two selector directions
+//! are:
+//!
+//! * client → service (`prerouting`): `ip daddr <local> <proto> dport
+//!   <ports>` — the original tuple, exactly the configured scope;
+//! * service → client: a DNAT'd connection's reply direction is identified
+//!   by conntrack (`ct status dnat ct direction reply ct original proto-dst
+//!   <ports>`, also in `prerouting`, because a container's reply enters the
+//!   host through the bridge), and a locally generated host-service reply is
+//!   queued in `output` (`ip saddr <local> <proto> sport <ports>`).
 //!
 //! Interface matching is deliberately **not** part of the queue selectors.
-//! Loopback and multi-homed traffic (a client and its service on one host)
-//! reaches INPUT via `lo` and leaves via `lo`; an `iifname`/`oifname` match on
-//! the capture interface would silently remove exactly that traffic from the
-//! enforcement scope. The address+transport+port selectors are already
-//! strictly scoped to configured services, so no wildcard attachment exists.
+//! Loopback and multi-homed traffic reaches `prerouting` via `lo`; an
+//! `iifname` match on the capture interface would silently remove exactly
+//! that traffic from the enforcement scope. The address+transport+port
+//! selectors are already strictly scoped to configured services, so no
+//! wildcard attachment exists. Known, documented gap: a **local** client
+//! sending to a docker-published service is DNAT'd in `nat output` and
+//! never traverses `prerouting`; external clients (the threat model) are
+//! always covered.
 //!
 //! The activation lease is an nft counter named `lease` in the owned table
 //! whose `packets` value stores the lease expiry (unix seconds) and whose
 //! `bytes` value stores the refresh count. It is refreshed well inside its
 //! TTL, so a crashed Guard leaves a stale lease that a replacement steals
-//! after the TTL passes — no lock file, no PID reuse hazard.
+//! after the TTL passes— no lock file, no PID reuse hazard.
 
 use super::InlineScope;
 use super::backend::InlineError;
@@ -25,9 +42,16 @@ use crate::flows::Transport;
 use serde_json::{Value, json};
 use std::net::IpAddr;
 
-/// Base-chain priority: below nftables' standard filter hooks (0), so foreign
-/// rules evaluate first and Guard's queue rule sees only surviving traffic.
+/// Base-chain priority for the `output` chain: below nftables' standard
+/// filter hooks (0), so foreign rules evaluate first and Guard's queue rule
+/// sees only surviving locally generated traffic.
 pub const BASE_CHAIN_PRIORITY: i32 = 10;
+
+/// Priority of the `prerouting` chain: strictly before Docker's DNAT
+/// (`dstnat`, -100) and after conntrack (-200), so the queued packet still
+/// carries the configured host address and published port while `ct` matches
+/// are already resolvable.
+pub const PREROUTING_CHAIN_PRIORITY: i32 = -110;
 
 /// The name of the lease counter inside the owned table.
 pub const LEASE_COUNTER: &str = "lease";
@@ -42,28 +66,33 @@ pub struct ScopeSelectors {
     pub local: IpAddr,
     pub transport: Transport,
     pub ports: Vec<u16>,
-    /// True when the local address is inside a Docker bridge range and the
-    /// service is therefore reachable through FORWARD, not INPUT.
-    pub forwarded: bool,
 }
 
-/// A whole activation: table name, queue number and every selector.
+/// A whole activation: table name, both queue numbers and every selector.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectorPlan {
     pub instance: String,
+    /// The client-to-service direction queue (`queue_start`).
     pub queue_num: u16,
+    /// The service-to-client direction queue (`queue_start + 1`).
+    pub reply_queue_num: u16,
     pub scopes: Vec<ScopeSelectors>,
 }
 
 impl SelectorPlan {
-    /// Build a plan from the INLINE scopes of a validated snapshot. At most
-    /// [`MAX_CONCURRENT_QUEUES`] scopes' worth of queue numbers are used; this
-    /// slice queues everything into one queue (`queue_num`), because the
-    /// per-queue worker evaluates one compiled snapshot for all scopes.
+    /// Build a plan from the INLINE scopes of a validated snapshot. Every
+    /// scope queues into the same two queue numbers, because the per-queue
+    /// worker evaluates one compiled snapshot for all selectors.
+    ///
+    /// # Panics (debug builds)
+    /// `queue_start` is validated to `<= 65534`, so the reply queue always
+    /// exists; a debug assertion guards that invariant at the boundary.
     pub fn build(scopes: &[InlineScope], queue_num: u16, instance: &str) -> Self {
+        debug_assert!(queue_num < u16::MAX, "reply queue must be distinct");
         Self {
             instance: sanitize_instance(instance),
             queue_num,
+            reply_queue_num: queue_num.saturating_add(1),
             scopes: scopes
                 .iter()
                 .map(|scope| ScopeSelectors {
@@ -71,7 +100,6 @@ impl SelectorPlan {
                     local: scope.local,
                     transport: scope.transport,
                     ports: scope.ports.clone(),
-                    forwarded: is_forwarded_scope(scope.local),
                 })
                 .collect(),
         }
@@ -82,16 +110,12 @@ impl SelectorPlan {
         table_name(&self.instance)
     }
 
-    /// Chains this plan requires. INPUT and OUTPUT always; FORWARD only when
-    /// at least one scope's local address is a bridge address reachable by
-    /// routing (containers), because a host-local address never traverses
-    /// FORWARD to itself.
+    /// Chains this plan requires. `prerouting` carries both directions for
+    /// routed and arriving traffic (pre-DNAT for published ports, conntrack
+    /// reply matching for container replies); `output` carries locally
+    /// generated host-service replies, which never re-enter `prerouting`.
     pub fn required_chains(&self) -> Vec<&'static str> {
-        let mut chains = vec!["input", "output"];
-        if self.scopes.iter().any(|scope| scope.forwarded) {
-            chains.push("forward");
-        }
-        chains
+        vec!["prerouting", "output"]
     }
 }
 
@@ -123,32 +147,6 @@ fn sanitize_instance(instance: &str) -> String {
         .collect()
 }
 
-/// Docker bridge networks live in these ranges by default. An address inside
-/// one of them is assumed reachable through FORWARD (routed to a container);
-/// any other address is host-local and covered by INPUT/OUTPUT.
-///
-/// This is a documented heuristic, not a discovery mechanism: operators with
-/// non-default bridge pools still get INPUT/OUTPUT coverage, and a service
-/// whose address genuinely needs FORWARD coverage must use an address in
-/// these ranges (the standard Docker pools).
-pub fn is_forwarded_scope(local: IpAddr) -> bool {
-    let in_cidr = |addr: std::net::Ipv4Addr, net: std::net::Ipv4Addr, prefix: u8| {
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix as u32)
-        };
-        u32::from(addr) & mask == u32::from(net) & mask
-    };
-    match local {
-        IpAddr::V4(v4) => {
-            in_cidr(v4, std::net::Ipv4Addr::new(172, 16, 0, 0), 12)
-                || in_cidr(v4, std::net::Ipv4Addr::new(192, 168, 0, 0), 16)
-        }
-        IpAddr::V6(_) => false,
-    }
-}
-
 /// The full nft batch that installs this plan, as the document `nft -j -f -`
 /// consumes. Deterministic: the same plan always produces the same JSON, which
 /// is what the unit tests and the contract checks assert.
@@ -160,6 +158,11 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
         json!({"add": {"counter": {"family": "inet", "table": table, "name": LEASE_COUNTER, "packets": 0, "bytes": 0}}}),
     ];
     for chain in plan.required_chains() {
+        let priority = if chain == "prerouting" {
+            PREROUTING_CHAIN_PRIORITY
+        } else {
+            BASE_CHAIN_PRIORITY
+        };
         operations.push(json!({
             "add": {
                 "chain": {
@@ -168,7 +171,7 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
                     "name": chain,
                     "type": "filter",
                     "hook": chain,
-                    "prio": BASE_CHAIN_PRIORITY,
+                    "prio": priority,
                     "policy": "accept",
                 }
             }
@@ -181,9 +184,9 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
         };
         let transport = scope.transport.as_str();
         // Ports are emitted as a set in one match, keeping the rule count at
-        // two per scope per chain (to-local and from-local), not per port.
+        // one per direction plus the conntrack reply rule, not per port.
         let ports: Vec<Value> = scope.ports.iter().map(|p| json!(p)).collect();
-        let port_match = |field: &str| {
+        let payload_match = |field: &str| {
             json!({
                 "match": {
                     "op": "==",
@@ -192,58 +195,103 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
                 }
             })
         };
-        // Every chain that can carry this scope's traffic queues it once. A
-        // packet traverses exactly one of input/output/forward, so a scope is
-        // never queued twice.
-        for chain in plan.required_chains() {
-            let addr_match_to_local = json!({
-                "match": {
-                    "op": "==",
-                    "left": {"payload": {"protocol": family, "field": addr_field}},
-                    "right": addr,
+        // R1 — client -> service, prerouting (pre-DNAT for docker-published
+        // ports, via `lo` for loopback clients). The packet still carries the
+        // configured host address and published port.
+        operations.push(json!({
+            "add": {
+                "rule": {
+                    "family": "inet",
+                    "table": table,
+                    "chain": "prerouting",
+                    "comment": format!("{} client-to-service", scope.service_id),
+                    "expr": [
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": family, "field": addr_field}},
+                                "right": addr,
+                            }
+                        }),
+                        payload_match("dport"),
+                        {"queue": {"num": plan.queue_num, "flags": ["bypass"]}},
+                    ],
                 }
-            });
-            let addr_match_from_local = json!({
-                "match": {
-                    "op": "==",
-                    "left": {"payload": {"protocol": family, "field": match addr_field {
-                        "daddr" => "saddr",
-                        _ => "daddr",
-                    }}},
-                    "right": addr,
+            }
+        }));
+        // R2 — service -> client for a DNAT'd (docker-published) connection:
+        // conntrack identifies the reply direction and the *original*
+        // destination port, so no container address or container-side port
+        // knowledge is needed and `-p 8080:80` works.
+        operations.push(json!({
+            "add": {
+                "rule": {
+                    "family": "inet",
+                    "table": table,
+                    "chain": "prerouting",
+                    "comment": format!("{} reply-direction (dnat)", scope.service_id),
+                    "expr": [
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"meta": {"key": "l4proto"}},
+                                "right": transport,
+                            }
+                        }),
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"ct": {"key": "status"}},
+                                "right": "dnat",
+                            }
+                        }),
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"ct": {"key": "direction"}},
+                                "right": "reply",
+                            }
+                        }),
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"ct": {"key": "original proto-dst"}},
+                                "right": {"set": ports},
+                            }
+                        }),
+                        {"queue": {"num": plan.reply_queue_num, "flags": ["bypass"]}},
+                    ],
                 }
-            });
-            operations.push(json!({
-                "add": {
-                    "rule": {
-                        "family": "inet",
-                        "table": table,
-                        "chain": chain,
-                        "comment": format!("{} to-local", scope.service_id),
-                        "expr": [
-                            addr_match_to_local,
-                            port_match("dport"),
-                            {"queue": {"num": plan.queue_num, "flags": ["bypass"]}},
-                        ],
-                    }
+            }
+        }));
+        // R3 — locally generated host-service replies leave through `output`
+        // and never re-enter `prerouting`, so they need their own selector.
+        // The packet's source is the configured host address and service port.
+        let saddr_field = match addr_field {
+            "daddr" => "saddr",
+            _ => "daddr",
+        };
+        operations.push(json!({
+            "add": {
+                "rule": {
+                    "family": "inet",
+                    "table": table,
+                    "chain": "output",
+                    "comment": format!("{} service-to-client (local)", scope.service_id),
+                    "expr": [
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": family, "field": saddr_field}},
+                                "right": addr,
+                            }
+                        }),
+                        payload_match("sport"),
+                        {"queue": {"num": plan.reply_queue_num, "flags": ["bypass"]}},
+                    ],
                 }
-            }));
-            operations.push(json!({
-                "add": {
-                    "rule": {
-                        "family": "inet",
-                        "table": table,
-                        "chain": chain,
-                        "comment": format!("{} from-local", scope.service_id),
-                        "expr": [
-                            addr_match_from_local,
-                            port_match("sport"),
-                            {"queue": {"num": plan.queue_num, "flags": ["bypass"]}},
-                        ],
-                    }
-                }
-            }));
-        }
+            }
+        }));
     }
     json!({"nftables": operations})
 }
