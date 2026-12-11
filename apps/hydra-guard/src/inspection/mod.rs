@@ -11,6 +11,7 @@
 
 use crate::enforcement::{KernelBackend, Mode, ModeError};
 
+pub mod python;
 pub mod rules;
 use hydra_wire::v1;
 

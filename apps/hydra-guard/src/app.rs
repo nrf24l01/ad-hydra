@@ -216,6 +216,25 @@ pub async fn build_with_kernel_factory(
             config.capture.preview_bytes as usize,
         ));
         rpc = rpc.with_capture(spool, spool_config.path, capture.clone());
+        // Python checker pool: constructed only when the operator configured a
+        // program root. A python rule without a pool is a counted unknown, so
+        // a disabled pool never silently skips rules.
+        if config.capture.python.enabled() {
+            let root = config.capture.python.program_root.clone();
+            crate::inspection::python::prepare_program_root(&root).map_err(anyhow::Error::msg)?;
+            let pool = Arc::new(
+                crate::inspection::python::PythonPool::new(
+                    crate::inspection::python::PythonPoolConfig {
+                        program_root: root,
+                        deadline_ms: config.capture.python.deadline_ms,
+                    },
+                )
+                .map_err(anyhow::Error::msg)?,
+            );
+            if let Some(rules) = rpc.rules.as_ref() {
+                rules.set_python_pool(pool);
+            }
+        }
 
         let resolve: InterfaceResolver = Arc::new(crate::capture::supervisor::interface_index);
         let sup = CaptureSupervisor::new(

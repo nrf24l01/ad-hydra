@@ -1053,6 +1053,7 @@ dependencies = [
  "hydra-domain",
  "hydra-ebpf-common",
  "hydra-filter-engine",
+ "hydra-request-checkers",
  "hydra-wire",
  "nfq",
  "nix",
@@ -1105,6 +1106,7 @@ dependencies = [
  "hydra-filter-engine",
  "hydra-protocol-runtime",
  "hydra-protocol-sdk",
+ "hydra-request-checkers",
  "hydra-rewrite",
  "hydra-wire",
  "nix",
@@ -1126,6 +1128,14 @@ dependencies = [
  "uuid",
  "wat",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "hydra-request-checkers"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

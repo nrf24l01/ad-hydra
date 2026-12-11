@@ -6,8 +6,8 @@ mod rate;
 use expression::CompiledExpression;
 pub use hydra_domain::{
     Action, BackendKind, Capability, Comparison, Evaluation, EvaluationContext, Expression,
-    FieldValue, InspectionDirection, InspectionFallback, InspectionMode, InspectionScope, Mode,
-    Rule, RuleHit, RuleSnapshot,
+    FieldValue, FilterType, InspectionDirection, InspectionFallback, InspectionMode,
+    InspectionScope, Mode, Rule, RuleHit, RuleSnapshot,
 };
 use hydra_domain::{Service, Transport};
 use std::{collections::HashSet, fmt};
@@ -59,6 +59,31 @@ impl CompiledSnapshot {
             .iter()
             .find(|c| c.rule.id == rule_id)
             .and_then(|c| c.rule.inspection.clone())
+    }
+
+    /// The IDs of enabled Python rules in this snapshot. The pure engine never
+    /// evaluates them; the host runs them through a confined checker worker.
+    pub fn python_rule_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.rules
+            .iter()
+            .filter(|c| c.rule.enabled && c.rule.filter_type == FilterType::Python)
+            .map(|c| c.rule.id.as_str())
+    }
+
+    /// The ids of enabled Python rules in this snapshot that govern
+    /// `service_id`. The pure engine never evaluates them; the host runs them
+    /// through a confined checker worker.
+    pub fn python_rule_ids_for(&self, service_id: &str, transport: &Transport) -> Vec<&str> {
+        self.rules
+            .iter()
+            .filter(|c| {
+                c.rule.enabled
+                    && c.rule.filter_type == FilterType::Python
+                    && c.services.contains_key(service_id)
+                    && c.services.get(service_id).is_some_and(|t| *t == *transport)
+            })
+            .map(|c| c.rule.id.as_str())
+            .collect()
     }
 
     pub fn compile(snapshot: RuleSnapshot, services: &[Service]) -> Result<Self, CompileError> {
@@ -186,6 +211,12 @@ impl CompiledSnapshot {
         self.evaluate_inner(context, false, true)
     }
     fn packet_applicable(&self, compiled: &CompiledRule, context: &EvaluationContext<'_>) -> bool {
+        // A Python rule's content predicate is decided by an external checker
+        // worker, never by the pure engine; the host decides where those
+        // rules run.
+        if compiled.rule.filter_type == FilterType::Python {
+            return false;
+        }
         let Some(spec) = compiled.rule.inspection.as_ref() else {
             return true; // legacy field semantics are packet-decidable
         };
@@ -250,6 +281,11 @@ impl CompiledSnapshot {
                 || compiled.services.get(context.service_id) != Some(&context.transport)
                 || r.expires_at_ms.is_some_and(|t| context.now_ms >= t)
             {
+                continue;
+            }
+            // Python rules are evaluated by an external checker worker; the
+            // pure engine never regex-evaluates their content predicate.
+            if r.filter_type == FilterType::Python {
                 continue;
             }
             if packet && !self.packet_applicable(compiled, context) {

@@ -47,8 +47,50 @@ pub struct CaptureConfig {
     /// content inspection. `0` disables window events. Bounded by the flow
     /// table (`MAX_STREAM_WINDOW_BYTES`, 16 KiB).
     pub stream_window_bytes: u32,
+    /// Python checker pool for `filter_type: python` rules. Default off: a
+    /// python rule then evaluates to Unknown (counted), never silently
+    /// skipped. Programs resolve to `<program_root>/<rule_id>.py`.
+    #[serde(default)]
+    pub python: PythonPoolSettings,
     /// Bounded sample read served to Core for the Streams body view.
     pub sample_max_bytes: u32,
+}
+
+/// Settings for the Guard-local Python checker pool
+/// (`crates/hydra-request-checkers` workers, ≤2 concurrent, 20 ms default
+/// deadline). `program_root` empty disables the pool; python rules then
+/// evaluate to Unknown (counted per rule), never silently.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PythonPoolSettings {
+    /// Private Guard-owned directory holding `<rule_id>.py` programs. Empty
+    /// (default) disables python-rule execution.
+    pub program_root: PathBuf,
+    /// Per-check deadline in milliseconds.
+    pub deadline_ms: u64,
+}
+
+impl Default for PythonPoolSettings {
+    fn default() -> Self {
+        Self {
+            program_root: PathBuf::new(),
+            deadline_ms: crate::inspection::python::DEFAULT_DEADLINE_MS,
+        }
+    }
+}
+
+impl PythonPoolSettings {
+    pub fn enabled(&self) -> bool {
+        !self.program_root.as_os_str().is_empty()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            (1..=1000).contains(&self.deadline_ms),
+            "capture.python.deadline_ms must be 1..=1000"
+        );
+        Ok(())
+    }
 }
 
 impl Default for CaptureConfig {
@@ -67,6 +109,7 @@ impl Default for CaptureConfig {
             reassembly_window_bytes: 64 * 1024,
             global_pending_bytes: 4 * 1024 * 1024,
             stream_window_bytes: 4096,
+            python: PythonPoolSettings::default(),
             sample_max_bytes: 4096,
         }
     }
@@ -87,6 +130,7 @@ impl CaptureConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(!self.spool_path.as_os_str().is_empty(), "spool path empty");
+        self.python.validate()?;
         ensure!(
             (8 * 1024 * 1024..=512 * 1024 * 1024).contains(&self.spool_quota_bytes),
             "spool_quota_bytes must be 8 MiB..512 MiB"

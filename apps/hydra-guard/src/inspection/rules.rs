@@ -24,6 +24,13 @@ use std::sync::{Arc, Mutex};
 pub struct RuleCoordinator {
     current: Mutex<Option<(u64, Arc<CompiledSnapshot>)>>,
     stats: Arc<RuleStats>,
+    /// Bumped on every applied snapshot; python check tasks compare against
+    /// it before recording so a replaced snapshot never receives stale counts.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Bounded python checker pool for `filter_type: python` rules. `None`
+    /// disables execution: python rules then evaluate to Unknown (counted per
+    /// rule), never silently skipped.
+    python: std::sync::Mutex<Option<Arc<crate::inspection::python::PythonPool>>>,
 }
 
 impl RuleCoordinator {
@@ -31,7 +38,14 @@ impl RuleCoordinator {
         Self {
             current: Mutex::new(None),
             stats: Arc::new(RuleStats::default()),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            python: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attach the python checker pool. Idempotent; the last pool wins.
+    pub fn set_python_pool(&self, pool: Arc<crate::inspection::python::PythonPool>) {
+        *self.python.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
     }
 
     /// Publish an already-compiled snapshot (tests and the inline engine
@@ -75,6 +89,8 @@ impl RuleCoordinator {
         let compiled = CompiledSnapshot::compile(snapshot, &services)
             .map_err(|error| Rejection::new("rule_compile", error.0))?;
         self.stats.reset_to(&compiled);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         *current = Some((request.revision, Arc::new(compiled)));
         Ok(request.revision)
@@ -103,6 +119,12 @@ impl RuleCoordinator {
     /// Diagnostic evaluation of one captured message. OBSERVE never enforces:
     /// hits only increment counters, and a truncated payload counts as an
     /// unknown outcome rather than a clean negative.
+    ///
+    /// `filter_type: python` rules are not evaluated by the pure engine; each
+    /// one's captured payload is handed to the bounded checker pool and the
+    /// outcome is recorded from the check task. A missing pool, missing
+    /// program, timeout or worker failure is a counted unknown — the rule's
+    /// `on_error` outcome in diagnostic form — never a silent skip.
     pub fn evaluate_message(&self, context: &hydra_domain::EvaluationContext<'_>) {
         let snapshot = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -123,6 +145,74 @@ impl RuleCoordinator {
         for hit in &evaluation.hits {
             self.stats.hit(&hit.rule_id);
         }
+        self.dispatch_python(&snapshot, context);
+    }
+
+    /// Hand every python rule governing this message's service to the checker
+    /// pool. Runs off the calling task; results are guarded by the generation
+    /// counter so a replaced snapshot never receives stale counts.
+    fn dispatch_python(
+        &self,
+        snapshot: &Arc<CompiledSnapshot>,
+        context: &hydra_domain::EvaluationContext<'_>,
+    ) {
+        let payload = match context.fields.get("raw.bytes") {
+            Some(hydra_domain::FieldValue::Bytes(bytes)) => bytes.clone(),
+            _ => return,
+        };
+        let rule_ids = snapshot
+            .python_rule_ids_for(context.service_id, &context.transport)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if rule_ids.is_empty() {
+            return;
+        }
+        let pool = self
+            .python
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let generation = Arc::clone(&self.generation);
+        let spawn_generation = generation.load(std::sync::atomic::Ordering::Relaxed);
+        let stats = Arc::clone(&self.stats);
+        // Checks run off the calling task. Outside a runtime (sync tests,
+        // non-tokio hosts) the pool cannot be reached at all, so the honest
+        // disposition is the same as "no pool configured".
+        let _task = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn(async move {
+                // A snapshot applied while checks are in flight replaces the
+                // stat key set; recording into it would misattribute outcomes.
+                if generation.load(std::sync::atomic::Ordering::Relaxed) != spawn_generation {
+                    return;
+                }
+                let Some(pool) = pool else {
+                    for id in &rule_ids {
+                        stats.unknown(&format!("{id}:no_pool"));
+                    }
+                    return;
+                };
+                for id in &rule_ids {
+                    match pool.check(id, &payload).await {
+                        crate::inspection::python::PythonOutcome::Match => stats.hit(id),
+                        crate::inspection::python::PythonOutcome::NoMatch => {}
+                        crate::inspection::python::PythonOutcome::Unknown(reason) => {
+                            if generation.load(std::sync::atomic::Ordering::Relaxed)
+                                == spawn_generation
+                            {
+                                stats.unknown(&format!("{id}:{reason}"));
+                            }
+                        }
+                    }
+                }
+            }),
+            Err(_) => {
+                for id in &rule_ids {
+                    stats.unknown(&format!("{id}:no_pool"));
+                }
+                return;
+            }
+        };
     }
 
     pub fn stats(&self) -> Arc<RuleStats> {
@@ -245,6 +335,15 @@ mod tests {
     }
 
     fn rule_request(revision: u64, service_id: &str, action: i32) -> v1::ApplyRuleSnapshotRequest {
+        rule_request_with_type(revision, service_id, action, 1)
+    }
+
+    fn rule_request_with_type(
+        revision: u64,
+        service_id: &str,
+        action: i32,
+        filter_type: i32,
+    ) -> v1::ApplyRuleSnapshotRequest {
         v1::ApplyRuleSnapshotRequest {
             revision,
             request_id: "req".into(),
@@ -271,10 +370,26 @@ mod tests {
                 action_config: None,
                 expires_at: None,
                 additional_service_ids: vec![],
-                filter_type: Some(1),
+                filter_type: Some(filter_type),
                 inspection: None,
             }],
         }
+    }
+
+    /// Python rules are never evaluated by the pure engine: outside a runtime
+    /// (no pool reachable) the outcome is a counted `no_pool` unknown, and the
+    /// regex predicate — even though it would match — records no hit.
+    #[test]
+    fn python_rule_without_pool_is_counted_unknown_not_regex_evaluated() {
+        let coordinator = RuleCoordinator::new();
+        let plan = scope_plan();
+        coordinator
+            .apply(&rule_request_with_type(9, "svc", 2, 2 /* python */), &plan)
+            .expect("python rule compiles");
+        evaluate(&coordinator, b"junk FLAGAB12CD99 tail", false);
+        let (hits, unknown) = coordinator.stats().to_maps();
+        assert_eq!(hits.get("flag-rule"), None, "{hits:?}");
+        assert_eq!(unknown.get("flag-rule:no_pool"), Some(&1), "{unknown:?}");
     }
 
     fn fields_for(payload: &[u8], truncated: bool) -> BTreeMap<String, FieldValue> {
@@ -294,6 +409,58 @@ mod tests {
             safe_http: false,
         };
         coordinator.evaluate_message(&context);
+    }
+
+    /// A provisioned python program decides through the shared checker pool:
+    /// a match records a hit, a clean negative records nothing, and the pure
+    /// regex predicate never runs.
+    #[tokio::test]
+    async fn python_rule_decides_through_the_pool() {
+        if !std::path::Path::new("/usr/bin/bwrap").is_file()
+            || !std::path::Path::new("/usr/bin/python3").is_file()
+        {
+            eprintln!("Skipping: sandbox unavailable.");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("hydra-rules-py-{}", uuid::Uuid::new_v4()));
+        crate::inspection::python::prepare_program_root(&root).unwrap();
+        std::fs::write(
+            root.join("flag-rule.py"),
+            "def check(request):\n    return b'FLAGAB12CD99' in request\n",
+        )
+        .unwrap();
+        let coordinator = RuleCoordinator::new();
+        coordinator.set_python_pool(Arc::new(
+            crate::inspection::python::PythonPool::new(
+                crate::inspection::python::PythonPoolConfig {
+                    program_root: root.clone(),
+                    deadline_ms: 500,
+                },
+            )
+            .unwrap(),
+        ));
+        let plan = scope_plan();
+        coordinator
+            .apply(&rule_request_with_type(9, "svc", 2, 2 /* python */), &plan)
+            .expect("python rule compiles");
+
+        evaluate(&coordinator, b"junk FLAGAB12CD99 tail", false);
+        // The outcome is recorded from the spawned check task.
+        let mut hits = None;
+        for _ in 0..100 {
+            hits = coordinator.stats().to_maps().0.get("flag-rule").copied();
+            if hits == Some(1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(hits, Some(1));
+
+        evaluate(&coordinator, b"nothing here", false);
+        let (hits, unknown) = coordinator.stats().to_maps();
+        assert_eq!(hits.get("flag-rule"), Some(&1));
+        assert_eq!(unknown.get("flag-rule"), None, "{unknown:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

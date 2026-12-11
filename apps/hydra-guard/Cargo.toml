@@ -16,6 +16,7 @@ inline = ["dep:nfq"]
 
 [dependencies]
 anyhow.workspace = true
+hydra-request-checkers.workspace = true
 clap.workspace = true
 hydra-capture.workspace = true
 hydra-domain.workspace = true
