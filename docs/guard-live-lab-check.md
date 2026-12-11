@@ -206,3 +206,32 @@ Aggregate evidence on Team2: `/var/tmp/team2-bazaar-mirror-w_4bbthe/`.
 `verification.json` SHA-256 `43604b0467af2377c0d77498a6314152793d3d9727f5bdfff330cb3b1d10e1c6`;
 `passive.json` SHA-256 `2afa773f9eed2c50d98e847d8179382d53932b6a8eceaa3d30175e6c7df4f3a9`.
 The mirror counts observations, not requests, checker results or blocked traffic.
+
+## Guard content-filtering harness (2026-12-10 delivery)
+
+The operator harness for defensive capture and content filtering lives in
+`tests/operator/guard-filtering/` (`run_tests.sh` plus the scenario, failure
+and measurement suites described in its README). It starts a lab-only
+Core+Guard pair with two synthetic echo fixtures and produces its own evidence.
+
+**Status: harness written; scenario execution NOT RUN.** The dated operator
+restriction in `docs/multi-backend-progress.md` §1 forbids starting Hydra or
+capture fixtures on this dev host; runtime verification is authorized only on
+the team1 VM. Until a team1 run record exists:
+
+| Scenario | Result |
+|---|---|
+| a — TCP/UDP synthetic traffic visible in Traffic Explorer | NOT RUN |
+| b — binary (NUL/0xFF) payload hex-exact via capture-body API | NOT RUN |
+| c — NFQUEUE drop of a matching TCP packet (service never receives it) | NOT RUN (needs root + `inline` build) |
+| d — matching UDP datagram dropped | NOT RUN |
+| e — split-TCP pattern passes (documented packet-scope limitation) | NOT RUN |
+| f — python checker fallback counted as unknown (`on_error=allow` passes) | NOT RUN |
+| g — queue exhaustion fails open; service stays reachable | NOT RUN; the `kernel_overflow` counter is additionally **not observable** via `GET /system/guard` (GuardStatus carries rule counters only) — a wire-contract gap, recorded as such |
+| h — `kill -9` Guard: selectors gone, service reachable ≤5 s | NOT RUN |
+| i — live rule enable/disable without Guard restart | NOT RUN |
+| j — Docker FORWARD-scope filtering | NOT RUN (needs docker on the target host) |
+| measure.py — capture-only vs observe-eval vs INLINE p50/p99, RSS, CPU (60 s × 3) | NOT RUN |
+
+Nothing above is a PASS. A team1 run must reproduce this table from the
+harness's own output before any scenario may be recorded as passing.
