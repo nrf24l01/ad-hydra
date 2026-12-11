@@ -142,9 +142,7 @@ pub(crate) async fn ensure_installed(
         Outcome::Done(status) => {
             // The group guard drops on every path below; keep it alive through
             // the pipe reads so teardown happens after the readers finish.
-            let stderr = err_reader
-                .await
-                .unwrap_or_default();
+            let stderr = err_reader.await.unwrap_or_default();
             let _ = out_reader.await;
             anyhow::ensure!(
                 status.success(),
@@ -191,10 +189,7 @@ pub(crate) fn python_command(
 ) -> anyhow::Result<(Command, bool)> {
     match settings.python_runtime {
         PythonRuntime::Uv => {
-            anyhow::ensure!(
-                settings.uv.is_absolute(),
-                "uv path must be absolute"
-            );
+            anyhow::ensure!(settings.uv.is_absolute(), "uv path must be absolute");
             let mut command = Command::new(&settings.uv);
             command.arg("run").arg("--no-project");
             for package in packages {
@@ -249,7 +244,15 @@ mod tests {
             .collect();
         assert_eq!(
             argv,
-            vec!["run", "--no-project", "--with", "requests", "python", "-u", "/w/run/exploit.py"]
+            vec![
+                "run",
+                "--no-project",
+                "--with",
+                "requests",
+                "python",
+                "-u",
+                "/w/run/exploit.py"
+            ]
         );
         assert!(!pythonpath);
     }
@@ -297,8 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_packages_never_spawn_pip_or_write_marker() {
-        let directory =
-            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -319,8 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn packages_install_once_then_skip_until_the_list_changes() {
-        let directory =
-            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -370,8 +371,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_during_install_kills_pip_and_reports_cancelled() {
-        let directory =
-            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -415,9 +415,11 @@ mod tests {
             started_at.elapsed() < std::time::Duration::from_secs(20),
             "cancel must abort promptly"
         );
-        assert!(std::fs::read_to_string(directory.join("pip-invocations"))
-            .unwrap()
-            .contains("invoked"));
+        assert!(
+            std::fs::read_to_string(directory.join("pip-invocations"))
+                .unwrap()
+                .contains("invoked")
+        );
         // Outlive the grandchild's write delay: a surviving group member
         // would have created the marker by now.
         tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
@@ -430,8 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_install_kills_the_pip_process_group() {
-        let directory =
-            std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&directory)

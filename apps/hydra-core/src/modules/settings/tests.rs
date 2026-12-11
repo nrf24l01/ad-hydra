@@ -152,7 +152,12 @@ fn invalid_updates_leave_actual_file_unchanged() {
     let (revision, config) = store
         .read()
         .unwrap()
-        .map(|saved| (saved.revision, EditableConfig::redacted(&saved.settings).unwrap()))
+        .map(|saved| {
+            (
+                saved.revision,
+                EditableConfig::redacted(&saved.settings).unwrap(),
+            )
+        })
         .unwrap();
     store.save(&revision, &config).unwrap();
     let saved: serde_json::Value =

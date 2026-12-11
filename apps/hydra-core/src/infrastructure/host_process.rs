@@ -107,28 +107,27 @@ pub(crate) async fn run(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(job.manifest.timeout_seconds);
     // System launcher resolves packages from the persistent pip tree before any
     // target runs; the uv launcher resolves per run and needs no preparation.
-    let pylibs = if job.manifest.runtime == "python"
-        && settings.python_runtime == PythonRuntime::System
-    {
-        match crate::infrastructure::host_packages::ensure_installed(
-            &settings,
-            &job.manifest.python_packages,
-            deadline,
-            &cancel,
-        )
-        .await
-        {
-            Ok(pylibs) => Some(pylibs),
-            // Cancellation during preparation is a stopped run, not a failure.
-            Err(_) if cancel.is_cancelled() => {
-                output.status = "cancelled".into();
-                return Ok(output);
+    let pylibs =
+        if job.manifest.runtime == "python" && settings.python_runtime == PythonRuntime::System {
+            match crate::infrastructure::host_packages::ensure_installed(
+                &settings,
+                &job.manifest.python_packages,
+                deadline,
+                &cancel,
+            )
+            .await
+            {
+                Ok(pylibs) => Some(pylibs),
+                // Cancellation during preparation is a stopped run, not a failure.
+                Err(_) if cancel.is_cancelled() => {
+                    output.status = "cancelled".into();
+                    return Ok(output);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let targets = if job.manifest.mode == "batch" {
         &job.targets[..1]
     } else {

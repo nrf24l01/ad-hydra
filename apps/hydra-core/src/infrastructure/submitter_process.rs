@@ -243,10 +243,7 @@ async fn run_inner(
     let deadline = tokio::time::Instant::now() + timeout;
     let pylibs = if settings.python_runtime == PythonRuntime::System && !packages.is_empty() {
         match crate::infrastructure::host_packages::ensure_installed(
-            &settings,
-            &packages,
-            deadline,
-            &cancel,
+            &settings, &packages, deadline, &cancel,
         )
         .await
         {
@@ -441,11 +438,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.success, "stdout: {}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.success,
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
         assert_eq!(output.exit_code, Some(0));
         // pip ran exactly once for the package list.
-        let invocations =
-            std::fs::read_to_string(directory.join("pip-invocations")).unwrap();
+        let invocations = std::fs::read_to_string(directory.join("pip-invocations")).unwrap();
         assert_eq!(invocations.lines().count(), 1);
         // The run got the pylibs tree on PYTHONPATH.
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -455,7 +455,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uv_argv_has_only_packages_script_and_flags_and_private_environment() {        let (_directory, settings) = fixture(br#"printf '<%s>\n' "$@"
+    async fn uv_argv_has_only_packages_script_and_flags_and_private_environment() {
+        let (_directory, settings) = fixture(br#"printf '<%s>\n' "$@"
 printf 'batch=%s target=%s home=%s cache=%s' "$HYDRA_SUBMISSION_BATCH_ID" "${HYDRA_TARGET_HOST-unset}" "$HOME" "$UV_CACHE_DIR" >&2
 "#);
         let work_dir = settings.work_dir.clone();

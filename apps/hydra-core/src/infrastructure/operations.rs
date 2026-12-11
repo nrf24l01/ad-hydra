@@ -370,7 +370,8 @@ FLAG_UNATTRIBUTED
 
     #[test]
     fn host_runtime_defaults_to_uv_launcher() {
-        let json = r#"{"host_runtime":{"uv":"/usr/bin/uv","work_dir":"/var/lib/hydra-core/farm-host"}}"#;
+        let json =
+            r#"{"host_runtime":{"uv":"/usr/bin/uv","work_dir":"/var/lib/hydra-core/farm-host"}}"#;
         let settings: Settings = serde_json::from_str(json).unwrap();
         let host = settings.host_runtime.unwrap();
         assert_eq!(host.python_runtime, PythonRuntime::Uv);
