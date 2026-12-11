@@ -98,8 +98,11 @@ impl GuardControl for Rpc {
             } else {
                 vec![v1::InspectionMode::Observe as i32]
             },
-            inline_counters: self.inline.as_ref().and_then(|lifecycle| lifecycle.counters()).map(
-                |counters| InlineCounters {
+            inline_counters: self
+                .inline
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.counters())
+                .map(|counters| InlineCounters {
                     dropped: counters.get("dropped").copied().unwrap_or(0),
                     accepts: counters.get("accepted").copied().unwrap_or(0),
                     scope_miss: counters.get("scope_miss").copied().unwrap_or(0),
@@ -110,8 +113,7 @@ impl GuardControl for Rpc {
                     admission_full: counters.get("admission_full").copied().unwrap_or(0),
                     verdict_errors: counters.get("verdict_errors").copied().unwrap_or(0),
                     queue_overflow: counters.get("kernel_overflow").copied().unwrap_or(0),
-                },
-            ),
+                }),
             kernel_available: kernel.available,
             capture: Some(capture_status),
             // Current table size, never a lifetime total.

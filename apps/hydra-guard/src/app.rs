@@ -345,11 +345,13 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
         // because the fresh process reports an empty rule revision) and until
         // then packets fail open, counted as `unavailable_allow`.
         if let Some(inline) = runtime.rpc.inline.as_ref() {
-            let scopes =
-                crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
+            let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
             match inline.update(&scopes) {
                 Ok(facts) if facts.bound => {
-                    tracing::info!(queue = facts.queue_num, "inline re-activated from last-good plan")
+                    tracing::info!(
+                        queue = facts.queue_num,
+                        "inline re-activated from last-good plan"
+                    )
                 }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "inline startup activation failed"),
