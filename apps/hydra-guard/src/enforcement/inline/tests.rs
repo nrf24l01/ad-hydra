@@ -672,10 +672,16 @@ fn udp_rule() -> Rule {
 }
 
 fn udp_engine() -> InlineEngine {
-    let snapshot = RuleSnapshot {
-        revision: 1,
-        rules: vec![udp_rule()],
-    };
+    udp_engine_with(vec![udp_rule()]).0
+}
+
+fn udp_engine_with(
+    rules: Vec<Rule>,
+) -> (
+    InlineEngine,
+    std::sync::Arc<crate::inspection::rules::RuleCoordinator>,
+) {
+    let snapshot = RuleSnapshot { revision: 1, rules };
     let service = hydra_domain::Service {
         backend: Backend::Guard(GuardBackend {
             interfaces: vec!["ens18".into()],
@@ -699,11 +705,11 @@ fn udp_engine() -> InlineEngine {
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
             .expect("udp rules compile"),
     );
-    let coordinator = crate::inspection::rules::RuleCoordinator::new();
+    let coordinator = std::sync::Arc::new(crate::inspection::rules::RuleCoordinator::new());
     coordinator.apply_for_test(compiled);
-    InlineEngine::new(
+    let engine = InlineEngine::new(
         Box::new(FakeBackend::new()),
-        Some(Arc::new(coordinator)),
+        Some(Arc::clone(&coordinator)),
         vec![InlineScope {
             service_id: "svc".into(),
             transport: Transport::Udp,
@@ -711,7 +717,8 @@ fn udp_engine() -> InlineEngine {
             ports: vec![49422, 49423],
         }],
         InlineEngineConfig::from_config(&inline_config()),
-    )
+    );
+    (engine, coordinator)
 }
 
 #[test]
@@ -754,6 +761,64 @@ fn probe_udp_s2c_marker_dropped() {
         "must drop via the regex, not on_incomplete"
     );
     assert_eq!(counters["dropped"], 1);
+}
+
+#[test]
+fn python_rule_governs_udp_datagrams_with_deny_fallback() {
+    // The verdict path is transport-generic: a python rule attached to a UDP
+    // service decides datagrams exactly like TCP packets. With no pool the
+    // Unknown folds into the rule's own disposition, proving the python rule
+    // (not the regex engine, not the incomplete path) governed the datagram.
+    let (mut engine, coordinator) = udp_engine_with(vec![python_rule(
+        "py-udp",
+        1,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Deny,
+    )]);
+    let payload = b"any datagram payload\n";
+    let packet = QueuedPacket {
+        ticket: 3,
+        queue_num: 100,
+        skb: udp_skb("10.58.57.1", 34567, 49422, payload),
+        original_len: (20 + 8 + payload.len()) as u32,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["incomplete_deny"], 0);
+    assert_eq!(counters["checker_fail_deny"], 1);
+    assert_eq!(
+        coordinator.stats().to_maps().1.get("py-udp:no_pool"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn python_rule_governs_udp_datagrams_with_allow_fallback() {
+    let (mut engine, coordinator) = udp_engine_with(vec![python_rule(
+        "py-udp",
+        1,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Allow,
+    )]);
+    let payload = b"any datagram payload\n";
+    let packet = QueuedPacket {
+        ticket: 4,
+        queue_num: 100,
+        skb: udp_skb("10.58.57.1", 34567, 49422, payload),
+        original_len: (20 + 8 + payload.len()) as u32,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Accept);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["accepted"], 1);
+    assert_eq!(counters["dropped"], 0);
+    assert_eq!(counters["checker_fail_allow"], 1);
+    assert_eq!(
+        coordinator.stats().to_maps().1.get("py-udp:no_pool"),
+        Some(&1)
+    );
 }
 
 // --- IPv6: selector rendering and engine verdicts must be family-agnostic ---
