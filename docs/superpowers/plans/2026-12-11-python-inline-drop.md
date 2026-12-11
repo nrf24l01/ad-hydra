@@ -33,12 +33,12 @@
 - [x] `bun test`, `bun run build`. Commit only if changed.
 
 ### Task 5: live verification on team1
-- [ ] Build release, deploy, restart (established scp + ssh-mcp procedure).
-- [ ] Provision: disable `bazaar-guard`; inline service `inline-py` (host-bound TCP fixture port, e.g. 49630 python echo fixture via systemd-run); python rule (`filter_type: python`, enforce, packet_payload/both) with `on_error: allow`; program `<rule_id>.py` in the guard's configured `program_root` whose `check(payload)` returns True on `PYMARKER[0-9]+` else False.
-- [ ] Matrix: benign → delivered; PYMARKER payload → dropped (fixture log clean, `dropped` counter, `rule_hits`); program timing out (sleep > deadline variant or raised deadline) → Unknown → allow disposition releases; flip rule to `on_error: deny`, re-apply → same payload dropped + `checker_fail_deny`.
-- [ ] Cleanup: delete rule/service/program, re-enable `bazaar-guard`, stop fixture, `desired == applied`, `last_error: None`.
-- [ ] Commit any fixes discovered live.
+- [x] Build release, deploy, restart (established scp + ssh-mcp procedure).
+- [x] Provision: disable `bazaar-guard`; inline service `inline-py` (host-bound TCP fixture port, e.g. 49630 python echo fixture via systemd-run); python rule (`filter_type: python`, enforce, packet_payload/both) with `on_error: allow`; program `<rule_id>.py` in the guard's configured `program_root` whose `check(payload)` returns True on `PYMARKER[0-9]+` else False.
+- [x] Matrix: benign → delivered; PYMARKER payload → dropped (fixture log clean, `dropped` counter, `rule_hits`); program timing out (sleep > deadline variant or raised deadline) → Unknown → allow disposition releases; flip rule to `on_error: deny`, re-apply → same payload dropped + `checker_fail_deny`.
+- [x] Cleanup: delete rule/service/program, re-enable `bazaar-guard`, stop fixture, `desired == applied`, `last_error: None`.
+- [x] Commit any fixes discovered live. (No code fixes needed; findings recorded: 20 ms deadline < bwrap cold start → lab used 500 ms; program bind → restart to update; SIGTERM shutdown timeout — see live-lab addendum.)
 
 ### Task 6: docs + decisions
-- [ ] `DECISIONS060` (held verdict, on_error resolution, counters, live evidence + NOT RUNs); `docs/guard-userspace-implementation.md` honesty-contract amendment (first-packet enforcement bounded by checker deadline for python-governed scopes); `guard-live-lab-check.md` addendum; filter-engine doc comment ("host decides where those rules run" — packet path now includes guard inline).
+- [x] `DECISIONS060` (held verdict, on_error resolution, counters, live evidence + NOT RUNs); `docs/guard-userspace-implementation.md` honesty-contract amendment (first-packet enforcement bounded by checker deadline for python-governed scopes); `guard-live-lab-check.md` addendum; filter-engine doc comment ("host decides where those rules run" — packet path now includes guard inline).
 - [ ] Workspace gates (`cargo test --locked --workspace`, fmt, clippy), push, CI check; final wf-reviewer pass over the range.

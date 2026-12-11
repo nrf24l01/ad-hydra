@@ -167,3 +167,34 @@ Required kernel: Linux 6.6+ for TCX (probed at runtime, never assumed from
 Not claimed: STRICT_RESPONSE, SHADOW or FAST behaviour; packet-level enforcement;
 mirror forwarding or response substitution; a complete flow table beyond the
 256-flow bound; any durability guarantee that survives power loss.
+
+## 7. Python-decided INLINE verdicts (2026-12-12, honesty amendment)
+
+A `filter_type: python` enforce rule on an INLINE scope is decided by the
+bounded Python checker pool (`[capture.python]`), not by the regex engine.
+The honesty contract for such scopes is:
+
+* **First-packet enforcement is bounded by the checker deadline, not
+  instantaneous.** The queued packet is held in the kernel NFQUEUE while the
+  pool runs the program; the verdict (Match action, or `Unknown` → the rule's
+  `inspection.on_error`) applies after the checker completes or the deadline
+  (`capture.python.deadline_ms`, default 20 ms) expires. Python-governed
+  scopes therefore never claim sub-deadline first-response enforcement, and
+  queue overflow while packets are held stays counted (`queue_overflow`).
+* **Every Unknown is counted, never silent.** No program, busy pool, timeout
+  and missing pool fold into one `Unknown` outcome, applied as fail-open
+  (`allow`) or fail-closed (`deny`) per rule and counted on
+  `checker_fail_allow` / `checker_fail_deny` (additive `guard.proto` fields
+  11/12). A fail-open is a visible counter, not a quiet accept.
+* **Terminal regex decisions win.** An explicit Allow or a regex Drop the
+  packet path can enforce ends evaluation before the checker runs; python
+  only decides when regex made no terminal decision.
+* **Program updates are not hot.** Program files are bind-mounted into pool
+  workers; replacing `<rule_id>.py` requires a Guard restart to take effect
+  (observed live). The default 20 ms deadline does not cover worker cold
+  start (observed live: bursts fail-open on `busy`/`timeout` at 20 ms);
+  deadline and pool sizing are operator knobs whose saturation behaviour is
+  **NOT RUN**.
+
+Live matrix evidence: `docs/guard-live-lab-check.md`, session addendum
+2026-12-12; decision record DECISIONS060.

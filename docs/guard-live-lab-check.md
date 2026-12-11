@@ -490,3 +490,69 @@ rule_hits: 34`, all failure counters 0.
 Test service/rule deleted; `bazaar-guard` re-enabled (`desired == applied ==
 46`, `last_error: None`); fixture unit stopped, netns and veth removed, no
 leftover nft tables.
+
+## Session addendum (2026-12-12): python-decided INLINE drop (held verdict)
+
+Implements the approved design
+(`docs/superpowers/specs/2026-12-11-python-inline-drop-design.md`): a
+`filter_type: python` enforce rule on an INLINE scope no longer falls through
+to the regex engine (which cannot decide it). After regex evaluation yields no
+terminal decision, the engine holds the packet and asks the bounded Python
+pool; `Match` applies the rule's action, every other outcome is
+`PythonOutcome::Unknown` (no program, busy, timeout, missing pool) and applies
+that rule's `inspection.on_error` — `allow` (fail-open) or `deny`
+(fail-closed) — always counted (`checker_fail_allow` / `checker_fail_deny`,
+new additive `guard.proto` fields 11/12, projected to `/system/guard`).
+`InlineGuardCounters` omits partial counter reports rather than inventing
+zeros.
+
+### Verified live (team1, kernel 6.8.0-155, nft 1.0.9, netns vantage `pyprobe` 10.58.99.2)
+
+Binaries built `--features hydra-guard/kernel,hydra-guard/inline` (default
+features refuse inline config). `bazaar-guard` disabled during the matrix,
+re-enabled after. Fixture: `systemd-run` transient TCP echo on
+`10.58.57.1:49630`. Checker pool: `[capture.python] program_root +
+deadline_ms=500` (see the timing note below). Rule: enforce
+`raw.bytes regex PYMARKER-[0-9]+ → drop_packet`, packet_payload/both,
+`on_error: allow` → later PATCHed to `deny`.
+
+| Claim | Result |
+|---|---|
+| Program missing → packet held, Unknown → allow releases; `checker_fail_allow` counts, `rule_unknown: <rule>:no_program` | **PASS** (marker echoed, `fail_allow: 20`) |
+| Program provisioned → Match drops marker (`dropped`, `rule_hits`), NoMatch benign echoed | **PASS** (`dropped: 9, hits: 9`, zero checker failures) |
+| Slow program (sleep 1 s > 500 ms deadline) → Unknown → allow releases after the hold | **PASS** (echo delivered ≈1.0 s after send; `fail_allow: 16`, `unknown: busy: 14, timeout: 2`) |
+| Same slow program, `on_error: deny` → fail-closed drop regardless of payload | **PASS** (marker **and** benign dropped; `fail_deny: 2`, `unknown: timeout: 2`) |
+| Fast program under `deny`: disposition affects only Unknown | **PASS** (Match still drops `hits: 10`, NoMatch still echoes, zero checker failures) |
+| New counters visible in `/system/guard` (`checker_fail_allow`/`checker_fail_deny`) | **PASS** |
+
+### Timing and operational findings (recorded honestly)
+
+- **Default 20 ms deadline cannot cover bwrap cold start.** With the default
+  `deadline_ms`, every first check timed out (`busy: 18, timeout: 2` over a
+  20-packet burst) and fail-opened. The lab raised the deadline to 500 ms for
+  the matrix; this is an operator tuning knob, not a code change. Cold-start
+  latency and pool sizing under load remain **NOT RUN** (no saturation test).
+- **Program files are bind-mounted into pool workers; replacement requires a
+  Guard restart.** Overwriting `<rule_id>.py` while workers were alive let the
+  stale bind decide the next check (old program → NoMatch → echo). This is a
+  real operational limit, not a test artifact: program updates are not hot.
+- **Counters lag one status push.** A `/system/guard` read immediately after a
+  probe can show the previous snapshot; a second read after ~1 s showed the
+  incremented values.
+- **Host-local probes bypass the queue.** Connections made on team1 to
+  `10.58.57.1` route via `lo`/output and never hit the prerouting queue (the
+  documented nat-output gap); the netns vantage is required, consistent with
+  the earlier addenda.
+- **Guard SIGTERM shutdown times out on every restart** (systemd `stop-sigterm`
+  → SIGKILL after 15 s, 6/6 restarts this session, including with no inline
+  scope active). Verdicts were unaffected (each restart re-activated from
+  last-good), but the process never exits gracefully within the unit timeout —
+  recorded as an open issue, not introduced or fixed by this change.
+
+### Lab state after the session
+
+Test rule and service deleted, program directory removed, `bazaar-guard`
+re-enabled (`desired == applied == 53`, `apply_status applied`,
+`last_error: None`, `inline_counters: null` — no inline scope active),
+fixture unit stopped, `pyprobe` netns removed, guard config restored from
+backup, all production containers `Up 2 days` throughout.

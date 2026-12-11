@@ -223,7 +223,10 @@ impl CompiledSnapshot {
     fn packet_applicable(&self, compiled: &CompiledRule, context: &EvaluationContext<'_>) -> bool {
         // A Python rule's content predicate is decided by an external checker
         // worker, never by the pure engine; the host decides where those
-        // rules run.
+        // rules run. The Guard INLINE packet path is one such host: it holds
+        // the queued packet, runs the checker, and applies Match or the
+        // rule's `inspection.on_error` fallback (see
+        // `hydra_guard::enforcement::inline`).
         if compiled.rule.filter_type == FilterType::Python {
             return false;
         }
