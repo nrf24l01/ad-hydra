@@ -14,23 +14,23 @@
 
 ### Task 1: `CompiledSnapshot::rule_action` accessor
 **Files:** `crates/hydra-filter-engine/src/lib.rs` (+tests in file)
-- [ ] RED: test `rule_action(id)` returns the rule's `hydra_domain::Action` for a known id, `None` for unknown.
-- [ ] GREEN: accessor over the existing `rules: Vec<CompiledRule>`; `cargo test -p hydra-filter-engine`, fmt, clippy. Commit.
+- [x] RED: test `rule_action(id)` returns the rule's `hydra_domain::Action` for a known id, `None` for unknown.
+- [x] GREEN: accessor over the existing `rules: Vec<CompiledRule>`; `cargo test -p hydra-filter-engine`, fmt, clippy. Commit.
 
 ### Task 2: blocking checker access from `RuleCoordinator`
 **Files:** `apps/hydra-guard/src/inspection/rules.rs`, `apps/hydra-guard/src/inspection/python.rs` (+tests)
-- [ ] RED: tests for (a) `PythonPool` gains a blocking `check_blocking(handle: Option<Handle>, rule_id, payload) -> PythonOutcome` that delegates to `check` via `Handle::block_on` and returns `Unknown("no_pool")` when the handle is `None`; (b) `RuleCoordinator` exposes `python_checker() -> Option<PythonChecker>` returning pool + the `tokio::runtime::Handle` captured at `set_python_pool` time.
-- [ ] GREEN: implement; `Handle::current()` captured in `set_python_pool` (called from `app.rs:222` inside the runtime — verify; if outside, capture in the caller). Existing capture-path `dispatch_python` unchanged. Commit.
+- [x] RED: tests for (a) `PythonPool` gains a blocking `check_blocking(handle: Option<Handle>, rule_id, payload) -> PythonOutcome` that delegates to `check` via `Handle::block_on` and returns `Unknown("no_pool")` when the handle is `None`; (b) `RuleCoordinator` exposes `python_checker() -> Option<PythonChecker>` returning pool + the `tokio::runtime::Handle` captured at `set_python_pool` time.
+- [x] GREEN: implement; `Handle::current()` captured in `set_python_pool` (called from `app.rs:222` inside the runtime — verify; if outside, capture in the caller). Existing capture-path `dispatch_python` unchanged. Commit.
 
 ### Task 3: engine held-verdict path
 **Files:** `apps/hydra-guard/src/enforcement/inline/mod.rs` (+counters), `tests.rs`
-- [ ] RED: engine tests with a real temp-dir pool (`python.rs` test pattern): (1) python Match + `DropPacket` → Drop, `dropped` counter, `rule_hits` includes the rule; (2) all NoMatch → Accept; (3) Unknown (`no_program`) + rule `on_error: allow` → Accept + `checker_fail_allow == 1`; (4) same with `on_error: deny` → Drop + `checker_fail_deny == 1`; (5) regex rule explicitly dropping wins without the checker (no pool calls — pool absent → still Drop); (6) python Match with a non-`DropPacket` action → Accept; (7) no coordinator/pool at all → Unknown disposition applies (fail-open default), not silent accept without counter.
-- [ ] GREEN: in `process_packet`, after regex evaluation yields non-Drop: fetch `python_rule_ids_for(scope.service_id, transport)`; for each, check payload via `python_checker`; first `Match` decides; `Unknown` applies that rule's `on_error` and returns. Record `stats.hit`/`stats.unknown`. Add `checker_fail_allow`, `checker_fail_deny` to `InlineCounters` + `snapshot()`. fmt, clippy, full lib suite. Commit.
+- [x] RED: engine tests with a real temp-dir pool (`python.rs` test pattern): (1) python Match + `DropPacket` → Drop, `dropped` counter, `rule_hits` includes the rule; (2) all NoMatch → Accept; (3) Unknown (`no_program`) + rule `on_error: allow` → Accept + `checker_fail_allow == 1`; (4) same with `on_error: deny` → Drop + `checker_fail_deny == 1`; (5) regex rule explicitly dropping wins without the checker (no pool calls — pool absent → still Drop); (6) python Match with a non-`DropPacket` action → Accept; (7) no coordinator/pool at all → Unknown disposition applies (fail-open default), not silent accept without counter.
+- [x] GREEN: in `process_packet`, after regex evaluation yields non-Drop: fetch `python_rule_ids_for(scope.service_id, transport)`; for each, check payload via `python_checker`; first `Match` decides; `Unknown` applies that rule's `on_error` and returns. Record `stats.hit`/`stats.unknown`. Add `checker_fail_allow`, `checker_fail_deny` to `InlineCounters` + `snapshot()`. fmt, clippy, full lib suite. Commit.
 
 ### Task 4: UI verification of the knob for python rules
 **Files:** `frontend/src/features/filters/FilterEditorDialog.vue` (only if needed), frontend tests
-- [ ] Verify a `filter_type: python` filter row opened in the editor (regex tab default) shows "On inspection error"; if the section is conditional on something excluding python, fix the condition and add a bun test assertion. If already shown, no change — record the check.
-- [ ] `bun test`, `bun run build`. Commit only if changed.
+- [x] Verify a `filter_type: python` filter row opened in the editor (regex tab default) shows "On inspection error"; if the section is conditional on something excluding python, fix the condition and add a bun test assertion. If already shown, no change — record the check.
+- [x] `bun test`, `bun run build`. Commit only if changed.
 
 ### Task 5: live verification on team1
 - [ ] Build release, deploy, restart (established scp + ssh-mcp procedure).

@@ -26,6 +26,17 @@ export interface GuardCapability {
   build_version?: string
   instance_id?: string
   reason?: string
+  /** Cumulative INLINE packet-decision counters, when Guard reported them. */
+  inline_counters?: InlineGuardCounters
+}
+
+/** The five operator-facing INLINE counters; absent fields are omitted, never zero-filled. */
+export interface InlineGuardCounters {
+  dropped: number
+  accepts: number
+  checker_fail_allow: number
+  checker_fail_deny: number
+  queue_overflow: number
 }
 
 export interface GuardModeOption {
@@ -76,6 +87,35 @@ function optionalCount(value: unknown): number | undefined {
 }
 
 /**
+ * Narrow the INLINE counter message. A partial or malformed report is
+ * omitted wholesale: a missing counter is "not reported", never a zero.
+ */
+function inlineCounters(value: unknown): InlineGuardCounters | undefined {
+  const source = record(value)
+  const dropped = optionalCount(source.dropped)
+  const accepts = optionalCount(source.accepts)
+  const checkerFailAllow = optionalCount(source.checker_fail_allow)
+  const checkerFailDeny = optionalCount(source.checker_fail_deny)
+  const queueOverflow = optionalCount(source.queue_overflow)
+  if (
+    dropped === undefined ||
+    accepts === undefined ||
+    checkerFailAllow === undefined ||
+    checkerFailDeny === undefined ||
+    queueOverflow === undefined
+  ) {
+    return undefined
+  }
+  return {
+    dropped,
+    accepts,
+    checker_fail_allow: checkerFailAllow,
+    checker_fail_deny: checkerFailDeny,
+    queue_overflow: queueOverflow,
+  }
+}
+
+/**
  * Narrow `GET /system/guard` (`GuardView`). Returns `undefined` when the response
  * does not state whether Guard is installed, so callers show "unavailable"
  * rather than guessing.
@@ -104,6 +144,7 @@ export function parseGuardCapability(value: unknown): GuardCapability | undefine
       : typeof source.reason === 'string' && source.reason.trim() !== ''
         ? source.reason
         : undefined,
+    inline_counters: inlineCounters(source.inline_counters),
   }
 }
 

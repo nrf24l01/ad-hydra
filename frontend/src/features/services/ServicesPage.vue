@@ -19,6 +19,13 @@ import { api as apiClient } from '@/shared/api/client'
 const catalog=ref<DecoderCatalog>({items:[],activations:[]})
 const guardStatus=ref<GuardCapability>()
 const guardStatusText=computed(()=>guardStatus.value?guardStatusLabel(guardStatus.value):'')
+// INLINE packet counters as last reported by Guard; absent on older builds or
+// when Guard has not reported, never fabricated zeros.
+const guardCountersLine=computed(()=>{
+  const counters=guardStatus.value?.inline_counters
+  if (!counters) return ''
+  return `INLINE packets: ${counters.dropped} dropped · ${counters.accepts} accepted · checker fail-open ${counters.checker_fail_allow} · fail-closed ${counters.checker_fail_deny} · kernel overflow ${counters.queue_overflow}`
+})
 async function loadGuardStatus(){
   try {
     // Distinguish "not published" (older Core) from a live report: both leave the form on OBSERVE
@@ -164,6 +171,7 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
     </p>
     <p v-if="notice" role="status" class="text-sm text-muted-foreground">{{ notice }}</p>
     <p v-if="guardStatusText" class="text-sm text-muted-foreground" data-services-guard-status>{{ guardStatusText }}</p>
+    <p v-if="guardCountersLine" class="text-sm text-muted-foreground" data-services-guard-counters>{{ guardCountersLine }}</p>
     <p v-if="busy" role="status">Loading services…</p>
     <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services configured. Add a Proxy listener and its defended upstream, or select Guard to observe an in-place service.</p>
     <DataTable v-if="data?.items.length" :columns="columns" :rows="data.items">

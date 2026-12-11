@@ -105,3 +105,34 @@ export function inspectionPayload(draft: InspectionDraft): {
   return draft.window_bytes === null ? payload : { ...payload, window_bytes: draft.window_bytes }
 }
 
+/**
+ * The `filter_type`/`inspection` part of the filter payload. Guard rules
+ * declare both; proxy rules keep the legacy shape (neither field).
+ *
+ * An existing python rule keeps its type on edit: its verdict is decided by
+ * the provisioned checker program, never by the pattern field, so rewriting
+ * it as regex would silently change what decides packets. Its inspection
+ * draft (notably "On inspection error", the checker-fail disposition) is
+ * still editable whenever the guard controls are shown; without them the type
+ * is preserved and inspection is left untouched rather than guessed.
+ */
+export type GuardInspectionPart =
+  | { filter_type: string; inspection: ReturnType<typeof inspectionPayload> }
+  | { filter_type: string }
+  | Record<string, never>
+
+export function guardInspectionPayloadPart(
+  savedFilterType: string | null | undefined,
+  showControls: boolean,
+  draft: InspectionDraft,
+): GuardInspectionPart {
+  if (savedFilterType === 'python') {
+    return showControls
+      ? { filter_type: 'python', inspection: inspectionPayload(draft) }
+      : { filter_type: 'python' }
+  }
+  return showControls
+    ? { filter_type: 'regex', inspection: inspectionPayload(draft) }
+    : {}
+}
+

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   DEFAULT_INSPECTION,
   PACKET_ENFORCEMENT_BANNER,
+  guardInspectionPayloadPart,
   inspectionPayload,
   isGuardInline,
   supportsDropPacket,
@@ -68,5 +69,41 @@ describe('guard inspection draft validation', () => {
   it('keeps the enforcement-honesty wording in one place', () => {
     expect(PACKET_ENFORCEMENT_BANNER).toContain('split messages may pass')
     expect(PACKET_ENFORCEMENT_BANNER).toContain('previous bytes remain delivered')
+  })
+})
+
+describe('guard inspection payload part', () => {
+  const draft = DEFAULT_INSPECTION
+
+  it('tags new and regex guard rules as regex', () => {
+    expect(guardInspectionPayloadPart(undefined, true, draft)).toEqual({
+      filter_type: 'regex',
+      inspection: inspectionPayload(draft),
+    })
+    expect(guardInspectionPayloadPart('regex', true, draft)).toEqual({
+      filter_type: 'regex',
+      inspection: inspectionPayload(draft),
+    })
+  })
+
+  it('emits nothing for proxy (non-guard) rules', () => {
+    expect(guardInspectionPayloadPart(undefined, false, draft)).toEqual({})
+    expect(guardInspectionPayloadPart('regex', false, draft)).toEqual({})
+  })
+
+  it('preserves the python type when editing a checker-decided rule', () => {
+    // Rewriting a python rule as regex would silently change what decides the
+    // verdict: the pure engine would evaluate the (inert) pattern instead of
+    // the provisioned checker program.
+    expect(guardInspectionPayloadPart('python', true, { ...draft, on_error: 'deny' })).toEqual({
+      filter_type: 'python',
+      inspection: inspectionPayload({ ...draft, on_error: 'deny' }),
+    })
+  })
+
+  it('keeps the python type even when inspection controls are hidden', () => {
+    expect(guardInspectionPayloadPart('python', false, draft)).toEqual({
+      filter_type: 'python',
+    })
   })
 })

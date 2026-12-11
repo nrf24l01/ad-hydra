@@ -16,7 +16,7 @@ import {
   PACKET_ENFORCEMENT_BANNER,
   STREAM_WINDOW_MAX_BYTES,
   STREAM_WINDOW_MIN_BYTES,
-  inspectionPayload,
+  guardInspectionPayloadPart,
   isGuardInline,
   supportsDropPacket,
   validateInspectionDraft,
@@ -80,6 +80,7 @@ const inspectionSection = computed(() => ({
   showWindow: inspection.scope === 'stream_window',
   banner: inspection.scope === 'packet_payload' ? PACKET_ENFORCEMENT_BANNER : '',
 }))
+const isPythonRule = computed(() => props.filter?.filter_type === 'python')
 const availableFields = computed<RuleField[]>(() => {
   const catalogs = selectedServices.value.map(service => fieldsForService(service, props.catalog ?? emptyCatalog))
   const [first, ...rest] = catalogs
@@ -276,13 +277,9 @@ watch(() => form.service_id, id => {
 function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'expected_revision'> {
   const expires = form.expires ? new Date(form.expires).getTime() : null
   // Guard content rules declare their byte source explicitly; proxy rules keep
-  // the legacy shape (no filter_type, no inspection) unchanged.
-  const guardInspection = showInspectionControls.value
-    ? {
-        filter_type: 'regex',
-        inspection: inspectionPayload(inspection),
-      }
-    : {}
+  // the legacy shape (no filter_type, no inspection) unchanged. An existing
+  // python rule keeps its checker-decided type instead of being rewritten.
+  const guardInspection = guardInspectionPayloadPart(props.filter?.filter_type, showInspectionControls.value, inspection)
   return {
     service_id: form.service_id, additional_service_ids: form.additional_service_ids, name: form.name, description: form.description,
     enabled: form.enabled, mode: form.mode, priority: form.priority,
@@ -368,6 +365,9 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
             <div class="space-y-2"><Label>On incomplete capture</Label><Select v-model="inspection.on_incomplete"><SelectTrigger aria-label="On incomplete capture"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.fallbacks" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
             <div class="space-y-2"><Label>On inspection error</Label><Select v-model="inspection.on_error"><SelectTrigger aria-label="On inspection error"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.fallbacks" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
           </div>
+          <p v-if="isPythonRule" role="note" class="text-xs text-sky-400">
+            This rule is decided by the checker program provisioned for it on the Guard host; the pattern field is not evaluated on Guard. "On inspection error" decides the packet when the checker times out or is unavailable: allow releases it (fail open), deny drops it (fail closed). Either outcome is counted in the Guard status.
+          </p>
           <p v-if="inspectionSection.banner" role="note" class="text-xs text-amber-400">{{ inspectionSection.banner }}</p>
           <p v-if="inspectionError" role="alert" class="text-xs text-destructive">{{ inspectionError }}</p>
         </section>
