@@ -479,9 +479,10 @@ fn python_packet_candidates_respect_inspection_direction() {
 #[test]
 fn python_packet_candidates_exclude_stream_window_scope() {
     // Enforce + stream-window + a *non-enforcing* action compiles (the
-    // capability refusal only covers enforcing actions) — exactly the shape
-    // whose Unknown fallback could otherwise drop a packet from a scope the
-    // platform refuses to enforce synchronously.
+    // capability refusal only covers enforcing actions). The engine-level pin
+    // is scope exclusion itself; the drop-direction consequence of that
+    // shape (deny fallback) is pinned end-to-end by the guard test
+    // `stream_window_python_rule_is_not_packet_decided`.
     let compiled = CompiledSnapshot::compile(
         RuleSnapshot {
             revision: 1,

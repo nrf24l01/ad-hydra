@@ -41,4 +41,4 @@
 
 ### Task 6: docs + decisions
 - [x] `DECISIONS060` (held verdict, on_error resolution, counters, live evidence + NOT RUNs); `docs/guard-userspace-implementation.md` honesty-contract amendment (first-packet enforcement bounded by checker deadline for python-governed scopes); `guard-live-lab-check.md` addendum; filter-engine doc comment ("host decides where those rules run" — packet path now includes guard inline).
-- [ ] Workspace gates (`cargo test --locked --workspace`, fmt, clippy), push, CI check; final wf-reviewer pass over the range.
+- [x] Workspace gates (`cargo test --locked --workspace`, fmt, clippy), push, CI check; final wf-reviewer pass over the range. (wf-reviewer: CHANGES_REQUIRED at 96f52d2 → B1/B2 fixed with RED→GREEN tests in 5a612ca → APPROVE at 5a612ca. CI: 96f52d2 run failed on a pre-existing flaky hydra-proxy FD test (`breaking_a_disk_message_closes_its_file_descriptor`, 5/5 local pass, crate untouched); 5a612ca run pending at delivery — see DECISIONS060.)

@@ -146,6 +146,9 @@ See `deploy/systemd/hydra-guard.service` and `config/guard.example.toml`.
 Guard needs exactly `CAP_BPF` and `CAP_NET_ADMIN`; Core/UI never hold them.
 Required kernel: Linux 6.6+ for TCX (probed at runtime, never assumed from
 `uname`). No service port changes: Guard observes in place.
+Inline enforcement requires `[capture].enabled = true`: the inline engine's
+rule coordinator and checker pool are built with the capture pipeline, and
+the combination is refused in config validation otherwise.
 
 ## 6. Honest verification status
 
