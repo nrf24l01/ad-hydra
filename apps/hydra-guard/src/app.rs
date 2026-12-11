@@ -259,6 +259,12 @@ pub async fn build_with_kernel_factory(
             &instance,
             config.inline.clone(),
         );
+        // The inline engine evaluates packets against the live rule snapshot;
+        // without the coordinator every packet would fail open with
+        // `unavailable_allow` (visible in the status counters).
+        if let Some(rules) = rpc.rules.as_ref() {
+            lifecycle.set_rules(rules.clone());
+        }
         crate::enforcement::inline::lifecycle::spawn_worker(lifecycle.clone());
         rpc.inline = Some(lifecycle);
         rpc.inline_enabled = true;
@@ -329,6 +335,24 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
                     "startup capture did not attach; Guard serves control only"
                 );
                 runtime.state.set_error(Some(error.to_string()));
+            }
+        }
+        // Re-activate INLINE from the same last-good plan. The last-known-good
+        // state keeps the applied services revision, so Core's reconcile sees
+        // nothing to re-apply and without this the enforced queues would stay
+        // unbound until the next revision change. The rule snapshot is not
+        // restored here; it arrives from Core (whose reconcile pushes it
+        // because the fresh process reports an empty rule revision) and until
+        // then packets fail open, counted as `unavailable_allow`.
+        if let Some(inline) = runtime.rpc.inline.as_ref() {
+            let scopes =
+                crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
+            match inline.update(&scopes) {
+                Ok(facts) if facts.bound => {
+                    tracing::info!(queue = facts.queue_num, "inline re-activated from last-good plan")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "inline startup activation failed"),
             }
         }
     }

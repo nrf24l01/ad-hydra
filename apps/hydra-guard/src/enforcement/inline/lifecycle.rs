@@ -39,6 +39,11 @@ pub struct InlineLifecycle {
     instance: String,
     queue_cfg: InlineConfig,
     backend_factory: Box<dyn Fn() -> Box<dyn InlineBackend> + Send + Sync>,
+    /// Rule snapshot source. Attached by the app after construction (the
+    /// coordinator is created with `Rpc`); an engine built before it is set
+    /// fail-opens per packet with `unavailable_allow`, which the status
+    /// counters make visible rather than silent.
+    rules: std::sync::OnceLock<Arc<crate::inspection::rules::RuleCoordinator>>,
     /// Updates that were refused or failed; surfaced for honest status.
     pub failed_updates: AtomicU64,
     pub activations: AtomicU64,
@@ -88,10 +93,16 @@ impl InlineLifecycle {
             shutdown: tokio_util::sync::CancellationToken::new(),
             instance: instance.to_owned(),
             queue_cfg,
+            rules: std::sync::OnceLock::new(),
             backend_factory: factory,
             failed_updates: AtomicU64::new(0),
             activations: AtomicU64::new(0),
         })
+    }
+
+    /// Attach the rule snapshot source. Idempotent; the first coordinator wins.
+    pub fn set_rules(&self, rules: Arc<crate::inspection::rules::RuleCoordinator>) {
+        let _ = self.rules.set(rules);
     }
 
     /// Apply a new set of INLINE scopes. Empty scopes deactivate. Returns the
@@ -141,7 +152,7 @@ impl InlineLifecycle {
         let plan = SelectorPlan::build(scopes, state.queue_num, &self.instance);
         let mut engine = InlineEngine::new(
             (self.backend_factory)(),
-            None,
+            self.rules.get().cloned(),
             scopes.to_vec(),
             InlineEngineConfig::from_config(&self.queue_cfg),
         );

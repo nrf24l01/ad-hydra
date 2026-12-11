@@ -47,6 +47,19 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if args.check {
+        // Machine-readable capability line, printed before any config
+        // validation so an installer can verify what the binary was built
+        // with independently of the config it is about to receive. A guard
+        // binary without kernel capture cannot observe, and one without the
+        // inline feature cannot enforce; shipping either silently would make
+        // an install finish without a working data plane.
+        println!(
+            "kernel_capture={} inline_enforcement={}",
+            cfg!(feature = "kernel"),
+            cfg!(feature = "inline")
+        );
+    }
     let outcome = runtime.block_on(async move {
         let config = hydra_guard::config::Config::load(&args.config).await?;
         if args.check {

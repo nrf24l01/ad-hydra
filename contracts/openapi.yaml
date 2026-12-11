@@ -3998,6 +3998,14 @@ components:
           minimum: 0
         epoch_id:
           type: string
+        inline_counters:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/InlineCountersView'
+            description: |-
+              Cumulative INLINE packet-decision counters, present only when the Guard
+              reported them (an inline-capable build with a live activation history).
+              Every accept reason is counted separately so a fail-open is observable.
         installed:
           type: boolean
           description: |-
@@ -4147,6 +4155,64 @@ components:
         queued:
           type: integer
           format: int32
+          minimum: 0
+    InlineCountersView:
+      type: object
+      description: |-
+        Cumulative INLINE packet-decision counters as last reported by Guard.
+        All fields are measurements of the Guard process since start; a zero is a
+        measured zero, an absent message is `None`.
+      required:
+      - dropped
+      - accepts
+      - scope_miss
+      - incomplete_allow
+      - incomplete_deny
+      - unavailable_allow
+      - parse_failed_allow
+      - admission_full
+      - verdict_errors
+      - queue_overflow
+      properties:
+        accepts:
+          type: integer
+          format: int64
+          minimum: 0
+        admission_full:
+          type: integer
+          format: int64
+          minimum: 0
+        dropped:
+          type: integer
+          format: int64
+          minimum: 0
+        incomplete_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        incomplete_deny:
+          type: integer
+          format: int64
+          minimum: 0
+        parse_failed_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        queue_overflow:
+          type: integer
+          format: int64
+          minimum: 0
+        scope_miss:
+          type: integer
+          format: int64
+          minimum: 0
+        unavailable_allow:
+          type: integer
+          format: int64
+          minimum: 0
+        verdict_errors:
+          type: integer
+          format: int64
           minimum: 0
     InspectionModeInput:
       type: string

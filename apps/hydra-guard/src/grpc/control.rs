@@ -15,7 +15,7 @@ use crate::telemetry::spool::path_hash;
 use hydra_wire::guard::guard_control_server::GuardControl;
 use hydra_wire::guard::{
     AttachmentState, GuardAttachment, GuardCaptureStatus, GuardStatus, GuardStatusRequest,
-    TcxProbeState,
+    InlineCounters, TcxProbeState,
 };
 use hydra_wire::v1::{self, ApplyResult};
 use tonic::{Request, Response, Status};
@@ -98,6 +98,20 @@ impl GuardControl for Rpc {
             } else {
                 vec![v1::InspectionMode::Observe as i32]
             },
+            inline_counters: self.inline.as_ref().and_then(|lifecycle| lifecycle.counters()).map(
+                |counters| InlineCounters {
+                    dropped: counters.get("dropped").copied().unwrap_or(0),
+                    accepts: counters.get("accepted").copied().unwrap_or(0),
+                    scope_miss: counters.get("scope_miss").copied().unwrap_or(0),
+                    incomplete_allow: counters.get("incomplete_allow").copied().unwrap_or(0),
+                    incomplete_deny: counters.get("incomplete_deny").copied().unwrap_or(0),
+                    unavailable_allow: counters.get("unavailable_allow").copied().unwrap_or(0),
+                    parse_failed_allow: counters.get("parse_failed_allow").copied().unwrap_or(0),
+                    admission_full: counters.get("admission_full").copied().unwrap_or(0),
+                    verdict_errors: counters.get("verdict_errors").copied().unwrap_or(0),
+                    queue_overflow: counters.get("kernel_overflow").copied().unwrap_or(0),
+                },
+            ),
             kernel_available: kernel.available,
             capture: Some(capture_status),
             // Current table size, never a lifetime total.
