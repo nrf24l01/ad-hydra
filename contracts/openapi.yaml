@@ -4124,8 +4124,11 @@ components:
       description: |-
         Requested inspection mode. `strict_response` is accepted by the schema so an operator's
         intent can be refused with a clear reason instead of a generic parse failure.
+        `inline` (NFQUEUE packet enforcement) is accepted the same way: the Guard
+        applies it only when its build advertises the mode.
       enum:
       - observe
+      - inline
       - shadow
       - fast
       - strict_response

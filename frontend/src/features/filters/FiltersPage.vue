@@ -101,7 +101,20 @@ async function load(cursor = after.value) {
     loadedQuery = filterQuery
     reconciliationError.value = ''
     decoderCatalog.value = protocols
-    services.value = serviceItems.flatMap(item => typeof item.id === 'string' ? [{ id: item.id, name: typeof item.name === 'string' ? item.name : item.id, transport: typeof item.transport === 'string' ? item.transport : 'tcp', protocol_id: typeof item.protocol_id === 'string' ? item.protocol_id : 'raw', color: typeof item.color === 'string' ? item.color : null }] : [])
+    services.value = serviceItems.flatMap(item => {
+      if (typeof item.id !== 'string') return []
+      const backend = typeof item.backend === 'object' && item.backend !== null && !Array.isArray(item.backend) ? item.backend as Record<string, unknown> : {}
+      return [{
+        id: item.id,
+        name: typeof item.name === 'string' ? item.name : item.id,
+        transport: typeof item.transport === 'string' ? item.transport : 'tcp',
+        protocol_id: typeof item.protocol_id === 'string' ? item.protocol_id : 'raw',
+        color: typeof item.color === 'string' ? item.color : null,
+        backend: backend.kind === 'guard' || backend.kind === 'proxy'
+          ? { kind: backend.kind, inspection_mode: typeof backend.inspection_mode === 'string' ? backend.inspection_mode : undefined }
+          : undefined,
+      }]
+    })
     after.value = cursor
     selected.value = []
   } catch (cause) { error.value = errorMessage(cause) }

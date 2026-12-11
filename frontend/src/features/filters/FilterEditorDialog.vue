@@ -11,6 +11,17 @@ import { Textarea } from '@/components/ui/textarea'
 import RuleGroupEditor from './RuleGroupEditor.vue'
 import { createGroup, fromExpression, toExpression, type Group } from './ruleBuilder'
 import { defaultActionType, expressionFromRow, rowFromExpression, type RowDirection } from './filterRow'
+import {
+  DEFAULT_INSPECTION,
+  PACKET_ENFORCEMENT_BANNER,
+  STREAM_WINDOW_MAX_BYTES,
+  STREAM_WINDOW_MIN_BYTES,
+  inspectionPayload,
+  isGuardInline,
+  supportsDropPacket,
+  validateInspectionDraft,
+  type InspectionDraft,
+} from './inspection'
 import { SCRIPT_TEMPLATE, programIdFromName } from './scriptFilters'
 import CodeEditor from '@/components/CodeEditor.vue'
 import { fieldsForService, type DecoderCatalog } from './fieldCatalog'
@@ -25,7 +36,7 @@ export interface FilterRecord extends Omit<FilterInput, 'expected_revision'> {
   created_by: string
   hit_count: number
 }
-interface ServiceOption { id: string; name: string; transport: string; protocol_id: string }
+interface ServiceOption { id: string; name: string; transport: string; protocol_id: string; backend?: { kind: 'proxy' | 'guard'; inspection_mode?: string } }
 const emptyCatalog: DecoderCatalog = { items: [], activations: [], native_schemas: [] }
 export interface ScriptRecord { id: string; name: string; source: string; allowOnError: boolean; serviceId: string }
 const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; catalog?: DecoderCatalog; filter?: FilterRecord; script?: ScriptRecord | null; initialTab?: 'regex' | 'script'; initialServiceId?: string; initialFlowIds?: string[] }>()
@@ -39,6 +50,36 @@ const streamProtocol = computed(() => {
 const selectedServices = computed(() => props.services.filter(service =>
   service.id === form.service_id || form.additional_service_ids.includes(service.id),
 ))
+const selectedBackends = computed(() => selectedServices.value.map(service => service.backend))
+const allGuardServices = computed(() =>
+  selectedServices.value.length > 0 && selectedServices.value.every(service => service.backend?.kind === 'guard'),
+)
+const allGuardInline = computed(() => supportsDropPacket(selectedBackends.value))
+const showInspectionControls = computed(() => allGuardServices.value)
+const inspection = reactive<InspectionDraft>({ ...DEFAULT_INSPECTION })
+const inspectionError = computed(() => validateInspectionDraft(
+  inspection,
+  selectedServices.value.map(service => service.transport === 'udp' ? 'udp' as const : 'tcp' as const),
+  form.actionType === 'drop_packet',
+))
+const inspectionSection = computed(() => ({
+  scopes: [
+    { value: 'packet_payload', label: 'Packet payload (one queued packet)' },
+    { value: 'datagram', label: 'Datagram (whole UDP datagram)' },
+    { value: 'stream_window', label: 'Stream window (reconstructed direction)' },
+  ] as const,
+  directions: [
+    { value: 'both', label: 'Both directions' },
+    { value: 'client_to_server', label: 'Client to server' },
+    { value: 'server_to_client', label: 'Server to client' },
+  ] as const,
+  fallbacks: [
+    { value: 'allow', label: 'Allow (fail open)' },
+    { value: 'deny', label: 'Deny (fail closed)' },
+  ] as const,
+  showWindow: inspection.scope === 'stream_window',
+  banner: inspection.scope === 'packet_payload' ? PACKET_ENFORCEMENT_BANNER : '',
+}))
 const availableFields = computed<RuleField[]>(() => {
   const catalogs = selectedServices.value.map(service => fieldsForService(service, props.catalog ?? emptyCatalog))
   const [first, ...rest] = catalogs
@@ -56,6 +97,7 @@ const supportsChosenAction = computed(() => {
     case 'block': return supportsHttp.value
     case 'drop_connection': return supportsTcp.value
     case 'drop_datagram': return supportsUdp.value
+    case 'drop_packet': return allGuardInline.value
     default: return true
   }
 })
@@ -130,7 +172,7 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   if (!open) return
   const filter = props.filter
   const action = filter?.action ?? { type: props.services[0]?.transport === 'udp' ? 'drop_datagram' : 'drop_connection' }
-  const supportedActions = ['block', 'alert', 'log', 'allow', 'drop_connection', 'drop_datagram', 'tag']
+  const supportedActions = ['block', 'alert', 'log', 'allow', 'drop_connection', 'drop_datagram', 'drop_packet', 'tag']
   const actionType = typeof action.type === 'string' && supportedActions.includes(action.type) ? action.type : filter ? '__preserve__' : 'block'
   preservedAction.value = actionType === '__preserve__' ? structuredClone(action) : null
   ruleError.value = ''
@@ -156,6 +198,15 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   patternMode.value = filter ? Boolean(savedRow) : true
   row.pattern = savedRow?.pattern ?? ''
   row.direction = savedRow?.direction ?? 'both'
+  // Guard content-inspection parameters from a saved rule; defaults otherwise.
+  const savedInspection = filter?.inspection
+  inspection.scope = typeof savedInspection?.scope === 'string' && ['packet_payload', 'datagram', 'stream_window'].includes(savedInspection.scope)
+    ? savedInspection.scope as InspectionDraft['scope'] : DEFAULT_INSPECTION.scope
+  inspection.direction = typeof savedInspection?.direction === 'string' && ['both', 'client_to_server', 'server_to_client'].includes(savedInspection.direction)
+    ? savedInspection.direction as InspectionDraft['direction'] : DEFAULT_INSPECTION.direction
+  inspection.on_incomplete = savedInspection?.on_incomplete === 'deny' ? 'deny' : 'allow'
+  inspection.on_error = savedInspection?.on_error === 'deny' ? 'deny' : 'allow'
+  inspection.window_bytes = typeof savedInspection?.window_bytes === 'number' ? savedInspection.window_bytes : null
   try { form.rules = filter ? fromExpression(filter.expression) : createGroup('all', defaultField.value, availableFields.value) }
   catch {
     form.rules = createGroup()
@@ -193,6 +244,10 @@ function save() {
     ruleError.value = 'Choose an action supported by every selected service.'
     return
   }
+  if (showInspectionControls.value) {
+    const inspectionProblem = inspectionError.value
+    if (inspectionProblem) { ruleError.value = inspectionProblem; return }
+  }
   let expression: Record<string, unknown>
   try {
     if (form.additional_service_ids.length) {
@@ -212,18 +267,29 @@ function save() {
 watch(() => form.service_id, id => {
   if (form.additional_service_ids.includes(id)) changeService(id, false)
   if (!props.filter && availableFields.value.length) form.rules = createGroup('all', defaultField.value, availableFields.value)
-  if (!props.filter && ['drop_connection', 'drop_datagram'].includes(form.actionType)) {
-    form.actionType = props.services.find(service => service.id === id)?.transport === 'udp' ? 'drop_datagram' : 'drop_connection'
+  if (!props.filter && ['drop_connection', 'drop_datagram', 'drop_packet'].includes(form.actionType)) {
+    const chosen = props.services.find(service => service.id === id)
+    if (chosen && isGuardInline(chosen.backend)) { form.actionType = 'drop_packet' }
+    else { form.actionType = chosen?.transport === 'udp' ? 'drop_datagram' : 'drop_connection' }
   }
 })
 function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'expected_revision'> {
   const expires = form.expires ? new Date(form.expires).getTime() : null
+  // Guard content rules declare their byte source explicitly; proxy rules keep
+  // the legacy shape (no filter_type, no inspection) unchanged.
+  const guardInspection = showInspectionControls.value
+    ? {
+        filter_type: 'regex',
+        inspection: inspectionPayload(inspection),
+      }
+    : {}
   return {
     service_id: form.service_id, additional_service_ids: form.additional_service_ids, name: form.name, description: form.description,
     enabled: form.enabled, mode: form.mode, priority: form.priority,
     expression: overrides.expression as Record<string, unknown> ?? toExpression(form.rules, availableFields.value),
     action: overrides.action as Record<string, unknown> ?? { type: 'block', http_status: form.httpStatus },
     backend: 'userspace', expires_at_ms: Number.isFinite(expires) ? expires : null,
+    ...guardInspection,
   }
 }
 </script>
@@ -286,12 +352,25 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         </section>
 
         <div v-if="tab === 'regex'" class="grid gap-4 md:grid-cols-2">
-          <div class="space-y-2"><Label>Action</Label><Select v-model="form.actionType"><SelectTrigger aria-label="Filter action"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-if="!supportsChosenAction" :value="form.actionType" disabled>Action unavailable for selected services</SelectItem><SelectItem v-if="form.actionType === '__preserve__'" value="__preserve__">Keep existing advanced action</SelectItem><SelectItem v-if="supportsHttp" value="block">Block HTTP request</SelectItem><SelectItem value="alert">Alert</SelectItem><SelectItem value="log">Log</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem v-if="supportsTcp" value="drop_connection">Block transfer (close TCP connection)</SelectItem><SelectItem v-if="supportsUdp" value="drop_datagram">Block transfer (drop UDP datagram)</SelectItem><SelectItem value="tag">Tag</SelectItem></SelectContent></Select></div>
+          <div class="space-y-2"><Label>Action</Label><Select v-model="form.actionType"><SelectTrigger aria-label="Filter action"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-if="!supportsChosenAction" :value="form.actionType" disabled>Action unavailable for selected services</SelectItem><SelectItem v-if="form.actionType === '__preserve__'" value="__preserve__">Keep existing advanced action</SelectItem><SelectItem v-if="supportsHttp" value="block">Block HTTP request</SelectItem><SelectItem value="alert">Alert</SelectItem><SelectItem value="log">Log</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem v-if="supportsTcp" value="drop_connection">Block transfer (close TCP connection)</SelectItem><SelectItem v-if="supportsUdp" value="drop_datagram">Block transfer (drop UDP datagram)</SelectItem><SelectItem v-if="allGuardInline" value="drop_packet">Drop packet (NFQUEUE, before delivery)</SelectItem><SelectItem value="tag">Tag</SelectItem></SelectContent></Select></div>
           <div v-if="form.actionType === 'block'" class="space-y-2"><Label for="filter-status">HTTP block status</Label><Input id="filter-status" v-model.number="form.httpStatus" type="number" min="400" max="599" /></div>
           <div v-else-if="form.actionType === 'tag'" class="space-y-2"><Label for="filter-tag">Tag</Label><Input id="filter-tag" v-model="form.tag" required maxlength="128" /></div>
           <div v-if="!patternMode" class="space-y-2"><Label for="filter-expires">Expires (optional)</Label><Input id="filter-expires" v-model="form.expires" type="datetime-local" /></div>
           <label class="flex items-center gap-2 self-end pb-2"><Checkbox :model-value="form.enabled" @update:model-value="value => form.enabled = value === true" /><span class="text-sm">Enabled</span></label>
         </div>
+        <section v-if="tab === 'regex' && showInspectionControls" class="space-y-3 rounded-sm border p-3" data-guard-inspection>
+          <h3 class="text-sm font-medium">Guard inspection scope</h3>
+          <p class="text-xs text-muted-foreground">Guard rules inspect raw bytes captured by the Guard data plane. The scope names which bytes the pattern runs over.</p>
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="space-y-2"><Label>Scope</Label><Select v-model="inspection.scope"><SelectTrigger aria-label="Inspection scope"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.scopes" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
+            <div class="space-y-2"><Label>Inspection direction</Label><Select v-model="inspection.direction"><SelectTrigger aria-label="Inspection direction"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.directions" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
+            <div v-if="inspectionSection.showWindow" class="space-y-2"><Label for="inspection-window">Window size (bytes)</Label><Input id="inspection-window" :model-value="inspection.window_bytes ?? ''" @update:model-value="value => inspection.window_bytes = value === '' || value === null ? null : Number(value)" type="number" :min="STREAM_WINDOW_MIN_BYTES" :max="STREAM_WINDOW_MAX_BYTES" :placeholder="`Empty for the Guard default (${STREAM_WINDOW_MIN_BYTES}–${STREAM_WINDOW_MAX_BYTES} allowed)`" /></div>
+            <div class="space-y-2"><Label>On incomplete capture</Label><Select v-model="inspection.on_incomplete"><SelectTrigger aria-label="On incomplete capture"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.fallbacks" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
+            <div class="space-y-2"><Label>On inspection error</Label><Select v-model="inspection.on_error"><SelectTrigger aria-label="On inspection error"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.fallbacks" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
+          </div>
+          <p v-if="inspectionSection.banner" role="note" class="text-xs text-amber-400">{{ inspectionSection.banner }}</p>
+          <p v-if="inspectionError" role="alert" class="text-xs text-destructive">{{ inspectionError }}</p>
+        </section>
         <p v-if="ruleError || error" role="alert" class="text-sm text-destructive">{{ ruleError || error }}</p>
         <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || !form.service_id || (tab === 'regex' && !expressionEditable)">{{ busy ? 'Saving…' : tab === 'script' ? 'Save script' : 'Save filter' }}</Button></DialogFooter>
       </form>
