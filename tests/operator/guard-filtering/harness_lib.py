@@ -61,6 +61,13 @@ class CoreApi:
                 parsed = json.loads(body) if body else None
             except ValueError:
                 parsed = body
+            # The access JWT lives 60 s; a long scenario outlives it. One
+            # transparent re-login + retry per request keeps the harness honest
+            # (no false 401 failures) without masking real auth bugs: a second
+            # 401 after a fresh login is returned to the caller.
+            if response.status == 401 and bearer and not token:
+                self.login()
+                return self.request(method, path, value, token=self.token, timeout=timeout)
             return response.status, parsed
         finally:
             connection.close()
@@ -217,7 +224,7 @@ def guard_status(api: CoreApi) -> dict:
 
 def applied_rules_revision(api: CoreApi) -> int:
     status = guard_status(api)
-    return int(status.get("applied_revision", 0))
+    return int(status.get("applied_rules_revision", 0))
 
 
 def wait_rule_revision(api: CoreApi, revision: int, timeout_s: float = 10.0) -> int:
@@ -283,7 +290,11 @@ def apply_filter(api: CoreApi, *, service_id: str, name: str, pattern: str,
         "service_id": service_id, "additional_service_ids": [], "name": name,
         "description": "guard-filtering lab rule", "enabled": enabled, "mode": mode,
         "priority": 10,
-        "expression": {"field": "stream.text", "op": "regex", "value": {"type": "string", "value": pattern}},
+        # Packet-scope rules evaluate `raw.bytes` (the captured payload): the
+        # Guard observe/inline evaluation paths populate `raw.bytes`, never
+        # `stream.text` (which only exists after stream reconstruction and
+        # would silently evaluate Unknown here — observed live on team1).
+        "expression": {"field": "raw.bytes", "op": "regex", "value": {"type": "string", "value": pattern}},
         "action": {"type": action_type},
         "backend": "userspace", "expires_at_ms": None,
         "filter_type": filter_type, "inspection": inspection,

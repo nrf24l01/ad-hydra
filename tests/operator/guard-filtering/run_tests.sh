@@ -19,7 +19,10 @@
 # Anything skipped or unmeasured is recorded as such — a green summary line
 # without a matching evidence file is a harness bug, not a product result.
 
+# `pipefail` so a failing suite is not hidden by `tee`'s exit status; without
+# it the harness can report status 0 while evidence holds FAIL lines.
 set -eu
+set -o pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$REPO_ROOT"
@@ -44,6 +47,9 @@ cleanup() {
   [ "${HYDRA_GF_KEEP:-}" = "yes" ] || rm -rf "$LAB_ROOT"
 }
 
+# Core refuses a database whose parent is not an owned private directory.
+chmod 700 "$LAB_ROOT"
+
 say() { echo "[harness] $*"; }
 
 # ---------------------------------------------------------------------------
@@ -58,7 +64,8 @@ fi
 
 # ---------------------------------------------------------------------------
 # Topology: interface + local address + free ports, all read-only probes.
-# ---------------------------------------------------------------------------INTERFACE=$(ip -o -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
+# ---------------------------------------------------------------------------
+INTERFACE=$(ip -o -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
 [ -n "$INTERFACE" ] || die "no default IPv4 route to derive the capture interface"
 LOCAL_ADDR=$(ip -o -4 addr show dev "$INTERFACE" | sed -n 's/.* inet \([^ /]*\).*/\1/p' | head -1)
 [ -n "$LOCAL_ADDR" ] || die "no IPv4 address on $INTERFACE"
@@ -113,8 +120,14 @@ EOF
 [ -f "$LAB_ROOT/guard/guard.toml" ] || die "guard config rendering failed"
 
 # Core API needs HTTPS per deployment contract; use plain HTTP listen for the lab.
-"$BIN_DIR/hydra-core" create user operator "${HYDRA_GF_PASSWORD:-guard-filter-lab-passw0rd}" \
-  --database "$LAB_ROOT/db" --key "$LAB_ROOT/key" >"$LOG_DIR/core-cli.log" 2>&1
+# Idempotent: a reused LAB_ROOT already has the user; only "already exists" is
+# an acceptable create failure.
+CREATE_OUT=$("$BIN_DIR/hydra-core" create user operator "${HYDRA_GF_PASSWORD:-guard-filter-lab-passw0rd}" \
+  --database "$LAB_ROOT/db" --key "$LAB_ROOT/key" 2>&1) || {
+  printf '%s\n' "$CREATE_OUT" >"$LOG_DIR/core-cli.log"
+  printf '%s' "$CREATE_OUT" | grep -q "already exists" || die "lab user create failed: $CREATE_OUT"
+}
+printf '%s\n' "$CREATE_OUT" >"$LOG_DIR/core-cli.log"
 
 say "starting fixture echo services …"
 python3 "$REPO_ROOT/tests/operator/guard-filtering/fixture_service.py" \
@@ -124,19 +137,20 @@ FIXTURE_PID=$!
 PIDS="$PIDS $FIXTURE_PID"
 
 say "starting Core …"
-"$BIN_DIR/hydra-core" serve --listen "127.0.0.1:$API_PORT" --origin "https://hydra.gf-lab.test" \
-  --snapshot "$LAB_ROOT/seed.json" --database "$LAB_ROOT/db" --key "$LAB_ROOT/key" \
-  --guard-socket "$GUARD_SOCKET" >"$LOG_DIR/core.log" 2>&1 &
+"$BIN_DIR/hydra-core" --guard-socket "$GUARD_SOCKET" serve --listen "127.0.0.1:$API_PORT" --origin "https://hydra.gf-lab.test" \
+  --snapshot "$LAB_ROOT/seed.json" --database "$LAB_ROOT/db" --key "$LAB_ROOT/key" >"$LOG_DIR/core.log" 2>&1 &
 CORE_PID=$!
 PIDS="$PIDS $CORE_PID"
 
 wait_http() {
+  # Core exposes no /health; any well-formed HTTP response (even 401/404)
+  # proves the management API is serving.
   for _ in $(seq 1 200); do
     python3 - "$1" <<'PYEOF' && return 0
 import http.client, sys
 try:
     c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=1)
-    c.request("GET", "/api/v1/health")
+    c.request("GET", "/api/v1/traffic/flows")
     c.getresponse().read()
 except OSError:
     raise SystemExit(1)

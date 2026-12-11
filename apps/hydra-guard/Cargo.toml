@@ -50,6 +50,10 @@ optional = true
 hydra-capture = { workspace = true, features = ["test-support"] }
 prost-types.workspace = true
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+# Only for examples/guard_status_probe.rs: a UDS tonic channel is built from a
+# tower service_fn + hyper_util TokioIo; not used by the Guard binary itself.
+hyper-util = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
 
 [lints]
