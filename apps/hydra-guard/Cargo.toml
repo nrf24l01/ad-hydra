@@ -56,5 +56,12 @@ hyper-util = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
 
+# examples/kernel_load_probe.rs loads the eBPF object through aya, which only
+# exists in kernel-feature builds; without this gate `cargo check --all-targets`
+# (no features) fails on the missing crate.
+[[example]]
+name = "kernel_load_probe"
+required-features = ["kernel"]
+
 [lints]
 workspace = true
