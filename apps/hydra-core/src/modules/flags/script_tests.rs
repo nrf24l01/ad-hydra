@@ -1,6 +1,10 @@
 //! Script submitter integration using an executable fake uv; no network effects.
 use super::{script_config::SubmitterConfig, *};
-use crate::infrastructure::{crypto::Crypto, db::Database, operations::HostRuntimeSettings};
+use crate::infrastructure::{
+    crypto::Crypto,
+    db::Database,
+    operations::{HostRuntimeSettings, PythonRuntime},
+};
 use rusqlite::params;
 use std::{
     io::Write,
@@ -41,6 +45,8 @@ async fn fixture(body: &[u8]) -> Fixture {
     db.run(|db| { db.execute_batch("INSERT INTO farm_targets VALUES('allowed','allowed','127.0.0.1',80,'tcp',1,1,0,0,'initiator'); INSERT INTO farm_runs(id,exploit_id,version,manifest,target_ids,initiated_by,status,created_at) VALUES('farm-run','exploit','v1','{}','[\"allowed\"]','initiator','running',0);")?; Ok(()) }).await.unwrap();
     let runtime = HostRuntimeSettings {
         uv,
+        python_runtime: PythonRuntime::Uv,
+        system_python: "/usr/bin/python3".into(),
         work_dir: directory.join("runtime"),
     };
     let auth = AuthState::new(

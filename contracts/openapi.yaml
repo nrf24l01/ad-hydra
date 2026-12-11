@@ -3097,7 +3097,6 @@ components:
       type: object
       required:
       - auto_submit_captured
-      - execution_mode
       properties:
         auto_submit_captured:
           type: boolean
@@ -3105,8 +3104,6 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/CheckerConfig'
-        execution_mode:
-          $ref: '#/components/schemas/ExecutionMode'
         flag_pattern:
           type:
           - string
@@ -3115,10 +3112,6 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HostRuntimeSettings'
-        sandbox:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/SandboxSettings'
         traffic_history_compression_level:
           type: integer
           format: int32
@@ -3221,7 +3214,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: Milliseconds since Unix epoch; sandbox attempts include setup.
+          description: Milliseconds since Unix epoch; per-target host attempt start.
         process_status:
           type:
           - string
@@ -3311,11 +3304,6 @@ components:
           description: Namespaced catalog identity; legacy targets and teams remain distinct.
         name:
           type: string
-    ExecutionMode:
-      type: string
-      enum:
-      - sandbox
-      - host
     Exploit:
       type: object
       required:
@@ -4111,6 +4099,10 @@ components:
       required:
       - work_dir
       properties:
+        python_runtime:
+          $ref: '#/components/schemas/PythonRuntime'
+        system_python:
+          type: string
         uv:
           type: string
         work_dir:
@@ -4756,6 +4748,11 @@ components:
         source:
           type: string
       additionalProperties: false
+    PythonRuntime:
+      type: string
+      enum:
+      - uv
+      - system
     RawApprovalInput:
       type: object
       description: Record or clear the Core-owned raw-content approval.
@@ -4958,25 +4955,6 @@ components:
           type: string
         truncated:
           type: boolean
-    SandboxSettings:
-      type: object
-      required:
-      - delegated_cgroup
-      - runtime_dir
-      - bwrap
-      - ip
-      properties:
-        bwrap:
-          type: string
-        delegated_cgroup:
-          type: string
-        ip:
-          type: string
-        runtime_dir:
-          type: string
-        uv:
-          type: string
-      additionalProperties: false
     SecretUpdate:
       oneOf:
       - type: object
@@ -5222,7 +5200,7 @@ components:
       - configuration_editable
       - automatic_submission
       - checker_batch_size
-      - sandbox_configured
+      - host_runtime_configured
       - worker_concurrency
       - supported_worker_networks
       - access_lifetime_seconds
@@ -5256,6 +5234,8 @@ components:
           - 'null'
         history_apply_pending:
           type: boolean
+        host_runtime_configured:
+          type: boolean
         readonly_reason:
           type:
           - string
@@ -5265,8 +5245,6 @@ components:
           format: int32
           minimum: 0
         restart_required:
-          type: boolean
-        sandbox_configured:
           type: boolean
         saved_revision:
           type:

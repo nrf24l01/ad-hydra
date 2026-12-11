@@ -27,7 +27,7 @@ class HostFarm(unittest.TestCase):
             root = pathlib.Path(tmp)
             address = port()
             origin = f'https://localhost:{address}'
-            config = {'execution_mode': 'host', 'host_runtime': {'uv': uv, 'work_dir': str(root / 'work')},
+            config = {'host_runtime': {'uv': uv, 'work_dir': str(root / 'work')},
                       'flag_pattern': 'TESTFLAG_[A-Z]{4}'}
             ops = root / 'ops.json'
             ops.write_text(json.dumps(config)); ops.chmod(0o600)

@@ -56,9 +56,7 @@ pub struct EditableConfig {
     pub traffic_history_compression_level: i32,
     pub flag_pattern: Option<String>,
     pub auto_submit_captured: bool,
-    pub execution_mode: operations::ExecutionMode,
     pub host_runtime: Option<operations::HostRuntimeSettings>,
-    pub sandbox: Option<operations::SandboxSettings>,
     pub checker: Option<CheckerConfig>,
 }
 impl EditableConfig {
@@ -156,25 +154,11 @@ pub fn validate(settings: &operations::Settings) -> anyhow::Result<()> {
         );
         Ok(())
     }
-    if settings.execution_mode == operations::ExecutionMode::Host {
-        anyhow::ensure!(
-            settings.host_runtime.is_some(),
-            "host execution requires host_runtime"
-        );
-    }
     if let Some(host) = &settings.host_runtime {
         absolute(&host.uv)?;
         absolute(&host.work_dir)?;
-    }
-    if let Some(sandbox) = &settings.sandbox {
-        for path in [
-            &sandbox.delegated_cgroup,
-            &sandbox.runtime_dir,
-            &sandbox.bwrap,
-            &sandbox.ip,
-            &sandbox.uv,
-        ] {
-            absolute(path)?;
+        if host.python_runtime == operations::PythonRuntime::System {
+            absolute(&host.system_python)?;
         }
     }
     if let Some(operations::Checker::Https {

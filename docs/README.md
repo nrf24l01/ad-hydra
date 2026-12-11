@@ -32,6 +32,5 @@ Start with the [product README](../README.md) for installation and architecture.
 - [Development and local startup](DEVELOPMENT.md), [verification commands](VERIFICATION.md), and [frontend](vue-frontend.md)
 - [Capture decoder tutorial](CUSTOM_DECODERS.md), [WASM ABI](PLUGIN_ABI.md), and [protocol integration](protocol-integration.md)
 - [Core/Proxy control](control-integration.md), [critical telemetry replay](CRITICAL_SPOOL.md), and [performance evidence](PERFORMANCE.md)
-- [Sandbox prerequisites](sandbox-integration.md) and [opt-in kernel tests](../tests/sandbox/README.md)
 
 The generated public API is [contracts/openapi.yaml](../contracts/openapi.yaml); the internal wire source is [proxy.proto](../contracts/hydra/proxy/v1/proxy.proto). `openapi.future-draft.yaml`, `API_DESIGN_v1.1.md`, `ORIGINAL_HANDOFF_README.md`, dated design plans and older integration milestone paragraphs are historical references. They do not establish current implementation status or override SPEC amendments.

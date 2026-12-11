@@ -1,4 +1,4 @@
-"""Real authenticated Farm and checker integration; no sandbox success without prerequisites."""
+"""Real authenticated Farm and checker integration; fail-closed without host runtime."""
 import http.client
 import http.server
 import json
@@ -62,7 +62,7 @@ class Operations(unittest.TestCase):
                     result=good('GET','/farm/runs/'+run,token=token)
                     if result['status'] not in ['queued','running']:break
                     time.sleep(.05)
-                self.assertEqual(result['status'],'failed');self.assertIn('sandbox',result['stderr'])
+                self.assertEqual(result['status'],'failed');self.assertIn('host runtime',result['stderr'])
                 self.assertEqual(received,[])
                 captured=good('POST','/flags',{'value':'FLAG{abcdefgh}','target_id':'toy'},token)['id']
                 self.assertNotIn('FLAG{abcdefgh}',json.dumps(good('GET','/flags',token=token)))

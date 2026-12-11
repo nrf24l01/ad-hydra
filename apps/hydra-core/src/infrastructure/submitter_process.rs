@@ -1,5 +1,5 @@
 //! Explicit operator-selected Python submitters, executed with Core's OS privileges.
-use super::operations::HostRuntimeSettings;
+use super::operations::{HostRuntimeSettings, PythonRuntime};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -158,7 +158,14 @@ async fn run_inner(
         timeout,
         cancel,
     } = request;
-    anyhow::ensure!(settings.uv.is_absolute(), "uv path must be absolute");
+    if settings.python_runtime == PythonRuntime::Uv {
+        anyhow::ensure!(settings.uv.is_absolute(), "uv path must be absolute");
+    } else {
+        anyhow::ensure!(
+            settings.system_python.is_absolute(),
+            "system_python path must be absolute"
+        );
+    }
     anyhow::ensure!(
         !source.is_empty() && source.len() <= 2 * 1024 * 1024,
         "invalid submitter source size"
@@ -230,12 +237,44 @@ async fn run_inner(
             &serde_json::json!({"ip":config.ip,"port":config.port,"team_token":config.team_token}),
         )?;
     }
-    let mut command = Command::new(&settings.uv);
-    command.args(["run", "--no-project"]);
-    for package in packages {
-        command.arg("--with").arg(package);
+    // System launcher resolves packages from the shared pip tree before the
+    // attempt starts; uv resolves per attempt. Dependency preparation counts
+    // inside the attempt timeout either way.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let pylibs = if settings.python_runtime == PythonRuntime::System && !packages.is_empty() {
+        match crate::infrastructure::host_packages::ensure_installed(
+            &settings, &packages, deadline, &cancel,
+        )
+        .await
+        {
+            Ok(pylibs) => Some(pylibs),
+            // Cancellation during preparation is a cancelled submission, not
+            // a failure; the batch will be retried by the dispatch policy.
+            Err(_) if cancel.is_cancelled() => {
+                return Ok(ScriptOutput {
+                    cancelled: true,
+                    ..ScriptOutput::empty()
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    let mut command = Command::new(if settings.python_runtime == PythonRuntime::System {
+        settings.system_python.clone()
+    } else {
+        settings.uv.clone()
+    });
+    if settings.python_runtime == PythonRuntime::Uv {
+        command.arg("run").arg("--no-project");
+        for package in packages {
+            command.arg("--with").arg(package);
+        }
+        command.args(["python", "-u"]).arg(&entrypoint);
+    } else {
+        command.arg("-u").arg(&entrypoint);
     }
-    command.args(["python", "-u"]).arg(&entrypoint);
     // The built-in adapter resolves its private config beside submit.py, leaving
     // sys.argv[1:] as the exact captured flags for the established script contract.
     command
@@ -244,9 +283,15 @@ async fn run_inner(
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
-        .env("UV_CACHE_DIR", &cache)
-        .env("UV_PYTHON_INSTALL_DIR", home.join("python"))
-        .env("HYDRA_SUBMISSION_BATCH_ID", batch_id)
+        .env("HYDRA_SUBMISSION_BATCH_ID", batch_id);
+    if settings.python_runtime == PythonRuntime::Uv {
+        command
+            .env("UV_CACHE_DIR", &cache)
+            .env("UV_PYTHON_INSTALL_DIR", home.join("python"));
+    } else if let Some(pylibs) = &pylibs {
+        command.env("PYTHONPATH", pylibs);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -264,7 +309,6 @@ async fn run_inner(
     let mut err_open = true;
     let mut out_chunk = [0u8; 8192];
     let mut err_chunk = [0u8; 8192];
-    let deadline = tokio::time::Instant::now() + timeout;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,
@@ -317,6 +361,7 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::operations::PythonRuntime;
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture(script: &[u8]) -> (Directory, HostRuntimeSettings) {
@@ -335,6 +380,8 @@ mod tests {
         drop(file);
         let settings = HostRuntimeSettings {
             uv,
+            python_runtime: PythonRuntime::Uv,
+            system_python: "/usr/bin/python3".into(),
             work_dir: directory.join("work"),
         };
         (Directory(directory), settings)
@@ -350,6 +397,61 @@ mod tests {
             CancellationToken::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn system_launcher_installs_packages_and_runs_bare_python() {
+        let directory =
+            std::env::temp_dir().join(format!("hydra-submitter-sys-{}", uuid::Uuid::new_v4()));
+        private_directory(&directory).unwrap();
+        // Fake system python: counts pip invocations, records PYTHONPATH, runs the script.
+        let python = directory.join("python3");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&python)
+            .unwrap();
+        file.write_all(
+            format!(
+                "#!/bin/bash\nif [[ $1 == -m ]]; then echo invoked >> {0}/pip-invocations; exec true; fi\nprintf 'pythonpath=%s\\n' \"${{PYTHONPATH-unset}}\"\n",
+                directory.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        drop(file);
+        let settings = HostRuntimeSettings {
+            uv: "/usr/bin/uv".into(),
+            python_runtime: PythonRuntime::System,
+            system_python: python.clone(),
+            work_dir: directory.join("work"),
+        };
+        let output = run(
+            settings,
+            "import os; print('ok')\n".into(),
+            vec!["requests".into()],
+            vec!["FLAG_ONE".into()],
+            "batch-sys".into(),
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.success,
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(output.exit_code, Some(0));
+        // pip ran exactly once for the package list.
+        let invocations = std::fs::read_to_string(directory.join("pip-invocations")).unwrap();
+        assert_eq!(invocations.lines().count(), 1);
+        // The run got the pylibs tree on PYTHONPATH.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("pythonpath="));
+        assert!(stdout.contains("pylibs"));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]

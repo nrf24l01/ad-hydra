@@ -1,7 +1,7 @@
 //! Explicit operator-selected host children. These run with Core's OS privileges.
 use super::{
     db::Database,
-    operations::{HostRuntimeSettings, append_bounded, batch_captures},
+    operations::{HostRuntimeSettings, PythonRuntime, append_bounded, batch_captures},
 };
 use crate::modules::{farm, flags};
 use nix::{
@@ -53,7 +53,17 @@ pub(crate) async fn run(
     db: Database,
 ) -> anyhow::Result<farm::RunOutput> {
     anyhow::ensure!(!job.targets.is_empty(), "job has no targets");
-    anyhow::ensure!(settings.uv.is_absolute(), "uv path must be absolute");
+    match settings.python_runtime {
+        PythonRuntime::Uv => {
+            anyhow::ensure!(settings.uv.is_absolute(), "uv path must be absolute");
+        }
+        PythonRuntime::System => {
+            anyhow::ensure!(
+                settings.system_python.is_absolute(),
+                "system_python path must be absolute"
+            );
+        }
+    }
     private_directory(&settings.work_dir)?;
     let cache = settings.work_dir.join("uv-cache");
     private_directory(&cache)?;
@@ -95,6 +105,29 @@ pub(crate) async fn run(
         exit_code: Some(0),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(job.manifest.timeout_seconds);
+    // System launcher resolves packages from the persistent pip tree before any
+    // target runs; the uv launcher resolves per run and needs no preparation.
+    let pylibs =
+        if job.manifest.runtime == "python" && settings.python_runtime == PythonRuntime::System {
+            match crate::infrastructure::host_packages::ensure_installed(
+                &settings,
+                &job.manifest.python_packages,
+                deadline,
+                &cancel,
+            )
+            .await
+            {
+                Ok(pylibs) => Some(pylibs),
+                // Cancellation during preparation is a stopped run, not a failure.
+                Err(_) if cancel.is_cancelled() => {
+                    output.status = "cancelled".into();
+                    return Ok(output);
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
     let targets = if job.manifest.mode == "batch" {
         &job.targets[..1]
     } else {
@@ -122,12 +155,11 @@ pub(crate) async fn run(
         append_bounded(&mut output.stderr, label.as_bytes());
         let mut command = match job.manifest.runtime.as_str() {
             "python" => {
-                let mut command = Command::new(&settings.uv);
-                command.args(["run", "--no-project"]);
-                for package in &job.manifest.python_packages {
-                    command.arg("--with").arg(package);
-                }
-                command.args(["python", "-u"]).arg(&entrypoint);
+                let (command, _) = crate::infrastructure::host_packages::python_command(
+                    &settings,
+                    &entrypoint,
+                    &job.manifest.python_packages,
+                )?;
                 command
             }
             "shell" => {
@@ -144,8 +176,6 @@ pub(crate) async fn run(
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &home)
-            .env("UV_CACHE_DIR", &cache)
-            .env("UV_PYTHON_INSTALL_DIR", home.join("python"))
             .env("HYDRA_TARGET_HOST", &target.host)
             .env("HYDRA_TARGET_PORT", target.port.to_string())
             .env("HYDRA_TARGET_ID", &target.id)
@@ -157,6 +187,13 @@ pub(crate) async fn run(
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
+        if settings.python_runtime == PythonRuntime::Uv {
+            command
+                .env("UV_CACHE_DIR", &cache)
+                .env("UV_PYTHON_INSTALL_DIR", home.join("python"));
+        } else if let Some(pylibs) = &pylibs {
+            command.env("PYTHONPATH", pylibs);
+        }
         if job.manifest.mode == "batch" {
             command.env("HYDRA_TARGETS_FILE", &targets_file);
         }
@@ -398,6 +435,7 @@ fn extract_output(flags: &flags::Flags, bytes: &[u8]) -> anyhow::Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::operations::PythonRuntime;
     use crate::{infrastructure::crypto::Crypto, modules::auth::AuthState};
 
     async fn fixture(
@@ -480,6 +518,8 @@ mod tests {
         };
         let settings = HostRuntimeSettings {
             uv: "/usr/bin/uv".into(),
+            python_runtime: PythonRuntime::Uv,
+            system_python: "/usr/bin/python3".into(),
             work_dir: directory.join("runtime"),
         };
         (Directory(directory), settings, job, flags, db)

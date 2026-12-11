@@ -31,7 +31,7 @@ class PythonSubmitter(unittest.TestCase):
             origin = f'https://localhost:{address}'
             operations = root / 'operations.json'
             operations.write_text(json.dumps({
-                'execution_mode': 'host', 'auto_submit_captured': False,
+                'auto_submit_captured': False,
                 'host_runtime': {'uv': uv, 'work_dir': str(root / 'runtime')},
                 # The API-selected pattern must replace this operator fallback for Farm.
                 'flag_pattern': 'OPERATOR_ONLY_[A-Z]+',
