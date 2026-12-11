@@ -23,12 +23,14 @@ use aya_ebpf::{
 };
 
 use crate::classify::{PacketReader, ReadError};
+use hydra_ebpf_common::MAX_CAPTURE_BYTES;
 
 /// Monotonic kernel time in nanoseconds for the record timestamp.
 pub fn now_ns() -> u64 {
     // SAFETY: `bpf_ktime_get_ns` is a read-only helper available to TC programs.
     unsafe { helpers::bpf_ktime_get_ns() }
 }
+
 
 /// CPU that is executing the program.
 pub fn cpu_id() -> u32 {
@@ -83,6 +85,15 @@ impl PacketReader for TcReader<'_> {
         // `offset + size <= packet`, returning an error (never an over-read).
         let size = dst.len();
         if size == 0 {
+            return Err(ReadError);
+        }
+        // The destination is always the ring-slot payload tail (512 bytes) or a
+        // fixed-size header array, so any larger size is a caller bug and would
+        // fail the helper anyway. The explicit jump bound is also what lets the
+        // verifier prove `size <= MAX_CAPTURE_BYTES` after inlining: a select-
+        // based `min` higher up can lose precision across stack spills, and the
+        // kernel then rejects the whole program (observed on 6.8).
+        if size > MAX_CAPTURE_BYTES {
             return Err(ReadError);
         }
         let ret = if self.network_header_base {

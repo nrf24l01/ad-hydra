@@ -9,7 +9,7 @@
 use hydra_ebpf_common::{
     ABI_VERSION, COUNTER_AMBIENT_NON_IP, COUNTER_UNSUPPORTED_SHAPE, CaptureHeader,
     DIRECTION_INGRESS, FAMILY_IPV4, HEADER_SIZE, KIND_CAPTURE, MAX_CAPTURE_BYTES, MAX_SCOPES,
-    SCOPE_WORDS, ScopeKey, TRANSPORT_TCP, TRANSPORT_UDP, scope_words,
+    MIN_CAPTURE_BYTES, SCOPE_WORDS, ScopeKey, TRANSPORT_TCP, TRANSPORT_UDP, scope_words,
 };
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -431,7 +431,18 @@ pub fn read_payload<R: PacketReader>(
     // The configured length is defensively clamped again here: the verifier
     // needs the read size provably bounded by the destination, so no caller
     // (map value, future caller, test) can produce an unbounded read.
-    let capture_len = capture_len.clamp(1, MAX_CAPTURE_BYTES);
+    // Explicit branches, not `usize::clamp`: the select-based form loses the
+    // upper bound across the scope-loop's verifier state pruning (observed on
+    // kernel 6.8: the `min` select below then runs with an unbounded operand
+    // and BPF_PROG_LOAD fails with `size=65535 > mem_size=592`). The same
+    // guard-last reasoning as `clamp_capture_bytes` applies.
+    let mut capture_len = capture_len;
+    if capture_len > MAX_CAPTURE_BYTES {
+        capture_len = MAX_CAPTURE_BYTES;
+    }
+    if capture_len < MIN_CAPTURE_BYTES {
+        capture_len = MIN_CAPTURE_BYTES;
+    }
     // `payload_len >= 1` here, so `size >= 1`; the clamped cap keeps it bounded.
     let size = payload_len.min(capture_len);
     let absolute = packet.l3_offset + usize::from(packet.payload_offset);
@@ -522,7 +533,8 @@ mod tests {
 
     use hydra_ebpf_common::{
         CaptureEvent, DIRECTION_EGRESS, DIRECTION_INGRESS, EVENT_SIZE, FAMILY_IPV4,
-        HEADER_SIZE, MAX_CAPTURE_BYTES, TRANSPORT_TCP, TRANSPORT_UDP, decode, encode_scope_table,
+        HEADER_SIZE, MAX_CAPTURE_BYTES, MIN_CAPTURE_BYTES, TRANSPORT_TCP, TRANSPORT_UDP, decode,
+        encode_scope_table,
     };
 
     /// Build a record slot whose payload tail holds `payload` (zero beyond it,
@@ -2039,8 +2051,14 @@ mod tests {
         let mut small = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(
             read_payload(&reader, &packet, DIRECTION_EGRESS, 0, &mut small).expect("read"),
-            1,
-            "capture_len 0 clamps to 1, never disables the read"
+            MIN_CAPTURE_BYTES,
+            "capture_len 0 clamps to the published MIN, never disables the read"
+        );
+        // A below-MIN value clamps up to MIN, matching `clamp_capture_bytes`.
+        let mut tiny = [0u8; MAX_CAPTURE_BYTES];
+        assert_eq!(
+            read_payload(&reader, &packet, DIRECTION_EGRESS, 7, &mut tiny).expect("read"),
+            MIN_CAPTURE_BYTES,
         );
         let mut large = [0u8; MAX_CAPTURE_BYTES];
         assert_eq!(

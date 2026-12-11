@@ -13,6 +13,7 @@ use hydra_ebpf_common::{
 
 /// Zero payload tail for clearing a fresh ring reservation with one
 /// constant-size copy (a dynamic memset would not be verifier-friendly).
+
 const ZERO_PAYLOAD_TAIL: [u8; MAX_CAPTURE_BYTES] = [0; MAX_CAPTURE_BYTES];
 
 use crate::classify;
@@ -31,6 +32,16 @@ fn bump(slot: u32) {
 ///
 /// A missing entry means the default; a present value is clamped, never
 /// rejected, so a bad operator value cannot disable capture or widen the read.
+///
+/// `#[inline(never)]` is load-bearing: LLVM must not prove the read-side size
+/// guard in `TcReader::read` dead. When it can, the kernel verifier — which
+/// loses a spilled scalar's refined range across the record-fill bpf2bpf
+/// boundary — rejects the whole program for an unbounded helper size
+/// (`size=65535 > mem_size=592`, kernel 6.8). An opaque call result keeps the
+/// guard alive and the helper size verifiable. The same opaque call makes LLVM
+/// lower the record fill into a `bpf_loop` helper call, which is why 0xEE is
+/// on the approved helper list in `scripts/build-ebpf.sh`.
+#[inline(never)]
 fn capture_len() -> usize {
     let raw = CONFIG
         .get(CONFIG_CAPTURE_BYTES)
@@ -102,7 +113,6 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     }
     bump(COUNTER_SCOPE_MATCHED);
 
-    let capture_len = capture_len();
     // Reserve the record first and use its payload tail as the read buffer: a
     // 592-byte record cannot exist on the 512-byte BPF stack, and ring memory
     // is verifier-tracked destination memory, so no per-CPU staging map is
@@ -113,14 +123,22 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     };
     let slot: &mut [u8] = &mut *entry;
     // Reserved ring memory may hold stale bytes from a previous record. Clear
-    // the whole payload tail with one constant-size copy so the record is zero
-    // beyond `captured` regardless of what read_payload writes.
+    // the whole payload tail so the record is zero beyond `captured` regardless
+    // of what read_payload writes. LLVM lowers this constant-size fill into a
+    // `bpf_loop` helper call (approved in scripts/build-ebpf.sh); the kernel
+    // verifier bounds it by the loop-iteration argument.
     slot[HEADER_SIZE..hydra_ebpf_common::EVENT_SIZE]
         .copy_from_slice(&ZERO_PAYLOAD_TAIL);
+    let capture_len = capture_len();
     // The read size is the validated `want = min(payload_len, capture_len)`,
     // computed inside `read_payload` after its own zero-length branch. This keeps
     // the emitted helper size provably >= 1 and avoids the L2-inclusive
     // `packet_len` estimate that broke egress short-payload reads (B4).
+    // The opaque `capture_len()` call keeps the read-side size guard in
+    // `TcReader::read` alive: the kernel verifier does not carry a spilled
+    // scalar's refined range across the record-fill boundary above, so the
+    // guard — not the pre-call clamp — is what proves the helper size bounded
+    // (BPF_PROG_LOAD was rejected with `size=65535 > mem_size=592` on 6.8).
     //
     // Egress payloads can live in page frags, so a failed egress read is retried
     // once after a bounded `bpf_skb_pull_data` prefix (B6). Ingress never pulls.
