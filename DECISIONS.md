@@ -1807,3 +1807,23 @@ commits and live-verified.
 - **Honesty note (recorded, not silently dropped):** the per-receipt critical-stream durability guarantee (`stream_critical`/`ack_critical`, `critical_receipts`, the `critical_spool_bytes`/`critical_dropped` status fields and the buffered `Block { http_status }` enforcement executor) died with the proxy. Guard's durable spool + ACK floor remains the loss-accounting mechanism and Guard flag ingestion is bounded/lossy parsed events exactly as its wire contract states; `critical_receipts` rows stay as inert history. The `Block { http_status }` action stays in the rule schema (stored rows may reference it) with its refusal pinned at compile time where no backend can synthesize a response. WS active-bytes history snapshots, traffic favorites/probe/sample APIs and the WASM plugin surface (sdk/runtime/plugins, decoder activation UI) are removed outright, not ported; guard-served history/bodies stay.
 - **Tests/evidence:** workspace gates green at every task (fmt/clippy `-D warnings`/`cargo test --locked --workspace` 27/27 suites); `check-contracts.sh` single-proto green; `check-architecture.py` green; frontend `bun test` 312/312 + `bun run build` clean; installer compatibility tests updated and green (`bash -n` + `python3 tests/compatibility/{installer,installer_config,team1_lab_safety,team1_runner_safety}.py`); new `tests/e2e/guard_pair.py` Core+Guard process-pair contract smoke wired into CI (local run NOT RUN under the dated operator restriction — team1-only; CI carries it). Remaining grep hits for `hydra-proxy` in `scripts/` are the installer's upgrade-cleanup code and negative assertions only.
 - **Cost if wrong:** an operator with existing proxy-backed services loses those service documents at next Core startup (audit rows name every deletion; restore the SQLite backup to recover); proxy test evidence cannot be regenerated without a product change.
+
+## 062 — UI-authored Python packet filters (2026-12-12)
+
+- **Decision:** Core owns Python source, SHA-256, attribution and audit. Migration
+  0036 references `control_attribution(kind,id)` because rules are stored in the
+  control snapshot, not a `filters` table. GET/PUT/DELETE `/api/v1/filters/{id}/program`
+  use the authenticated filter boundary. Source is not part of list or audit responses.
+- **Distribution:** the UI reserves a disabled ID, validates and installs the program
+  before requesting activation. Guard's additive store/remove RPCs use a dedicated
+  result containing the digest; validation alone never advances applied state.
+  A mismatch in Guard's bounded hash inventory triggers repair. The program root
+  is exclusively managed: files for missing filters are removed.
+- **Runtime:** supersedes the restart limitation of 060 and N3 of the M1 design.
+  No legacy boolean checker. The JSON envelope carries the version and kind,
+  preserving separate metadata/payload budgets. Per-request lookup replaces
+  single-file binding. Workers have no writable host state. One existing slot
+  handles one-shot validation; a busy slot may require retry. Save does not
+  execute a handler with synthetic data; runtime failures follow `on_error`.
+  New installs set 250 ms for cold starts; older installs must configure
+  `[capture.python]` explicitly. Core and Guard should be upgraded together.

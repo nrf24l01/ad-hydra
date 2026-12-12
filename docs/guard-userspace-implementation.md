@@ -192,12 +192,19 @@ The honesty contract for such scopes is:
 * **Terminal regex decisions win.** An explicit Allow or a regex Drop the
   packet path can enforce ends evaluation before the checker runs; python
   only decides when regex made no terminal decision.
-* **Program updates are not hot.** Program files are bind-mounted into pool
-  workers; replacing `<rule_id>.py` requires a Guard restart to take effect
-  (observed live). The default 20 ms deadline does not cover worker cold
-  start (observed live: bursts fail-open on `busy`/`timeout` at 20 ms);
-  deadline and pool sizing are operator knobs whose saturation behaviour is
-  **NOT RUN**.
+* **Program updates are live.** Core owns source and audit. Guard validates
+  candidates in a fresh sandbox, atomically replaces the file and reports its
+  SHA-256. Core repairs drift even with no rule revision change. Each worker
+  selects the module by rule ID; the 16-entry cache checks inode and file times.
+  The installer sets 250 ms because the configuration default of 20 ms can miss
+  cold starts. Saturation at the new setting is **NOT RUN**.
+* **Contract.** A frame contains a versioned JSON envelope (≤4 KiB), NUL and
+  payload (≤1 MiB) after one big-endian length. Handler precedence is raw,
+  HTTP, history; only `raw_filter` is active. `DROP` matches and `ACCEPT`
+  continues; a partial negative is unknown. A `0x02` reply carries a bounded
+  reason. Save checks syntax, duplicate/missing handlers, signature and
+  obvious invalid returns without inventing packets. Data-dependent bad
+  returns are runtime failures. See [authoring](CONFIGURATION.md#create-a-python-filter).
 
 Live matrix evidence: `docs/guard-live-lab-check.md`, session addendum
 2026-12-12; decision record DECISIONS060.

@@ -18,6 +18,45 @@ Choose the built-in decoder (`raw`, `utf8`, `http`) and whether completed stream
 
 `observe`/`shadow` never enforce. `fast` enforces supported packet/network predicates synchronously. `inline` enforces packet-local checks through NFQUEUE and can defer a decision to the bounded Python checker pool (`filter_type: python`), applying the rule's **on inspection error** policy when a checker cannot answer: allow releases the packet (fail-open), deny drops it (fail-closed). Both outcomes are counted in `/system/guard`'s INLINE counters.
 
+### Create a Python filter
+
+1. Choose **Filters → Add filter → Python**. Name the rule and select its service.
+2. Choose **Shadow** to count matches, or **Enforce** and **Drop packet** on an
+   **INLINE** service. Set the direction and the fallback for inspection errors.
+3. Edit the starter program, then choose **Save filter**. Guard validates the
+   module before installation. If validation fails, correct the source in place
+   and save again. Closing the dialog after a failed create can leave a disabled
+   draft; use **Edit** to resume. Check the applied revision before relying on enforcement.
+
+```python
+from hydra_filters import ACCEPT, DROP, RawPacket
+
+def raw_filter(packet: RawPacket):
+    if packet.is_input is False and b"test-marker" in packet.data:
+        return DROP
+    return ACCEPT
+```
+
+`DROP` matches the configured action; `ACCEPT` continues evaluation. The example
+matches outgoing packets only. `data` contains bytes, `transport` is `tcp` or
+`udp`, `direction` is `client_to_server` or `server_to_client`, and `truncated`
+marks partial observations. Split TCP messages can pass a packet-level rule.
+Only `raw_filter` runs today. Old `check(request)` modules are rejected.
+
+New installs configure the pool. For an existing installation, ensure Python 3,
+bubblewrap and libseccomp are installed, add this section to `/etc/hydra/guard.toml`
+and restart Guard once:
+
+```toml
+[capture.python]
+program_root = "/var/lib/hydra-guard/programs"
+deadline_ms = 250
+```
+
+Use a dedicated, private Guard-owned directory. Core synchronizes up to 16
+programs of 64 KiB each and removes orphaned `.py` files from that directory.
+Keep manual backups elsewhere. Later program changes take effect without restarting.
+
 ## 3. Settings ownership
 
 | You change | Where it takes effect | When |
