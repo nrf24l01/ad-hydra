@@ -4,9 +4,9 @@
 
 ## 1. Design objective
 
-Develop a **scalable modular monorepo**, *not* a single enormous crate, *not* a collection of networked microservices, and *not* a crate for every file. Runtime is **`hydra-core` plus exactly one data plane by default** (`hydra-proxy` or `hydra-guard`), with an optional mixed three-process installation that has explicit non-overlapping enforcement ownership, plus bounded transient sandboxed exploit processes. The repo must support adding a new protocol/parser, a rule operator, a UI page, a checker adapter, an optional kernel-backed data plane and an independent mirror subsystem without moving unrelated files or introducing cyclic dependencies.
+Develop a **scalable modular monorepo**, *not* a single enormous crate, *not* a collection of networked microservices, and *not* a crate for every file. Runtime is **`hydra-core` plus `hydra-guard`** (2026-12-12: the proxy data plane was removed product-wide), plus bounded transient host exploit processes. The repo must support adding a new protocol/parser, a rule operator, a UI page and an independent mirror subsystem without moving unrelated files or introducing cyclic dependencies.
 
-All file paths below are **relative to repository root**. This handoff bundle already contains `contracts/openapi.yaml` and `contracts/hydra/proxy/v1/proxy.proto`; **keep these canonical locations** (do not silently create a second copy). The multi-backend amendment adds one canonical `contracts/hydra/guard/v1/guard.proto`; it does not move or fork the proxy package.
+All file paths below are **relative to repository root**. This handoff bundle already contains `contracts/openapi.yaml` and `contracts/hydra/guard/v1/guard.proto`; **keep these canonical locations** (do not silently create a second copy). The 2026-12-12 removal folds every wire type into the single `guard.proto`; there is no proxy package.
 
 ## 2. Required target tree
 
@@ -28,30 +28,7 @@ hydra/
 ├── DECISIONS.md                        # Architecture decision log (ADR index)
 │
 ├── apps/                               # Deployable Rust executables; NOT shared libraries
-│   ├── hydra-proxy/
-│   │   ├── Cargo.toml
-│   │   ├── src/
-│   │   │   ├── main.rs                 # CLI args, logger, graceful shutdown only
-│   │   │   ├── lib.rs                  # App composition/testable entry points
-│   │   │   ├── app.rs                  # Initialize transport, gRPC, rules, plugins
-│   │   │   ├── config/                 # Parse/validate local proxy config
-│   │   │   │   ├── mod.rs
-│   │   │   │   └── validation.rs
-│   │   │   ├── transport/
-│   │   │   │   ├── mod.rs
-│   │   │   │   ├── tcp/                 # Listener, relay, half-close/backpressure
-│   │   │   │   └── udp/                 # Datagram relay, session map, eviction
-│   │   │   ├── flows/                  # Connection ids, lifecycle, session tracking
-│   │   │   ├── inspection/             # Parser wiring, bounded flag scan, event assembly
-│   │   │   ├── filters/                # Apply compiled rule snapshots to live flows
-│   │   │   ├── telemetry/              # Parsed batches, bounded queue, critical spool
-│   │   │   ├── samples/                # Disk ring of *optional* raw samples
-│   │   │   ├── grpc/                   # tonic server: control, telemetry, diagnostics
-│   │   │   ├── state/                  # Last-known-good config, revision, shutdown
-│   │   │   └── security/               # Unix socket permissions, peer authorization
-│   │   └── tests/                      # Cargo integration tests for proxy executable
-│   │
-│   ├── hydra-guard/                    # OPTIONAL Linux data plane (multi-backend amendment)
+│   ├── hydra-guard/                    # The Linux data plane (kernel/userspace split)
 │   │   ├── Cargo.toml
 │   │   ├── src/
 │   │   │   ├── main.rs                 # CLI/logging/bootstrap only
@@ -68,7 +45,6 @@ hydra/
 │   │   │   └── security/               # Privilege and socket boundary
 │   │   └── tests/
 │   │
-│   └── hydra-core/
 │       ├── Cargo.toml
 │       ├── src/
 │       │   ├── main.rs                 # CLI dispatch/server entry point only
@@ -82,17 +58,15 @@ hydra/
 │       │   ├── modules/                # Vertical features; keep changes local
 │       │   │   ├── auth/               # Login, JWT, refresh rotation, sessions
 │       │   │   ├── users/              # CLI-managed accounts, account edits
-│       │   │   ├── services/           # Backend-specific service config; preserve Proxy fields
+│       │   │   ├── services/           # Service config; backend is required (guard-shaped)
 │       │   │   ├── filters/            # Filter CRUD, enable/disable, audit, revisions
-│       │   │   ├── traffic/            # Flow/message queries and sample references
-│       │   │   ├── protocols/          # Plugin upload/test/activate/versioning
+│       │   │   ├── traffic/            # Flow/message queries and capture body reads
 │       │   │   ├── mirroring/          # New: MirrorPolicy/destination API + business logic
 │       │   │   ├── farm/               # Targets, exploits, jobs, sandbox scheduler
 │       │   │   ├── flags/              # Flag extraction, provenance, submit queue
 │       │   │   └── audit/              # Actor attribution, immutable audit events
 │       │   ├── infrastructure/
 │       │   │   ├── db/                 # SQLite pool/writer, transactions, migrations
-│       │   │   ├── proxy_client/       # tonic client, reconnect, stream ACK/replay
 │       │   │   ├── backends/           # Backend registry and Guard adapter
 │       │   │   ├── crypto/             # Password hashing/JWT key management
 │       │   │   ├── sandbox/            # bwrap/cgroups integration, allowlist enforcement
@@ -107,9 +81,6 @@ hydra/
 │   ├── hydra-domain/
 │   │   ├── Cargo.toml
 │   │   └── src/                         # Shared IDs, typed Flow/Event/Rule/Actor etc.
-│   ├── hydra-rewrite/                   # Fixed-width flag format + framing spans (DECISIONS028)
-│   │   ├── Cargo.toml
-│   │   └── src/
 │   ├── hydra-wire/
 │   │   ├── Cargo.toml
 │   │   ├── build.rs                     # tonic/prost compile from contracts/
@@ -117,12 +88,6 @@ hydra/
 │   ├── hydra-filter-engine/
 │   │   ├── Cargo.toml
 │   │   └── src/                         # Rule AST compile/evaluate, backend *trait*
-│   ├── hydra-protocol-sdk/
-│   │   ├── Cargo.toml
-│   │   └── src/                         # Versioned Rust-to-WASM parser API/helpers
-│   ├── hydra-protocol-runtime/
-│   │   ├── Cargo.toml
-│   │   └── src/                         # WASM host, resource limits, built-in parsers
 │   ├── hydra-ebpf-common/               # Kernel/userspace ABI; no_std-compatible, no app deps
 │   │   ├── Cargo.toml
 │   │   └── src/
@@ -157,8 +122,7 @@ hydra/
 │   ├── openapi.yaml                    # Checked-in OpenAPI 3.1 generated snapshot
 │   ├── buf.yaml                        # Add during Phase 0
 │   └── hydra/
-│       ├── proxy/v1/proxy.proto        # Canonical proxy protobuf source, v1 package
-│       └── guard/v1/guard.proto        # New Guard-only operations; reuse common types
+│       └── guard/v1/guard.proto        # The single canonical protobuf (folded wire types)
 │
 ├── frontend/                           # Build-time SPA, NO production Node server
 │   ├── package.json
@@ -167,7 +131,6 @@ hydra/
 │   │   ├── features/
 │   │   │   ├── filters/
 │   │   │   ├── traffic/
-│   │   │   ├── protocols/
 │   │   │   ├── farm/
 │   │   │   ├── flags/
 │   │   │   ├── mirroring/              # New: diagnostic MirrorPolicy page (distinct from the
@@ -177,28 +140,22 @@ hydra/
 │   │   └── generated/                  # REST types/client generated from OpenAPI
 │   └── dist/                           # Build output, GITIGNORED; embedded in Core
 │
-├── plugins/                            # Independently buildable sample plugins
-│   ├── templates/rust-wasm/
-│   ├── examples/length-prefixed/
-│   └── fixtures/                       # Binary samples + expected parsed events
 ├── migrations/                         # Ordered SQLite migrations, CORE owns schema
 │   ├── 0001_identity.sql
 │   ├── 0002_services_filters.sql
 │   ├── 0003_traffic.sql
 │   └── 0004_farm_flags.sql
 ├── config/                              # Checked-in examples ONLY; no secrets
-│   ├── core.example.toml
-│   ├── proxy.example.toml
-│   └── guard.example.toml               # Optional Guard; no kernel privileges by default
+│   ├── operations.example.json           # Core operations settings example
+│   └── guard.example.toml                # Guard config; no kernel privileges by default
 ├── deploy/
-│   ├── systemd/                         # Separate core/proxy units + optional guard unit
+│   ├── systemd/                         # Core + Guard units
 │   └── tmpfiles.d/                      # Socket/runtime directory ownership
 ├── tests/
 │   ├── e2e/                             # Explicitly invoked system-level harness
-│   ├── network/                         # Isolated topology, packet integrity (privileged job)
-│   ├── compatibility/                   # REST/protobuf/plugin ABI compatibility
-│   ├── resilience/                      # Core crash, data-plane restart, spool failures
-│   └── performance/                     # 2 vCPU / 2 GiB bounded-load measurements
+│   │   └── guard_pair.py                # Core+Guard two-process contract smoke (CI)
+│   ├── compatibility/                   # Installer/config/rest compatibility checks
+│   └── operator/                        # team1-only operator verification suites
 ├── scripts/                             # Verify contracts, release bundle, smoke test
 ├── docs/
 │   ├── ARCHITECTURE.md
@@ -208,51 +165,43 @@ hydra/
 └── .github/workflows/ci.yml
 ```
 
-**Distinguish blueprint from deliverables:** example migration filenames describe ownership; do not write fake migrations ahead of actual schema. An initially empty `plugins/templates` directory is not a completed plugin SDK. Top-level `tests/e2e` will **not** be discovered automatically by `cargo test`: wire its harness explicitly into CI. Unit/integration tests for each crate belong under its `src`/`tests` and are discovered by Cargo.
+**Distinguish blueprint from deliverables:** example migration filenames describe ownership; do not write fake migrations ahead of actual schema. Top-level `tests/e2e` will **not** be discovered automatically by `cargo test`: wire its harness explicitly into CI. Unit/integration tests for each crate belong under its `src`/`tests` and are discovered by Cargo.
 
 ## 3. Dependency directions (MANDATORY)
 
 ```text
 hydra-domain ─────────────────────┐
-                                 ├──> hydra-wire ───────────────┐
+                                 ├──> hydra-wire ───────────────┤
                                  ├──> hydra-filter-engine ──────┤
                                  │                              ├──> hydra-core
-hydra-protocol-sdk ──> hydra-protocol-runtime ─────────────────┤
-                                 │                              ├──> hydra-proxy
-hydra-ebpf-common ──> ebpf/hydra-ebpf (kernel only)             └──> hydra-guard
+hydra-ebpf-common ──> ebpf/hydra-ebpf (kernel only)             ├──> hydra-guard
 hydra-ebpf-common ──> hydra-guard
 
-hydra-compression ────────────────────────────────────> hydra-core, hydra-proxy, hydra-guard
-hydra-request-checkers / hydra-capture / hydra-stream / hydra-history / hydra-mirror
-    └──> hydra-proxy and/or hydra-guard (only when actually shared)
+hydra-compression ────────────────────────────────────> hydra-core, hydra-guard
+hydra-request-checkers / hydra-capture ──> hydra-guard (only when actually shared)
 
 frontend ──HTTP/OpenAPI──> hydra-core
-hydra-core ──gRPC/protobuf──> hydra-proxy  (RUNTIME only, no Cargo import)
 hydra-core ──gRPC/protobuf──> hydra-guard  (RUNTIME only, no Cargo import)
 ```
 
-Arrows from crates to consumers show library imports. The Core→data-plane gRPC arrows are **network interactions**, not Rust package dependencies. **No application crate may depend on another application crate.** `hydra-domain` must not depend on database, JWT, axum, tonic, Tokio or the UI. `hydra-filter-engine` must not reach into Proxy/Guard transport or Core's SQLite. `hydra-protocol-sdk` must compile independently for its documented WASM target and must not embed the host runtime. Heavy WASM dependencies appear only in `hydra-protocol-runtime`/Proxy, never Core. `hydra-ebpf-common` is a small ABI crate and must not depend on Tokio, HTTP, SQLite, UI or any application crate; `ebpf/hydra-ebpf` may depend only on that ABI and kernel-compatible crates.
+Arrows from crates to consumers show library imports. The Core→data-plane gRPC arrows are **network interactions**, not Rust package dependencies. **No application crate may depend on another application crate.** `hydra-domain` must not depend on database, JWT, axum, tonic, Tokio or the UI. `hydra-filter-engine` must not reach into Guard transport or Core's SQLite. `hydra-ebpf-common` is a small ABI crate and must not depend on Tokio, HTTP, SQLite, UI or any application crate; `ebpf/hydra-ebpf` may depend only on that ABI and kernel-compatible crates.
 
 For full clarity, allowed Cargo dependencies:
 
 | Package | May depend on | Must not depend on |
 |---|---|---|
 | `hydra-compression` | anyhow, zstd, flate2 (legacy reads) | `apps/*`, domain, databases, networking |
-| `hydra-rewrite` | `hydra-domain` | `apps/*`, db, networking, SQLite, Tokio, WASM host |
 | `hydra-domain` | serde, lightweight value/ID types | `apps/*`, db, networking, axum, tonic |
 | `hydra-wire` | `hydra-domain`, prost, tonic | `apps/*`, SQLite, WASM host |
 | `hydra-filter-engine` | `hydra-domain`, regex/aho-corasick | `apps/*`, web framework, databases |
-| `hydra-protocol-sdk` | small WASM-compatible type libraries | `apps/*`, Tokio, wasmi host |
-| `hydra-protocol-runtime` | `hydra-protocol-sdk`, `hydra-domain`, bounded WASM runtime | `apps/*`, SQLite, UI |
-| `hydra-proxy` | compression, domain, wire, filter-engine, protocol-runtime, plus shared checker/capture/history/mirror crates | hydra-core, hydra-guard, SQLite, UI/auth |
-| `hydra-guard` | compression, domain, wire, filter-engine, ebpf-common, plus shared checker/capture/stream/history/mirror crates | hydra-core, hydra-proxy, SQLite, UI/auth |
+| `hydra-guard` | compression, domain, wire, filter-engine, ebpf-common, plus shared checker/capture crates | hydra-core, SQLite, UI/auth |
 | `hydra-ebpf-common` | kernel-compatible ABI dependencies only | apps, Tokio, HTTP, SQLite, UI, networking userspace |
 | `hydra-request-checkers` | domain, checker isolation dependencies | apps, SQLite, UI, kernel code |
 | `hydra-capture` | domain, bounded serialization | apps, SQLite, UI, kernel code |
 | `hydra-stream` | domain | apps, SQLite, UI, kernel code |
 | `hydra-history` | domain, compression, bounded storage | apps, SQLite, UI, kernel code |
 | `hydra-mirror` | domain (policy types), compression, bounded sink dependencies | apps, SQLite, UI, kernel code |
-| `hydra-core` | compression, domain, wire, filter-engine for validation, SQLite/axum/auth | hydra-proxy, hydra-guard, WASM host, raw socket transport, kernel code, mirror sink implementation |
+| `hydra-core` | compression, domain, wire, filter-engine for validation, SQLite/axum/auth | hydra-guard, raw socket transport, kernel code, mirror sink implementation |
 | `hydra-testkit` | test fixtures and minimal domain types | production runtime dependency of Core/data planes; not a current workspace member |
 
 **Code review check:** if shared business logic is duplicated across Core and the data planes, put the truly shared pure part in an existing appropriate crate. Never solve sharing by adding `hydra-core` as a dependency of a data plane, or a data plane as a dependency of another. Prevent dependency cycles using `cargo metadata` and CI boundary tests (`scripts/check-architecture.py`). Every new workspace member or allowed edge must be added to that checker in the same change; an unreviewed package or edge fails the check.
@@ -273,29 +222,13 @@ modules/filters/
 
 The HTTP handler extracts authenticated actor and request ID → calls service → service performs validated/audited transactional state change through repository → the backend adapter applies versioned config → records the asynchronous applied state. Do not block an HTTP request indefinitely on a data plane; represent `pending/applied/error` accurately. **Only `infrastructure/db` manages SQLite connections, migrations and writer policy.** Feature repositories own their SQL statements; they cannot allocate their own independent write pools.
 
-`modules/auth/` owns session state, JWT issuance/rotation and tokens. `modules/users/` manages account records and CLI use cases; no public registration. `modules/audit/` owns the shared audit write API. `modules/farm/` schedules jobs; `infrastructure/sandbox/` alone knows bubblewrap/cgroups mechanics. `modules/flags/` owns submission business policy; transport-specific checker adapters live underneath that feature's `adapters/` directory, not in a data plane. `modules/mirroring/` owns MirrorPolicy/destination business rules and audit; it never opens a service path. `infrastructure/backends/` owns the backend registry and the Guard adapter; `infrastructure/proxy_client/` remains the Proxy adapter. A feature never calls a data-plane gRPC method directly.
+`modules/auth/` owns session state, JWT issuance/rotation and tokens. `modules/users/` manages account records and CLI use cases; no public registration. `modules/audit/` owns the shared audit write API. `modules/farm/` schedules jobs; the farm host runner knows its own process mechanics. `modules/flags/` owns submission business policy; transport-specific checker adapters live underneath that feature's `adapters/` directory, not in a data plane. `modules/mirroring/` owns MirrorPolicy/destination business rules and audit; it never opens a service path. `infrastructure/backends/` owns the backend registry and the Guard adapter; `infrastructure/guard_client/` is the Guard adapter and `infrastructure/capture_consumer/` the plane-neutral durable consumer. A feature never calls a data-plane gRPC method directly.
 
 Do not create a giant `services.rs`, `models.rs`, `handlers.rs`, `utils.rs`, or `common.rs` holding unrelated features. Small local helper modules are fine when accurately named.
 
 ## 5. Data-plane layering
 
-### Proxy
-
-The **Proxy data path** must remain simple:
-
-```text
-transport/{tcp,udp} → flow tracking → optional protocol runtime/inspector
-                   → local filter-engine → forward-or-reject decision
-                                    └──→ bounded telemetry/sample queues
-```
-
-Transport owns sockets, TCP half-close/backpressure, UDP session mapping and correct raw-byte forwarding. No transport function calls a Core API, writes SQLite or blocks on gRPC. The `inspection/` module produces typed events, and **only** `telemetry/` batches/ships them. `filters/` applies already-compiled snapshots without calling Core. `grpc/` handles management calls, plugin upgrades and snapshot validation; it does not contain forwarding rules. `state/` persists last-known-good config and runtime versions.
-
-For HTTP blocking, inspect before forwarding only when full/partial framing and bounded buffering make blocking possible. For unknown TCP, do not simulate `drop_message`; use pass-through or close-connection according to policy. Plugin failure must never crash Proxy or silently modify forwarded bytes.
-
-### Guard (optional)
-
-The **Guard data path** is a separate pipeline with a kernel/userspace split:
+The **Guard data path** is the pipeline with a kernel/userspace split:
 
 ```text
 TC ingress/egress hooks → bounded capture metadata → userspace normalization
@@ -304,23 +237,21 @@ TC ingress/egress hooks → bounded capture metadata → userspace normalization
   → bounded telemetry / history / mirror queues
 ```
 
-`ebpf/hydra-ebpf` owns attachments and bounded classification only; it has no application, Tokio, HTTP, SQLite or general-regex dependency. `capture/` normalizes kernel records; `flows/` owns identity, coverage and lifecycle; `inspection/` reuses the shared compiled regex/checker contract; `enforcement/` owns policy and mode semantics — including the optional NFQUEUE INLINE backend under `enforcement/inline/` (feature `inline`), which owns only its `hydra_inline_<instance>` nft table — `telemetry/` owns bounded batches, loss and ACKs; `grpc/` validates snapshots and reports status; `state/` persists last-known-good config and applied revision; `security/` owns privilege and socket boundaries. No Guard function calls Core, writes SQLite or blocks the packet path on gRPC. Guard never enforces on a service owned by Proxy in a mixed installation, and no code path claims strict response suppression without the accepted inline gate.
+`ebpf/hydra-ebpf` owns attachments and bounded classification only; it has no application, Tokio, HTTP, SQLite or general-regex dependency. `capture/` normalizes kernel records; `flows/` owns identity, coverage and lifecycle; `inspection/` reuses the shared compiled regex/checker contract; `enforcement/` owns policy and mode semantics — including the optional NFQUEUE INLINE backend under `enforcement/inline/` (feature `inline`), which owns only its `hydra_inline_<instance>` nft table — `telemetry/` owns bounded batches, loss and ACKs; `grpc/` validates snapshots and reports status; `state/` persists last-known-good config and applied revision; `security/` owns privilege and socket boundaries. No Guard function calls Core, writes SQLite or blocks the packet path on gRPC. No code path claims strict response suppression without the accepted inline gate.
 
-Neither data plane imports the other. Shared logic lives in the shared crates listed above, not in a copy.
+### Mirroring ownership
 
-### Mirroring ownership (design proposal, no code yet)
-
-The mirror queue, worker and bounded local archive belong to the **data plane that already owns the capture source**: Proxy-side for proxy-backed services, Guard-side for guard-backed services. Core owns `MirrorPolicy`, destination validation, desired/applied revision, aggregated stats and audit, and must not consume the mirror stream at packet rate. `hydra-mirror` holds reusable policy types and the bounded-sink abstraction; `hydra-domain` holds the pure policy types so Core does not inherit sink dependencies. A mirror response is never the service response, and turning mirroring on or off never changes service or filter state.
+The mirror queue, worker and bounded local archive belong to the **data plane that owns the capture source** (the Guard). Core owns `MirrorPolicy`, destination validation, desired/applied revision, aggregated stats and audit, and must not consume the mirror stream at packet rate. The mirror policy types live in `hydra-domain` (pure) with the mirror sink types in the Guard-side mirroring modules; Core does not inherit sink dependencies. A mirror response is never the service response, and turning mirroring on or off never changes service or filter state.
 
 ## 6. Contracts as single source of truth
 
-**Protobuf:** `contracts/hydra/proxy/v1/proxy.proto` is canonical and versioned as package `hydra.proxy.v1`; `contracts/hydra/guard/v1/guard.proto` is canonical for Guard-only operations as package `hydra.guard.v1`. `crates/hydra-wire/build.rs` compiles them and `src/lib.rs` exposes generated modules and explicit conversion functions. **Never hand-edit generated Rust** or maintain a copied `.proto` in each app. Preserve removed protobuf field numbers with `reserved`. Run `buf lint` and `buf breaking` in CI when baseline is available. The legacy handoff protobuf is a draft: compile and correct before public adoption.
+**Protobuf:** `contracts/hydra/guard/v1/guard.proto` is the single canonical contract (package `hydra.guard.v1`; since 2026-12-12 it also carries the folded wire types with their historical field numbers — there is no proxy package). `crates/hydra-wire/build.rs` compiles it and `src/lib.rs` exposes generated modules and explicit conversion functions. **Never hand-edit generated Rust** or maintain a copied `.proto` in each app. Preserve removed protobuf field numbers with `reserved` where a shape narrows. The legacy handoff protobuf is a draft: compile and correct before public adoption.
 
-**Generated-code location (resolved 2026-12-01, Option A).** The literal rule above says Cargo `OUT_DIR`. The accepted implementation is the reproducible repository-relative location `<repository>/target/generated/hydra-wire`, exported to `include!` through `cargo:rustc-env=OUT_DIR`, so no absolute checkout/target path reaches the binary (DECISIONS040). This is a documented deviation from the literal wording, not permission to hand-edit generated code or to add a second copy. A future `guard.proto` is compiled by the **same** `hydra-wire` build into the **same** directory with the same staging-rename publishing; `proxy.proto` keeps its canonical path, package, field numbers and generated output; no codegen rewrite. The shared directory keeps DECISIONS040's caveat: do not run two builds of different revisions of one checkout concurrently. When `guard.proto` lands, `check-contracts.sh` compiles both protos with `--include_imports` and `check-architecture.py` asserts both canonical paths. See DECISIONS041 and ADR-041 §11.
+**Generated-code location (resolved 2026-12-01, Option A).** The literal rule above says Cargo `OUT_DIR`. The accepted implementation is the reproducible repository-relative location `<repository>/target/generated/hydra-wire`, exported to `include!` through `cargo:rustc-env=OUT_DIR`, so no absolute checkout/target path reaches the binary (DECISIONS040). This is a documented deviation from the literal wording, not permission to hand-edit generated code or to add a second copy. The single `guard.proto` is compiled by the same `hydra-wire` build into the same directory with the same staging-rename publishing; no codegen rewrite. The shared directory keeps DECISIONS040's caveat: do not run two builds of different revisions of one checkout concurrently. `check-contracts.sh` compiles the proto with `--include_imports` and `check-architecture.py` asserts the canonical path. See DECISIONS041 and ADR-041 §11.
 
 **OpenAPI:** Public HTTP API is declared/annotated in Core (`utoipa` or equivalent). The checked-in `contracts/openapi.yaml` is the **generated version-controlled contract snapshot**, not a second manually maintained source. During Phase 0 reconcile existing draft with actual routes, generate deterministic YAML/JSON, and make CI fail if generated contract differs from committed snapshot. Frontend API types/client are generated from this contract under `frontend/src/generated/`; do not manually duplicate public API types. API version remains `/api/v1`. Keep `/docs` Swagger UI.
 
-**Plugin SDK / WASM ABI:** `hydra-protocol-sdk` defines a versioned, bounded plugin interface independent of data-plane internals, including typed parsed message/event output, directional context, stateful session lifecycle, resource limits and ability to report decoder failure. Add `PLUGIN_ABI.md` (in `docs/` or SDK) specifying exact exported functions, memory ownership, version handshake, accepted WASM target, compatibility and errors. Do not promise hot load until a sample plugin loads, parses bytes and unloads safely. Native built-in parsers may implement the host's internal trait directly, sharing event semantics.
+**Extension surfaces (amended 2026-12-12).** The WASM plugin SDK/runtime were retired with the proxy plane. Parsers extend at compile time (native Rust in the owning plane) and at runtime through the bounded Python filter pool (guard python filters, M1 design). `docs/PLUGIN_ABI.md` survives as retired history only.
 
 ## 7. DB and runtime data ownership
 
@@ -329,32 +260,25 @@ The mirror queue, worker and bounded local archive belong to the **data plane th
 No runtime data in Git or the workspace build tree. Recommended Linux paths (adjust via config and documented systemd settings):
 
 ```text
-/etc/hydra/core.toml                   # Non-secret Core config
-/etc/hydra/proxy.toml                  # Non-secret Proxy config (proxy deployments)
-/etc/hydra/guard.toml                  # Non-secret Guard config (guard deployments)
-/run/hydra-proxy/proxy.sock            # Proxy UDS; deployed convention (installer/systemd)
-/run/hydra-guard/guard.sock            # Guard UDS; same per-service-directory convention
+/etc/hydra/guard.toml                  # Non-secret Guard config
+/run/hydra-guard/guard.sock            # Guard UDS; deployed convention (installer/systemd)
 /var/lib/hydra/core/hydra.sqlite3      # Persistent SQLite owned by Core
 /var/lib/hydra/core/uploads/           # Authorized uploads + versions
 /var/lib/hydra/core/keys/              # JWT key material; restrictive mode
-/var/lib/hydra/proxy/last-good.json    # Last applied rule/service config
-/var/lib/hydra/proxy/samples/          # Bounded raw ring files
-/var/lib/hydra/proxy/spool/            # Bounded critical-event replay log
-/var/lib/hydra/proxy/mirror/           # Optional bounded local mirror archive (proxy-backed)
 /var/lib/hydra/guard/last-good.json    # Guard last applied config (schema-versioned)
 /var/lib/hydra/guard/capture/          # Bounded Guard capture/history state
-/var/lib/hydra/guard/spool/            # Bounded Guard critical-event replay log
-/var/lib/hydra/guard/mirror/           # Optional bounded local mirror archive (guard-backed)
+/var/lib/hydra/guard/spool/            # Bounded Guard event replay log
+/var/lib/hydra/guard/mirror/           # Optional bounded local mirror archive
 /var/log/hydra/                        # Optional logs (journald preferred)
 ```
 
-**Socket convention (resolved 2026-12-01, documentation only).** The deployed convention is `/run/hydra-proxy/proxy.sock`, as used by the installer, the systemd units and `config/proxy.example.json`; Guard follows the same per-service directory pattern as `/run/hydra-guard/guard.sock`. The `hydra-core` CLI's compiled default `/run/hydra/proxy.sock` is a standalone/developer default and is **not** the deployment path; do not introduce a third convention, and do not change code as part of this documentation decision.
+**Socket convention (documentation only).** The deployed convention is `/run/hydra-guard/guard.sock`, as used by the installer and the systemd units. Core's CLI compiled default `/run/hydra-guard/guard.sock` matches it; do not introduce a second convention.
 
 Use distinct service users and correct Unix permissions for each socket and file. Only Core accesses password hashes/refresh sessions and checker credentials. Neither data plane has SQLite access or user passwords. Guard runs with only the narrow kernel/attachment capabilities it needs; Core and the UI never hold them. No secrets in `config/*.example.toml`, audit payloads, saved network samples by default or stdout.
 
 ## 8. Adding features without architectural drift
 
-**Add a protocol:** `plugins/templates/rust-wasm/` or `plugins/examples/<name>/` → code against `hydra-protocol-sdk` → fixtures/tests → Core `modules/protocols` upload/versioning → Proxy `hydra-protocol-runtime` loads plugin → typed fields can be referenced by `hydra-filter-engine`. No changes to TCP/UDP relay unless genuinely required.
+**Add a protocol parser:** native Rust in the owning plane (compile-time extension), or a bounded Python filter program for the Guard pool (runtime extension, M1 design). Typed fields are referenced by `hydra-filter-engine`. No kernel changes unless the kernel genuinely needs a new bounded classification primitive.
 
 **Add a filter operator:** pure AST/operator in `hydra-domain` → compile/evaluation in `hydra-filter-engine` → API schema/snapshot → tests for missing fields, limits, precedence and modes → frontend rule builder. Do not change the transport relay for field-level rules.
 
@@ -362,7 +286,7 @@ Use distinct service users and correct Unix permissions for each socket and file
 
 **Add a farm runtime:** add one adapter under `modules/farm/runtimes/` while preserving the one sandbox orchestration boundary; don't add a permanent worker daemon unless explicitly approved.
 
-**Add a network filter backend:** implement the existing `NetworkFilterBackend` trait, isolate backend-specific OS/platform code, and test the same semantics. Guard is the optional kernel-backed implementation under the 2026-12-01 amendment; a new backend still needs capability validation, bounded state, explicit loss and the same contract tests. Do not put a kernel program in Core, Proxy, the frontend or a shared domain crate.
+**Add a network filter backend:** implement the existing `NetworkFilterBackend` trait, isolate backend-specific OS/platform code, and test the same semantics. Guard is the kernel-backed implementation; a new backend still needs capability validation, bounded state, explicit loss and the same contract tests. Do not put a kernel program in Core, the frontend or a shared domain crate.
 
 **Add a mirror destination kind:** a bounded adapter behind `hydra-mirror` plus Core `modules/mirroring` policy validation; it must stay allowlisted, independently budgeted, audited and unable to alter the original service response. Never implement mirroring as a forwarding route.
 
@@ -379,21 +303,14 @@ resolver = "3"
 # package it does not know, so add a member and its allowed edges together.
 members = [
   "apps/hydra-core",
-  "apps/hydra-proxy",
-  # "apps/hydra-guard",              # add when the Guard milestone starts
+  "apps/hydra-guard",
   "crates/hydra-domain",
-  "crates/hydra-rewrite",
   "crates/hydra-compression",
   "crates/hydra-wire",
   "crates/hydra-filter-engine",
-  "crates/hydra-protocol-sdk",
-  "crates/hydra-protocol-runtime",
-  # "crates/hydra-ebpf-common",      # add with the Guard milestone
-  # "crates/hydra-request-checkers",
-  # "crates/hydra-capture",
-  # "crates/hydra-stream",
-  # "crates/hydra-history",
-  # "crates/hydra-mirror",
+  "crates/hydra-ebpf-common",
+  "crates/hydra-request-checkers",
+  "crates/hydra-capture",
 ]
 
 [workspace.package]
@@ -406,7 +323,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time",
 # Add/centralize actual dependencies ONLY when required by implemented code.
 ```
 
-`ebpf/hydra-ebpf` is a separate build boundary, not an ordinary workspace member with userspace dependencies. The snippet above reflects the real workspace: `hydra-rewrite` is a member and `hydra-testkit` is **not** (it does not exist yet). When `hydra-testkit` is eventually created it is a `dev-dependency`-only crate, must be added to `scripts/check-architecture.py` in the same change, and must not ship fixture/test servers. Keep heavy/proxy-only and kernel-only dependencies off Core, and vice versa. Each package has a short `lib.rs` public API and private modules as appropriate. Commit `Cargo.lock` for binaries. Pin a tested toolchain via `rust-toolchain.toml`; do not silently adopt toolchain upgrades.
+`ebpf/hydra-ebpf` is a separate build boundary, not an ordinary workspace member with userspace dependencies. The snippet above matches the real workspace (no `hydra-testkit`); when a dev-only crate is eventually created it is a `dev-dependency`-only crate, must be added to `scripts/check-architecture.py` in the same change, and must not ship fixture/test servers. Keep kernel-only dependencies off Core, and vice versa. Each package has a short `lib.rs` public API and private modules as appropriate. Commit `Cargo.lock` for binaries. Pin a tested toolchain via `rust-toolchain.toml`; do not silently adopt toolchain upgrades.
 
 Minimum CI checks (in addition to end-to-end smoke tests):
 
@@ -418,11 +335,11 @@ cargo test --workspace
 # buf lint (and buf breaking against baseline once public)
 # deterministic OpenAPI generate-and-diff check
 # build frontend + frontend unit tests
-# launch Core+Proxy, and Core+Guard when built, and run TCP/UDP/gRPC smoke tests
+# launch the Core+Guard pair and run the contract smoke test
 # privileged isolated network job separately; report NOT RUN when unavailable
 ```
 
-CI should include code boundary checks for prohibited cross-dependencies and ensure no generated source is hand-maintained in multiple locations. New schema change requires regenerated contracts/types, migration as needed and tests. For production release, use `cargo build --release -p hydra-core -p hydra-proxy` and, when the Guard component ships, `-p hydra-guard`; bundle the frontend into Core at build time. Ordinary CI does not require root, a BPF toolchain or an attached interface.
+CI should include code boundary checks for prohibited cross-dependencies and ensure no generated source is hand-maintained in multiple locations. New schema change requires regenerated contracts/types, migration as needed and tests. For production release, use `cargo build --release -p hydra-core -p hydra-guard`; bundle the frontend into Core at build time. Ordinary CI does not require root, a BPF toolchain or an attached interface.
 
 ## 10. Scalability means containment, not unlimited features
 
@@ -430,19 +347,15 @@ CI should include code boundary checks for prohibited cross-dependencies and ens
 - **Runtime scalability:** bounded queue sizes, UDP/session caps, per-flow parser budget, disk ring/spool quotas, kernel map sizes, mirror budgets, per-job CPU/memory limits. Explicit drop/loss metrics for low-priority telemetry.
 - **Change safety:** versioned API, protobuf packages, kernel ABI, WASM ABI, SQLite schema and filter revisions, graceful reconcile on process reconnect.
 - **Testing:** unit at module/crate, Cargo integration in each app, explicit full-system fixtures in root tests, isolated network fixtures for Guard, benchmarks tied to 2 vCPU/2 GiB.
-- **Low overhead:** at most three long-lived binaries in a mixed installation and one data plane by default; no database or event-broker process, no full raw traffic over gRPC, no mandatory Docker/Suricata, and no mandatory eBPF for proxy-only deployments.
-
-## Forwarding extension amendment (2026-10-22)
-
-`crates/hydra-rewrite` is a justified pure shared library for fixed-width flag format validation, byte-preserving message framing and replacement spans. It depends on `hydra-domain`, never on an application, networking, SQLite, Tokio or the WASM host. Core and Proxy may both consume it. Proxy owns durable mappings under `src/forwarding/`; Core resolves configured team destinations within the services feature; the frontend uses public HTTP only. Existing dependency directions remain intact. See DECISIONS028.
+- **Low overhead:** exactly two long-lived binaries (Core, Guard); no database or event-broker process, no full raw traffic over gRPC, no mandatory Docker/Suricata, and no mandatory eBPF for ordinary builds/tests.
 
 ## Multi-backend extension amendment (2026-12-01)
 
 The approved design is [`docs/HYDRA_MULTI_BACKEND_SPEC.md`](docs/HYDRA_MULTI_BACKEND_SPEC.md); the decision record is [`docs/adr/ADR-041-multi-backend-network-plane.md`](docs/adr/ADR-041-multi-backend-network-plane.md) (DECISIONS041). It adds:
 
-- **`apps/hydra-guard`** as an optional data plane with the `config/`, `capture/`, `flows/`, `enforcement/`, `inspection/`, `telemetry/`, `grpc/`, `state/`, `security/` split. It never imports Core or Proxy and never owns SQLite.
+- **`apps/hydra-guard`** as the data plane with the `config/`, `capture/`, `flows/`, `enforcement/`, `inspection/`, `telemetry/`, `grpc/`, `state/`, `security/` split. It never imports Core and never owns SQLite.
 - **`ebpf/hydra-ebpf`** as an isolated Aya-first kernel build boundary and **`crates/hydra-ebpf-common`** as the versioned kernel/userspace ABI. Kernel code has no application, Tokio, HTTP, SQLite or general-regex dependency.
-- **`contracts/hydra/guard/v1/guard.proto`** for genuinely new Guard operations, with compatible common types rather than a proxy clone.
+- **`contracts/hydra/guard/v1/guard.proto`** as the single canonical contract; the folded wire types keep their historical field numbers.
 - **`apps/hydra-core/src/modules/mirroring/`** and **`infrastructure/backends/`**, plus optional shared crates (`hydra-request-checkers`, `hydra-capture`, `hydra-stream`, `hydra-history`, `hydra-mirror`, `hydra-enforcement`) introduced only when a real consumer or isolation boundary exists.
 - **`tests/network/`** for isolated topology and packet-integrity checks in a privileged separate job.
 

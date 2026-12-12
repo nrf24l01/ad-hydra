@@ -78,3 +78,5 @@ Python uses ordinary file APIs and WASM uses WASI file APIs. It can write only t
 - Checkers receive at most 1 MiB per input. The error action applies to a larger input.
 
 The UI can create, edit, and delete bounded managed Python source, and assign managed or legacy programs to services. Console users cannot select arbitrary paths or mount directories. Managed source and the registry are retained under Proxy's private state directory across restarts; per-checker mutable files remain under `/state` and survive program deletion.
+
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes a removed mechanism and survives only as retired history. Do not implement from it.

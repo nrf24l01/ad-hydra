@@ -4,11 +4,11 @@ Read [START_HERE](../START_HERE.md) and the [handoff](HANDOFF.md) before editing
 
 ## Tools and build order
 
-Linux development needs the Rust toolchain from `rust-toolchain.toml` (currently 1.99.0), a native C compiler/linker, `protoc`, Python 3 and the packages in `scripts/requirements.txt`. Frontend tooling is Bun 1.4.3 and Node 22.23.3 in CI. Use the checked-in Cargo and Bun lockfiles. `musl-tools` supplies the static-release linker on Debian/Ubuntu. WASM examples additionally need the appropriate Rust target.
+Linux development needs the Rust toolchain from `rust-toolchain.toml` (currently 1.99.0), a native C compiler/linker, `protoc`, Python 3 and the packages in `scripts/requirements.txt`. Frontend tooling is Bun 1.4.3 and Node 22.23.3 in CI. Use the checked-in Cargo and Bun lockfiles. `musl-tools` supplies the static-release linker on Debian/Ubuntu.
 
 ```bash
 rustup show
-rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl
 python3 -m venv /tmp/hydra-dev-venv
 . /tmp/hydra-dev-venv/bin/activate
 python3 -m pip install -r scripts/requirements.txt
@@ -25,24 +25,23 @@ Use private throwaway state and high loopback ports. Do not point development bi
 ```bash
 umask 077
 export HYDRA_DEV_DIR="$(mktemp -d /tmp/hydra-dev.XXXXXX)"
-python3 - <<'SETUP'
-import json, os
-from pathlib import Path
-root = Path(os.environ['HYDRA_DEV_DIR'])
-(root / 'proxy.json').write_text(json.dumps({
-    'socket': str(root / 'proxy.sock'),
-    'state_file': str(root / 'last-good.json'),
-    'flag_pattern': '[A-Z0-9]{31}=',
-    'snapshot': {'revision': 0, 'services': []}
-}))
-SETUP
+mkdir -m 700 "$HYDRA_DEV_DIR/guard" "$HYDRA_DEV_DIR/run"
+cat > "$HYDRA_DEV_DIR/guard.toml" <<'GUARD'
+socket = "REPLACE_ME/run/guard.sock"
+socket_mode = 0o600
+state_file = "REPLACE_ME/last-good.json"
+
+[capture]
+spool_path = "REPLACE_ME/spool"
+GUARD
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -keyout "$HYDRA_DEV_DIR/tls.key" -out "$HYDRA_DEV_DIR/tls.crt" \
   -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
 target/debug/hydra-core --database "$HYDRA_DEV_DIR/hydra.sqlite3" \
   --key "$HYDRA_DEV_DIR/jwt.pem" create user developer
+sed -i "s|REPLACE_ME|$HYDRA_DEV_DIR|g" "$HYDRA_DEV_DIR/guard.toml"
 printf 'Development directory: %s\n' "$HYDRA_DEV_DIR"
-target/debug/hydra-proxy --config "$HYDRA_DEV_DIR/proxy.json"
+target/debug/hydra-guard --config "$HYDRA_DEV_DIR/guard.toml"
 ```
 
 The account command prompts for a password. In a second terminal, set `HYDRA_DEV_DIR` to the printed directory and run:
@@ -50,14 +49,15 @@ The account command prompts for a password. In a second terminal, set `HYDRA_DEV
 ```bash
 export HYDRA_DEV_DIR=/tmp/hydra-dev.REPLACE_ME
 target/debug/hydra-core --database "$HYDRA_DEV_DIR/hydra.sqlite3" \
-  --key "$HYDRA_DEV_DIR/jwt.pem" --socket "$HYDRA_DEV_DIR/proxy.sock" serve \
+  --key "$HYDRA_DEV_DIR/jwt.pem" \
+  --guard-socket "$HYDRA_DEV_DIR/run/guard.sock" serve \
   --listen 127.0.0.1:8080 --origin https://localhost:8080 \
   --tls-cert "$HYDRA_DEV_DIR/tls.crt" --tls-key "$HYDRA_DEV_DIR/tls.key"
 ```
 
-Open `https://localhost:8080`, accept your local certificate and log in. Add an owned loopback upstream in Services, using separate application and listener ports as described in [configuration](CONFIGURATION.md). If 8080 is occupied, change both `--listen` and `--origin` and use that URL. Stop both processes with Ctrl-C before removing the throwaway directory.
+Open `https://localhost:8080`, accept your local certificate and log in. Add a guard service (interfaces/addresses/ports/mode) as described in [configuration](CONFIGURATION.md); on an objectless default build the apply is honestly refused with `kernel_unavailable` until a kernel build runs in the authorized lab. If 8080 is occupied, change both `--listen` and `--origin` and use that URL. Stop both processes with Ctrl-C before removing the throwaway directory.
 
-For a quick real two-process relay fixture instead of manual configuration, run `python3 tests/e2e/relay.py` after building. It owns temporary state and loopback listeners.
+For the Core+Guard contract smoke, run `python3 tests/e2e/guard_pair.py` after building. It owns temporary state and the pair's own sockets.
 
 The embedded HTTPS console is the reliable authentication development path. `bun run dev` uses the HTTPS backend in `frontend/vite.config.ts`; that certificate must be trusted by Node and the browser must satisfy Core's exact Origin/Secure-cookie policy. Plain HTTP Vite defaults do not reproduce production authentication. See [frontend details](vue-frontend.md).
 
@@ -68,15 +68,13 @@ The embedded HTTPS console is the reliable authentication development path. `bun
 | Core bootstrap/CLI | `apps/hydra-core/src/app.rs`; `main.rs` only starts logging/runtime |
 | REST and feature logic | `apps/hydra-core/src/modules/<feature>/`; shared HTTP handling in `src/api/` |
 | SQLite connection and compression | `apps/hydra-core/src/infrastructure/db/`; feature SQL stays in its module; migrations in `migrations/` |
-| Proxy sockets and TLS | `apps/hydra-proxy/src/transport/`; shared TCP/UDP context in `session.rs` |
-| Parser wiring, history and telemetry | Proxy `src/inspection/`, `history/`, `telemetry/`; Core index under `modules/traffic/` |
+| Guard capture/enforcement | `apps/hydra-guard/src/{capture,enforcement,inspection,telemetry}/`; kernel code in `ebpf/hydra-ebpf` |
+| Parser wiring, durable capture, telemetry | Guard `src/{inspection,telemetry}/`; Core index under `modules/traffic/`, consumer under `infrastructure/capture_consumer/` |
 | Rule types and evaluation | `crates/hydra-domain/`, `crates/hydra-filter-engine/` |
-| Capture decoder SDK/host | `crates/hydra-protocol-sdk/`, `crates/hydra-protocol-runtime/` |
-| Python/WASI traffic checkers | Proxy `src/request_checks/`; Core `modules/filters/checker*_http.rs` |
-| Farm execution and submission | Core `modules/farm/`, `modules/flags/`, `infrastructure/{sandbox,host_process.rs,submitter_process.rs}` |
+| Farm execution and submission | Core `modules/farm/`, `modules/flags/`, `infrastructure/{host_process.rs,submitter_process.rs}` |
 | UI | `frontend/src/features/<feature>/`, shared primitives under `components/`; HTTP only |
 
-Core and Proxy never import each other. Only Core owns SQLite. Keep packet processing independent of HTTP, database calls and telemetry delivery. See [repository structure](../REPOSITORY_STRUCTURE.md) for the full dependency contract.
+Core and Guard never import each other. Only Core owns SQLite. Keep packet processing independent of HTTP, database calls and telemetry delivery. See [repository structure](../REPOSITORY_STRUCTURE.md) for the full dependency contract.
 
 ## Change a contract
 
@@ -92,7 +90,7 @@ python3 scripts/generate-frontend.py --check
 
 The first Cargo command requires an existing current frontend bundle. Regenerating browser declarations changes a frontend input; rebuild Vue before the later Cargo-based checks. Commit the handler, generated snapshot and generated frontend files together. Never implement from `contracts/openapi.future-draft.yaml` without comparing it to SPEC and current handlers.
 
-For internal gRPC, edit only `contracts/hydra/proxy/v1/proxy.proto`; `hydra-wire` generates Rust into Cargo OUT_DIR. Preserve field numbers, reserve removed ones and document mixed-version behavior. For persistent format changes, add a root migration and document backup/downgrade requirements; do not rewrite an already applied migration. Parser ABI changes also need SDK/host compatibility work and an updated [ABI guide](PLUGIN_ABI.md).
+For internal gRPC, edit only `contracts/hydra/guard/v1/guard.proto`; `hydra-wire` generates Rust into the repository-relative generated directory. Preserve field numbers where a shape survives, reserve removed ones and document mixed-version behavior. For persistent format changes, add a root migration and document backup/downgrade requirements; do not rewrite an already applied migration.
 
 ## Verify and release
 

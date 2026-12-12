@@ -89,3 +89,5 @@ scripts/check-contracts.sh
 ```
 
 All fixture traffic uses synthetic flags and loopback services. CI runs the two-process forwarding test. Deployment does not enable forwarding for an existing game service automatically.
+
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes a removed mechanism and survives only as retired history. Do not implement from it.

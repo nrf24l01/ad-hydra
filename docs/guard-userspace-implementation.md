@@ -38,7 +38,7 @@ apps/hydra-guard/src/
 ```
 
 No `utils.rs`/`handlers.rs`/`common.rs` catch-all exists. Guard has **no SQLite**,
-no migration and never imports `hydra-core` or `hydra-proxy`.
+no migration and never imports `hydra-core`.
 
 ## 2. What is implemented and tested
 
@@ -95,7 +95,7 @@ sets; `rustfmt --check` is clean. The delta re-review (C1, I1–I4) is addressed
 
 Guard's gRPC surface is the integration peer's `contracts/hydra/guard/v1/guard.proto`
 (`GuardControl`, `GuardTelemetry`, `GuardDiagnostics`), compiled by `hydra-wire`
-into `hydra_wire::guard`. Guard reuses proxy `ApplyServiceSnapshotRequest`,
+into `hydra_wire::guard`. Guard reuses the folded `ApplyServiceSnapshotRequest`,
 `ApplyResult`, `Event`, `EventBatch`, `AckCapture*`, `GetCaptureBody*`, and
 `CaptureMessage.coverage = 35`; nothing is cloned or renumbered. The mirror
 messages come from the same generated module. Guard does not create an app-local
@@ -201,3 +201,5 @@ The honesty contract for such scopes is:
 
 Live matrix evidence: `docs/guard-live-lab-check.md`, session addendum
 2026-12-12; decision record DECISIONS060.
+
+> **Updated 2026-12-12 (proxy removal).** Guard is the only data plane since the proxy plane was deleted product-wide (see `DECISIONS.md` 061); this document's Guard content is current.

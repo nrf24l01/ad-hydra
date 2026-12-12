@@ -46,3 +46,5 @@ an unacknowledged removal visible as pending and removes its activation row only
 after Proxy ACK. Repeating a completed key returns the original success without
 removing an override installed by a later operation. The UI calls this action
 “Use service parser”. Installed immutable plugin/profile versions remain available.
+
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes a removed mechanism and survives only as retired history. Do not implement from it.

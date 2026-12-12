@@ -139,3 +139,4 @@ cargo build --locked -p hydra-core -p hydra-proxy
 HYDRA_WASM_SAMPLE="$PWD/plugins/examples/length-prefixed/target/wasm32-unknown-unknown/release/hydra_length_prefixed_example.wasm" python3 tests/e2e/browser.py
 ```
 
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes a removed mechanism and survives only as retired history. Do not implement from it.

@@ -93,3 +93,5 @@ after restart; live ingest is best-effort and may drop a flush under database sa
 
 Reviewer note: no code, config, README, build, Cargo, Hydra, fixture, network, SSH or Git operation
 was performed for this page; no artifact was re-stamped.
+
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this checklist describes the removed proxy-pair release procedure and survives only as retired history.

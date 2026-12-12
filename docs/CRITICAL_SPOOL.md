@@ -11,3 +11,5 @@ Overflow, oversize events, invalid payload kinds, and disk failures increment an
 Management replay and ACK use the same bounded queue and return WouldBlock when saturated. Callers reconnect/retry; they must not interpret this as ACK success. Replay batches are limited to 256 events per call and the total live spool bytes. Consumers should paginate and use a bounded gRPC send queue. Dropping the final spool handle drains accepted commands and joins the disk thread; app shutdown should release transports first.
 
 Run `cargo test -p hydra-proxy --test critical_spool` for real-file restart, ACK, bounds, and loss checks. Disk snapshot rewriting deliberately favors simple bounded correctness over high critical-event throughput; no throughput or RSS guarantee has been measured.
+
+> **Removed with the proxy plane (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes a removed mechanism and survives only as retired history. Do not implement from it.
