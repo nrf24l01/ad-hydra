@@ -40,11 +40,11 @@ describe('guard inspection draft validation', () => {
     expect(isGuardInline(undefined)).toBe(false)
     expect(isGuardInline({ kind: 'guard', inspection_mode: 'observe' })).toBe(false)
     expect(isGuardInline({ kind: 'guard', inspection_mode: 'inline' })).toBe(true)
-    expect(isGuardInline({ kind: 'proxy' })).toBe(false)
+    expect(isGuardInline({ kind: 'guard' })).toBe(false)
     expect(supportsDropPacket([])).toBe(false)
     expect(supportsDropPacket([{ kind: 'guard', inspection_mode: 'inline' }])).toBe(true)
     expect(
-      supportsDropPacket([{ kind: 'guard', inspection_mode: 'inline' }, { kind: 'proxy' }]),
+      supportsDropPacket([{ kind: 'guard', inspection_mode: 'inline' }, { kind: 'guard' }]),
     ).toBe(false)
   })
 

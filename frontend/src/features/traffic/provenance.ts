@@ -15,7 +15,7 @@
  * implied `complete_for_scope`.
  */
 
-export const CAPTURE_SOURCES = ['guard', 'proxy'] as const
+export const CAPTURE_SOURCES = ['guard'] as const
 export type CaptureSource = (typeof CAPTURE_SOURCES)[number]
 
 export const COVERAGE_STATES = ['complete_for_scope', 'partial', 'gap', 'opaque', 'unknown'] as const
@@ -73,7 +73,6 @@ export function captureProvenance(value: unknown): CaptureProvenance {
 
 export function sourceLabel(source: CaptureSource | undefined): string {
   if (source === 'guard') return 'Source: Guard'
-  if (source === 'proxy') return 'Source: Proxy'
   return 'Source: not reported'
 }
 

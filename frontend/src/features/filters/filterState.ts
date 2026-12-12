@@ -13,7 +13,7 @@ export type ApplicationMark = { state: 'enabled' | 'disabled' | 'pending' | 'err
 export function filterApplication(filter: FilterApplicationState, applyStatus: string): ApplicationMark {
   if (applyStatus === 'error') return { state: 'error', label: 'Application error' }
   if (applyStatus !== 'applied' || filter.applied_enabled === null || filter.applied_revision !== filter.desired_revision || filter.applied_enabled !== filter.desired_enabled) {
-    return { state: 'pending', label: 'Pending proxy acknowledgement' }
+    return { state: 'pending', label: 'Pending Guard acknowledgement' }
   }
   return filter.applied_enabled ? { state: 'enabled', label: 'Applied: enabled' } : { state: 'disabled', label: 'Applied: disabled' }
 }

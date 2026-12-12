@@ -1,11 +1,11 @@
-import type { FlowHistory, HistorySegment, Page } from '@/generated/contracts'
+import type { Page } from '@/generated/contracts'
 import { readFlagSpans, type FlagSpan } from './highlight'
 export function record(value: unknown): Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 export function text(value: unknown) { return typeof value === 'string' || typeof value === 'number' ? String(value) : '' }
 export function direction(value: unknown) { return value === 1 ? 'Client → server' : value === 2 ? 'Server → client' : 'Unknown direction' }
 export function transportLabel(value:unknown):string { return value===1?'TCP':value===2?'UDP':'Unknown transport' }
 export function timestamp(value: unknown) { return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toISOString() : 'Unknown time' }
-/** Safe labels for known proxy socket failures; unknown error text is never rendered. */
+/** Safe labels for known connection failures; unknown error text is never rendered. */
 export function closureReasonText(value: unknown): string | undefined {
  const messages: Record<string,string> = {
   'io:ConnectionRefused':'Upstream refused the connection.',
@@ -26,14 +26,9 @@ export function decoderWarningText(value: unknown): string | undefined {
 export function endpoint(value: unknown) { const v=record(value), ip=text(v.ip); return ip ? `${ip.includes(':')?'['+ip+']':ip}:${text(v.port)}` : 'Unknown endpoint' }
 export function flowRows(page: Page) { return page.items.map(item => ({ ...item, closed:item.closed, favorite:item.favorite===true, raw_history_state:text(item.raw_history_state), decoded_incomplete:item.decoded_incomplete===true, blocked:item.blocked===true, has_flag:item.has_flag===true, flow_id:text(item.flow_id), service_id:text(item.service_id), transport:Number(item.transport??0), client:endpoint(item.client), destination:endpoint(item.upstream), started:timestamp(item.occurred_ms), state:item.closed?'Closed':'Open', bytesUp:text(record(item.closed).bytes_client_to_server), bytesDown:text(record(item.closed).bytes_server_to_client) })) }
 export type Flow = ReturnType<typeof flowRows>[number]
-/** A favourite can outlive its last lifecycle event after a Proxy interruption. */
-export function canReadSavedHistory(flow: Pick<Flow,'state'|'favorite'|'raw_history_state'> | undefined, historyAvailable = false): boolean {
- return historyAvailable||flow?.state==='Closed'||Boolean(flow?.favorite&&['ready','partial'].includes(flow.raw_history_state))
-}
 export type FlowByteTotals = {bytesUp:string;bytesDown:string}
-/** Show counters only when Core or a completed Proxy history supplies both directions. */
-export function flowByteTotals(flow: Pick<Flow,'closed'|'bytesUp'|'bytesDown'> | undefined, history?: Pick<FlowHistory,'closed_at_ms'|'bytes_client_to_server'|'bytes_server_to_client'>): FlowByteTotals | undefined {
- if(history&&history.closed_at_ms>0)return {bytesUp:text(history.bytes_client_to_server),bytesDown:text(history.bytes_server_to_client)}
+/** Show counters only when Core supplies both directions. */
+export function flowByteTotals(flow: Pick<Flow,'closed'|'bytesUp'|'bytesDown'> | undefined): FlowByteTotals | undefined {
  if(flow?.closed&&flow.bytesUp!==''&&flow.bytesDown!=='')return {bytesUp:flow.bytesUp,bytesDown:flow.bytesDown}
  return undefined
 }
@@ -61,9 +56,8 @@ export type { FlagSpan }
 export function onlyRawSummaryMessages(messages: Message[]): boolean {
  return messages.length>0&&messages.every(message=>message.protocol_id==='transfer'&&message.message_type==='byte_summary')
 }
-export function serviceProtocol(service:{id:string;protocol_id:string},activations:{service_id:string;id:string;version:string;applied:boolean}[]):string {
- const active=activations.find(item=>item.service_id===service.id&&item.applied)
- return active?`custom:${active.id}/${active.version}`:service.protocol_id
+export function serviceProtocol(service:{id:string;protocol_id:string}):string {
+ return service.protocol_id
 }
 export function initialStreamMode(protocolId: string): 'bytes'|'decoded'|'terminal' { return protocolId==='raw'?'bytes':protocolId==='utf8'?'terminal':'decoded' }
 export function fields(message: Pick<Message,'fields'>) { return Object.entries(message.fields).map(([key,value])=>({key,type:text(record(value).type),value:JSON.stringify(record(value).value)??''})) }
@@ -102,57 +96,6 @@ export function bytePreview(data:number[]) {
  const utf8=new TextDecoder('utf-8').decode(new Uint8Array(bytes))
  for(let offset=0;offset<bytes.length;offset+=16){const row=bytes.slice(offset,offset+16);lines.push(`${offset.toString(16).padStart(8,'0')}  ${row.map(b=>b.toString(16).padStart(2,'0')).join(' ').padEnd(47,' ')}  ${row.map(b=>b>=32&&b<127?String.fromCharCode(b):'.').join('')}`)}
  return {ascii,hex:lines.join('\n'),utf8}
-}
-// Optional fields remain compatible with histories produced before UDP framing.
-export type SavedHistorySegment = Pick<HistorySegment,'direction'|'data'> & { datagram?: boolean; occurred_at_ms?: number; sequence?: number }
-export type HistoryDisplaySegment = SavedHistorySegment & { truncated: boolean; previewText?: string }
-/** Preserves arrival order while optionally limiting a saved stream to one direction. */
-export function historySegments(history: Pick<FlowHistory,'truncated_client_to_server'|'truncated_server_to_client'> & { segments: SavedHistorySegment[] }, side: 'both'|'1'|'2'): HistoryDisplaySegment[] {
- return (history.segments as SavedHistorySegment[]).filter(segment=>side==='both'||String(segment.direction)===side).map(segment=>({...segment,truncated:segment.direction===1?history.truncated_client_to_server:history.truncated_server_to_client}))
-}
-/** Decode saved read chunks incrementally per TCP direction, without changing their byte arrays or order. */
-function withUtf8Previews(segments: HistoryDisplaySegment[]): HistoryDisplaySegment[] {
- const result=segments.map(segment=>({...segment,previewText:''}))
- const decoders=new Map<number,TextDecoder>(),lastByDirection=new Map<number,number>()
- for(const [index,segment] of result.entries()) {
-  if(segment.datagram) {
-   segment.previewText=new TextDecoder('utf-8').decode(new Uint8Array(segment.data))
-   continue
-  }
-  let decoder=decoders.get(segment.direction)
-  if(!decoder){decoder=new TextDecoder('utf-8');decoders.set(segment.direction,decoder)}
-  segment.previewText=decoder.decode(new Uint8Array(segment.data),{stream:true})
-  lastByDirection.set(segment.direction,index)
- }
- for(const [direction,decoder] of decoders) {
-  const last=result[lastByDirection.get(direction)!]
-  if(last)last.previewText+=decoder.decode()
- }
- return result
-}
-/** Captured-byte UTF-8 view: direction tails decode incrementally while each UDP datagram resets decoding. */
-export function historyUtf8Segments(history: Pick<FlowHistory,'truncated_client_to_server'|'truncated_server_to_client'> & { segments: SavedHistorySegment[] }, side: 'both'|'1'|'2'): HistoryDisplaySegment[] {
- return withUtf8Previews(historySegments(history,side))
-}
-/** Combine saved chunks per direction so split UTF-8 code points decode correctly. */
-export function historyTextSegments(history: Pick<FlowHistory,'truncated_client_to_server'|'truncated_server_to_client'> & { segments: SavedHistorySegment[] }, side: 'both'|'1'|'2'): HistoryDisplaySegment[] {
- const segments=historySegments(history,side)
- // Datagram text must never combine adjacent packets or split UTF-8 between packets.
- if(segments.some(segment=>segment.datagram))return withUtf8Previews(segments)
- // New TCP records carry one global sequence; keep the true conversation order.
- if(segments.length&&segments.every(segment=>Number(segment.sequence)>0))return withUtf8Previews(segments)
- const grouped=new Map<number,HistoryDisplaySegment>()
- for(const segment of segments) {
-  const existing=grouped.get(segment.direction)
-  if(existing){existing.data.push(...segment.data);existing.truncated ||= segment.truncated}
-  else grouped.set(segment.direction,{...segment,data:[...segment.data]})
- }
- return withUtf8Previews([...grouped.values()])
-}
-/** Raw defaults to the hex dump; text decoding is an explicit operator choice. */
-export function historyPreview(segment: Pick<HistorySegment,'data'>, mode: 'hex'|'utf8'|'ascii'): string {
- const preview=bytePreview(segment.data)
- return mode==='utf8'?preview.utf8:mode==='ascii'?preview.ascii:preview.hex
 }
 export function differences(a:Pick<Message,'fields'>,b:Pick<Message,'fields'>) {
  return [...new Set([...Object.keys(a.fields),...Object.keys(b.fields)])].sort().map(key=>{

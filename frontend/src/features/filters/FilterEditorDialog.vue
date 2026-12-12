@@ -22,9 +22,8 @@ import {
   validateInspectionDraft,
   type InspectionDraft,
 } from './inspection'
-import { SCRIPT_TEMPLATE, programIdFromName } from './scriptFilters'
 import CodeEditor from '@/components/CodeEditor.vue'
-import { fieldsForService, type DecoderCatalog } from './fieldCatalog'
+import { fieldsForService } from './fieldCatalog'
 import type { RuleField } from './ruleBuilder'
 import { api, errorMessage } from '@/shared/api/client'
 import FilterStreamWorkspace, { type StreamPreviewResult } from './FilterStreamWorkspace.vue'
@@ -36,16 +35,14 @@ export interface FilterRecord extends Omit<FilterInput, 'expected_revision'> {
   created_by: string
   hit_count: number
 }
-interface ServiceOption { id: string; name: string; transport: string; protocol_id: string; backend?: { kind: 'proxy' | 'guard'; inspection_mode?: string } }
-const emptyCatalog: DecoderCatalog = { items: [], activations: [], native_schemas: [] }
-export interface ScriptRecord { id: string; name: string; source: string; allowOnError: boolean; serviceId: string }
-const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; catalog?: DecoderCatalog; filter?: FilterRecord; script?: ScriptRecord | null; initialTab?: 'regex' | 'script'; initialServiceId?: string; initialFlowIds?: string[] }>()
-const emit = defineEmits<{ 'update:open': [value: boolean]; save: [value: Omit<FilterInput, 'expected_revision'>]; 'save-script': [value: { id: string; source: string; serviceId: string; allowOnError: boolean }] }>()
+interface ServiceOption { id: string; name: string; transport: string; protocol_id: string; backend?: { kind: 'guard'; inspection_mode?: string } }
+const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; filter?: FilterRecord; initialServiceId?: string; initialFlowIds?: string[] }>()
+const emit = defineEmits<{ 'update:open': [value: boolean]; save: [value: Omit<FilterInput, 'expected_revision'>] }>()
 const isOpen = computed({ get: () => props.open, set: value => emit('update:open', value) })
 const hasSelectedStreams = computed(() => Boolean(props.initialFlowIds?.length))
 const streamProtocol = computed(() => {
   const service = props.services.find(item => item.id === props.initialServiceId)
-  return service ? serviceProtocol(service, props.catalog?.activations ?? []) : 'raw'
+  return service ? serviceProtocol(service) : 'raw'
 })
 const selectedServices = computed(() => props.services.filter(service =>
   service.id === form.service_id || form.additional_service_ids.includes(service.id),
@@ -82,7 +79,7 @@ const inspectionSection = computed(() => ({
 }))
 const isPythonRule = computed(() => props.filter?.filter_type === 'python')
 const availableFields = computed<RuleField[]>(() => {
-  const catalogs = selectedServices.value.map(service => fieldsForService(service, props.catalog ?? emptyCatalog))
+  const catalogs = selectedServices.value.map(service => fieldsForService(service))
   const [first, ...rest] = catalogs
   return (first ?? []).filter(field => rest.every(catalog =>
     catalog.some(other => other.value === field.value && other.kind === field.kind && other.schemaType === field.schemaType),
@@ -91,7 +88,7 @@ const availableFields = computed<RuleField[]>(() => {
 const supportsTcp = computed(() => selectedServices.value.every(service => service.transport === 'tcp'))
 const supportsUdp = computed(() => selectedServices.value.every(service => service.transport === 'udp'))
 const supportsHttp = computed(() => selectedServices.value.length > 0 && selectedServices.value.every(service =>
-  service.transport === 'tcp' && serviceProtocol(service, props.catalog?.activations ?? []) === 'http',
+  service.transport === 'tcp' && serviceProtocol(service) === 'http',
 ))
 const supportsChosenAction = computed(() => {
   switch (form.actionType) {
@@ -117,9 +114,7 @@ const form = reactive({
   service_id: '', additional_service_ids: [] as string[], name: '', description: '', enabled: true, mode: 'enforce', priority: 10,
   actionType: 'block', httpStatus: 403, tag: '', expires: '', rules: createGroup(),
 })
-const tab = ref<'regex' | 'script'>('regex')
-const script = reactive({ name: '', source: SCRIPT_TEMPLATE, allowOnError: true })
-const onError = computed({ get: () => (script.allowOnError ? 'allow' : 'block'), set: value => { script.allowOnError = value === 'allow' } })
+const tab = ref<'regex'>('regex')
 const patternMode = ref(true)
 const row = reactive({ pattern: '', direction: 'both' as RowDirection })
 const directionOptions: Array<{ value: RowDirection; label: string }> = [
@@ -191,10 +186,7 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   form.tag = typeof action.tag === 'string' ? action.tag : ''
   const localExpiration = filter?.expires_at_ms ? new Date(filter.expires_at_ms - new Date().getTimezoneOffset() * 60_000) : null
   form.expires = localExpiration ? localExpiration.toISOString().slice(0, 16) : ''
-  tab.value = props.initialTab ?? (props.script ? 'script' : 'regex')
-  script.name = props.script?.name ?? ''
-  script.source = props.script?.source ?? SCRIPT_TEMPLATE
-  script.allowOnError = props.script?.allowOnError ?? true
+  tab.value = 'regex'
   const savedRow = filter ? rowFromExpression(filter.expression) : null
   patternMode.value = filter ? Boolean(savedRow) : true
   row.pattern = savedRow?.pattern ?? ''
@@ -231,15 +223,7 @@ function ensureSharedPattern() {
 }
 
 function save() {
-  if (tab.value === 'script') {
-    const name = script.name.trim()
-    if (!name) { ruleError.value = 'Enter a script name'; return }
-    if (!script.source.trim()) { ruleError.value = 'Enter script code'; return }
-    if (!form.service_id) { ruleError.value = 'Choose a service'; return }
-    ruleError.value = ''
-    emit('save-script', { id: props.script?.id ?? programIdFromName(name), source: script.source, serviceId: form.service_id, allowOnError: script.allowOnError })
-    return
-  }
+
   if (!expressionEditable.value) return
   if (!supportsChosenAction.value) {
     ruleError.value = 'Choose an action supported by every selected service.'
@@ -276,7 +260,7 @@ watch(() => form.service_id, id => {
 })
 function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'expected_revision'> {
   const expires = form.expires ? new Date(form.expires).getTime() : null
-  // Guard content rules declare their byte source explicitly; proxy rules keep
+  // Guard content rules declare their byte source explicitly; legacy rows keep
   // the legacy shape (no filter_type, no inspection) unchanged. An existing
   // python rule keeps its checker-decided type instead of being rewritten.
   const guardInspection = guardInspectionPayloadPart(props.filter?.filter_type, showInspectionControls.value, inspection)
@@ -293,26 +277,17 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
 
 <template>
   <Dialog v-model:open="isOpen">
-    <DialogContent :class="hasSelectedStreams ? 'flex h-[94dvh] w-[96vw] max-w-[1800px] flex-col overflow-hidden' : tab === 'script' ? 'max-h-[92vh] max-w-5xl overflow-y-auto' : 'max-h-[90vh] max-w-4xl overflow-y-auto'">
+    <DialogContent :class="hasSelectedStreams ? 'flex h-[94dvh] w-[96vw] max-w-[1800px] flex-col overflow-hidden' : 'max-h-[90vh] max-w-4xl overflow-y-auto'">
       <DialogHeader>
-        <DialogTitle>{{ tab === 'script' ? (props.script ? 'Edit script' : 'New script') : (filter ? 'Edit filter' : 'New filter') }}</DialogTitle>
-        <DialogDescription>{{ tab === 'script' ? 'Return False from check() to block the request.' : 'Saved filters enforce as soon as the proxy applies the revision.' }}</DialogDescription>
+        <DialogTitle>{{ filter ? 'Edit filter' : 'New filter' }}</DialogTitle>
+        <DialogDescription>Saved filters enforce as soon as the Guard applies the revision.</DialogDescription>
       </DialogHeader>
       <div :class="hasSelectedStreams ? 'grid min-h-0 flex-1 gap-4 overflow-y-auto lg:grid-cols-2 lg:overflow-hidden' : ''">
       <form id="filter-editor-form" class="min-w-0 space-y-5" :class="hasSelectedStreams ? 'lg:overflow-y-auto lg:pr-3' : ''" @submit.prevent="save">
         <div class="flex gap-1" role="tablist">
           <button type="button" role="tab" :aria-selected="tab === 'regex'" class="rounded-md border px-3 py-1 text-sm" :class="tab === 'regex' ? 'bg-secondary' : 'border-transparent text-muted-foreground'" @click="tab = 'regex'">Regex</button>
-          <button type="button" role="tab" :aria-selected="tab === 'script'" class="rounded-md border px-3 py-1 text-sm" :class="tab === 'script' ? 'bg-secondary' : 'border-transparent text-muted-foreground'" @click="tab = 'script'">Script</button>
         </div>
-        <template v-if="tab === 'script'">
-          <div class="grid gap-4 md:grid-cols-2">
-            <div class="space-y-2"><Label for="script-name">Name</Label><Input id="script-name" v-model="script.name" required :disabled="Boolean(props.script)" maxlength="32" /></div>
-            <div class="space-y-2"><Label>Service</Label><Select v-model="form.service_id"><SelectTrigger aria-label="Script service"><SelectValue placeholder="Choose service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.name }}</SelectItem></SelectContent></Select></div>
-            <div class="space-y-2"><Label>Direction</Label><div class="flex h-9 items-center rounded-md border px-3 text-sm text-muted-foreground">Client to server</div></div>
-            <div class="space-y-2"><Label for="script-error">On error</Label><Select v-model="onError"><SelectTrigger id="script-error"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="allow">Allow</SelectItem><SelectItem value="block">Block</SelectItem></SelectContent></Select></div>
-          </div>
-          <div class="script-editor space-y-2"><Label for="script-source">Python</Label><CodeEditor id="script-source" v-model="script.source" language="python" aria-label="Script source" /></div>
-        </template>
+
         <div v-if="tab === 'regex'" class="grid gap-4 md:grid-cols-2">
           <div class="space-y-2"><Label for="filter-name">{{ patternMode ? 'Tag' : 'Name' }}</Label><Input id="filter-name" v-model="form.name" :required="!patternMode" :placeholder="patternMode ? 'tag (optional)' : ''" maxlength="256" /></div>
           <div class="space-y-2"><Label>Service</Label><Select v-model="form.service_id" :disabled="hasSelectedStreams"><SelectTrigger aria-label="Filter service"><SelectValue placeholder="Choose service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.name }}</SelectItem></SelectContent></Select></div>
@@ -372,7 +347,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
           <p v-if="inspectionError" role="alert" class="text-xs text-destructive">{{ inspectionError }}</p>
         </section>
         <p v-if="ruleError || error" role="alert" class="text-sm text-destructive">{{ ruleError || error }}</p>
-        <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || !form.service_id || (tab === 'regex' && !expressionEditable)">{{ busy ? 'Saving…' : tab === 'script' ? 'Save script' : 'Save filter' }}</Button></DialogFooter>
+        <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || !form.service_id || !expressionEditable">{{ busy ? 'Saving…' : 'Save filter' }}</Button></DialogFooter>
       </form>
       <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" />
       </div>

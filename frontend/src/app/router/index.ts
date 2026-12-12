@@ -6,7 +6,6 @@ export const router = createRouter({
   {path:'/services',component:()=>import('@/features/services/ServicesPage.vue')},
   {path:'/filters',component:()=>import('@/features/filters/FiltersPage.vue')},
   {path:'/traffic',component:()=>import('@/features/traffic/TrafficPage.vue')},
-  {path:'/protocols',component:()=>import('@/features/protocols/ProtocolsPage.vue')},
   {path:'/farm',component:()=>import('@/features/farm/FarmPage.vue')},
   {path:'/flags',component:()=>import('@/features/flags/FlagsPage.vue')},
   {path:'/mirroring',component:()=>import('@/features/mirroring/MirroringPage.vue')},

@@ -11,16 +11,15 @@ const draft = ref<EditableConfig>()
 const saving = ref(false), notice = ref('')
 const loading = ref(false), exporting = ref(false), error = ref('')
 let timer:ReturnType<typeof setInterval>|undefined
-let disposed=false,checking=false
+let disposed=false
 async function checkHistory(){
- if(disposed||saving.value||loading.value||checking||!(settings.value?.history_apply_pending||settings.value?.compression_apply_pending))return
- checking=true
- try{const current=await api<SettingsView>('/system/settings');if(!disposed&&!saving.value)settings.value=current}catch(e){if(!disposed)error.value=errorMessage(e)}finally{checking=false}
+ // Compression applies synchronously on save, so the periodic re-check exists only
+ // to pick up out-of-band changes; there is no data-plane acknowledgement to wait for.
+ if(disposed||saving.value||loading.value)return
+ try{const current=await api<SettingsView>('/system/settings');if(!disposed&&!saving.value)settings.value=current}catch(e){if(!disposed)error.value=errorMessage(e)}
 }
 const rows = computed(() => settings.value ? [
-  { key:'Applied traffic history per service',value:settings.value.traffic_history_per_service_mib_applied==null?'Proxy unavailable / pending':`${settings.value.traffic_history_per_service_mib_applied} MiB` },
   { key:'Applied farm log zstd level in Core',value:String(settings.value.core_compression_level_applied) },
-  { key:'Applied captured-byte zstd level in Proxy',value:settings.value.traffic_history_compression_level_applied==null?'Proxy unavailable / pending':String(settings.value.traffic_history_compression_level_applied) },
   { key: 'Flag format', value: settings.value.flag_pattern || 'Not configured' },
   { key: 'Automatic captured submission', value: String(settings.value.automatic_submission) },
   { key: 'Checker', value: settings.value.checker_adapter || 'Not configured' },
@@ -68,8 +67,6 @@ onUnmounted(()=>{disposed=true;clearInterval(timer)})
     <Alert v-if="error" variant="destructive"><AlertDescription>{{ error }}</AlertDescription></Alert>
     <p v-if="loading" role="status">Loading settings…</p>
     <p v-if="notice" role="status">{{notice}}</p>
-    <p v-if="settings?.history_apply_pending" role="status" class="text-sm text-muted-foreground">Saved history limit is pending Proxy connection or application.</p>
-    <p v-if="settings?.compression_apply_pending" role="status" class="text-sm text-muted-foreground">Saved zstd compression level is pending Core and Proxy application.</p>
     <p v-if="settings?.restart_required" role="status" class="font-medium">Saved configuration is pending a Core restart.</p>
     <p v-if="settings?.readonly_reason" role="status">{{settings.readonly_reason}}</p>
     <form v-if="settings && draft" id="settings-form" class="space-y-4" @submit.prevent="save">

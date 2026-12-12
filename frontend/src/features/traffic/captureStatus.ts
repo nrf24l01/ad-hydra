@@ -1,23 +1,17 @@
 /**
- * Capture-spool status as published by Core's `ProxyView.capture`.
+ * Guard capture-spool status as published by Core's `/system/guard` view.
  *
- * The wire shape comes from the generated OpenAPI declarations, which are
- * derived from `CaptureStatus` in `apps/hydra-core/src/api/mod.rs`. This module
- * only adds the operator-facing view on top of it; it must not restate the
- * contract.
- *
- * `capture` is absent (or `null`) for a Proxy that never sent the additive
- * fields, so "not measured" is never rendered as a measured zero.
+ * `capture` is absent (or `null`) when the Guard has not reported capture
+ * health, so "not measured" is never rendered as a measured zero.
  */
-export type { CaptureStatus } from '@/generated/contracts'
 
-/** Operator-facing "capture is halted" block; `undefined` means nothing to show. */
+/** Operator-facing "capture is halted/degraded" block; `undefined` means nothing to show. */
 export interface CaptureHaltView {
   title: string
   summary: string
-  /** Admissions refused while halted, or undefined when the Proxy did not report it. */
+  /** Admissions refused while halted, or undefined when the Guard did not report it. */
   rejections: string | undefined
-  /** Total halted time, or undefined when the Proxy did not report it. */
+  /** Total halted time, or undefined when the Guard did not report it. */
   haltedFor: string | undefined
 }
 
@@ -52,27 +46,23 @@ export function formatHaltedDuration(value: number): string {
 }
 
 /**
- * Build the halt indicator from a `capture` block.
+ * Build the halt indicator from a Guard `capture` block.
  *
- * Only an explicit `spool_halted === true` produces a view. A missing block, an
- * old Proxy without the field, or a healthy spool all render nothing: absence
- * of a measurement must never look like measured health.
+ * Only an explicit `halted === true` produces a view. A missing block, a Guard
+ * that has not reported capture health, or a healthy spool all render nothing:
+ * absence of a measurement must never look like measured health.
  */
 export function captureHaltView(capture: unknown): CaptureHaltView | undefined {
   if (!capture || typeof capture !== 'object') return undefined
   const block = capture as Record<string, unknown>
-  if (block.spool_halted !== true) return undefined
-  const rejections = count(block.spool_halt_rejections)
-  const haltedMs = count(block.spool_halted_ms)
-  const summary = rejections === undefined
-    ? 'Spool admission is stopped after a persistent write failure; new captures are not being accepted.'
-    : `Spool admission is stopped after a persistent write failure; ${group.format(rejections)} ${rejections === 1 ? 'capture admission has' : 'capture admissions have'} been refused since start.`
+  if (block.halted !== true) return undefined
+  const summary = 'Guard spool admission is stopped after a persistent write failure; new captures are not being accepted.'
   return {
     title: 'Capture halted',
     summary,
-    rejections: rejections === undefined ? undefined : `${group.format(rejections)} ${rejections === 1 ? 'rejection' : 'rejections'}`,
+    rejections: undefined,
     // Core reports every halted episode including the current one, so the label
     // must say "total", never imply only the current episode.
-    haltedFor: haltedMs === undefined ? undefined : formatHaltedDuration(haltedMs),
+    haltedFor: undefined,
   }
 }

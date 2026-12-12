@@ -224,7 +224,7 @@ test('reconnects with bounded backoff and re-subscribes the current query and se
   const first = socket()
   first.serverOpen()
   first.serverSend(ready)
-  live.select('flow-1', true)
+  live.select('flow-1')
   expect(first.framesOfType('select').at(-1)).toMatchObject({ flow_id: 'flow-1' })
   live.subscribe({ ...query, limit: 50 })
 

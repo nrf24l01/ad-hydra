@@ -106,7 +106,7 @@ test('resuming after a reconnect that happened while paused replays the query an
   const first = socket()
   first.serverOpen()
   first.serverSend(ready)
-  live.select('flow-1', true)
+  live.select('flow-1')
   live.pause()
   expect(wire(first).filter(frame => frame.type === 'pause')).toHaveLength(1)
 
@@ -155,7 +155,7 @@ test('resuming after a reconnect that happened while paused replays the query an
   const subscribe = resumed[subscribeAt]
   expect(subscribe?.query).toEqual(query)
   expect(subscribe?.request_id).toBeString()
-  expect(resumed[selectAt]).toMatchObject({ flow_id: 'flow-1', active_bytes: true })
+  expect(resumed[selectAt]).toMatchObject({ flow_id: "flow-1" })
 
   // The replayed subscribe snapshot is obsolete: `resume()` repoints `latest.snapshot`
   // at the resume frame's request_id, so a snapshot answered for the subscribe id is
@@ -243,7 +243,7 @@ test('a selected frame for a closed out-of-page UDP flow is forwarded with reque
   ws.serverSend(ready)
   ws.serverSend({ type: 'snapshot', request_id: ws.framesOfType('subscribe').at(-1)?.request_id, generation: 1, items: [], next_cursor: null, query })
 
-  live.select('flow-udp', false)
+  live.select('flow-udp')
   const select = ws.framesOfType('select').at(-1)
   expect(select?.request_id).toBeString()
 

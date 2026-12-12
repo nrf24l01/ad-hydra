@@ -8,9 +8,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { serviceColor,transportLabel,type Flow } from './traffic'
 import { provenanceBadges } from './provenance'
 import { resolveServiceColors } from '@/features/services/colors'
-import FlowFavoriteButton, { type FavoriteChange } from './FlowFavoriteButton.vue'
 const props=defineProps<{rows:Flow[];showBlocked:boolean;favoritesOnly?:boolean;services:{id:string;name:string;color?:string|null}[];service:string;selected:string;loading:boolean;more:boolean;filterSelection:string[];filterSelectionService:string}>()
-const emit=defineEmits<{service:[value:string];showBlocked:[value:boolean];favoritesOnly:[value:boolean];favorite:[value:FavoriteChange];error:[message:string];select:[flow:Flow];refresh:[];more:[];toggleFilter:[flow:Flow,checked:boolean]}>()
+const emit=defineEmits<{service:[value:string];showBlocked:[value:boolean];favoritesOnly:[value:boolean];error:[message:string];select:[flow:Flow];refresh:[];more:[];toggleFilter:[flow:Flow,checked:boolean]}>()
 const search=ref('')
 const colors=computed(()=>resolveServiceColors(props.services))
 function color(id:string){return colors.value[id]??serviceColor(id)}
@@ -32,7 +31,6 @@ function provenanceLine(flow:Flow):string {
   <div class="min-h-0 flex-1 overflow-y-auto p-2" aria-label="Sessions">
    <div v-for="flow in visible" :key="flow.flow_id" data-stream-card class="relative mb-2 rounded-md border border-l-4" :style="{borderLeftColor:color(flow.service_id)}" :class="selected===flow.flow_id?'bg-accent':flow.has_flag?'bg-amber-500/10 ring-1 ring-inset ring-amber-500/60':''">
    <Checkbox :model-value="filterSelection.includes(flow.flow_id)" :disabled="Boolean(filterSelectionService && filterSelectionService!==flow.service_id) || (filterSelection.length>=50 && !filterSelection.includes(flow.flow_id))" :aria-label="'Select stream for filter ' + flow.flow_id" class="absolute right-3 top-3 z-10" @update:model-value="value => emit('toggleFilter',flow,value===true)" />
-   <FlowFavoriteButton class="absolute bottom-2 right-1 z-10" :flow-id="flow.flow_id" :favorite="flow.favorite" compact @changed="emit('favorite',$event)" @error="emit('error',$event)" />
    <Button :data-flow-id="flow.flow_id" :data-service-id="flow.service_id" :data-transport="flow.transport" :data-has-flag="flow.has_flag" :data-blocked="flow.blocked"   :aria-pressed="selected===flow.flow_id" :variant="selected===flow.flow_id?'secondary':'ghost'" class="h-auto w-full min-w-0 justify-start whitespace-normal py-3 pl-3 pr-10 text-left font-normal" @click="emit('select',flow)">
     <span class="block w-full min-w-0 space-y-1"><span class="flex items-center justify-between gap-2"><span class="truncate font-mono text-xs">{{flow.client}}</span><span v-if="flow.has_flag" class="shrink-0 font-medium text-amber-500">Flag</span><span v-if="flow.blocked" class="shrink-0 font-medium text-destructive">Blocked</span><span class="text-[10px] text-muted-foreground">{{flow.state}}</span></span><span class="block truncate font-mono text-xs text-muted-foreground">→ {{flow.destination}}</span><span class="flex justify-between gap-2 text-[10px] text-muted-foreground"><span class="truncate">{{transportLabel(flow.transport)}} · {{flow.service_id}}</span><span>{{flow.started.slice(11,19)}}</span></span><span v-if="provenanceLine(flow)" class="flex flex-wrap gap-1 text-[10px] text-muted-foreground" data-capture-provenance><span>{{provenanceLine(flow)}}</span></span></span>
    </Button>

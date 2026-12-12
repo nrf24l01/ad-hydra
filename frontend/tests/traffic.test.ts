@@ -68,23 +68,21 @@ test('blocked streams are hidden by default and service colors are stable',()=>{
  expect(traffic.serviceColor('untrusted; color:red')).toMatch(/^#[0-9a-f]{6}$/)
 })
 
-test('activated WASM overrides raw fallback when opening the decoded conversation',()=>{
+test('the decoder is the built-in protocol profile; no WASM activation remains',()=>{
  expect(traffic).toHaveProperty('serviceProtocol')
- const protocol=Reflect.get(traffic,'serviceProtocol') as (service:{id:string;protocol_id:string},activations:{service_id:string;id:string;version:string;applied:boolean}[])=>string
- expect(protocol({id:'crypter',protocol_id:'raw'},[{service_id:'crypter',id:'sys-grpc',version:'1',applied:true}])).toBe('custom:sys-grpc/1')
- expect(traffic.initialStreamMode(protocol({id:'crypter',protocol_id:'raw'},[{service_id:'crypter',id:'sys-grpc',version:'1',applied:true}]))).toBe('decoded')
- expect(protocol({id:'ark',protocol_id:'raw'},[])).toBe('raw')
- expect(protocol({id:'crypter',protocol_id:'raw'},[{service_id:'crypter',id:'sys-grpc',version:'1',applied:false}])).toBe('raw')
+ const protocol=Reflect.get(traffic,'serviceProtocol') as (service:{id:string;protocol_id:string})=>string
+ expect(protocol({id:'crypter',protocol_id:'raw'})).toBe('raw')
+ expect(traffic.initialStreamMode(protocol({id:'text',protocol_id:'utf8'}))).toBe('terminal')
+ expect(protocol({id:'web',protocol_id:'http'})).toBe('http')
 })
 
-test('byte totals remain unknown for open flows and come from completed capture history after a lost close event',()=>{
+test('byte totals come from Core flow counters only; no saved-history totals exist',()=>{
  expect(traffic).toHaveProperty('flowByteTotals')
- const totals=Reflect.get(traffic,'flowByteTotals') as (flow:traffic.Flow|undefined,history?:{closed_at_ms:number;bytes_client_to_server:number;bytes_server_to_client:number})=>{bytesUp:string;bytesDown:string}|undefined
+ const totals=Reflect.get(traffic,'flowByteTotals') as (flow:traffic.Flow|undefined)=>{bytesUp:string;bytesDown:string}|undefined
  const [open]=traffic.flowRows({items:[{flow_id:'open',service_id:'s'}],next_cursor:null})
  expect(open?.state).toBe('Open')
  expect(open?.bytesUp).toBe('')
  expect(totals(open)).toBeUndefined()
- expect(totals(open,{closed_at_ms:2,bytes_client_to_server:4,bytes_server_to_client:2})).toEqual({bytesUp:'4',bytesDown:'2'})
  const [closedZero]=traffic.flowRows({items:[{flow_id:'closed-zero',closed:{bytes_client_to_server:'0',bytes_server_to_client:'0'}}],next_cursor:null})
  expect(totals(closedZero)).toEqual({bytesUp:'0',bytesDown:'0'})
 })

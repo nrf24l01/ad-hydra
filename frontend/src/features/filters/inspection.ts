@@ -24,7 +24,7 @@ export interface InspectionDraft {
 }
 
 export interface ServiceBackendInfo {
-  kind: 'proxy' | 'guard'
+  kind: 'guard'
   inspection_mode?: string
 }
 
@@ -107,7 +107,7 @@ export function inspectionPayload(draft: InspectionDraft): {
 
 /**
  * The `filter_type`/`inspection` part of the filter payload. Guard rules
- * declare both; proxy rules keep the legacy shape (neither field).
+ * declare both; legacy rows keep the older shape (neither field).
  *
  * An existing python rule keeps its type on edit: its verdict is decided by
  * the provisioned checker program, never by the pattern field, so rewriting

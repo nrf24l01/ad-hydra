@@ -1,4 +1,3 @@
-import type { HistorySegment } from '@/generated/contracts'
 import { accessToken, accessTokenFresh, refresh } from '@/shared/api/client'
 import { apiBaseUrl } from '@/shared/config/env'
 import type { FlagSpan } from './highlight'
@@ -74,50 +73,11 @@ export interface SearchPage {
   request_id?: string
 }
 
-export interface ActiveHistorySnapshot {
-  flow_id: string
-  service_id?: string
-  protocol_id?: string
-  opened_at_ms?: number
-  active: boolean
-  pending?: boolean
-  segments: HistorySegment[]
-  truncated_client_to_server?: boolean
-  truncated_server_to_client?: boolean
-  retained_client_to_server_bytes?: number
-  retained_server_to_client_bytes?: number
-  reset?: boolean
-  client_sequence?: number
-  server_sequence?: number
-  client_head_dropped?: number
-  server_head_dropped?: number
-  generated_at_ms?: number
-}
-
-export interface WorkspaceHistory {
-  flow_id: string
-  active: boolean
-  pending: boolean
-  segments: HistorySegment[]
-  reset: boolean
-  truncated_client_to_server: boolean
-  truncated_server_to_client: boolean
-  retained_client_to_server_bytes: number
-  retained_server_to_client_bytes: number
-  client_head_dropped: number
-  server_head_dropped: number
-  gap_bytes: number
-  generated_at_ms: number
-}
-
 /** Data injected by TrafficPage into the shared conversation view. */
 export interface WorkspaceStreamSource {
   flow?: Flow
   messages: Message[]
-  history?: WorkspaceHistory
-  status: 'idle' | 'loading' | 'ready' | 'active' | 'missing' | 'unavailable'
-  /** Set only for a failed retained-capture read; the flow and its decoded messages stay valid. */
-  historyNotice?: string
+  status: 'idle' | 'loading' | 'ready' | 'unavailable'
   messageCursor?: number | null
   onMore?: () => void
   onRefresh?: () => void
@@ -133,13 +93,12 @@ export interface MessageFrame { type: 'message'; request_id?: string; generation
 export interface MessageUpdateFrame { type: 'message_update'; generation?: number; capture_generation?: number; flow_id?: string; message_id?: string; revision?: number; state?: string; direction?: number; prefix_len?: number; body_bytes_seen?: number; has_body_length?: boolean; body_length?: number; preview_mode?: string; preview?: string; preview_offset?: number; preview_truncated?: boolean; entire_parse?: boolean }
 export interface CountersFrame { type: 'counters'; generation?: number; flows_open?: number; flows_seen?: number; messages_seen?: number; bytes_c2s?: number; bytes_s2c?: number; sockets?: number; at_ms?: number }
 export interface SearchPageFrame extends SearchPage { type: 'search_page'; generation?: number }
-export interface ActiveBytesFrame { type: 'active_bytes'; request_id?: string; generation?: number; flow_id?: string; snapshot: ActiveHistorySnapshot }
 export interface LossFrame { type: 'loss'; generation?: number; dropped?: number; reason?: string }
 export interface ErrorFrame { type: 'error'; request_id?: string; code?: string; message?: string; retryable?: boolean }
 export interface ReauthRequiredFrame { type: 'reauth_required'; reason?: string }
 /** Core's selection acknowledgement: actual flow metadata for the requested flow. */
 export interface SelectedFrame { type: 'selected'; request_id?: string; generation?: number; flow_id?: string; flow?: Record<string, unknown> }
-export type ServerFrame = ReadyFrame | SnapshotFrame | FlowsPageFrame | MessagesPageFrame | FlowFrame | MessageFrame | MessageUpdateFrame | CountersFrame | SearchPageFrame | ActiveBytesFrame | LossFrame | ErrorFrame | ReauthRequiredFrame | SelectedFrame
+export type ServerFrame = ReadyFrame | SnapshotFrame | FlowsPageFrame | MessagesPageFrame | FlowFrame | MessageFrame | MessageUpdateFrame | CountersFrame | SearchPageFrame | LossFrame | ErrorFrame | ReauthRequiredFrame | SelectedFrame
 
 export interface OpenLiveOptions {
   query: LiveQuery
@@ -154,7 +113,7 @@ export interface OpenLiveOptions {
 export interface LiveSocket {
   subscribe(query?: LiveQuery): void
   page(after: number, limit?: number): void
-  select(flowId: string | null, active?: boolean): void
+  select(flowId: string | null): void
   messages(flowId: string, after?: number, limit?: number): void
   search(query: SearchQuery): string
   resync(): void
@@ -257,8 +216,6 @@ export function parseServerFrame(data: unknown): ServerFrame | undefined {
       return { type, generation: number(frame.generation), flows_open: number(frame.flows_open), flows_seen: number(frame.flows_seen), messages_seen: number(frame.messages_seen), bytes_c2s: number(frame.bytes_c2s), bytes_s2c: number(frame.bytes_s2c), sockets: number(frame.sockets), at_ms: number(frame.at_ms) }
     case 'search_page':
       return { type, request_id: typeof frame.request_id === 'string' ? frame.request_id : undefined, generation: number(frame.generation), items: Array.isArray(frame.items) ? frame.items.map(record) as unknown as SearchItem[] : [], next_cursor: typeof frame.next_cursor === 'string' ? frame.next_cursor : null, coverage: record(frame.coverage) as unknown as SearchCoverage, took_ms: number(frame.took_ms) }
-    case 'active_bytes':
-      return { type, request_id: typeof frame.request_id === 'string' ? frame.request_id : undefined, generation: number(frame.generation), flow_id: typeof frame.flow_id === 'string' ? frame.flow_id : undefined, snapshot: record(frame.snapshot) as unknown as ActiveHistorySnapshot }
     case 'loss':
       return { type, generation: number(frame.generation), dropped: number(frame.dropped), reason: typeof frame.reason === 'string' ? frame.reason : undefined }
     case 'error':
@@ -287,7 +244,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   let attempts = 0
   let connection = 0
   let query: LiveQuery = { ...opts.query }
-  let selected: { id: string; active: boolean } | null = null
+  let selected: { id: string } | null = null
   let needsSubscribe = false
   let needsSelect = false
   let needsDeselect = false
@@ -323,11 +280,11 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     send({ type: 'subscribe', request_id, query })
   }
 
-  function sendSelectFrame(flowId: string | null, active: boolean): void {
+  function sendSelectFrame(flowId: string | null): void {
     const request_id = newRequestId()
     latest.set('selected', request_id)
     selectionGeneration = -1
-    send({ type: 'select', request_id, flow_id: flowId, active_bytes: active })
+    send({ type: 'select', request_id, flow_id: flowId })
   }
 
   function flushPendingMessages(): void {
@@ -392,7 +349,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     }
     else {
       sendSubscribe()
-      if (selected) sendSelectFrame(selected.id, selected.active)
+      if (selected) sendSelectFrame(selected.id)
       flushPendingMessages()
     }
   }
@@ -476,8 +433,8 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   return {
     subscribe(next) { if (next) query = { ...next }; if (ready && !paused) sendSubscribe(); else needsSubscribe = true },
     page(after, limit = 100) { const request_id = newRequestId(); latest.set('flows_page', request_id); send({ type: 'page', request_id, after, limit }) },
-    select(flowId, active = true) {
-      selected = flowId ? { id: flowId, active } : null
+    select(flowId) {
+      selected = flowId ? { id: flowId } : null
       if (paused) {
         needsSelect = flowId !== null
         needsDeselect = flowId === null
@@ -485,7 +442,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       }
       needsSelect = false
       needsDeselect = false
-      sendSelectFrame(flowId, active)
+      sendSelectFrame(flowId)
     },
     messages(flowId, after, limit = 100) {
       const request_id = newRequestId(); latest.set('messages_page', request_id)
@@ -507,14 +464,14 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       paused = false
       if (needsSubscribe || !subscribed) {
         sendSubscribe()
-        if (selected) sendSelectFrame(selected.id, selected.active)
-        else if (needsDeselect) sendSelectFrame(null, false)
+        if (selected) sendSelectFrame(selected.id)
+        else if (needsDeselect) sendSelectFrame(null)
         needsSelect = needsDeselect = false
         flushPendingMessages()
       }
       else {
-        if (needsSelect) { needsSelect = false; if (selected) sendSelectFrame(selected.id, selected.active) }
-        else if (needsDeselect) { needsDeselect = false; sendSelectFrame(null, false) }
+        if (needsSelect) { needsSelect = false; if (selected) sendSelectFrame(selected.id) }
+        else if (needsDeselect) { needsDeselect = false; sendSelectFrame(null) }
         flushPendingMessages()
       }
       if (!resuming) return
@@ -524,75 +481,3 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   }
 }
 
-function directionSegments(segments: HistorySegment[], direction: number): HistorySegment[] {
-  return segments.filter(segment => segment.direction === direction)
-}
-
-function trimDirection(segments: HistorySegment[], direction: number): HistorySegment[] {
-  const keep = new Set<HistorySegment>()
-  let bytes = 0
-  let chunks = 0
-  for (let index = segments.length - 1; index >= 0; index--) {
-    const segment = segments[index]!
-    if (segment.direction !== direction) continue
-    const size = Array.isArray(segment.data) ? segment.data.length : 0
-    if (chunks >= 1024 || bytes + size > 64 * 1024) continue
-    bytes += size
-    chunks++
-    keep.add(segment)
-  }
-  return segments.filter(segment => segment.direction !== direction || keep.has(segment))
-}
-
-/**
- * Apply one active_bytes snapshot with the spec's replace/append/gap rules.
- * A reset replaces both directions; otherwise only newer sequences append and an
- * identical shorter head chunk is superseded. Each direction keeps ≤64 KiB / 1024 chunks.
- */
-export function applyActiveHistory(current: WorkspaceHistory | undefined, snapshot: ActiveHistorySnapshot): WorkspaceHistory {
-  const incoming = Array.isArray(snapshot.segments) ? snapshot.segments : []
-  const previous = current && current.flow_id === snapshot.flow_id ? current : undefined
-  const reset = !previous || (snapshot.pending !== true && snapshot.reset === true)
-  let segments: HistorySegment[]
-  if (reset) {
-    segments = incoming.map(segment => ({ ...segment, data: [...segment.data] }))
-  } else {
-    segments = previous.segments.map(segment => ({ ...segment, data: [...segment.data] }))
-    const maxSequence = new Map<number, number>()
-    for (const segment of segments) maxSequence.set(segment.direction, Math.max(maxSequence.get(segment.direction) ?? 0, Number(segment.sequence) || 0))
-    for (const segment of incoming) {
-      const direction = segment.direction
-      const sequence = Number(segment.sequence) || 0
-      const index = segments.findIndex(existing => existing.direction === direction && Number(existing.sequence) === sequence)
-      if (index >= 0) {
-        // Same sequence: a shorter head chunk means the buffer drained part of it; replace in place.
-        if ((segment.data?.length ?? 0) !== (segments[index]!.data?.length ?? 0)) segments[index] = { ...segment, data: [...segment.data] }
-        continue
-      }
-      if (sequence > (maxSequence.get(direction) ?? 0)) {
-        segments.push({ ...segment, data: [...segment.data] })
-        maxSequence.set(direction, sequence)
-      }
-    }
-  }
-  segments = trimDirection(trimDirection(segments, 1), 2)
-  const previousClientDrop = current?.client_head_dropped ?? 0
-  const previousServerDrop = current?.server_head_dropped ?? 0
-  const clientDrop = Math.max(0, Number(snapshot.client_head_dropped) || 0)
-  const serverDrop = Math.max(0, Number(snapshot.server_head_dropped) || 0)
-  return {
-    flow_id: snapshot.flow_id,
-    active: snapshot.active === true,
-    pending: snapshot.pending === true,
-    segments,
-    reset,
-    truncated_client_to_server: snapshot.truncated_client_to_server === true,
-    truncated_server_to_client: snapshot.truncated_server_to_client === true,
-    retained_client_to_server_bytes: Number(snapshot.retained_client_to_server_bytes) || directionSegments(segments, 1).reduce((total, segment) => total + segment.data.length, 0),
-    retained_server_to_client_bytes: Number(snapshot.retained_server_to_client_bytes) || directionSegments(segments, 2).reduce((total, segment) => total + segment.data.length, 0),
-    client_head_dropped: clientDrop,
-    server_head_dropped: serverDrop,
-    gap_bytes: reset ? 0 : Math.max(0, clientDrop - previousClientDrop) + Math.max(0, serverDrop - previousServerDrop),
-    generated_at_ms: Number(snapshot.generated_at_ms) || 0,
-  }
-}

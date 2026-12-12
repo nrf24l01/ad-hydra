@@ -6,17 +6,18 @@ import {loadUserDirectory,clearUserDirectory} from '@/shared/users/directory'
 import { api,events,errorMessage } from '@/shared/api/client'
 const emit = defineEmits<{status:[value:string,connected:boolean]}>()
 const route = useRoute(), router = useRouter(), notice = ref('')
-const sections = [{name:'Services',path:'/services'},{name:'Filters',path:'/filters'},{name:'Traffic',path:'/traffic'},{name:'Protocols',path:'/protocols'},{name:'Mirroring',path:'/mirroring'},{name:'Farm',path:'/farm'},{name:'Flags',path:'/flags'},{name:'Users / audit',path:'/users'},{name:'Settings',path:'/settings'}]
+const sections = [{name:'Services',path:'/services'},{name:'Filters',path:'/filters'},{name:'Traffic',path:'/traffic'},{name:'Mirroring',path:'/mirroring'},{name:'Farm',path:'/farm'},{name:'Flags',path:'/flags'},{name:'Users / audit',path:'/users'},{name:'Settings',path:'/settings'}]
 const abort = new AbortController()
 let mounted=true
 let interval: ReturnType<typeof setInterval> | undefined
 async function status() {
  try {
-  const s = await api<{connected:boolean;active_flows:number;history_dropped:number;telemetry_dropped:number;indexing_dropped:number;applied_services_revision:number;applied_rules_revision:number;request_checker_errors?:number;last_request_checker_error?:string}>('/system/proxy')
+  const s = await api<{installed:boolean;connected:boolean;active_flows:number;dropped_telemetry_events:number;desired_revision:number;applied_revision:number;applied_rules_revision:number;last_error?:string|null}>('/system/guard')
   if(!mounted)return
-  const checkerStatus = s.request_checker_errors ? ` · Request checker errors: ${s.request_checker_errors} (${s.last_request_checker_error})` : ''
-  emit('status',`Proxy ${s.connected?'connected':'disconnected'} · ${s.active_flows} flows · ${s.telemetry_dropped+s.indexing_dropped} telemetry lost · ${s.history_dropped} history saves lost · revision ${s.applied_services_revision}/${s.applied_rules_revision}${checkerStatus}`,s.connected)
- } catch (e) { if(mounted){notice.value = errorMessage(e);emit('status','Proxy connection unavailable',false)} }
+  const installed = s.installed && s.connected
+  const degraded = s.last_error ? ` · last error: ${s.last_error}` : ''
+  emit('status',`Guard ${installed?'connected':'not connected'} · ${s.active_flows} flows · ${s.dropped_telemetry_events} telemetry lost · revision ${s.applied_revision}/${s.applied_rules_revision}${degraded}`,installed)
+ } catch (e) { if(mounted){notice.value = errorMessage(e);emit('status','Guard connection unavailable',false)} }
 }
 onMounted(() => {
  void loadUserDirectory().catch(e=>{notice.value=errorMessage(e)})

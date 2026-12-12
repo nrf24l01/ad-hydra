@@ -25,9 +25,8 @@ const draft: GuardScopeDraft = {
 }
 
 describe('guard scope draft', () => {
-  test('a legacy proxy service has an empty scope and no implicit interface', () => {
+  test('a missing backend has an empty scope and no implicit interface', () => {
     expect(guardDraft(undefined)).toMatchObject({ interfaces: '', local_addresses: '', service_ports: '', inspection_mode: 'observe' })
-    expect(guardDraft({ kind: 'proxy' })).toMatchObject({ interfaces: '' })
   })
 
   test('an existing guard backend round-trips into the form', () => {
@@ -104,11 +103,10 @@ describe('guard scope validation', () => {
     })
   })
 
-  test('a proxy save sends an explicit proxy backend so Core does not keep a stored Guard backend', () => {
+  test('every save sends an explicit guard backend; Guard is the only data plane', () => {
     const value = validateGuardScope(draft, status).value!
-    expect(backendPayload('proxy', draft, value)).toEqual({ kind: 'proxy' })
-    expect(backendPayload('guard', draft, value)).toMatchObject({ kind: 'guard' })
-    // Guard without a validated scope is a programming error, never a silent Proxy downgrade.
-    expect(() => backendPayload('guard', draft, undefined)).toThrow()
+    expect(backendPayload(draft, value)).toMatchObject({ kind: 'guard' })
+    // Guard without a validated scope is a programming error, never a silent fallback.
+    expect(() => backendPayload(draft, undefined)).toThrow()
   })
 })

@@ -1,73 +1,32 @@
+import { backendLabel, scopeLabel, unavailableLabel, type ServiceLike } from './backend'
 import { describe, expect, test } from 'bun:test'
-import { backendLabel, listenerLabel, unavailableLabel, type ServiceLike } from './backend'
 
-const proxy: ServiceLike = {
-  id: 'web',
-  transport: 'tcp',
-  listen_address: '0.0.0.0:9000',
-  upstream_address: '127.0.0.1:19000',
+function guard(overrides: Partial<ServiceLike['backend']> = {}): ServiceLike {
+  return { id: 'g', transport: 'tcp', backend: { kind: 'guard', interfaces: ['lab0'], service_ports: [8080], inspection_mode: 'observe', ...overrides } }
 }
 
-const guard: ServiceLike = {
-  id: 'game',
-  transport: 'tcp',
-  backend: {
-    kind: 'guard',
-    interfaces: ['lab0'],
-    local_addresses: ['192.0.2.10'],
-    service_ports: [8080],
-    inspection_mode: 'observe',
-    on_unavailable: 'allow',
-  },
-}
+test('backendLabel names the mode and never presents an unavailable mode as working', () => {
+  expect(backendLabel(guard())).toBe('Guard · observe')
+  expect(backendLabel(guard({ inspection_mode: 'strict_response' }))).toBe(
+    'Guard · strict_response (unavailable)'
+  )
+  expect(backendLabel({ id: 'x', transport: 'tcp' })).toBe('Guard')
+})
 
-describe('service backend presentation', () => {
-  test('a legacy service without a backend field reads as proxy', () => {
-    expect(backendLabel(proxy)).toBe('Proxy')
-  })
+test('scopeLabel renders the in-place scope or an explicit dash', () => {
+  expect(scopeLabel(guard())).toBe('lab0 · 8080')
+  expect(scopeLabel(guard({ service_ports: [] }))).toBe('lab0')
+  expect(scopeLabel(guard({ interfaces: [] }))).toBe('8080')
+  expect(scopeLabel(guard({ interfaces: [], service_ports: [] }))).toBe('—')
+  expect(scopeLabel({ id: 'x', transport: 'tcp' })).toBe('—')
+})
 
-  test('a guard service is labelled with its inspection mode', () => {
-    expect(backendLabel(guard)).toBe('Guard · observe')
-  })
-
-  test('a legacy service shows its listener', () => {
-    expect(listenerLabel(proxy)).toBe('0.0.0.0:9000')
-  })
-
-  test('a guard service shows its in-place scope instead of a fake listener', () => {
-    expect(listenerLabel(guard)).toBe('lab0 · 8080')
-  })
-
-  test('an unenforced strict request is never labelled as working', () => {
-    const strict: ServiceLike = {
-      ...guard,
-      backend: { ...guard.backend!, inspection_mode: 'strict_response' },
-    }
-    expect(backendLabel(strict)).toBe('Guard · strict_response (unavailable)')
-  })
-
-  test('a missing listener never renders as an empty string', () => {
-    expect(listenerLabel({ id: 'x', transport: 'tcp' })).toBe('—')
-  })
-
-  test('a guard service states its fail policy and the consequence', () => {
-    expect(unavailableLabel(guard)).toBe(
-      'on unavailable: allow · the service stays reachable',
-    )
-    const guardBackend = guard.backend as Extract<
-      NonNullable<ServiceLike['backend']>,
-      { kind: 'guard' }
-    >
-    const deny: ServiceLike = {
-      ...guard,
-      backend: { ...guardBackend, on_unavailable: 'deny' },
-    }
-    expect(unavailableLabel(deny)).toBe(
-      'on unavailable: deny · the service is refused when Guard cannot inspect it',
-    )
-  })
-
-  test('a proxy service has no guard fail policy to show', () => {
-    expect(unavailableLabel(proxy)).toBe('')
-  })
+test('unavailableLabel explains the fail policy', () => {
+  expect(unavailableLabel(guard({ on_unavailable: 'deny' }))).toBe(
+    'on unavailable: deny · the service is refused when Guard cannot inspect it'
+  )
+  expect(unavailableLabel(guard())).toBe(
+    'on unavailable: allow · the service stays reachable'
+  )
+  expect(unavailableLabel({ id: 'x', transport: 'tcp' })).toBe('')
 })

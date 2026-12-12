@@ -164,20 +164,14 @@ export function buildGuardBackend(
 /**
  * The backend selector sent on every save.
  *
- * Core preserves the stored backend when the field is omitted, so a Proxy save
- * must send `{ kind: 'proxy' }` explicitly. Omitting it would silently keep a
- * Guard service when the operator switched to Proxy.
+ * Every save sends the guard backend explicitly; there is no other plane.
  */
 export function backendPayload(
-  kind: 'proxy' | 'guard',
   draft: GuardScopeDraft,
   value: GuardScopeValidation | undefined,
 ): BackendInput {
-  if (kind === 'guard') {
-    // Never downgrade a requested Guard backend to Proxy: that would silently change enforcement
-    // ownership. The form validates first, so reaching this without a scope is a programming error.
-    if (!value) throw new Error('Guard backend requested without a validated scope')
-    return buildGuardBackend(draft, value)
-  }
-  return { kind: 'proxy' }
+  // Never present a Guard backend as anything else: Guard is the only data plane.
+  // The form validates first, so reaching this without a scope is a programming error.
+  if (!value) throw new Error('Guard backend requested without a validated scope')
+  return buildGuardBackend(draft, value)
 }

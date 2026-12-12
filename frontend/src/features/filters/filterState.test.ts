@@ -4,7 +4,7 @@ import { filterApplication, setFilterEnabled } from './filterState'
 const enabled = { desired_enabled: true, applied_enabled: true, desired_revision: 9, applied_revision: 9 }
 
 test('enabled desired state is pending until the same revision is acknowledged', () => {
-  expect(filterApplication({ ...enabled, applied_enabled: null, applied_revision: 8 }, 'pending')).toEqual({ state: 'pending', label: 'Pending proxy acknowledgement' })
+  expect(filterApplication({ ...enabled, applied_enabled: null, applied_revision: 8 }, 'pending')).toEqual({ state: 'pending', label: 'Pending Guard acknowledgement' })
   expect(filterApplication({ ...enabled, applied_revision: 8 }, 'applied').state).toBe('pending')
   expect(filterApplication(enabled, 'applied')).toEqual({ state: 'enabled', label: 'Applied: enabled' })
 })

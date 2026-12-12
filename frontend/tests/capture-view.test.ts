@@ -29,7 +29,6 @@ import { messageRows, type Message } from '../src/features/traffic/traffic'
 import { parseServerFrame } from '../src/features/traffic/liveSocket'
 import { captureBodyPath } from '../src/features/traffic/captureClient'
 import { captureHaltView, formatHaltedDuration } from '../src/features/traffic/captureStatus'
-import type { CaptureStatus, ProxyView } from '../src/generated/contracts'
 
 function message(row: Record<string, unknown>): Message {
  return messageRows({ items: [row], next_cursor: null })[0]!
@@ -366,39 +365,19 @@ test('conversation counters separate captured messages from decoded fields', () 
  expect(many.label).toBe('2 captured messages · 2 decoded fields')
 })
 
-test('a halted spool renders the capture-halted indicator with rejections and total halted time', () => {
- const capture: CaptureStatus = {
-  store_bytes: 1024, store_messages: 2, store_evicted: 0, spool_path_hash: 'a'.repeat(64),
-  spool_durable_sequence: 10, spool_acked_floor: 8, spool_degraded: true,
-  spool_halted: true, spool_halt_rejections: 1234, spool_resumes: 7,
-  spool_degraded_events: 9, spool_halted_ms: 45678, worker_queue_depth: 0,
-  reparse_lag: 0, protocol_version: 1,
- }
- const view = captureHaltView(capture)
- expect(view).toMatchObject({ title: 'Capture halted', rejections: '1,234 rejections', haltedFor: '45s' })
- expect(view?.summary).toContain('1,234 capture admissions have been refused')
+test('a halted guard spool renders the capture-halted indicator', () => {
+ const view = captureHaltView({ halted: true, degraded: true })
+ expect(view).toMatchObject({ title: 'Capture halted' })
+ expect(view?.summary).toContain('not being accepted')
 })
 
-test('the generated contract type carries every halt field the banner reads', () => {
- // Typed as the generated ProxyView so `bun run typecheck` fails if the checked-in
- // OpenAPI stops describing what Core's CaptureStatus serializes.
- const status: ProxyView = {
-  active_flows: 0, applied_rules_revision: 1, applied_services_revision: 1, connected: true,
-  critical_dropped: 0, critical_spool_bytes: 0, dropped_udp_datagrams: 0, events_received: 0,
-  history_dropped: 0, history_per_service_bytes: 0, indexing_dropped: 0,
-  last_request_checker_error: '', proxy_epoch_id: 'epoch', rejected_flows: 0,
-  request_checker_errors: 0, sample_dropped: 0, service_metrics: [], telemetry_dropped: 0,
-  capture: {
-   store_bytes: 0, store_messages: 0, store_evicted: 0, spool_path_hash: '', spool_durable_sequence: 0,
-   spool_acked_floor: 0, spool_degraded: false, spool_halted: true, spool_halt_rejections: 3,
-   spool_resumes: 1, spool_degraded_events: 2, spool_halted_ms: 61_000, worker_queue_depth: 0,
-   reparse_lag: 0, protocol_version: 1,
-  },
- }
- expect(status.capture?.spool_halted).toBe(true)
- expect(captureHaltView(status.capture)).toMatchObject({ title: 'Capture halted', rejections: '3 rejections', haltedFor: '1m 1s' })
- // A legacy Proxy sends `capture: null`, which is not a halted capture.
- expect(captureHaltView({ ...status, capture: null }.capture)).toBeUndefined()
+test('a healthy, degraded-only, missing or absent guard capture block renders no halted indicator', () => {
+ expect(captureHaltView({ halted: false, degraded: true })).toBeUndefined()
+ expect(captureHaltView({ halted: false, degraded: false })).toBeUndefined()
+ expect(captureHaltView(null)).toBeUndefined()
+ expect(captureHaltView(undefined)).toBeUndefined()
+ // A block without the field must not be mistaken for measured health.
+ expect(captureHaltView({ spool_bytes: 10 })).toBeUndefined()
 })
 
 test('a healthy, degraded-only, missing or legacy capture block renders no halted indicator', () => {
@@ -408,17 +387,6 @@ test('a healthy, degraded-only, missing or legacy capture block renders no halte
  expect(captureHaltView(undefined)).toBeUndefined()
  // An old wire without the field must not be mistaken for measured health.
  expect(captureHaltView({ store_bytes: 10 })).toBeUndefined()
-})
-
-test('a halted spool with missing counters stays honest instead of rendering zero', () => {
- const view = captureHaltView({ spool_halted: true })
- expect(view).toBeDefined()
- expect(view?.rejections).toBeUndefined()
- expect(view?.haltedFor).toBeUndefined()
- expect(view?.summary).not.toContain('0')
- // A zero that the Proxy really measured is shown; absence is not turned into zero.
- expect(captureHaltView({ spool_halted: true, spool_halt_rejections: 0, spool_halted_ms: 0 }))
-  .toMatchObject({ rejections: '0 rejections', haltedFor: '0 ms' })
 })
 
 test('halted duration is formatted readably', () => {

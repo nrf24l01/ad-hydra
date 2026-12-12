@@ -3,14 +3,14 @@ import { onMounted,onUnmounted,ref } from 'vue'
 import { Alert,AlertDescription,AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { api } from '@/shared/api/client'
-import { captureHaltView,type CaptureHaltView,type CaptureStatus } from './captureStatus'
+import { captureHaltView,type CaptureHaltView } from './captureStatus'
 /**
- * Proxy-wide capture halt banner.
+ * Guard capture-halt banner.
  *
  * Polls the same status endpoint the console shell already uses. Only an
- * explicit `spool_halted: true` renders; a healthy spool, an old Proxy without
- * the additive fields, or a failed status request stays silent. A failed poll
- * keeps the last known halt instead of implying the spool recovered.
+ * explicit `halted: true` renders; a healthy spool, a Guard without capture
+ * health, or a failed status request stays silent. A failed poll keeps the last
+ * known halt instead of implying the spool recovered.
  */
 const view=ref<CaptureHaltView>()
 let timer:ReturnType<typeof setInterval>|undefined,disposed=false,busy=false
@@ -18,7 +18,7 @@ async function poll(){
  if(disposed||busy||document.hidden)return
  busy=true
  try{
-  const status=await api<{capture?:CaptureStatus|null}>('/system/proxy')
+  const status=await api<{capture?:unknown|null} & Record<string,unknown>>('/system/guard')
   if(!disposed)view.value=captureHaltView(status.capture)
  }catch{/* Unknown status is never reported as measured health. */}
  finally{busy=false}

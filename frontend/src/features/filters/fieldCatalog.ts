@@ -1,19 +1,26 @@
 import type { FieldKind, RuleField } from './ruleBuilder'
 
 export interface DecoderFieldSchema { path: string; field_type: string }
-export interface DecoderCatalogItem {
-  id: string
-  version: string
-  state?: string
-  profile?: { framing?: { kind?: string } } | null
-  metadata?: { name?: string; fields?: DecoderFieldSchema[] } | null
-}
-export interface DecoderCatalog {
-  items: DecoderCatalogItem[]
-  activations: Array<{ service_id: string; id: string; version: string; applied: boolean }>
-  native_schemas: Array<{ id: string; fields: DecoderFieldSchema[] }>
-}
 export interface FieldService { id: string; protocol_id: string }
+
+/** Built-in schemas only: the WASM decoder activation surface is gone. */
+const NATIVE_SCHEMAS: Record<string, DecoderFieldSchema[]> = {
+  raw: [{ path: 'raw.bytes', field_type: 'bytes' }],
+  utf8: [{ path: 'utf8.text', field_type: 'string' }],
+  http: [
+    { path: 'http.method', field_type: 'string' },
+    { path: 'http.path', field_type: 'string' },
+    { path: 'http.user_agent', field_type: 'string' },
+    { path: 'http.headers', field_type: 'list' },
+    { path: 'http.trailers', field_type: 'list' },
+    { path: 'http.body_length', field_type: 'unsigned' },
+    { path: 'http.status_code', field_type: 'unsigned' },
+    { path: 'http.reason', field_type: 'string' },
+    { path: 'http.content_type', field_type: 'string' },
+    { path: 'http.body_text', field_type: 'string' },
+    { path: 'http.body_preview_truncated', field_type: 'bool' },
+  ],
+}
 
 const universal: RuleField[] = [
   { value: 'stream.text', label: 'Raw stream window (text)', kind: 'string' },
@@ -40,19 +47,8 @@ function kind(fieldType: string): FieldKind | undefined {
   if (['signed', 'unsigned', 'double', 'int', 'uint', 'number'].includes(fieldType)) return 'number'
   return undefined
 }
-export function fieldsForService(service: FieldService, catalog: DecoderCatalog): RuleField[] {
-  const activation = catalog.activations.find(item => item.service_id === service.id && item.applied)
-  const version = activation && catalog.items.find(item => item.id === activation.id && item.version === activation.version)
-  let schema: DecoderFieldSchema[] = []
-  if (version?.profile) {
-    schema = version.profile.framing?.kind === 'raw'
-      ? [{ path: 'raw.bytes', field_type: 'bytes' }]
-      : [{ path: 'payload', field_type: 'bytes' }]
-  } else if (version?.metadata) {
-    schema = version.metadata.fields ?? []
-  } else {
-    schema = catalog.native_schemas.find(item => item.id === service.protocol_id)?.fields ?? []
-  }
+export function fieldsForService(service: FieldService): RuleField[] {
+  const schema = NATIVE_SCHEMAS[service.protocol_id] ?? []
   const decoded = schema.flatMap(field => {
     const fieldKind = kind(field.field_type)
     return fieldKind ? [{ value: field.path, label: labels[field.path] ?? field.path, kind: fieldKind, schemaType: field.field_type }] : []

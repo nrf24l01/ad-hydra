@@ -75,7 +75,7 @@ onUnmounted(() => clearTimeout(timer))
       </Select>
     </div>
     <p v-if="tooShort" class="text-xs text-muted-foreground">Enter at least two characters.</p>
-    <p class="text-xs text-muted-foreground">Searches decoded traffic still retained by Core. Proxy raw capture files, rotated bytes and uncommitted live tail are not searched. Matching is literal, case-insensitive text; it is not a regex.</p>
+    <p class="text-xs text-muted-foreground">Searches decoded traffic still retained by Core. Guard raw spool bytes outside the retained window are not searched. Matching is literal, case-insensitive text; it is not a regex.</p>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
     <p v-if="loading" role="status" class="text-xs text-muted-foreground">Searching retained traffic…</p>
     <p v-if="partial" role="status" class="text-xs text-amber-500">Partial results — more available. This scan did not cover every retained row yet.</p>

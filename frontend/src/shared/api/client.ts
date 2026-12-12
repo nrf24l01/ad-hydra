@@ -118,15 +118,3 @@ export async function events(onEvent: (frame: string) => void, signal: AbortSign
     })
   }
 }
-export async function uploadProtocol(id: string, version: string, file: File): Promise<{error?:string; state:string}> {
-  if (file.size > 4*1024*1024) throw new Error('WASM limit is 4 MiB')
-  if (!token || Date.now() > expires - 5000) await refresh()
-  const body = await file.arrayBuffer(), digest = await crypto.subtle.digest('SHA-256',body)
-  const hash = [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2,'0')).join('')
-  const response = await fetch(operation('upload',{id,version}), {method:'PUT', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/wasm','X-SHA256':hash},body})
-  if (!response.ok) await error(response)
-  return response.json()
-}
-export async function activateProtocol(id: string, version: string, service_id: string): Promise<{applied:boolean;error?:string}> {
-  return api(`/protocols/${encodeURIComponent(id)}/${encodeURIComponent(version)}/activate`,'POST',{service_id},true,{'Idempotency-Key':crypto.randomUUID()})
-}
