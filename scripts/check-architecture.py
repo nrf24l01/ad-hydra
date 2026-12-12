@@ -53,7 +53,7 @@ for package in metadata['packages']:
             assert target not in {'hydra-core', 'hydra-proxy', 'hydra-guard'}, (name, target)
 
 # Both canonical protobuf packages exist at their repository-relative paths and nowhere else.
-assert list(root.glob('**/proxy.proto')) == [root / 'contracts/hydra/proxy/v1/proxy.proto']
+assert list(root.glob('**/proxy.proto')) == [], 'proxy.proto must stay deleted'
 assert list(root.glob('**/guard.proto')) == [root / 'contracts/hydra/guard/v1/guard.proto']
 assert not list((root / 'apps').glob('**/*.proto'))
 print('Workspace dependency boundaries and canonical protobuf: OK')
