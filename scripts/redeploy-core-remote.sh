@@ -81,4 +81,4 @@ done
 [[ "$healthy" == 1 ]]
 trap - ERR
 printf 'core_sha256=%s\nbackup=%s\n' "$core_sha" "$backup"
-systemctl is-active hydra-core hydra-proxy
+systemctl is-active hydra-core hydra-guard

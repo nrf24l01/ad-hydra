@@ -29,9 +29,9 @@ To download the complete public toolkit directly from the latest successful main
 sudo bash install-hydra.sh --source github
 ```
 
-The installer downloads the full Core and Proxy archive from the latest public GitHub Release without a token. The release contains SHA-256 checksums and build commit metadata. Set `HYDRA_GITHUB_REPOSITORY=owner/name` for a fork (default `nrf24l01/ad-hydra`). Use `--source github-auth` to select an unexpired Actions artifact, which requires an Actions-read token. `--source s3` selects S3 explicitly; S3 remains the default.
+The installer downloads the full Core and Guard archive from the latest public GitHub Release without a token. The release contains SHA-256 checksums and build commit metadata. Set `HYDRA_GITHUB_REPOSITORY=owner/name` for a fork (default `nrf24l01/ad-hydra`). Use `--source github-auth` to select an unexpired Actions artifact, which requires an Actions-read token. `--source s3` selects S3 explicitly; S3 remains the default.
 
-curl downloads exactly `hydra-core` and `hydra-proxy` using path-style signed HTTPS GET requests. The key needs read/GetObject access to those objects; CI's write-only publisher key will not work. No bucket-listing or write permissions are needed.
+curl downloads exactly `hydra-core` and `hydra-guard` using path-style signed HTTPS GET requests. The key needs read/GetObject access to those objects; CI's write-only publisher key will not work. No bucket-listing or write permissions are needed.
 
 Before any installed files or services change, both downloads must pass SHA-256 checks against the `x-amz-meta-sha256` object metadata, have matching `x-amz-meta-commit` values, declare target `x86_64-unknown-linux-musl`, and contain x86_64 ELF binaries. If CI replaces one object while downloading, a mixed pair is rejected: rerun after publication finishes. Missing metadata, HTTP errors and redirects fail clearly. Each binary is limited to 64 MiB and each curl invocation to 300 seconds, with a process-level file-size bound for older curl versions too.
 
@@ -81,18 +81,17 @@ Python execution uses pinned `uv` (installed if absent). Exploits run as host ch
 
 ## Upgrade and recovery
 
-Running the same command again upgrades binaries while preserving existing users, database, certificates, settings, service units and their drop-ins. Existing accounts are never reset; the initial credential file is only created when the database has no users. Use your existing credentials after an upgrade.
+Running the same command again upgrades binaries while preserving existing users, database, certificates, settings, service units and their drop-ins, and removes a leftover proxy unit/binary/state from pre-removal installations. Existing accounts are never reset; the initial credential file is only created when the database has no users. Use your existing credentials after an upgrade.
 
-The installer stops Core before taking a consistent SQLite backup, then verifies both services, gRPC and the HTTPS console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
+The installer stops Core before taking a consistent SQLite backup, then verifies both services and the HTTPS console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
 
-Standard paths are `/etc/hydra/`, `/var/lib/hydra-core/`, `/var/lib/hydra-proxy/` and `/usr/local/bin/hydra-{core,proxy}`. Existing deployments with custom Core database, key or operations paths must use their normal deployment procedure. This script does not overwrite custom unit files. Console access stays on loopback; Proxy listeners bind the addresses configured in Services, including low ports through its restricted bind capability.
+Standard paths are `/etc/hydra/`, `/var/lib/hydra-core/`, `/var/lib/hydra-guard/` and `/usr/local/bin/hydra-{core,guard}`. Existing deployments with custom Core database, key or operations paths must use their normal deployment procedure. This script does not overwrite custom unit files. Console access stays on loopback. Reinstalling on a host that still runs the removed proxy plane stops, disables and deletes its unit, binary and state.
 
-### Service backends and downgrading (2026-12-01)
+### Single plane (2026-12-12)
 
-Services now carry an optional backend block (M1). Proxy-only installations keep working unchanged: existing services still serialize without a `backend` key, the Proxy receives only proxy-scoped snapshots, and the new migration only adds a per-data-plane state table. Applied state is tracked per data plane, so a service reported `pending` because it targets the Guard backend is not a Proxy failure.
+The proxy data plane is removed product-wide; Core + Guard is the only supported pair. The startup migration deletes stored proxy-backed (and backend-absent) service documents with an audit entry each and rewrites the surviving guard services into the strict shape; `backend` is required from then on. A `strict_response` mode is still refused explicitly.
 
-The Guard data plane is **not installed by this script and is not available in this release**. A service configured for `guard` is stored and validated but stays unapplied with an explicit reason, and `strict_response` is refused. Do not plan a Guard deployment from this installer.
+Before downgrading to a Core build from before this change, restore a coherent pre-upgrade Core database and configuration backup: an older Core cannot deserialize the narrowed service documents. Never delete rows or tables in SQLite by hand.
 
-Before downgrading to a Core build from before this change, either restore a coherent pre-upgrade Core database and configuration backup, or remove every Guard-backed service through the authenticated console/API while the current Core is still running. A pre-M1 Core cannot deserialize a service record that carries a `backend` key, so its Services/Filters views and Proxy reconciliation fail until that record is gone; proxy-only installations are unaffected. Never delete rows or tables in SQLite by hand.
 
 See [service backends and downgrade safety](service-backends.md) for the applied-state, registry and backup details.

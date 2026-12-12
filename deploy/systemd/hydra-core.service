@@ -1,6 +1,6 @@
 [Unit]
 Description=Hydra operations control plane
-After=network.target hydra-proxy.service
+After=network.target
 
 [Service]
 Type=simple
@@ -12,7 +12,7 @@ RuntimeDirectory=hydra-core
 RuntimeDirectoryMode=0700
 StateDirectory=hydra-core
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/hydra-core --socket /run/hydra-proxy/proxy.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:8080 --origin https://localhost:8080 --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
+ExecStart=/usr/local/bin/hydra-core --guard-socket /run/hydra-guard/guard.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:8080 --origin https://localhost:8080 --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
 Restart=on-failure
 RestartSec=1
 TimeoutStopSec=10

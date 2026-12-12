@@ -43,7 +43,7 @@ source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
 --core-port PORT serves the Core HTTPS console on 127.0.0.1:PORT (default 8080).
 Use it when that port is taken, for example by Docker: --core-port 18080.
 The address stays loopback; only the port changes. Ports below 1024 need root.
---config-only renders proxy.json, operations.json and both systemd units into
+--config-only renders operations.json and the systemd units into
 DIRECTORY for review; it needs no root, no network and changes nothing on the
 host. Existing files in DIRECTORY are preserved unchanged. Set
 HYDRA_CONFIG_CORE_UID to render allowed_core_uid without a hydra-core account.
@@ -139,13 +139,12 @@ import datetime, hashlib, json, os, pathlib, pwd, re, resource, select, shutil, 
 mode, archive, output, source_url, expected_sha, initial_user, install_uv, uv_url, uv_sha, source_kind, core_port = sys.argv[1:]
 core_port = int(core_port)
 CORE='hydra-core-linux-x86_64-musl'
-PROXY='hydra-proxy-linux-x86_64-musl'
 GUARD='hydra-guard-linux-x86_64-musl'
-ALLOWED={CORE,PROXY,GUARD,'SHA256SUMS','BUILD.txt'}
+ALLOWED={CORE,GUARD,'SHA256SUMS','BUILD.txt'}
 MAX_DOWNLOAD=256*1024*1024
 ROOT=pathlib.Path('/etc/hydra')
 DATA=pathlib.Path('/var/lib/hydra-core')
-SOCKET='/run/hydra-proxy/proxy.sock'
+SOCKET='/run/hydra-guard/guard.sock'
 CREDENTIALS=pathlib.Path('/root/hydra-install-credentials.json')
 
 
@@ -318,11 +317,11 @@ def fetch_s3(directory):
     if token: configuration+='header = '+curl_quote('x-amz-security-token: '+token)+'\n'
     configuration+='header = "Cache-Control: no-cache"\n'
     bundle=directory/'verified';bundle.mkdir(mode=0o700);checks={};commit=None
-    for remote,local in [('hydra-core',CORE),('hydra-proxy',PROXY)]:
+    for remote,local in [('hydra-core',CORE),('hydra-guard',GUARD)]:
         headers=curl_download(base+'/'+remote,bundle/local,64*1024*1024,configuration,follow=False)
         sha=headers.get('x-amz-meta-sha256','');current=headers.get('x-amz-meta-commit','');target=headers.get('x-amz-meta-target','')
         require(re.fullmatch(r'[0-9a-f]{64}',sha) and re.fullmatch(r'[0-9a-f]{40}',current) and target=='x86_64-unknown-linux-musl','Missing or invalid S3 release checksum/commit/target metadata')
-        require(commit is None or commit==current,'S3 release changed during download: Core and Proxy commits differ; retry after publication finishes')
+        require(commit is None or commit==current,'S3 release changed during download: Core and Guard commits differ; retry after publication finishes')
         commit=current;checks[local]=sha
     verify_binaries(bundle,checks)
     (bundle/'SHA256SUMS').write_text(''.join(sha+'  '+name+'\n' for name,sha in checks.items()))
@@ -381,19 +380,17 @@ def fetch_bundle(directory, url=None, token=''):
             path=pathlib.PurePosixPath(member.name)
             if member.isdir() and not path.parts: continue
             require(not path.is_absolute() and len(path.parts)==1 and path.name in ALLOWED and member.isfile() and path.name not in seen,'Unsafe or unexpected archive member')
-            require(0<=member.size<=(64*1024*1024 if path.name in {CORE,PROXY,GUARD} else 4096),'Archive member exceeds size bound')
+            require(0<=member.size<=(64*1024*1024 if path.name in {CORE,GUARD} else 4096),'Archive member exceeds size bound')
             seen.add(path.name)
             with package.extractfile(member) as incoming,open(unpacked/path.name,'xb') as outgoing: shutil.copyfileobj(incoming,outgoing,65536)
-    require({CORE,PROXY,'SHA256SUMS'}<=seen,'Build must contain both binaries and SHA256SUMS')
+    require({CORE,'SHA256SUMS'}<=seen,'Build must contain the Core binary and SHA256SUMS')
     checks={}
     for line in (unpacked/'SHA256SUMS').read_text().splitlines():
-        match=re.fullmatch(r'([0-9a-fA-F]{64}) [ *](hydra-(?:core|proxy|guard)-linux-x86_64-musl)',line)
+        match=re.fullmatch(r'([0-9a-fA-F]{64}) [ *](hydra-(?:core|guard)-linux-x86_64-musl)',line)
         require(match and match[2] not in checks,'Invalid binary checksum manifest')
         checks[match[2]]=match[1].lower()
     has_guard_binary = (unpacked / GUARD).is_file()
-    require({CORE, PROXY} <= set(checks), 'checksum')
-    if has_guard_binary:
-        require(GUARD in checks, 'guard binary without checksum')
+    require({CORE, GUARD} <= set(checks), 'checksum')
     verify_binaries(unpacked,checks)
     return unpacked
 
@@ -428,36 +425,6 @@ def write_plain(path,content,mode=0o600):
         target.write(content);os.fchmod(target.fileno(),mode)
     return True
 
-# Visible-traffic capture store. The path must stay inside the Proxy unit's
-# ReadWritePaths (/var/lib/hydra-proxy) or the store cannot be created on an
-# installed host. 8 MiB is the per-message cap; the rest are the approved
-# bounded defaults from docs/adr/ADR-C-capture-rework.md.
-CAPTURE_PATH='/var/lib/hydra-proxy/capture-store'
-CAPTURE_DEFAULTS={
-    'enabled':True,
-    'path':CAPTURE_PATH,
-    'quota_bytes':256*1024*1024,
-    'ttl_ms':3600000,
-    'ram_bytes':64*1024*1024,
-    'ram_threshold':256*1024,
-    'append_chunks':256,
-    'append_bytes':8*1024*1024,
-    'workers':2,
-    'jobs':64,
-    'metadata_bytes':8*1024*1024,
-    'gate_ms':250,
-}
-
-def proxy_config(core_uid):
-    return json.dumps({
-        'flag_pattern':'[A-Z0-9]{31}=',
-        'socket':SOCKET,
-        'state_file':'/var/lib/hydra-proxy/last-good.json',
-        'allowed_core_uid':core_uid,
-        'socket_mode':0o660,
-        'capture':dict(CAPTURE_DEFAULTS),
-    },indent=2)+'\n'
-
 def operations_config(uv_path):
     return json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'host_runtime':{'uv':uv_path,'python_runtime':'uv','system_python':'/usr/bin/python3','work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
 
@@ -481,17 +448,15 @@ def render_config(directory):
     existed=directory.exists()
     directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     if not existed: os.chmod(directory,0o700)
-    files=[('proxy.json',proxy_config(core_uid),0o600),
-           ('operations.json',operations_config('/usr/local/bin/uv'),0o600),
+    files=[('operations.json',operations_config('/usr/local/bin/uv'),0o600),
            ('hydra-core.service',core_unit(core_port),0o644),
-           ('hydra-proxy.service',PROXY_UNIT,0o644)]
+           ('hydra-guard.service',GUARD_UNIT,0o644)]
     created=[];preserved=[]
     for name,content,mode in files:
         (created if write_plain(directory/name,content,mode) else preserved).append(name)
     report('Rendered Hydra configuration in: '+str(directory), '32')
     if created: report('Created: '+', '.join(created))
     if preserved: report('Preserved unchanged: '+', '.join(preserved))
-    report('Capture is enabled for new installs at '+CAPTURE_PATH+'; existing proxy.json files are never rewritten.')
 
 
 def prepare_uv(directory):
@@ -513,7 +478,7 @@ def prepare_uv(directory):
 
 CORE_UNIT_TEMPLATE='''[Unit]
 Description=Hydra operations control plane
-After=network.target hydra-proxy.service
+After=network.target
 
 [Service]
 Type=simple
@@ -525,7 +490,7 @@ RuntimeDirectory=hydra-core
 RuntimeDirectoryMode=0700
 StateDirectory=hydra-core
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/hydra-core --socket /run/hydra-proxy/proxy.sock --guard-socket /run/hydra-guard/guard.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:{port} --origin https://localhost:{port} --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
+ExecStart=/usr/local/bin/hydra-core --guard-socket /run/hydra-guard/guard.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:{port} --origin https://localhost:{port} --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
 Restart=on-failure
 RestartSec=1
 TimeoutStopSec=10
@@ -588,41 +553,6 @@ def guard_config(core_uid):
         "[inline]\n"
         "enabled=true\n"
     )
-PROXY_UNIT='''[Unit]
-Description=Hydra TCP/UDP data plane
-After=network.target
-
-[Service]
-Type=simple
-User=hydra-proxy
-Group=hydra-control
-UMask=0077
-RuntimeDirectory=hydra-proxy
-RuntimeDirectoryMode=0750
-StateDirectory=hydra-proxy
-StateDirectoryMode=0700
-ExecStart=/usr/local/bin/hydra-proxy --config /etc/hydra/proxy.json
-Restart=on-failure
-RestartSec=1
-TimeoutStopSec=10
-NoNewPrivileges=true
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-# Capture store and event spool live under /var/lib/hydra-proxy; keep this path
-# writable or capture cannot create its directory (docs/visible-traffic.md).
-ReadWritePaths=/var/lib/hydra-proxy /run/hydra-proxy
-LimitNOFILE=16384
-TasksMax=64
-MemoryMax=512M
-
-[Install]
-WantedBy=multi-user.target
-'''
-
-
 def create_initial_user():
     # Feed the existing hidden CLI prompt via a PTY. Passwords never enter argv.
     if CREDENTIALS.exists():
@@ -670,16 +600,22 @@ def install(bundle,directory):
         if current and int(current.group(1))!=core_port:
             report('Warning: the existing %s still uses port %s; this run will not overwrite it.'%(unit_path,current.group(1)),'31',sys.stderr)
             report('To switch it to %d, set --listen 127.0.0.1:%d --origin https://localhost:%d in that file, then run: sudo systemctl daemon-reload && sudo systemctl restart hydra-core'%(core_port,core_port,core_port),'31',sys.stderr)
+    # Upgrade cleanup: the proxy data plane was removed product-wide. A previous
+    # installation must not keep its unit, binary or state; stop, disable and
+    # remove them before installing the Core+Guard pair (Review-Focus-3).
+    proxy_unit=pathlib.Path('/etc/systemd/system/hydra-proxy.service')
+    if proxy_unit.is_file() or run('systemctl','unit-exists','hydra-proxy.service',check=False).returncode==0:
+        run('systemctl','stop','hydra-proxy',check=False)
+        run('systemctl','disable','hydra-proxy',check=False)
     uv_path,uv_binary=prepare_uv(directory)
     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
     backup=pathlib.Path('/var/backups/hydra')/stamp;backup.mkdir(parents=True,mode=0o700)
-    names=['hydra-core','hydra-proxy']
-    guard_in_bundle = (bundle / GUARD).is_file()
-    if guard_in_bundle:
-        names.append('hydra-guard')
+    require((bundle / GUARD).is_file(), 'Build must contain the Guard binary')
+    names=['hydra-core','hydra-guard']
+    guard_in_bundle = True
     was_active={name:run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names}
     was_enabled={name:run('systemctl','is-enabled','--quiet',name,check=False).returncode==0 for name in names}
-    files=[pathlib.Path('/usr/local/bin')/name for name in names]+[pathlib.Path('/etc/systemd/system')/(name+'.service') for name in names]+[ROOT/'proxy.json',ROOT/'core-settings/operations.json',ROOT/'tls.key',ROOT/'tls.crt',DATA/'jwt.pem',CREDENTIALS]+([ROOT/'guard.toml'] if guard_in_bundle else [])
+    files=[pathlib.Path('/usr/local/bin')/name for name in names]+[pathlib.Path('/etc/systemd/system')/(name+'.service') for name in names]+[ROOT/'core-settings/operations.json',ROOT/'tls.key',ROOT/'tls.crt',DATA/'jwt.pem',CREDENTIALS,ROOT/'guard.toml']
     if uv_binary: files.append(pathlib.Path(uv_path))
     saved={}
     for path in files:
@@ -699,10 +635,23 @@ def install(bundle,directory):
         for name in names:
             if run('getent','passwd',name,check=False).returncode: run('useradd','--system','--user-group','--groups','hydra-control','--home-dir','/nonexistent','--shell','/usr/sbin/nologin',name)
             owned_dir('/var/lib/'+name,name)
+        # The removed plane's service account is deleted with its state.
+        if run('getent','passwd','hydra-proxy',check=False).returncode==0:
+            run('userdel','hydra-proxy',check=False)
         if not ROOT.exists():
             ROOT.mkdir(parents=True,mode=0o755);os.chmod(ROOT,0o755)
+        # Remove the removed plane's unit and state on every reinstall.
+        for legacy in [pathlib.Path('/etc/systemd/system/hydra-proxy.service'),ROOT/'proxy.json']:
+            if legacy.is_file() or legacy.is_symlink():
+                metadata=path.stat() if legacy.exists() else None
+                if metadata:
+                    copy=backup/legacy.relative_to('/');copy.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(legacy,copy)
+                legacy.unlink()
+        proxy_binary=pathlib.Path('/usr/local/bin/hydra-proxy')
+        if proxy_binary.is_file(): proxy_binary.unlink()
+        shutil.rmtree(pathlib.Path('/var/lib/hydra-proxy'),ignore_errors=True)
+        shutil.rmtree(pathlib.Path('/run/hydra-proxy'),ignore_errors=True)
         owned_dir(ROOT/'core-settings','hydra-core');owned_dir(DATA/'farm-host','hydra-core')
-        write_new(ROOT/'proxy.json',proxy_config(pwd.getpwnam('hydra-core').pw_uid),'hydra-proxy')
         write_new(ROOT/'core-settings/operations.json',operations_config(uv_path),'hydra-core')
         require((ROOT/'tls.key').exists()==(ROOT/'tls.crt').exists(),'Incomplete existing TLS certificate pair')
         if not (ROOT/'tls.key').exists():
@@ -710,7 +659,7 @@ def install(bundle,directory):
             account=pwd.getpwnam('hydra-core')
             for path in [ROOT/'tls.key',ROOT/'tls.crt']: os.chown(path,account.pw_uid,account.pw_gid);os.chmod(path,0o600)
         pathlib.Path('/usr/local/bin').mkdir(parents=True,exist_ok=True)
-        for name,source in [('hydra-core',CORE),('hydra-proxy',PROXY)] + ([('hydra-guard',GUARD)] if guard_in_bundle else []):
+        for name,source in [('hydra-core',CORE),('hydra-guard',GUARD)]:
             target=pathlib.Path('/usr/local/bin')/name;temporary=target.with_name(name+'.install-'+uuid.uuid4().hex)
             try:
                 shutil.copyfile(bundle/source,temporary);os.chmod(temporary,0o755);os.replace(temporary,target)
@@ -718,18 +667,16 @@ def install(bundle,directory):
         if uv_binary:
             shutil.copyfile(uv_binary,uv_path);os.chmod(uv_path,0o755)
         write_new('/etc/systemd/system/hydra-core.service',core_unit(core_port),'root',0o644)
-        write_new('/etc/systemd/system/hydra-proxy.service',PROXY_UNIT,'root',0o644)
-        if guard_in_bundle:
-            write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
-            write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
-            # A guard bundle that cannot capture is an install that finishes
-            # without a working data plane. Verify the shipped binary before
-            # enabling it: --check prints its build capabilities first, then
-            # validates the config (which enables inline enforcement).
-            check=run('/usr/local/bin/hydra-guard','--check','--config',str(ROOT/'guard.toml'),check=False)
-            report('guard capabilities: '+(check.stdout.strip() or 'unreported'))
-            require('kernel_capture=True' in check.stdout,'Guard bundle lacks kernel capture support (rebuild with the kernel feature)')
-            require('inline_enforcement=True' in check.stdout and check.returncode==0,'Guard bundle/config cannot enforce INLINE (rebuild with the inline feature)')
+        write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
+        write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
+        # A guard bundle that cannot capture is an install that finishes
+        # without a working data plane. Verify the shipped binary before
+        # enabling it: --check prints its build capabilities first, then
+        # validates the config (which enables inline enforcement).
+        check=run('/usr/local/bin/hydra-guard','--check','--config',str(ROOT/'guard.toml'),check=False)
+        report('guard capabilities: '+(check.stdout.strip() or 'unreported'))
+        require('kernel_capture=True' in check.stdout,'Guard bundle lacks kernel capture support (rebuild with the kernel feature)')
+        require('inline_enforcement=True' in check.stdout and check.returncode==0,'Guard bundle/config cannot enforce INLINE (rebuild with the inline feature)')
         users=0
         if database.exists():
             with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True) as connection:
@@ -739,19 +686,13 @@ def install(bundle,directory):
         if not users: create_initial_user()
         run('systemctl','daemon-reload')
         run('systemctl','enable',*names)
-        if guard_in_bundle:
-            run('systemctl','restart','hydra-proxy')
-            run('systemctl','restart','hydra-core')
-            run('systemctl','restart','hydra-guard')
-        else:
-            run('systemctl','restart','hydra-proxy')
-            run('systemctl','restart','hydra-core')
+        run('systemctl','restart','hydra-core')
+        run('systemctl','restart','hydra-guard')
         healthy=False
         for attempt in range(60):
-            status=run('runuser','-u','hydra-core','--','/usr/local/bin/hydra-core','--socket',SOCKET,'status',check=False)
             try:
                 with urllib.request.urlopen('https://127.0.0.1:%d/'%core_port,context=ssl._create_unverified_context(),timeout=2) as response: page_ok=response.status==200
-                healthy=page_ok and status.returncode==0 and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names)
+                healthy=page_ok and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names)
             except (OSError,urllib.error.URLError): healthy=False
             if healthy: break
             time.sleep(.5)
@@ -764,7 +705,7 @@ def install(bundle,directory):
         if not changed:
             if was_active['hydra-core']: run('systemctl','start','hydra-core',check=False)
             raise
-        stopped=run('systemctl','stop','hydra-core',*( ['hydra-guard'] if guard_in_bundle else [] ),'hydra-proxy',check=False)
+        stopped=run('systemctl','stop','hydra-core','hydra-guard',check=False)
         if stopped.returncode and any(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names):
             report('Could not stop Hydra for rollback. Recover manually from: '+str(backup), '31', sys.stderr);raise
         for name in names:
@@ -780,7 +721,7 @@ def install(bundle,directory):
                 account=pwd.getpwnam('hydra-core');os.chown(database,account.pw_uid,account.pw_gid);os.chmod(database,0o600)
             else: database.unlink(missing_ok=True)
         run('systemctl','daemon-reload',check=False)
-        for name in ['hydra-proxy','hydra-guard','hydra-core']:
+        for name in ['hydra-guard','hydra-core']:
             if name in names and was_active.get(name): run('systemctl','start',name,check=False)
         report('Installation failed; prior binaries/configuration/database restored. Backup: '+str(backup), '31', sys.stderr)
         raise

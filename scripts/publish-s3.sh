@@ -32,7 +32,7 @@ tar -xzf "$1" -C "$scratch" --no-same-owner
 grep -Fxq "commit=$GITHUB_SHA" "$scratch/BUILD.txt"
 grep -Fxq 'target=x86_64-unknown-linux-musl' "$scratch/BUILD.txt"
 # Validate both before replacing either object.
-for name in core proxy; do
+for name in core guard; do
   binary="$scratch/hydra-$name-linux-x86_64-musl"
   [[ -f "$binary" && ! -L "$binary" ]]
   readelf -l "$binary" > "$scratch/elf-$name.txt"
@@ -40,7 +40,7 @@ for name in core proxy; do
     echo "Expected a static binary: hydra-$name" >&2; exit 1
   fi
 done
-for name in core proxy; do
+for name in core guard; do
   binary="$scratch/hydra-$name-linux-x86_64-musl"
   sha=$(sha256sum "$binary" | cut -d ' ' -f 1)
   md5=$(python3 - "$binary" <<'PY'
