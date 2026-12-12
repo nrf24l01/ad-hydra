@@ -605,7 +605,8 @@ def install(bundle,directory):
     # installation must not keep its unit, binary or state; stop, disable and
     # remove them before installing the Core+Guard pair (Review-Focus-3).
     proxy_unit=pathlib.Path('/etc/systemd/system/hydra-proxy.service')
-    if proxy_unit.is_file() or run('systemctl','list-unit-files','--no-legend','hydra-proxy.service',check=False).returncode==0 and run('systemctl','list-unit-files','--no-legend','hydra-proxy.service',check=False).stdout.strip():
+    installed_units=run('systemctl','list-unit-files','--no-legend','hydra-proxy.service',check=False)
+    if proxy_unit.is_file() or (installed_units.returncode==0 and installed_units.stdout.strip()):
         run('systemctl','stop','hydra-proxy',check=False)
         run('systemctl','disable','hydra-proxy',check=False)
     uv_path,uv_binary=prepare_uv(directory)

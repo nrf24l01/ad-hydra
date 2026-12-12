@@ -39,7 +39,7 @@ pub struct GuardTick {
 /// Supervise the Guard connection until shutdown.
 ///
 /// Never returns an error: an unreachable Guard is a reported degraded state, not a control-plane
-/// failure. The Proxy reconcile runs independently of this loop.
+/// failure.
 pub async fn reconcile(
     socket: PathBuf,
     view: Arc<tokio::sync::RwLock<crate::api::GuardView>>,
@@ -296,6 +296,16 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
         }
     };
     let applied_revision = status.applied_services_revision;
+    // The Guard's own rule-hit attribution feeds the Filters "Hits" column;
+    // nothing else advances `control_attribution` now. Fold on EVERY tick with
+    // a live status — steady state included — so hits accrued between config
+    // edits are persisted, not only those around an apply. `observe_counters`
+    // no-ops when the epoch and counts are unchanged, so this is cheap.
+    if !status.rule_hits.is_empty() {
+        let _ = control
+            .observe_counters(status.epoch_id.clone(), status.rule_hits.clone())
+            .await;
+    }
     // A Guard that already applied this desired revision is not re-applied: the loop is
     // idempotent and a re-apply would churn its revision and last-known-good state.
     if applied_revision >= desired_revision {
@@ -438,13 +448,6 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             let _ = control
                 .ack_revisions(services_acked, rules_acked, error.clone())
                 .await;
-            // The Guard's own rule-hit attribution feeds the Filters "Hits"
-            // column; nothing else advances `control_attribution` now.
-            if !status.rule_hits.is_empty() {
-                let _ = control
-                    .observe_counters(status.epoch_id.clone(), status.rule_hits.clone())
-                    .await;
-            }
             GuardTick {
                 connected: true,
                 desired_revision,
@@ -481,10 +484,9 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
 
 /// Start the durable Guard capture consumer beside the reconcile loop.
 ///
-/// It is independent of the Proxy consumer: its own socket, its own `hydra.guard.v1` transport
-/// session, its own ack adapter, its own epoch selection (`capture_epoch_for(Guard)`), so a mixed
-/// installation resumes each producer from its own committed cursor and never speaks the Proxy
-/// contract on the Guard socket.
+/// It runs its own socket, its own `hydra.guard.v1` transport session, its own ack adapter, and
+/// its own epoch selection (`capture_epoch_for(Guard)`), resuming from Core's committed Guard
+/// cursor.
 pub fn spawn_capture_consumer(
     socket: PathBuf,
     traffic: crate::modules::traffic::Traffic,

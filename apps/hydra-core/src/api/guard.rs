@@ -6,7 +6,7 @@
 //! `installed: false`, never a fabricated connected backend.
 //!
 //! Every numeric field is a measurement. A missing decoder or probe value is `None`, distinct from a
-//! measured zero, exactly as the Proxy capture status view treats an older wire.
+//! measured zero.
 
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -52,9 +52,11 @@ pub struct GuardView {
 
 impl GuardView {
     /// Fold one reconcile tick into the view. A tick that observed a live Guard replaces the
-    /// connection fields and live counters; an unreachable tick clears `connected` and records the
-    /// reason, but keeps the last *observed* applied revision and capture counters rather than
-    /// resetting them to zero (a transient disconnect is not "the Guard forgot everything").
+    /// connection fields and live counters; an unreachable tick clears `connected`, records the
+    /// reason, and zeroes the revision/counter fields the tick carries (`Default::default()` on a
+    /// status failure is the one narrow case: the next live tick re-observes them), keeping the
+    /// last capture counters seen rather than inventing a reset (a transient disconnect is not
+    /// "the Guard forgot everything").
     pub fn record(&mut self, tick: crate::infrastructure::guard_client::reconcile::GuardTick) {
         use crate::infrastructure::guard_client::reconcile::GuardTick;
         let GuardTick {

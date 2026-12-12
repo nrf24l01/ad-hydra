@@ -292,3 +292,104 @@ async fn empty_mirror_config_has_a_stable_revision_and_needs_one_apply() {
     ));
     assert!(!crate::infrastructure::guard_client::reconcile::needs_apply(1, 1));
 }
+
+#[tokio::test]
+async fn a_steady_state_guard_status_advances_filter_hit_attribution() {
+    // The Filters "Hits" column is fed by the Guard's own rule-hit counters,
+    // folded on EVERY tick with a live status — steady state included (review:
+    // the fold previously sat only in the apply arm, so hits accrued between
+    // config edits were never persisted).
+    let (dir, db) = database().await;
+    // control_attribution lives in the services schema; open the Control aggregate.
+    let control = crate::modules::services::Control::open(crate::modules::auth::AuthState::new(
+        db.clone(),
+        crate::infrastructure::crypto::Crypto::load(&dir.join("key")).unwrap(),
+        "https://hydra.test".into(),
+    ))
+    .await
+    .unwrap();
+    // A service and a filter exist so the attribution row is addressable.
+    control
+        .put_service(
+            crate::modules::audit::Actor::user("tester".into()),
+            0,
+            guard_service("svc"),
+            true,
+            "create".into(),
+        )
+        .await
+        .unwrap();
+    control
+        .put_rule(
+            crate::modules::audit::Actor::user("tester".into()),
+            1,
+            hydra_domain::Rule {
+                id: "rule".into(),
+                service_id: "svc".into(),
+                additional_service_ids: vec![],
+                name: "rule".into(),
+                description: String::new(),
+                enabled: true,
+                mode: hydra_domain::Mode::Shadow,
+                priority: 1,
+                expression: hydra_domain::Expression::Predicate {
+                    field: "http.path".into(),
+                    op: hydra_domain::Comparison::Eq,
+                    value: hydra_domain::FieldValue::String("/x".into()),
+                },
+                action: hydra_domain::Action::Alert,
+                backend: "userspace".into(),
+                expires_at_ms: None,
+                filter_type: Default::default(),
+                inspection: None,
+            },
+            true,
+            "create".into(),
+        )
+        .await
+        .unwrap();
+
+    // First tick with hits: 5 recorded against the filter.
+    control
+        .observe_counters(
+            "epoch-1".into(),
+            std::collections::HashMap::from([("rule".to_string(), 5u64)]),
+        )
+        .await
+        .unwrap();
+    let hits = |control: &crate::modules::services::Control| {
+        let db = control.db.clone();
+        async move {
+            db.run(move |db| {
+                Ok(db.query_row(
+                    "SELECT hit_count FROM control_attribution WHERE kind='filter' AND id='rule'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(hits(&control).await, 5, "first fold records the hits");
+
+    // Steady state with the same epoch: unchanged counters are a no-op.
+    control
+        .observe_counters(
+            "epoch-1".into(),
+            std::collections::HashMap::from([("rule".to_string(), 5u64)]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits(&control).await, 5);
+
+    // The Guard's counter advanced to 9: delta 4 folds.
+    control
+        .observe_counters(
+            "epoch-1".into(),
+            std::collections::HashMap::from([("rule".to_string(), 9u64)]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits(&control).await, 9, "steady-state delta folds");
+}
