@@ -100,7 +100,7 @@ jobs:
       - run: scripts/check-contracts.sh
       - run: python3 scripts/generate-frontend.py --check
       - run: cargo build --locked --workspace
-      - run: python3 tests/e2e/relay.py
+      - run: python3 tests/e2e/guard_pair.py
       - run: python3 tests/e2e/proxy_runtime.py
       - run: python3 tests/e2e/utf8_dense_telemetry.py
       - run: python3 tests/e2e/udp_history.py
