@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/hydra-core", "apps/hydra-proxy", "apps/hydra-guard", "crates/hydra-domain", "crates/hydra-rewrite", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-request-checkers", "crates/hydra-protocol-sdk", "crates/hydra-protocol-runtime", "crates/hydra-capture", "crates/hydra-ebpf-common"]
+members = ["apps/hydra-core", "apps/hydra-guard", "crates/hydra-domain", "crates/hydra-rewrite", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-request-checkers", "crates/hydra-capture", "crates/hydra-ebpf-common"]
 # `ebpf/hydra-ebpf` is an isolated nightly kernel build, never a workspace member.
 exclude = ["ebpf/hydra-ebpf"]
 
@@ -22,8 +22,6 @@ hydra-compression = { path = "crates/hydra-compression" }
 hydra-domain = { path = "crates/hydra-domain" }
 hydra-filter-engine = { path = "crates/hydra-filter-engine" }
 hydra-request-checkers = { path = "crates/hydra-request-checkers" }
-hydra-protocol-runtime = { path = "crates/hydra-protocol-runtime" }
-hydra-protocol-sdk = { path = "crates/hydra-protocol-sdk" }
 hydra-wire = { path = "crates/hydra-wire" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { version = "0.30", features = ["user"] }

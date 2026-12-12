@@ -18,14 +18,13 @@ use tokio::{
 /// Delay before a failed slot may spawn a fresh worker.
 pub const RESTART_DELAY: Duration = Duration::from_secs(2);
 
-/// Checker program runtime.
+/// Checker program runtime. 2026-12-12: `Wasm` was removed with the proxy
+/// (its only consumer); Guard uses `Python` exclusively.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Runtime {
     /// Env-clear, seccomp-confined Python 3 (`/usr/bin/python3`).
     #[default]
     Python,
-    /// WASI checker under Wasmtime (`HYDRA_WASMTIME` or standard paths).
-    Wasm,
 }
 
 /// What to spawn: the user's checker file (bound read-only at `/checker`) and
@@ -136,7 +135,6 @@ impl Worker {
                     include_str!("worker.py"),
                 ]);
             }
-            Runtime::Wasm => add_wasm_command(&mut command)?,
         }
         command
             .stdin(std::process::Stdio::piped())
@@ -169,57 +167,6 @@ impl Worker {
     pub fn has_exited(&mut self) -> bool {
         matches!(self.process.try_wait(), Ok(Some(_)))
     }
-}
-
-fn add_wasm_command(command: &mut Command) -> io::Result<()> {
-    let runtime = std::env::var_os("HYDRA_WASMTIME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            ["/usr/bin/wasmtime", "/usr/local/bin/wasmtime"]
-                .into_iter()
-                .map(PathBuf::from)
-                .find(|path| path.is_file())
-        })
-        .filter(|path| path.is_absolute() && path.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Wasmtime runtime unavailable"))?;
-    command
-        .arg("--ro-bind")
-        .arg(runtime)
-        .arg("/usr/bin/wasmtime")
-        .args([
-            "--ro-bind",
-            "/usr/bin/prlimit",
-            "/usr/bin/prlimit",
-            "--remount-ro",
-            "/",
-            "--chdir",
-            "/state",
-            "--",
-            "/usr/bin/prlimit",
-            "--fsize=4194304:4194304",
-            "--nofile=128:128",
-            "--",
-            "/usr/bin/wasmtime",
-            "run",
-            "-C",
-            "cache=n",
-            "-C",
-            "parallel-compilation=n",
-            "-S",
-            "inherit-network=n",
-            "-W",
-            "max-memory-size=67108864",
-            "-W",
-            "max-memories=1",
-            "-W",
-            "max-tables=4",
-            "-W",
-            "fuel=500000000",
-            "--dir",
-            "/state",
-            "/checker",
-        ]);
-    Ok(())
 }
 
 /// One reusable worker slot with the restart-delay gate.

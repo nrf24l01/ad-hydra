@@ -17,12 +17,11 @@ allowed = {
     'hydra-ebpf-common': set(),
     # Shared bounded durable capture spool. Depends only on the wire contract and serialization.
     'hydra-capture': {'hydra-wire'},
-    # Shared bounded sandboxed checker subprocess pool: a Proxy-side capability,
+    # Shared bounded sandboxed checker subprocess pool: a Guard-side capability,
     # no data-plane state, no networking, no storage.
     'hydra-request-checkers': set(),
     'hydra-core': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine'},
-    'hydra-proxy': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-protocol-runtime', 'hydra-protocol-sdk', 'hydra-capture', 'hydra-request-checkers'},
-    # Guard shares domain/wire/ABI/capture with Proxy but never imports Proxy or Core.
+    # Guard shares domain/wire/ABI/capture but never imports Core or a data plane.
     'hydra-guard': {'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-ebpf-common', 'hydra-capture', 'hydra-request-checkers'},
 }
 for package in metadata['packages']:
@@ -34,8 +33,6 @@ for package in metadata['packages']:
             continue
         if target.startswith('hydra-'):
             assert target in allowed[name], (name, target)
-        if name == 'hydra-proxy':
-            assert not any(word in target for word in ['sql', 'jwt', 'argon', 'axum', 'utoipa']), (name, target)
         if name == 'hydra-compression':
             assert target in {'anyhow', 'flate2', 'zstd'}, (name, target)
         if name == 'hydra-domain':
@@ -43,14 +40,14 @@ for package in metadata['packages']:
         # The kernel ABI crate must stay dependency-free: no Tokio/HTTP/DB/UI/serde.
         if name == 'hydra-ebpf-common':
             assert target in set(), (name, target)
-        # Guard never reaches Core persistence/auth or the Proxy crate.
+        # Guard never reaches Core persistence/auth or another data plane.
         if name == 'hydra-guard':
             assert not any(word in target for word in ['sql', 'jwt', 'argon', 'axum', 'utoipa']), (name, target)
-            assert target not in {'hydra-core', 'hydra-proxy'}, (name, target)
+            assert target not in {'hydra-core'}, (name, target)
         # hydra-capture is a bounded local log: no networking, database, UI or app dependencies.
         if name == 'hydra-capture':
             assert not any(word in target for word in ['axum', 'tonic', 'utoipa', 'sql', 'jwt', 'argon']), (name, target)
-            assert target not in {'hydra-core', 'hydra-proxy', 'hydra-guard'}, (name, target)
+            assert target not in {'hydra-core', 'hydra-guard'}, (name, target)
 
 # Both canonical protobuf packages exist at their repository-relative paths and nowhere else.
 assert list(root.glob('**/proxy.proto')) == [], 'proxy.proto must stay deleted'
