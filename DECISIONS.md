@@ -1827,3 +1827,24 @@ commits and live-verified.
   execute a handler with synthetic data; runtime failures follow `on_error`.
   New installs set 250 ms for cold starts; older installs must configure
   `[capture.python]` explicitly. Core and Guard should be upgraded together.
+- **Recovery:** GuardStatus field 21 distinguishes an unavailable Python inventory
+  from an empty one. Core skips program synchronization on that tick; service
+  updates and counters remain available. Guard recreates missing private roots,
+  and workers rebind when the device/inode changes. An unsafe or overfull
+  directory requires operator correction.
+- **Live evidence (team1, 2026-12-12, `25acf80`):** both default-build
+  `tests/e2e/guard_pair.py` cases passed. With the kernel+inline release in
+  temporary test namespaces, Chromium created a disabled draft, received
+  `400 no_handler` for a legacy checker, retried on the same ID, edited and
+  reopened the saved program. The API confirmed the applied digest and refused
+  a stale write with 409. A UDP echo fixture received all four requests;
+  clean replies passed and only the outgoing marker replies were dropped.
+  Removing the test program directory triggered repair at revision 3.
+  Changing the marker took effect without restart. Totals: 6 accepts, 2 drops,
+  0 fallbacks, queue overflows or verdict errors. Deleting the rule removed
+  the program. Sustained-load testing **NOT RUN**.
+- **Installed pair:** Core `fc2a39c35873` and Guard `495e03ee9647` (SHA-256
+  prefixes), Python pool configured, kernel available, service and rule
+  revisions 57 applied, no last error. No fixture rules or namespaces left.
+  At 15 s after restart `ps` reported Core 23,040 KiB RSS / 1.5% CPU and
+  Guard 17,576 KiB / 1.7% (startup sample, no active Python rules).
