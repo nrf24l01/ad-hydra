@@ -235,7 +235,7 @@ impl RuleCoordinator {
                     return;
                 };
                 for id in &rule_ids {
-                    match pool.check(id, &payload).await {
+                    match pool.check(&super::python::raw_request(id,&payload)).await {
                         crate::inspection::python::PythonOutcome::Match => stats.hit(id),
                         crate::inspection::python::PythonOutcome::NoMatch => {}
                         crate::inspection::python::PythonOutcome::Unknown(reason) => {
@@ -463,7 +463,7 @@ mod tests {
         crate::inspection::python::prepare_program_root(&root).unwrap();
         std::fs::write(
             root.join("flag-rule.py"),
-            "def check(request):\n    return b'FLAGAB12CD99' in request\n",
+            "def raw_filter(p): return 'drop' if b'FLAGAB12CD99' in p.data else 'accept'",
         )
         .unwrap();
         let coordinator = RuleCoordinator::new();
@@ -527,7 +527,7 @@ mod tests {
         });
         // A missing program is a typed unknown through the blocking path —
         // proving the handle is usable from a plain (non-runtime) thread.
-        let outcome = std::thread::spawn(move || checker.check_blocking("absent-rule", b"x"))
+        let outcome = std::thread::spawn(move || checker.check_blocking(&crate::inspection::python::raw_request("absent-rule", b"x")))
             .join()
             .unwrap();
         assert_eq!(

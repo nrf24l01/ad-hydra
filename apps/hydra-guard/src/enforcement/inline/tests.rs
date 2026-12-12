@@ -962,11 +962,11 @@ fn probe_udp6_s2c_marker_dropped() {
 const PYMARKER: &[u8] = b"PYMARKER-777";
 
 fn flag_program() -> &'static str {
-    "def check(request):\n    return b'PYMARKER-777' in request\n"
+    "def raw_filter(p): return 'drop' if b'PYMARKER-777' in p.data else 'accept'"
 }
 
 fn slow_program() -> &'static str {
-    "import time\ndef check(request):\n    time.sleep(1)\n    return False\n"
+    "import time\ndef raw_filter(p):\n    time.sleep(1)\n    return 'accept'\n"
 }
 
 /// A python rule for the inline scope. The expression is never evaluated by

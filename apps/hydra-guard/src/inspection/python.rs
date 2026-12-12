@@ -3,12 +3,11 @@
 //! Python rules are never evaluated by the pure filter engine (their content
 //! predicate is not regex-decidable). The coordinator hands their captured
 //! payload bytes to one of at most [`MAX_PYTHON_WORKERS`] confined workers —
-//! the same bubblewrap/seccomp sandbox and IPC protocol the proxy uses, from
-//! the shared `hydra-request-checkers` crate.
+//! the bubblewrap/seccomp sandbox from `hydra-request-checkers`.
 //!
 //! Bounds, stated as budgets rather than measured claims:
 //! * at most two workers process python-rule checks concurrently;
-//! * each worker runs `check()` under the runner's 64 MiB `RLIMIT_AS`; the
+//! * each worker runs `raw_filter` under the runner's 64 MiB `RLIMIT_AS`; the
 //!   two-worker pool envelope is therefore 128 MiB of process address space
 //!   plus interpreter overhead, budgeted here at 192 MiB total;
 //! * the per-check deadline defaults to [`DEFAULT_DEADLINE_MS`] (20 ms) and is
@@ -20,17 +19,24 @@
 //!
 //! Program resolution: a rule resolves to `program_root/<rule_id>.py` inside
 //! the Guard's private checker root. A rule without a provisioned program is
-//! Unknown (counted per rule), never silently skipped. This Guard-local store
-//! is a documented deviation: no RPC distribution path exists yet (recorded in
-//! DECISIONS.md at Task 11).
+//! Unknown (counted per rule), never silently skipped.
 
-use hydra_request_checkers::{CheckerSupervisor, Runtime, SpawnOptions, SupervisorError};
+use hydra_request_checkers::{CheckerSupervisor, Decision, Runtime, SpawnOptions, SupervisorError};
+pub use hydra_request_checkers::{Metadata,Request as CheckRequest};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Maximum concurrently processed python-rule checks.
 pub const MAX_PYTHON_WORKERS: usize = 2;
+
+pub fn valid_id(id:&str)->bool{
+    (1..=128).contains(&id.len()) && id.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'))
+}
+
+pub fn raw_request(id:&str,data:&[u8])->CheckRequest{
+    CheckRequest{metadata:Metadata{rule_id:id.into(),kind:"raw".into(),..Default::default()},payload:data.to_vec()}
+}
 
 /// Default per-check deadline.
 pub const DEFAULT_DEADLINE_MS: u64 = 20;
@@ -98,40 +104,24 @@ impl PythonPool {
     }
 
     /// The program path a rule resolves to. Rules are ids validated at compile
-    /// time (1..32 bytes of `[A-Za-z0-9_-]`), so the join cannot traverse.
+    /// time and again before use.
     pub fn program_path(&self, rule_id: &str) -> PathBuf {
         self.config.program_root.join(format!("{rule_id}.py"))
     }
 
     /// Check one rule's payload. `payload` is the captured bytes of the
     /// message/packet the rule governs.
-    pub async fn check(&self, rule_id: &str, payload: &[u8]) -> PythonOutcome {
-        if rule_id.is_empty()
-            || rule_id.contains(['/', '\\', '\0'])
-            || rule_id == "."
-            || rule_id == ".."
-        {
+    pub async fn check(&self, request:&CheckRequest) -> PythonOutcome {
+        let rule_id=&request.metadata.rule_id;
+        if !valid_id(rule_id) {
             return PythonOutcome::Unknown("invalid_rule_id");
         }
         let script = self.program_path(rule_id);
         if !script.is_file() {
             return PythonOutcome::Unknown("no_program");
         }
-        // The checker state directory is per rule: persistent files the
-        // program writes stay inside the private root. The sandbox bind
-        // requires it to exist.
-        let state = self.config.program_root.join(rule_id);
-        use std::os::unix::fs::DirBuilderExt as _;
-        if let Err(_error) = std::fs::DirBuilder::new().mode(0o700).create(&state) {
-            // Already-existing is fine; anything else fails the bind below
-            // into a typed unknown.
-            if !state.is_dir() {
-                return PythonOutcome::Unknown("state_dir");
-            }
-        }
         let options = SpawnOptions {
-            script,
-            state,
+            program_root:self.config.program_root.clone(),
             runtime: Runtime::Python,
         };
         // Round-robin across the bounded pool: the first worker whose slot is
@@ -141,13 +131,14 @@ impl PythonPool {
             match worker
                 .decide(
                     &options,
-                    payload,
+                    request,
                     Duration::from_millis(self.config.deadline_ms),
                 )
                 .await
             {
-                Ok(true) => return PythonOutcome::Match,
-                Ok(false) => return PythonOutcome::NoMatch,
+                Ok(Decision::Match) => return PythonOutcome::Match,
+                Ok(Decision::NoMatch) => return PythonOutcome::NoMatch,
+                Ok(Decision::Failure(reason)) => return PythonOutcome::Unknown(failure_code(&reason)),
                 Err(SupervisorError::Busy) => continue,
                 Err(SupervisorError::Oversize) => return PythonOutcome::Unknown("oversize"),
                 Err(SupervisorError::Restarting) => continue,
@@ -163,6 +154,11 @@ impl PythonPool {
     pub fn has_program(&self, rule_id: &str) -> bool {
         self.program_path(rule_id).is_file()
     }
+}
+
+// Keep untrusted replies out of metric labels and operator-facing errors.
+pub fn failure_code(reason:&str)->&'static str{
+    ["no_handler","duplicate_handler","bad_signature","bad_return","no_program","syntax_error","oversize","invalid_rule_id"].into_iter().find(|r|*r==reason).unwrap_or("worker_error")
 }
 
 /// A pool handle plus the runtime handle needed to run its async `check`
@@ -183,9 +179,9 @@ impl PythonChecker {
     /// Run one check to completion, bounded by the pool's per-check deadline.
     /// A missing runtime handle means the pool cannot be reached for blocking
     /// calls at all — a typed `Unknown("no_pool")`, never a silent skip.
-    pub fn check_blocking(&self, rule_id: &str, payload: &[u8]) -> PythonOutcome {
+    pub fn check_blocking(&self, request:&CheckRequest) -> PythonOutcome {
         match &self.handle {
-            Some(handle) => handle.block_on(self.pool.check(rule_id, payload)),
+            Some(handle) => handle.block_on(self.pool.check(request)),
             None => PythonOutcome::Unknown("no_pool"),
         }
     }
@@ -212,6 +208,27 @@ pub fn prepare_program_root(root: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn raw(id:&str,data:&[u8])->CheckRequest{
+        CheckRequest{metadata:Metadata{rule_id:id.into(),kind:"raw".into(),direction:Some("server_to_client".into()),transport:Some("udp".into()),truncated:false},payload:data.to_vec()}
+    }
+
+    #[tokio::test]
+    async fn pool_forwards_metadata_and_selects_each_rule_independently(){
+        if !Path::new("/usr/bin/bwrap").is_file(){return}
+        let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        prepare_program_root(&root).unwrap();
+        let pool=pool(&root);
+        std::fs::write(root.join("a.py"),"def raw_filter(p): return 'drop' if p.is_input is False and p.transport == 'udp' and p.truncated else 'accept'").unwrap();
+        std::fs::write(root.join("b.py"),"def raw_filter(p): return 'accept'").unwrap();
+        std::fs::write(root.join("c.py"),"def check(p): return True").unwrap();
+        let mut a=raw("a",b"");
+        a.metadata.truncated=true;
+        assert_eq!(pool.check(&a).await,PythonOutcome::Match);
+        assert_eq!(pool.check(&raw("b",b"")).await,PythonOutcome::NoMatch);
+        assert_eq!(pool.check(&raw("c",b"")).await,PythonOutcome::Unknown("no_handler"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn pool(root: &Path) -> PythonPool {
         PythonPool::new(PythonPoolConfig {
             program_root: root.to_path_buf(),
@@ -226,7 +243,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let pool = pool(&root);
         assert_eq!(
-            pool.check("absent-rule", b"x").await,
+            pool.check(&raw("absent-rule", b"x")).await,
             PythonOutcome::Unknown("no_program")
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -242,17 +259,17 @@ mod tests {
         prepare_program_root(&root).unwrap();
         std::fs::write(
             root.join("flag-rule.py"),
-            "def check(request):\n    return b'FLAGAB12CD99' in request\n",
+            "def raw_filter(p): return 'drop' if b'FLAGAB12CD99' in p.data else 'accept'",
         )
         .unwrap();
         let pool = pool(&root);
         assert!(pool.has_program("flag-rule"));
         assert_eq!(
-            pool.check("flag-rule", b"prefix FLAGAB12CD99 suffix").await,
+            pool.check(&raw("flag-rule", b"prefix FLAGAB12CD99 suffix")).await,
             PythonOutcome::Match
         );
         assert_eq!(
-            pool.check("flag-rule", b"nothing here").await,
+            pool.check(&raw("flag-rule", b"nothing here")).await,
             PythonOutcome::NoMatch
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -268,7 +285,7 @@ mod tests {
         prepare_program_root(&root).unwrap();
         std::fs::write(
             root.join("slow-rule.py"),
-            "import time\ndef check(request):\n    time.sleep(2)\n    return True\n",
+            "import time\ndef raw_filter(p):\n    time.sleep(2)\n    return 'drop'\n",
         )
         .unwrap();
         let pool = PythonPool::new(PythonPoolConfig {
@@ -277,7 +294,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            pool.check("slow-rule", b"x").await,
+            pool.check(&raw("slow-rule", b"x")).await,
             PythonOutcome::Unknown("timeout")
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -306,7 +323,7 @@ mod tests {
         // a missing handle means the pool is unreachable for blocking calls,
         // which is a typed unknown, not a silent skip.
         assert_eq!(
-            checker.check_blocking("absent-rule", b"x"),
+            checker.check_blocking(&raw("absent-rule", b"x")),
             PythonOutcome::Unknown("no_pool")
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -322,7 +339,7 @@ mod tests {
         prepare_program_root(&root).unwrap();
         std::fs::write(
             root.join("flag-rule.py"),
-            "def check(request):\n    return b'FLAGAB12CD99' in request\n",
+            "def raw_filter(p): return 'drop' if b'FLAGAB12CD99' in p.data else 'accept'",
         )
         .unwrap();
         // Production shape: the guard runs a multi-thread runtime for the
@@ -355,9 +372,9 @@ mod tests {
         // The inline worker is a plain std thread; mirror that here.
         let results = std::thread::spawn(move || {
             [
-                checker.check_blocking("flag-rule", b"prefix FLAGAB12CD99 suffix"),
-                checker.check_blocking("flag-rule", b"nothing here"),
-                checker.check_blocking("absent-rule", b"x"),
+                checker.check_blocking(&raw("flag-rule", b"prefix FLAGAB12CD99 suffix")),
+                checker.check_blocking(&raw("flag-rule", b"nothing here")),
+                checker.check_blocking(&raw("absent-rule", b"x")),
             ]
         })
         .join()

@@ -370,7 +370,7 @@ impl InlineEngine {
         let checker = self.rules.as_ref().and_then(|rules| rules.python_checker());
         for rule_id in rule_ids {
             let outcome = match checker.as_ref() {
-                Some(checker) => checker.check_blocking(rule_id, payload),
+                Some(checker) => checker.check_blocking(&crate::inspection::python::raw_request(rule_id, payload)),
                 None => crate::inspection::python::PythonOutcome::Unknown("no_pool"),
             };
             match outcome {
