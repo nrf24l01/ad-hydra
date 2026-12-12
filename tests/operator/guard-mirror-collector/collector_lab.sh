@@ -442,11 +442,11 @@ collector_core_serve_argv() {
   local port="$7" operations="$8"
   api_port_valid "$port" || return 1
   if [ -n "$operations" ]; then
-    printf '%s\0' "$core" --socket "$socket" --guard-socket "$guard_socket" \
+    printf '%s\0' "$core" --guard-socket "$guard_socket" \
       --database "$database" --key "$key" serve --snapshot "$snapshot" \
       --operations "$operations" --listen "127.0.0.1:$port" --origin "https://localhost:$port"
   else
-    printf '%s\0' "$core" --socket "$socket" --guard-socket "$guard_socket" \
+    printf '%s\0' "$core" --guard-socket "$guard_socket" \
       --database "$database" --key "$key" serve --snapshot "$snapshot" \
       --listen "127.0.0.1:$port" --origin "https://localhost:$port"
   fi

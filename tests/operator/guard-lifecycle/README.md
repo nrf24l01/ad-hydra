@@ -71,15 +71,11 @@ has its own status file, its own required-gate table and its own acceptance.
 
 ## 1. Cases (one per invocation; TCP only; no `all`)
 
-**Delivery scope: Core + Guard/eBPF only.** Proxy is deprecated for this delivery.
-This stage builds, deploys and starts **no Proxy** and requires **no Proxy
-artifact**. It does, however, preserve any **existing production Proxy process**:
-the host-hygiene gate and the baseline snapshot observe `hydra-proxy` alongside
-`hydra-core`/`hydra-guard` and never signal it. Core's `--socket` argument (its
-Proxy control-plane UDS) is pointed at a lab-only path
-(`$LAB_ROOT/run/core-proxy-plane.sock`) so Core never contacts a production
-socket; that argument is not a Proxy test, deployment or build requirement, and
-the Guard path is independent of it.
+**Delivery scope: Core + Guard only.** The proxy plane was removed product-wide
+(2026-12-12). This stage builds, deploys and starts no proxy and requires no
+proxy artifact: the host-hygiene gate and the baseline snapshot observe
+`hydra-core`/`hydra-guard` and never signal them. Core has no removed-plane
+socket argument any more; the lab is self-contained.
 
 | Case | What it proves | Build requirement |
 |---|---|---|
@@ -339,7 +335,7 @@ scope, for example:
 
 ```sh
 {
-  pgrep -a -x hydra-core; pgrep -a -x hydra-proxy; pgrep -a -x hydra-guard
+  pgrep -a -x hydra-core; pgrep -a -x hydra-guard
   ss -H -ltnup
   bpftool prog show; bpftool link show; bpftool net show
   tc qdisc show
@@ -347,11 +343,9 @@ scope, for example:
 } | sha256sum
 ```
 
-The `hydra-proxy` term is there **only** to prove an existing production Proxy
-process is untouched; this stage never starts, stops or claims delivery support
-for Proxy. Run the command immediately before and after the lifecycle case and
-pass the two digests. The harness never fabricates this evidence and never calls
-it PASS by default.
+The removed proxy process is no longer part of any baseline: the single
+production data plane is `hydra-guard`, and the lab owns both of its own
+process copies.
 
 ---
 

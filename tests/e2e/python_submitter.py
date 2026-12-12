@@ -18,7 +18,16 @@ import unittest
 import urllib.error
 import urllib.request
 import zstandard
-from relay import BIN, port
+import socket
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = ROOT / 'target' / os.environ.get('HYDRA_BUILD_PROFILE', 'debug')
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
 
 class PythonSubmitter(unittest.TestCase):
@@ -37,14 +46,8 @@ class PythonSubmitter(unittest.TestCase):
                 'flag_pattern': 'OPERATOR_ONLY_[A-Z]+',
             }))
             operations.chmod(0o600)
-            proxy_config = root / 'proxy.json'
-            proxy_config.write_text(json.dumps({
-                'socket': str(root / 'proxy.sock'), 'state_file': str(root / 'snapshot.json'),
-                'snapshot': {'revision': 1, 'services': []},
-            }))
-            proxy_config.chmod(0o600)
             base = [str(BIN / 'hydra-core'), '--database', str(root / 'db'),
-                    '--key', str(root / 'key'), '--socket', str(root / 'proxy.sock')]
+                    '--key', str(root / 'key')]
             subprocess.run(base + ['create', 'user', 'submitter-test', 'temporary-submitter-password'],
                            check=True, capture_output=True, timeout=10)
             token = None
@@ -146,8 +149,6 @@ class PythonSubmitter(unittest.TestCase):
                            'print("ERR", *sys.argv[1:], file=sys.stderr)\n')
             bad_source = good_source + 'sys.exit(7)\n'
             try:
-                proxy = subprocess.Popen([str(BIN / 'hydra-proxy'), '--config', str(proxy_config)], stdout=log, stderr=log)
-                processes.append(proxy)
                 core = start_core()
                 ready(core)
                 view = configure(False, good_source)

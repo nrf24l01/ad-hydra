@@ -240,7 +240,7 @@ startup-complete log `core management API ready` is emitted at `:304` — after
 background task spawns. `sat_start_core` now also waits, bounded (20 s), for that
 source-verified marker (`sat_wait_core_startup_complete`), so "port listening"
 is no longer treated as "Core finished starting". There is **no** unauthenticated
-readiness endpoint: `/api/v1/system/proxy` (`api/mod.rs:187`) and
+readiness endpoint: `/api/v1/system/guard` and
 `/api/v1/system/guard` (`:258`) both require a Bearer token, and no user exists
 before the bootstrap, so an endpoint cannot be the pre-bootstrap signal. The only
 true "DB quiescent" check is acquiring the write lock; that is deliberately not

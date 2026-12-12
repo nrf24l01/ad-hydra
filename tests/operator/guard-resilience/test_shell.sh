@@ -348,18 +348,14 @@ done
 # aborted-before-finalize postflight semantics.
 #
 # Readiness source evidence (apps/hydra-core/src/app.rs):
-#   :235  control.seed_snapshot(snapshot)        <- startup seeding
-#   :247  TcpListener::bind(listen)              <- what `ss` sees today
-#   :268  proxy::spawn_capture_consumer          <- background writer starts
-#   :285  guard_client::spawn_capture_consumer
-#   :304  tracing::info!("core management API ready")
-#   :317  diagnostics.resume_favorites           <- periodic writer starts
-#   :353  axum_server::from_tcp(listener)        <- server actually serves
-# The port is listening at :247, i.e. before the :304 startup-complete log, so
-# port-listening alone is not "Core finished starting". `/api/v1/system/proxy`
-# (api/mod.rs:187) and `/api/v1/system/guard` (:258) both require a Bearer token,
-# so no unauthenticated readiness endpoint exists, and we cannot authenticate
-# before the admin user exists.
+# Startup order (apps/hydra-core/src/app.rs; line numbers drift): optional
+# snapshot seeding, the listener bind (what `ss` sees), the Guard reconcile and
+# its durable capture consumer, the "core management API ready" log, then the
+# axum server actually serving. The port is listening before the
+# startup-complete log, so port-listening alone is not "Core finished starting".
+# `/api/v1/system/guard` requires a Bearer token, so no unauthenticated
+# readiness endpoint exists, and we cannot authenticate before the admin user
+# exists.
 # ---------------------------------------------------------------------------
 expect_eq "$(sat_core_startup_marker)" "core management API ready" \
   "D5: the readiness marker is the source-verified startup-complete log line"
@@ -370,7 +366,7 @@ printf '%s\n' \
   '{"timestamp":"t","level":"INFO","fields":{"message":"core management API ready","listen":"127.0.0.1:31029"}}' \
   > "$d5_ready_log"
 printf '%s\n' \
-  '{"timestamp":"t","level":"WARN","fields":{"message":"proxy disconnected; retrying","error":"connect to Proxy UDS"}}' \
+  '{"timestamp":"t","level":"WARN","fields":{"message":"guard disconnected; retrying","error":"connect to data-plane UDS"}}' \
   > "$d5_partial_log"
 : > "$tmp/d5-core-empty.log"
 if sat_core_startup_complete "$d5_ready_log"; then

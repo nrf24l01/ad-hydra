@@ -353,7 +353,7 @@ sys.path.insert(0, sys.argv[1])
 import uid_config
 argv = uid_config.core_launch_argv(
     "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
-    socket="/lab/run/proxy.sock", guard_socket="/lab/run/guard.sock",
+    socket="/lab/run/guard-plane.sock", guard_socket="/lab/run/guard.sock",
     database="/lab/core/core.sqlite3", key="/lab/core/jwt.pem",
     snapshot="/lab/core/snapshot.json", listen="127.0.0.1:28080",
     origin="https://localhost:28080")
@@ -380,7 +380,7 @@ sys.path.insert(0, sys.argv[1])
 import uid_config
 print(" ".join(uid_config.core_launch_argv(
     "/lab/bin/hydra-core", lab_root="/run/hydra-guard-uid-aaaaaaaa",
-    socket="/lab/run/proxy.sock",
+    socket="/lab/run/guard-plane.sock",
     guard_socket="/lab/run/guard.sock", database="/lab/core/core.sqlite3",
     key="/lab/core/jwt.pem", snapshot="/lab/core/snapshot.json",
     listen="127.0.0.1:28080", origin="https://localhost:28080",

@@ -10,7 +10,15 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from relay import BIN, port
+import socket
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = ROOT / 'target' / os.environ.get('HYDRA_BUILD_PROFILE', 'debug')
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
 
 class FlagControls(unittest.TestCase):
@@ -24,12 +32,11 @@ class FlagControls(unittest.TestCase):
             operations = root / 'operations.json'
             operations.write_text(json.dumps({'host_runtime':{'uv':uv,'work_dir':str(root/'runtime')},'flag_pattern':r'FLAG\{[^}]+\}'}))
             operations.chmod(0o600)
-            (root/'proxy.json').write_text(json.dumps({'socket':str(root/'proxy.sock'),'state_file':str(root/'snapshot.json')}))
-            args=[str(BIN/'hydra-core'),'--database',str(root/'db'),'--key',str(root/'key'),'--socket',str(root/'proxy.sock')]
+            args=[str(BIN/'hydra-core'),'--database',str(root/'db'),'--key',str(root/'key')]
             subprocess.run(args+['create','user','test-user','local-test-password'],check=True,capture_output=True)
             # Seed an old defensive entry before Flags opens/migrates the database.
             with sqlite3.connect(root/'db') as db:
-                db.execute("INSERT INTO flags VALUES('old-own','digest-own','own_exposed','FLAG{own}',NULL,NULL,'proxy',0)")
+                db.execute("INSERT INTO flags VALUES('old-own','digest-own','own_exposed','FLAG{own}',NULL,NULL,'guard',0)")
                 db.execute("INSERT INTO flag_events(event_id,flag_id,flow_id,service_id) VALUES('old-detection','old-own','flow','docs')")
             log=open(root/'process.log','w+')
             processes=[]
@@ -53,7 +60,6 @@ class FlagControls(unittest.TestCase):
                     time.sleep(.1)
                 self.fail('condition timed out: '+str(result))
             try:
-                processes.append(subprocess.Popen([str(BIN/'hydra-proxy'),'--config',str(root/'proxy.json')],stdout=log,stderr=log))
                 processes.append(subprocess.Popen(args+['serve','--listen','127.0.0.1:'+address,'--origin',origin,'--operations',str(operations)],stdout=log,stderr=log))
                 for _ in range(150):
                     try:

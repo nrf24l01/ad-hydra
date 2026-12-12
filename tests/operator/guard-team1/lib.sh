@@ -426,7 +426,7 @@ capture_snapshot() {
   # that could contain a credential.
   : > "$dir/pids.txt"
   local name pid
-  for name in hydra-core hydra-proxy hydra-guard; do
+  for name in hydra-core hydra-guard; do
     pgrep -x "$name" 2>/dev/null | while read -r pid; do
       [ -n "$pid" ] || continue
       printf '%s pid=%s start=%s\n' "$name" "$pid" \

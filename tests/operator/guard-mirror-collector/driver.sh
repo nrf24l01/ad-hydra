@@ -335,7 +335,7 @@ start_core() {
   api_port_valid "$API_PORT" || die "API_PORT is not a valid 20000..39999 port"
   local -a argv=()
   mapfile -d '' -t argv < <(collector_core_serve_argv "$CORE_BIN" \
-    "$LAB_ROOT/run/proxy.sock" "$LAB_ROOT/run/guard.sock" \
+    "$LAB_ROOT/run/guard-plane.sock" "$LAB_ROOT/run/guard.sock" \
     "$LAB_ROOT/core/core.sqlite3" "$LAB_ROOT/core/jwt.pem" \
     "$EVIDENCE_ROOT/core/snapshot.json" "$API_PORT" "$operations") \
     || die "cannot build the Core serve argv"

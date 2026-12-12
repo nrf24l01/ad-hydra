@@ -683,7 +683,7 @@ start_guard() {
 }
 
 start_core() {
-  "$CORE_BIN" --socket "$LAB_ROOT/run/proxy.sock" \
+  "$CORE_BIN" \
     --guard-socket "$LAB_ROOT/run/guard.sock" \
     --database "$LAB_ROOT/core/core.sqlite3" \
     --key "$LAB_ROOT/core/jwt.pem" \

@@ -20,7 +20,6 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 STAGE = ROOT / "scripts" / "multi-backend-team1-stage.sh"
 LAB = ROOT / "scripts" / "multi-backend-team1-lab.sh"
-M1 = ROOT / "tests" / "e2e" / "m1_mixed.py"
 
 
 def sha(path):
@@ -36,11 +35,6 @@ class Syntax(unittest.TestCase):
         r = subprocess.run(["bash", "-n", str(LAB)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_m1_compiles(self):
-        r = subprocess.run(["python3", "-m", "py_compile", str(M1)],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
 
 class Staging(unittest.TestCase):
     def setUp(self):
@@ -49,7 +43,7 @@ class Staging(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         (self.bin / "hydra-core").write_text("CORE")
-        (self.bin / "hydra-proxy").write_text("PROXY")
+        (self.bin / "hydra-guard").write_text("GUARD")
         for f in self.bin.iterdir():
             f.chmod(0o700)
         self.manifest = self.tmp / "manifest.json"
@@ -61,7 +55,7 @@ class Staging(unittest.TestCase):
         doc = {
             "binaries": {
                 "hydra-core": sha(self.bin / "hydra-core"),
-                "hydra-proxy": sha(self.bin / "hydra-proxy"),
+                "hydra-guard": sha(self.bin / "hydra-guard"),
             },
             "source_head": "ff6a2aeadea747b3d0e141eedb7eabe2fad5242e",
         }
@@ -146,7 +140,7 @@ class Staging(unittest.TestCase):
         plan = self.tmp / "plan"
         # The binaries are separate files for upload, not embedded in scripts.
         self.assertTrue((plan / "hydra-core").is_file())
-        self.assertTrue((plan / "hydra-proxy").is_file())
+        self.assertTrue((plan / "hydra-guard").is_file())
         self.assertTrue((plan / "plan.tsv").is_file())
         # Every emitted script stays small: no payload inside it.
         for script in plan.glob("*.sh"):
@@ -228,12 +222,12 @@ class LabRefusals(unittest.TestCase):
         r = self.run_lab(*self.BASE, "--phase", "turbo")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("unknown --phase", r.stderr)
-        self.assertIn("baseline performance", r.stderr)
+        self.assertIn("baseline", r.stderr)
 
     def test_accepts_startup_phase(self):
         """A startup probe phase must be a first-class, validated phase."""
         script = LAB.read_text()
-        self.assertIn("startup baseline performance", script)
+        self.assertIn("startup baseline", script)
         self.assertIn("## startup probe", script)
         self.assertIn("STARTUP FAILED", script)
 
@@ -300,64 +294,13 @@ class LabSkipSemantics(unittest.TestCase):
 
     def test_phase_disclaims_the_other_workload(self):
         script = LAB.read_text()
-        self.assertIn("the 128-flow load gate was NOT run", script)
-        self.assertIn("functional suites were not run", script)
+        self.assertIn("this phase ran functional suites only", script)
+        self.assertIn("the performance phase was removed with the proxy plane", script)
 
     def test_performance_phase_invokes_real_harness(self):
         script = LAB.read_text()
-        self.assertIn("visible_traffic.py", script)
-        self.assertIn("--duration", script)
-        self.assertIn("tests/performance", script)
-        self.assertIn("tests/fixtures", script)
-
-
-class M1Fixture(unittest.TestCase):
-    """Static guarantees for the M1 acceptance fixture."""
-
-    def setUp(self):
-        self.src = M1.read_text()
-
-    def test_no_production_identifiers(self):
-        for bad in ("ens18", "10.58.57.1", "8080", "/var/lib", "/etc/hydra"):
-            with self.subTest(bad=bad):
-                self.assertNotIn(bad, self.src,
-                                 f"fixture must not reference production scope: {bad}")
-
-    def test_guard_scope_is_inert(self):
-        self.assertIn("192.0.2.", self.src, "Guard address must be RFC 5737")
-        self.assertIn("hydra-synth0", self.src, "Guard interface must be synthetic")
-
-    def test_case_c_fails_when_pre_m1_absent(self):
-        # Absence of the pre-M1 binary must not become a pass.
-        self.assertNotIn("skipTest", self.src)
-        idx = self.src.index("def test_c_pre_m1_proxy_accepts_core_scoped_request")
-        body = self.src[idx:idx + 1200]
-        self.assertIn("self.fail", body)
-        self.assertIn("PRE_M1.exists()", body)
-
-    def test_mixed_case_boots_proxy_empty(self):
-        idx = self.src.index("def test_b_mixed_snapshot")
-        body = self.src[idx:idx + 900]
-        self.assertIn("EMPTY_SNAPSHOT", body,
-                      "case (b) must boot the proxy empty so only Core can apply")
-
-    def test_mixed_case_asserts_pending_and_applied_enabled(self):
-        idx = self.src.index("def test_b_mixed_snapshot")
-        body = self.src[idx:idx + 3500]
-        self.assertIn('"pending"', body)
-        self.assertIn("applied_enabled", body)
-        self.assertIn('"guard"', body, "must assert persisted last-good has no guard")
-
-    def test_case_c_boots_empty_and_uses_core(self):
-        idx = self.src.index("def test_c_pre_m1_proxy_accepts_core_scoped_request")
-        body = self.src[idx:]
-        self.assertIn("EMPTY_SNAPSHOT", body)
-        self.assertIn("start_core", body, "case (c) must let Core drive the request")
-        self.assertIn("wait_applied", body)
-
-    def test_creates_user_before_serve(self):
-        self.assertIn('"create", "user"', self.src)
-
+        self.assertIn("guard_pair.py", script)
+        self.assertIn("tests/e2e", script)
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

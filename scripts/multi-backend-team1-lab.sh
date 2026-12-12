@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Bounded synthetic runtime lab for team1. Runs ON team1 only.
 #
-# Executes the existing e2e harnesses plus the M1 mixed-backend acceptance test
-# against COPIES of approved binaries, inside one fresh private directory, under
-# a transient cgroup2 scope capped at 2 GiB / 200% CPU.
+# Executes the surviving e2e harnesses against COPIES of approved binaries,
+# inside one fresh private directory, under a transient cgroup2 scope capped
+# at 2 GiB / 200% CPU.
 #
 # Hard guarantees:
-#   * never stops, restarts, replaces or reconfigures hydra-core/hydra-proxy
+#   * never stops, restarts, replaces or reconfigures hydra-core/hydra-guard
 #   * never touches firewall, routing, qdiscs, namespaces or game containers
 #   * never restores the lost production interception (recorded as a finding)
 #   * all listeners are ephemeral loopback ports chosen by the harnesses
@@ -20,9 +20,8 @@
 #   HYDRA_MB_TEAM1_CONFIRM=yes scripts/multi-backend-team1-lab.sh \
 #     --stage-dir /root/hydra-mb-stage-<ts> \
 #     --run-dir   /root/hydra-mb-run-<ts> \
-#     [--pre-m1-proxy /usr/local/bin/hydra-proxy] \
-#     [--suites relay,capture_relay,udp_accounting,utf8_dense_telemetry,m1_mixed] \
-#     [--phase baseline|performance] [--dry-run]
+#     [--suites guard_pair,flags_controls,operations,python_submitter,farm_host] \
+#     [--phase baseline] [--dry-run]
 #
 # Exit: 0 all selected suites passed; 1 a suite failed or was skipped; 2 refused.
 
@@ -31,11 +30,9 @@ set -uo pipefail
 readonly TEAM1_ADDR="10.58.57.1"
 readonly MARKER_NAME=".hydra-mb-lab"
 readonly MARKER_VALUE="hydra-mb-lab-runner"
-readonly ALLOWED_SUITES=(relay capture_relay udp_accounting utf8_dense_telemetry m1_mixed)
-readonly STAGED_FILES=(relay.py utf8_telemetry.py capture_relay.py udp_accounting.py utf8_dense_telemetry.py m1_mixed.py)
-readonly PERF_FILE="visible_traffic.py"
-readonly PERF_FIXTURE="visible_traffic_harness.py"
-readonly ALLOWED_PHASES=(startup baseline performance)
+readonly ALLOWED_SUITES=(guard_pair flags_controls operations python_submitter farm_host)
+readonly STAGED_FILES=(guard_pair.py flags_controls.py operations.py python_submitter.py farm_host.py)
+readonly ALLOWED_PHASES=(startup baseline)
 readonly MEM_MAX="2G"
 readonly CPU_QUOTA="200%"
 readonly SUITE_TIMEOUT=600
@@ -43,7 +40,6 @@ readonly TOTAL_TIMEOUT=3600
 
 STAGE_DIR=""
 RUN_DIR=""
-PRE_M1_PROXY=""
 HARNESS_SRC=""
 SUITES_RAW=""
 PHASE="baseline"
@@ -56,7 +52,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --stage-dir) STAGE_DIR="${2:-}"; shift 2 ;;
     --run-dir) RUN_DIR="${2:-}"; shift 2 ;;
-    --pre-m1-proxy) PRE_M1_PROXY="${2:-}"; shift 2 ;;
     --harness-src) HARNESS_SRC="${2:-}"; shift 2 ;;
     --suites) SUITES_RAW="${2:-}"; shift 2 ;;
     --phase) PHASE="${2:-}"; shift 2 ;;
@@ -130,33 +125,17 @@ stat -fc %T /sys/fs/cgroup 2>/dev/null | grep -qx cgroup2fs || \
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' || \
   die "python3 >= 3.10 required"
 
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   [ -f "$STAGE_DIR/$b" ] || die "staged binary missing: $STAGE_DIR/$b"
   [ -L "$STAGE_DIR/$b" ] && die "refusing symlinked binary: $STAGE_DIR/$b"
 done
 
-if [ -n "$PRE_M1_PROXY" ]; then
-  [ -f "$PRE_M1_PROXY" ] || die "pre-M1 proxy missing: $PRE_M1_PROXY"
-  say "pre-M1 proxy: $PRE_M1_PROXY ($(sha256sum -- "$PRE_M1_PROXY" | cut -d' ' -f1))"
-fi
-
 
 # Phases are mutually exclusive and each runs only its own workload.
-# baseline: the e2e suites. performance: the 128-flow load gate.
+# baseline: the e2e suites. The performance phase is gone with the proxy plane:
+# the load-gate harness measured the proxy's buffered data path.
 if [ "$PHASE" = "performance" ]; then
-  [ -f "$HARNESS_SRC/$PERF_FILE" ] || \
-    die "performance phase needs $HARNESS_SRC/$PERF_FILE"
-  [ -f "$HARNESS_SRC/$PERF_FIXTURE" ] || \
-    die "performance phase needs $HARNESS_SRC/$PERF_FIXTURE"
-fi
-
-# Phases are mutually exclusive and each runs only its own workload.
-# baseline: the e2e suites. performance: the 128-flow load gate.
-if [ "$PHASE" = "performance" ]; then
-  [ -f "$HARNESS_SRC/$PERF_FILE" ] || \
-    die "performance phase needs $HARNESS_SRC/$PERF_FILE"
-  [ -f "$HARNESS_SRC/$PERF_FIXTURE" ] || \
-    die "performance phase needs $HARNESS_SRC/$PERF_FIXTURE"
+  die "the performance phase was removed with the proxy plane (no load-gate harness exists)"
 fi
 
 say "## preflight"
@@ -168,7 +147,7 @@ say "phase:     $PHASE"
 say "suites:    ${SELECTED[*]}"
 say "bounds:    MemoryMax=$MEM_MAX CPUQuota=$CPU_QUOTA (this lab scope only)"
 say "core:      $(sha256sum -- "$STAGE_DIR/hydra-core" | cut -d' ' -f1)"
-say "proxy:     $(sha256sum -- "$STAGE_DIR/hydra-proxy" | cut -d' ' -f1)"
+say "guard:     $(sha256sum -- "$STAGE_DIR/hydra-guard" | cut -d' ' -f1)"
 say "mem-avail: $(awk '/MemAvailable/{print int($2/1024)" MiB"}' /proc/meminfo)"
 say "free:      $(df -hP "$(dirname "$RUN_DIR")" | awk 'NR==2{print $4" on "$6}')"
 
@@ -178,12 +157,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   say "would create $RUN_DIR/{lab,tests/e2e,target/release,logs,artifacts} + marker"
   say "would copy binaries (never symlink) and run under:"
   say "  systemd-run --scope --quiet -p MemoryMax=$MEM_MAX -p CPUQuota=$CPU_QUOTA ..."
-  if [ "$PHASE" = "performance" ]; then
-    say "would run the 128-flow load gate: $PERF_FILE (duration 60s, concurrency sweep)"
-  else
-    say "would run suites: ${SELECTED[*]}"
-    say "NOT RUN in this phase: the 128-flow load gate ($PERF_FILE)"
-  fi
+  say "would run suites: ${SELECTED[*]}"
   exit 0
 fi
 
@@ -241,42 +215,26 @@ printf '%s %s pid=%s\n' "$MARKER_VALUE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" \
   > "$RUN_DIR/$MARKER_NAME"
 
 # Copies, never symlinks; hash-verified; test binaries never replace production.
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   cp -- "$STAGE_DIR/$b" "$RUN_DIR/target/release/$b" || die "copy $b failed"
   chmod 500 -- "$RUN_DIR/target/release/$b"
   [ "$(sha256sum -- "$STAGE_DIR/$b" | cut -d' ' -f1)" = \
     "$(sha256sum -- "$RUN_DIR/target/release/$b" | cut -d' ' -f1)" ] || die "hash mismatch $b"
 done
-# Pre-M1 proxy compatibility copy (read-only source; copy only).
-if [ -n "$PRE_M1_PROXY" ]; then
-  cp -- "$PRE_M1_PROXY" "$RUN_DIR/target/release/hydra-proxy-pre-m1" || die "copy pre-m1 failed"
-  chmod 500 -- "$RUN_DIR/target/release/hydra-proxy-pre-m1"
-  sha256sum -- "$RUN_DIR/target/release/hydra-proxy-pre-m1" > "$RUN_DIR/artifacts/pre-m1-proxy.sha256"
-fi
 for f in "${STAGED_FILES[@]}"; do
   [ -f "$HARNESS_SRC/$f" ] || die "harness source missing: $HARNESS_SRC/$f"
   cp -- "$HARNESS_SRC/$f" "$RUN_DIR/tests/e2e/$f" || die "copy harness $f failed"
 done
 
-# Performance phase stages the load harness where its own parents[2] expects it.
-if [ "$PHASE" = "performance" ]; then
-  mkdir -m 700 -- "$RUN_DIR/tests/performance" "$RUN_DIR/tests/fixtures" || \
-    die "cannot create performance dirs"
-  cp -- "$HARNESS_SRC/$PERF_FILE" "$RUN_DIR/tests/performance/$PERF_FILE" || \
-    die "copy $PERF_FILE failed"
-  cp -- "$HARNESS_SRC/$PERF_FIXTURE" "$RUN_DIR/tests/fixtures/$PERF_FIXTURE" || \
-    die "copy $PERF_FIXTURE failed"
-fi
-
 summary="$RUN_DIR/artifacts/summary.tsv"
 printf 'suite\texit\tseconds\tgate\n' > "$summary"
 gate_of() {
   case "$1" in
-    relay) echo "two-process smoke" ;;
-    capture_relay) echo "capture path" ;;
-    udp_accounting) echo "D5 UDP accounting" ;;
-    utf8_dense_telemetry) echo "UTF-8 telemetry density" ;;
-    m1_mixed) echo "M1 mixed backend acceptance" ;;
+    guard_pair) echo "Core+Guard pair contract" ;;
+    flags_controls) echo "flag controls" ;;
+    operations) echo "operations" ;;
+    python_submitter) echo "python submitter" ;;
+    farm_host) echo "farm host" ;;
     *) echo "unknown" ;;
   esac
 }
@@ -297,7 +255,7 @@ if [ -e "$RUN_DIR/target/debug" ]; then
   die "a target/debug tree exists in the lab; remove it so suites cannot resolve there"
 fi
 [ -x "$RUN_DIR/target/release/hydra-core" ] || die "staged core missing under target/release"
-[ -x "$RUN_DIR/target/release/hydra-proxy" ] || die "staged proxy missing under target/release"
+[ -x "$RUN_DIR/target/release/hydra-guard" ] || die "staged guard missing under target/release"
 
 # --- Startup probe -----------------------------------------------------------
 # Runs BEFORE any gate. A binary that cannot print --help cannot run a suite, and
@@ -360,7 +318,7 @@ if [ "$PHASE" = "startup" ]; then
   say ""
   say "## startup probe (phase=startup, no gate executed)"
   run_startup_probe hydra-core "$RUN_DIR/target/release/hydra-core"
-  run_startup_probe hydra-proxy "$RUN_DIR/target/release/hydra-proxy"
+  run_startup_probe hydra-guard "$RUN_DIR/target/release/hydra-guard"
   say ""
   say "evidence: $RUN_DIR/artifacts/startup-*.txt"
   if [ "$PROBE_FAILED" -ne 0 ]; then
@@ -417,43 +375,24 @@ run_bounded() {
   LAST_LOG="$log"
 }
 
-if [ "$PHASE" = "performance" ]; then
-  say ""
-  say "## performance phase: 128-flow load gate (sequential, bounded)"
+say ""
+say "## baseline phase: functional suites (sequential, bounded)"
+for s in "${SELECTED[@]}"; do
   now=$(date +%s); remaining=$(( deadline - now ))
-  [ "$remaining" -ge 60 ] || die "not enough total budget for the load gate"
+  if [ "$remaining" -lt 30 ]; then
+    printf '%s\tskipped\t0\t%s\n' "$s" "$(gate_of "$s")" >> "$summary"
+    say "  SKIP    $s (total budget exhausted)"
+    SKIPPED=$((SKIPPED+1)); continue
+  fi
   limit=$SUITE_TIMEOUT; [ "$remaining" -lt "$limit" ] && limit=$remaining
-  # The harness enforces its own RLIMIT_AS/affinity; the scope bounds it again.
-  run_bounded "visible_traffic" "$limit" \
-    "python3 '$RUN_DIR/tests/performance/$PERF_FILE' --duration 60 --output '$RUN_DIR/artifacts/visible_traffic.json'"
-  record "visible_traffic" "$LAST_RC" "$LAST_ELAPSED" "128-flow load gate" "$LAST_LOG"
-  cp -f -- "$RUN_DIR/artifacts/visible_traffic.json" \
-        "$RUN_DIR/artifacts/visible_traffic.raw.json" 2>/dev/null || true
-else
-  say ""
-  say "## baseline phase: functional suites (sequential, bounded)"
-  for s in "${SELECTED[@]}"; do
-    now=$(date +%s); remaining=$(( deadline - now ))
-    if [ "$remaining" -lt 30 ]; then
-      printf '%s\tskipped\t0\t%s\n' "$s" "$(gate_of "$s")" >> "$summary"
-      say "  SKIP    $s (total budget exhausted)"
-      SKIPPED=$((SKIPPED+1)); continue
-    fi
-    limit=$SUITE_TIMEOUT; [ "$remaining" -lt "$limit" ] && limit=$remaining
-    run_bounded "$s" "$limit" "python3 '$RUN_DIR/tests/e2e/$s.py'"
-    record "$s" "$LAST_RC" "$LAST_ELAPSED" "$(gate_of "$s")" "$LAST_LOG"
-  done
-fi
+  run_bounded "$s" "$limit" "python3 '$RUN_DIR/tests/e2e/$s.py'"
+  record "$s" "$LAST_RC" "$LAST_ELAPSED" "$(gate_of "$s")" "$LAST_LOG"
+done
 
 say ""
 say "## summary: $summary"
 say "logs: $RUN_DIR/logs (0700, never printed)"
-if [ "$PHASE" = "performance" ]; then
-  say "this phase ran the 128-flow load gate only; functional suites were not run"
-else
-  say "this phase ran functional suites only; the 128-flow load gate was NOT run"
-  say "run it separately with --phase performance and the load harness staged"
-fi
+say "this phase ran functional suites only"
 say "no production service, listener, firewall, qdisc or config was modified"
 
 [ "$FAILURES" -eq 0 ] || exit 1

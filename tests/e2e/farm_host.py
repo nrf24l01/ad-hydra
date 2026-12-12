@@ -16,7 +16,16 @@ import unittest
 import zstandard
 import urllib.error
 import urllib.request
-from relay import BIN, port
+import socket
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = ROOT / 'target' / os.environ.get('HYDRA_BUILD_PROFILE', 'debug')
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
 
 class HostFarm(unittest.TestCase):
@@ -32,14 +41,10 @@ class HostFarm(unittest.TestCase):
             ops = root / 'ops.json'
             ops.write_text(json.dumps(config)); ops.chmod(0o600)
             snapshot = {'revision': 1, 'services': []}
-            proxy_config = root / 'proxy.json'
-            proxy_config.write_text(json.dumps({'socket': str(root / 'p.sock'), 'state_file': str(root / 'state.json'), 'snapshot': snapshot}))
-            proxy_config.chmod(0o600)
-            base = [str(BIN / 'hydra-core'), '--database', str(root / 'db'), '--key', str(root / 'key'), '--socket', str(root / 'p.sock')]
+            base = [str(BIN / 'hydra-core'), '--database', str(root / 'db'), '--key', str(root / 'key')]
             subprocess.run(base + ['create', 'user', 'farm-test', 'long-farm-test-password'], check=True, capture_output=True, timeout=10)
             token = None
             log = open(root / 'process.log', 'w+')
-            proxy = subprocess.Popen([str(BIN / 'hydra-proxy'), '--config', str(proxy_config)], stdout=log, stderr=log)
             core = subprocess.Popen(base + ['serve', '--listen', f'127.0.0.1:{address}', '--origin', origin, '--operations', str(ops)], stdout=log, stderr=log)
 
             def api(method, path, value=None, raw=False):
@@ -126,7 +131,7 @@ class HostFarm(unittest.TestCase):
                 self.assertGreaterEqual(deleted, 4)
                 print('PASS: services/teams, direct/all teams, Bash, Python uv+idna pin, binary, live zstd logs, flag provenance, cancel, newest-first, rotation')
             finally:
-                for process in [core, proxy]:
+                for process in [core]:
                     process.terminate()
                     try:
                         process.wait(timeout=8)

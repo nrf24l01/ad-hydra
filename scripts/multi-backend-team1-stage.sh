@@ -88,7 +88,7 @@ PY
 # --- 1. Validate every input before writing anything ------------------------
 total=0
 declare -A HASHES
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   [ -L "$BIN_DIR/$b" ] && die "refusing symlinked binary: $BIN_DIR/$b"
   [ -f "$BIN_DIR/$b" ] || die "missing binary: $BIN_DIR/$b"
   size=$(stat -c '%s' "$BIN_DIR/$b")
@@ -147,13 +147,13 @@ check() {
   echo "OK: \$name \$got"
 }
 check hydra-core "${HASHES[hydra-core]}"
-check hydra-proxy "${HASHES[hydra-proxy]}"
+check hydra-guard "${HASHES[hydra-guard]}"
 cat > "\$REMOTE_DIR/PROVENANCE" <<PROV
 source_head=\$SOURCE_HEAD
 manifest_sha256=\$MANIFEST_SHA
 staged_at=\$(date -u +%Y-%m-%dT%H:%M:%SZ)
 core_sha256=${HASHES[hydra-core]}
-proxy_sha256=${HASHES[hydra-proxy]}
+guard_sha256=${HASHES[hydra-guard]}
 PROV
 chmod 600 -- "\$REMOTE_DIR/PROVENANCE"
 if [ "\$fail" -ne 0 ]; then
@@ -169,11 +169,11 @@ chmod 700 "$OUT_DIR/00-prepare.sh" "$OUT_DIR/99-verify.sh"
 if [ "$MODE" = "sftp" ]; then
   # The operator uploads these directly; no shell command carries content.
   cp -- "$BIN_DIR/hydra-core" "$OUT_DIR/hydra-core"
-  cp -- "$BIN_DIR/hydra-proxy" "$OUT_DIR/hydra-proxy"
-  chmod 600 "$OUT_DIR"/hydra-core "$OUT_DIR"/hydra-proxy
+  cp -- "$BIN_DIR/hydra-guard" "$OUT_DIR/hydra-guard"
+  chmod 600 "$OUT_DIR"/hydra-core "$OUT_DIR"/hydra-guard
   {
     printf 'local\tremote\tsha256\tbytes\n'
-    for b in hydra-core hydra-proxy; do
+    for b in hydra-core hydra-guard; do
       printf '%s\t%s/%s\t%s\t%s\n' \
         "$OUT_DIR/$b" "$REMOTE_DIR" "$b" "${HASHES[$b]}" "$(stat -c '%s' "$OUT_DIR/$b")"
     done
@@ -184,7 +184,7 @@ SFTP delivery plan for $REMOTE_DIR
 
 1. Send 00-prepare.sh, run it as bash. It creates the private dir (mode 0700)
    and refuses if it already exists.
-2. Upload hydra-core and hydra-proxy over SFTP to the paths in plan.tsv
+2. Upload hydra-core and hydra-guard over SFTP to the paths in plan.tsv
    (ssh-mcp ssh_upload_file: localPath from column 1, remotePath from column 2).
 3. Send 99-verify.sh, run it as bash. It re-hashes both files, writes
    PROVENANCE, and removes the directory on any mismatch.
@@ -195,7 +195,7 @@ EOF
   chmod 600 "$OUT_DIR/README.txt"
 else
   # Fallback: numbered append chunks, each well under any exec limit.
-  for b in hydra-core hydra-proxy; do
+  for b in hydra-core hydra-guard; do
     base64 -w "$MAX_CHUNK_BYTES" "$BIN_DIR/$b" | split -b "$MAX_CHUNK_BYTES" -d \
       -a 3 - "$OUT_DIR/$b.chunk."
     n=0
@@ -222,7 +222,7 @@ else
 #!/usr/bin/env bash
 set -uo pipefail
 REMOTE_DIR="$REMOTE_DIR"
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   [ -f "\$REMOTE_DIR/\$b.b64" ] || { echo "MISSING chunks: \$b" >&2; exit 2; }
   base64 -d "\$REMOTE_DIR/\$b.b64" > "\$REMOTE_DIR/\$b" || { echo "DECODE failed: \$b" >&2; exit 2; }
   rm -f -- "\$REMOTE_DIR/\$b.b64"

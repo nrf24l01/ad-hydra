@@ -236,7 +236,7 @@ def test_c7_collector_specific_live_refs(tmp_path: Path) -> None:
     # fixture name/socket.
     core = _spawn([
         sys.executable, "-c", "import time; time.sleep(30)",
-        "hydra-core", "--socket", str(lab / "run" / "proxy.sock"),
+        "hydra-core",
         "--database", str(lab / "core" / "core.sqlite3"),
     ])
     # A collector-shaped child: argv contains collector_fixture.py + the socket.

@@ -365,7 +365,7 @@ class ProductionRuntime:
         return f"{self.lab_root()}/run/guard.sock"
 
     def _core_socket(self) -> str:
-        return f"{self.lab_root()}/run/proxy.sock"
+        return f"{self.lab_root()}/run/guard-plane.sock"
 
     def _db(self) -> str:
         return f"{self.lab_root()}/core/core.sqlite3"

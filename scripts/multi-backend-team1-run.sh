@@ -4,7 +4,7 @@
 # authorized team1 VM only.
 #
 # Reuses tests/e2e/*.py unmodified. Their only workspace assumption is
-# `relay.py`: BIN = <repo>/target/<HYDRA_BUILD_PROFILE>. Copying the harness
+# the harness: BIN = <repo>/target/<HYDRA_BUILD_PROFILE>. Copying it
 # files into <lab>/tests/e2e and placing the binaries at <lab>/target/<profile>
 # satisfies it without editing any test source.
 #
@@ -22,14 +22,14 @@
 # SCOPE OF EVIDENCE
 #   This runs four functional suites: two-process smoke, capture, D5 UDP
 #   accounting and UTF-8 telemetry density. It does NOT run the 128-flow stress
-#   / load gate (`tests/performance/visible_traffic.py`) and says nothing about
+#   / load gate: it never existed for the Guard plane and says nothing about
 #   throughput or latency. Do not record a green run as a performance result.
 #
 # Usage:
 #   HYDRA_MB_TEAM1_CONFIRM=yes scripts/multi-backend-team1-run.sh \
 #     --lab /root/hydra-mb-20261201-a \
 #     --bin-dir /root/hydra-mb-20261201/bin \
-#     [--profile release] [--suites relay,capture_relay] \
+#     [--profile release] [--suites guard_pair,flags_controls] \
 #     [--timeout 600] [--total-timeout 2400] [--dry-run] [--remove-lab]
 #
 # Exit: 0 all selected suites passed; 1 a suite failed or was skipped;
@@ -43,8 +43,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly TEAM1_ADDR="10.58.57.1"
 readonly MARKER_NAME=".hydra-mb-lab"
 readonly MARKER_VALUE="hydra-multi-backend-runner"
-readonly STAGED_FILES=(relay.py utf8_telemetry.py capture_relay.py udp_accounting.py utf8_dense_telemetry.py)
-readonly ALLOWED_SUITES=(relay capture_relay udp_accounting utf8_dense_telemetry)
+# The proxy-pair suites were removed with the plane; the surviving e2e set is
+# the Core+Guard pair smoke plus the Core-only feature suites.
+readonly STAGED_FILES=(guard_pair.py flags_controls.py operations.py python_submitter.py farm_host.py)
+# Names map 1:1 to STAGED_FILES entries without the .py suffix.
+readonly ALLOWED_SUITES=(guard_pair flags_controls operations python_submitter farm_host)
 readonly MIN_MEM_AVAILABLE_KB=$((512 * 1024))
 readonly MIN_FREE_KB=$((2 * 1024 * 1024))
 
@@ -141,7 +144,7 @@ done
 
 # --- 4. Binary preconditions: canonical, regular, not symlinked --------------
 [ -d "$BIN_DIR" ] || die "--bin-dir is not a directory: $BIN_DIR"
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   [ -L "$BIN_DIR/$b" ] && die "refusing symlinked binary (no symlink traversal): $BIN_DIR/$b"
   [ -e "$BIN_DIR/$b" ] || die "missing binary: $BIN_DIR/$b"
   [ -f "$BIN_DIR/$b" ] || die "not a regular file: $BIN_DIR/$b"
@@ -189,14 +192,14 @@ say "python:      $(python3 -V 2>&1)"
 say "mem-avail:   $((mem_avail_kb / 1024)) MiB"
 say "free:        $((free_kb / 1024)) MiB on $LAB_PARENT"
 say "core sha256: $(sha256sum -- "$BIN_DIR/hydra-core" | cut -d' ' -f1)"
-say "proxy sha256:$(sha256sum -- "$BIN_DIR/hydra-proxy" | cut -d' ' -f1)"
+say "guard sha256:$(sha256sum -- "$BIN_DIR/hydra-guard" | cut -d' ' -f1)"
 say "bounds:      ${SUITE_TIMEOUT}s per suite, ${TOTAL_TIMEOUT}s total"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   say ""
   say "## dry run: would create (nothing was created)"
   say "  $LAB/{tests/e2e,target/$PROFILE,tmp,logs,artifacts} + $MARKER_NAME"
-  say "  copy (not symlink) $BIN_DIR/hydra-{core,proxy} -> $LAB/target/$PROFILE/"
+  say "  copy (not symlink) $BIN_DIR/hydra-{core,guard} -> $LAB/target/$PROFILE/"
   say "  copy ${STAGED_FILES[*]}"
   say "## dry run: would run"
   for s in "${SELECTED[@]}"; do
@@ -204,7 +207,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   done
   say ""
   say "NOT RUN by this runner: 128-flow stress / performance gate"
-  say "  (tests/performance/visible_traffic.py); a green run is not a performance result"
+  say "  (no load-gate harness exists for the Guard plane); a green run is not a performance result"
   exit 0
 fi
 
@@ -312,7 +315,7 @@ mkdir -m 700 -- "$LAB/tests" "$LAB/tests/e2e" "$LAB/target" \
   die "cannot create lab subdirectories under $LAB"
 printf '%s %s pid=%s\n' "$MARKER_VALUE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" > "$LAB/$MARKER_NAME"
 
-for b in hydra-core hydra-proxy; do
+for b in hydra-core hydra-guard; do
   cp -- "$BIN_DIR/$b" "$LAB/target/$PROFILE/$b" || die "cannot stage binary $b"
   chmod 500 -- "$LAB/target/$PROFILE/$b"
   [ "$(sha256sum -- "$BIN_DIR/$b" | cut -d' ' -f1)" = \
@@ -328,10 +331,11 @@ summary="$LAB/artifacts/summary.tsv"
 printf 'suite\texit\tseconds\tgate\n' > "$summary"
 gate_of() {
   case "$1" in
-    relay) echo "two-process smoke" ;;
-    capture_relay) echo "capture path" ;;
-    udp_accounting) echo "D5 UDP accounting" ;;
-    utf8_dense_telemetry) echo "UTF-8 telemetry density" ;;
+    guard_pair) echo "Core+Guard pair contract" ;;
+    flags_controls) echo "flag controls" ;;
+    operations) echo "operations" ;;
+    python_submitter) echo "python submitter" ;;
+    farm_host) echo "farm host" ;;
     *) echo "unknown" ;;
   esac
 }
@@ -387,7 +391,7 @@ done
 say ""
 say "## summary: $summary"
 say "logs kept in $LAB/logs (0700, never printed; inspect only on failure)"
-say "NOT RUN: 128-flow stress / performance gate (tests/performance/visible_traffic.py)"
+say "NOT RUN: 128-flow stress / performance gate (no Guard-plane harness exists; removed with the proxy plane)"
 say "no service, listener, firewall, qdisc or config was modified"
 
 [ "$FAILURES" -eq 0 ] || exit 1

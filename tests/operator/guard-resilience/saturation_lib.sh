@@ -957,14 +957,10 @@ sat_start_fixture() {
 # ---------------------------------------------------------------------------
 # Core startup readiness (D5).
 #
-# Source evidence (apps/hydra-core/src/app.rs):
-#   :235  control.seed_snapshot(snapshot)          startup seeding
-#   :247  tokio::net::TcpListener::bind(listen)    the port `ss` sees
-#   :268  proxy::spawn_capture_consumer            background writer starts
-#   :285  guard_client::spawn_capture_consumer
-#   :304  tracing::info!(%listen, "core management API ready")
-#   :317  diagnostics.resume_favorites             periodic writer starts
-#   :353  axum_server::from_tcp(listener)          server actually serves
+# Source evidence (apps/hydra-core/src/app.rs): line numbers drift; the startup
+# sequence is: optional snapshot seeding, the listener bind (the port `ss`
+# sees), the Guard reconcile and its durable capture consumer, the
+# "core management API ready" log, and the axum server actually serving.
 #
 # The port listens at :247, BEFORE the :304 startup-complete log, so
 # `lifecycle_wait_api_ready` (an `ss` check) can return while Core has not yet
@@ -972,7 +968,7 @@ sat_start_fixture() {
 # every module open, `control.seed_snapshot` and the background task spawns, so it
 # is a genuine "Core finished starting" signal.
 #
-# There is NO unauthenticated readiness endpoint: `/api/v1/system/proxy`
+# There is NO unauthenticated readiness endpoint: `/api/v1/system/guard`
 # (api/mod.rs:187) and `/api/v1/system/guard` (:258) both require a Bearer token,
 # and no user exists before this bootstrap, so an endpoint cannot be the
 # pre-bootstrap readiness signal.

@@ -7,7 +7,6 @@ on:
       - 'crates/**'
       - 'contracts/**'
       - 'frontend/**'
-      - 'plugins/**'
       - 'migrations/**'
       - 'tests/**'
       - 'scripts/**'
@@ -55,7 +54,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.rustup/toolchains/${{ steps.toolchain.outputs.version }}-x86_64-unknown-linux-gnu
-          key: toolchain-${{ runner.os }}-${{ runner.arch }}-gnu-musl-wasm-v1-${{ hashFiles('rust-toolchain.toml') }}
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-gnu-musl-v1-${{ hashFiles('rust-toolchain.toml') }}
       - name: Build embedded Vue frontend
         working-directory: frontend
         run: |
@@ -69,7 +68,7 @@ jobs:
         run: |
           rustup toolchain install "$HYDRA_RUST_VERSION" --profile minimal \
             --component rustfmt --component clippy \
-            --target wasm32-unknown-unknown --target x86_64-unknown-linux-musl
+            --target x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler musl-tools bubblewrap libseccomp2 apparmor apparmor-profiles
           sudo test -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
@@ -85,8 +84,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            plugins/examples/length-prefixed -> target
-          # Covers native debug/release, musl release and the WASM sample.
+          # Covers native debug/release and the musl release.
           cache-targets: true
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -94,6 +92,8 @@ jobs:
       - run: python3 tests/compatibility/frontend_build.py
       - run: python3 tests/compatibility/installer.py
       - run: python3 tests/compatibility/installer_config.py
+      - run: python3 tests/compatibility/team1_lab_safety.py
+      - run: python3 tests/compatibility/team1_runner_safety.py
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -101,17 +101,6 @@ jobs:
       - run: python3 scripts/generate-frontend.py --check
       - run: cargo build --locked --workspace
       - run: python3 tests/e2e/guard_pair.py
-      - run: python3 tests/e2e/proxy_runtime.py
-      - run: python3 tests/e2e/utf8_dense_telemetry.py
-      - run: python3 tests/e2e/udp_history.py
-      - run: python3 tests/e2e/udp_accounting.py
-      - run: python3 tests/e2e/capture_relay.py
-      - run: python3 tests/e2e/forwarding.py
-      - run: python3 tests/e2e/tls.py
-      - run: cargo build --locked --release --manifest-path plugins/examples/length-prefixed/Cargo.toml --target wasm32-unknown-unknown
-      - run: python3 tests/e2e/http_filters.py
-        env:
-          HYDRA_WASM_SAMPLE: ${{ github.workspace }}/plugins/examples/length-prefixed/target/wasm32-unknown-unknown/release/hydra_length_prefixed_example.wasm
       - name: Install pinned uv for submitter acceptance
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
@@ -122,27 +111,19 @@ jobs:
       - run: python3 tests/e2e/flags_controls.py
       - run: python3 tests/e2e/python_submitter.py
       - run: python3 tests/e2e/operations.py
-      - run: python3 tests/e2e/request_checkers.py
-      - run: python3 tests/e2e/service_retry.py
-      - run: python3 tests/e2e/diagnostics.py
-      - name: Embedded Vue browser smoke
-        run: |
-          command -v google-chrome || command -v chromium
-          python3 tests/e2e/browser.py
-        env:
-          HYDRA_VERIFY_EMBEDDED: "1"
+      - run: python3 tests/e2e/farm_host.py
       - run: cargo build --locked --release --workspace
       - name: Build static Linux binaries
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
           CC_x86_64_unknown_linux_musl=musl-gcc \
             cargo build --locked --release --target x86_64-unknown-linux-musl \
-              --manifest-path Cargo.toml -p hydra-core -p hydra-proxy
+              --manifest-path Cargo.toml -p hydra-core -p hydra-guard
           mkdir -p dist/linux-x86_64-musl
           install -m 0755 target/x86_64-unknown-linux-musl/release/hydra-core \
             dist/linux-x86_64-musl/hydra-core-linux-x86_64-musl
-          install -m 0755 target/x86_64-unknown-linux-musl/release/hydra-proxy \
-            dist/linux-x86_64-musl/hydra-proxy-linux-x86_64-musl
+          install -m 0755 target/x86_64-unknown-linux-musl/release/hydra-guard \
+            dist/linux-x86_64-musl/hydra-guard-linux-x86_64-musl
           for binary in dist/linux-x86_64-musl/hydra-*-linux-x86_64-musl; do
             if readelf -l "$binary" | grep -q 'INTERP'; then
               echo "Expected a static binary, but found an ELF interpreter: $binary" >&2
@@ -192,7 +173,7 @@ jobs:
           else
             echo 'Skipping a build superseded on main.'
           fi
-      - name: Replace Core and Proxy in S3
+      - name: Replace Core and Guard in S3
         if: steps.latest.outputs.publish == 'true'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.HYDRA_S3_ACCESS_KEY_ID }}

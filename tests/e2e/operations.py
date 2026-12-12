@@ -9,7 +9,16 @@ import tempfile
 import threading
 import time
 import unittest
-from relay import BIN, port
+import socket
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = ROOT / 'target' / os.environ.get('HYDRA_BUILD_PROFILE', 'debug')
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
 class Operations(unittest.TestCase):
     def test_management_fail_closed_and_persistent_checker(self):
@@ -26,7 +35,7 @@ class Operations(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hydra-operations-') as directory:
             tmp=pathlib.Path(directory);ap=port();origin='https://hydra.test';log=open(tmp/'log','w+')
             cfg=tmp/'operations.json';cfg.write_text(json.dumps({'flag_pattern':'FLAG\\{[a-z0-9]{8}\\}','auto_submit_captured':False,'checker':{'kind':'http','address':f'127.0.0.1:{checker.server_port}','host':'localhost','path':'/submit','bearer':None}}));cfg.chmod(0o600)
-            args=[str(BIN/'hydra-core'),'--database',str(tmp/'db'),'--key',str(tmp/'key'),'--socket',str(tmp/'proxy.sock')]
+            args=[str(BIN/'hydra-core'),'--database',str(tmp/'db'),'--key',str(tmp/'key')]
             subprocess.run(args+['create','user','operator','test-password-1234'],check=True,stdout=log,stderr=log,timeout=10)
             processes=[]
             def request(method,path,value=None,token=None,headers=None,raw=False):
@@ -46,8 +55,6 @@ class Operations(unittest.TestCase):
                 log.seek(0);self.fail(log.read())
             def login():return good('POST','/auth/login',{'username':'operator','password':'test-password-1234'})['access_token']
             try:
-                proxy_config=tmp/'proxy.json';proxy_config.write_text(json.dumps({'socket':str(tmp/'proxy.sock'),'state_file':str(tmp/'saved.json'),'snapshot':{'revision':0,'services':[]}}))
-                processes.append(subprocess.Popen([str(BIN/'hydra-proxy'),'--config',str(proxy_config)],stdout=log,stderr=log))
                 p=start();token=login()
                 target={'id':'toy','name':'competition toy','host':'127.0.0.1','port':checker.server_port,'transport':'tcp','enabled':True,'revision':0}
                 self.assertEqual(request('PUT','/farm/targets',dict(target,host='example.org'),token)[0],400)

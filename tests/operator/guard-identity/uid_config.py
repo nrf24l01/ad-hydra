@@ -513,8 +513,6 @@ def core_launch_argv(
     return drop_exec_argv(
         core_bin,
         [
-            "--socket",
-            socket,
             "--guard-socket",
             guard_socket,
             "--database",
@@ -751,7 +749,7 @@ def main(argv: list[str]) -> int:
             out = core_launch_argv(
                 args.binary,
                 lab_root=lab,
-                socket=f"{lab}/run/proxy.sock",
+                socket=f"{lab}/run/guard-plane.sock",
                 guard_socket=f"{lab}/run/guard.sock",
                 database=f"{lab}/core/core.sqlite3",
                 key=f"{lab}/core/jwt.pem",

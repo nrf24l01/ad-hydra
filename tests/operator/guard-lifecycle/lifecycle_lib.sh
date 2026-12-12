@@ -680,11 +680,11 @@ lifecycle_start_guard() {
 
 lifecycle_start_core() {
   local api_port="$1"
-  # Guard-only lab: Core's `--socket` is the Proxy control-plane UDS argument.
+  # Guard-only lab: Core has no removed-plane socket argument any more.
   # It is pointed at a lab-only path so Core can never connect to a production
   # Proxy socket, and no Proxy binary is built, started or required. The Guard
   # data plane uses `--guard-socket` and is independent of it.
-  "$CORE_BIN" --socket "$LAB_ROOT/run/core-proxy-plane.sock" \
+  "$CORE_BIN" \
     --guard-socket "$LAB_ROOT/run/guard.sock" \
     --database "$LAB_ROOT/core/core.sqlite3" \
     --key "$LAB_ROOT/core/jwt.pem" \

@@ -148,7 +148,7 @@ def test_core_serve_argv_numeric() -> None:
         stubs = make_stubs(Path(tmp), 28080)
         snippet = (
             'mapfile -d "" -t CORE_ARGV < <(core_serve_argv /bin/true '
-            '/lab/run/proxy.sock /lab/run/guard.sock /lab/core/db /lab/core/jwt.pem '
+            '/lab/run/guard-plane.sock /lab/run/guard.sock /lab/core/db /lab/core/jwt.pem '
             '/lab/core/snapshot.json 28080)\n'
             'printf "%s\\n" "${CORE_ARGV[@]}"\n'
         )

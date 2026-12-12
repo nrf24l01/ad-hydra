@@ -23,12 +23,12 @@ import zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 SCRIPT=ROOT/'scripts/install-hydra.sh'
 CORE='hydra-core-linux-x86_64-musl'
-PROXY='hydra-proxy-linux-x86_64-musl'
+GUARD='hydra-guard-linux-x86_64-musl'
 
 
 def tar_bundle(extra=None,corrupt=False):
     header=b'\x7fELF\x02\x01'+b'\0'*12+b'\x3e\0'
-    files={CORE:header+b'core archive fixture',PROXY:header+b'proxy archive fixture'}
+    files={CORE:header+b'core archive fixture',GUARD:header+b'guard archive fixture'}
     manifest=''.join(hashlib.sha256(value).hexdigest()+'  '+name+'\n' for name,value in files.items()).encode()
     if corrupt:files[CORE]+=b'corrupted'
     files['SHA256SUMS']=manifest
@@ -184,7 +184,7 @@ class Installer(unittest.TestCase):
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(self.directory/'s3-key'),'-out',str(self.directory/'s3-cert'),'-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1'],check=True,capture_output=True)
         requests=[];key='INSTALLER_FIXTURE_KEY';secret='installer-fixture-secret';region='ru-test-1';commit='a'*40
         header=b'\x7fELF\x02\x01'+b'\0'*12+b'\x3e\0'
-        payloads={'hydra-core':header+b'core over signed HTTPS','hydra-proxy':header+b'proxy over signed HTTPS'}
+        payloads={'hydra-core':header+b'core over signed HTTPS','hydra-guard':header+b'guard over signed HTTPS'}
         prefix='/api%20files' if behavior=='prefix' else ''
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(inner):
@@ -214,7 +214,7 @@ class Installer(unittest.TestCase):
                 inner.send_header('Content-Length',str(65*1024*1024 if behavior=='oversize' else len(payload)))
                 if behavior!='missing-metadata':
                     inner.send_header('X-Amz-Meta-Sha256','0'*64 if behavior=='corrupt' else hashlib.sha256(payload).hexdigest())
-                    inner.send_header('X-Amz-Meta-Commit','b'*40 if behavior=='mixed' and name=='hydra-proxy' else commit)
+                    inner.send_header('X-Amz-Meta-Commit','b'*40 if behavior=='mixed' and name=='hydra-guard' else commit)
                     inner.send_header('X-Amz-Meta-Target','x86_64-unknown-linux-musl')
                 inner.end_headers()
                 try:inner.wfile.write(payload)
@@ -236,7 +236,7 @@ class Installer(unittest.TestCase):
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(len(requests),2)
                 self.assertEqual((target/CORE).read_bytes(),payloads['hydra-core'])
-                self.assertEqual((target/PROXY).read_bytes(),payloads['hydra-proxy'])
+                self.assertEqual((target/GUARD).read_bytes(),payloads['hydra-guard'])
                 self.assertIn('commit='+'a'*40,(target/'BUILD.txt').read_text())
                 self.assertEqual((target/CORE).stat().st_mode&0o777,0o755)
                 for value in ['INSTALLER_FIXTURE_KEY','installer-fixture-secret','temporary-session-token']:

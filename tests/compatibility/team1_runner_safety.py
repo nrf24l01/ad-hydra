@@ -3,7 +3,7 @@
 
 These tests are pure script checks. They never start Hydra, never run an e2e or
 capture fixture, never open a socket and never touch a remote host. The fake
-``hydra-core``/``hydra-proxy`` fixtures deliberately write a sentinel file when
+``hydra-core``/``hydra-guard`` fixtures deliberately write a sentinel file when
 executed, so every test can assert they were *not* launched.
 
 Run:
@@ -44,7 +44,7 @@ class RunnerSafety(unittest.TestCase):
         self.bin_dir = self.tmp / "bin"
         self.bin_dir.mkdir()
         self.sentinel = self.tmp / SENTINEL_NAME
-        for name in ("hydra-core", "hydra-proxy"):
+        for name in ("hydra-core", "hydra-guard"):
             path = self.bin_dir / name
             path.write_text(FAKE_BINARY)
             path.chmod(0o700)
@@ -118,7 +118,7 @@ class RunnerSafety(unittest.TestCase):
     def test_unknown_suite(self):
         self.assert_refused(
             self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                            "--suites", "relay,nope", "--dry-run"),
+                            "--suites", "guard_pair,nope", "--dry-run"),
             "unknown suite")
 
     def test_suite_path_traversal_refused(self):
@@ -226,7 +226,7 @@ class RunnerSafety(unittest.TestCase):
             "symlink")
 
     def test_non_executable_binary_refused(self):
-        (self.bin_dir / "hydra-proxy").chmod(0o600)
+        (self.bin_dir / "hydra-guard").chmod(0o600)
         self.assert_refused(
             self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir), "--dry-run"),
             "not executable")
@@ -362,13 +362,13 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         self.runner = self.repo / "scripts" / "multi-backend-team1-run.sh"
         shutil.copy2(RUNNER, self.runner)
 
-        for name in ("relay.py", "utf8_telemetry.py", "capture_relay.py",
-                     "udp_accounting.py", "utf8_dense_telemetry.py"):
+        for name in ("guard_pair.py", "flags_controls.py", "operations.py",
+                     "python_submitter.py", "farm_host.py"):
             (self.repo / "tests" / "e2e" / name).write_text("raise SystemExit(0)\n")
 
         self.bin_dir = self.tmp / "bin"
         self.bin_dir.mkdir()
-        for name in ("hydra-core", "hydra-proxy"):
+        for name in ("hydra-core", "hydra-guard"):
             path = self.bin_dir / name
             path.write_text(FAKE_BINARY)
             path.chmod(0o700)
@@ -405,12 +405,12 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
 
     def test_successful_run_creates_lab_and_summary(self):
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay")
+                                 "--suites", "guard_pair")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.lab / ".hydra-mb-lab").is_file(), "ownership marker missing")
         summary = (self.lab / "artifacts" / "summary.tsv").read_text()
-        self.assertIn("relay", summary)
-        self.assertIn("two-process smoke", summary)
+        self.assertIn("guard_pair", summary)
+        self.assertIn("Core+Guard pair contract", summary)
         # Binaries are copied, not symlinked, and hash-verified.
         staged = self.lab / "target" / "release" / "hydra-core"
         self.assertTrue(staged.is_file() and not staged.is_symlink())
@@ -418,47 +418,47 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
 
     def test_remove_lab_deletes_only_the_marked_lab(self):
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay", "--remove-lab")
+                                 "--suites", "guard_pair", "--remove-lab")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.lab.exists(), "--remove-lab did not delete the lab")
         self.assertTrue(self.bin_dir.is_dir(), "source bin-dir was removed")
 
     def test_second_run_on_same_lab_refused(self):
         first = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                "--suites", "relay")
+                                "--suites", "guard_pair")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         marker_before = (self.lab / ".hydra-mb-lab").read_text()
         second = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay")
+                                 "--suites", "guard_pair")
         self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
         self.assertIn("already exists", second.stderr)
         self.assertEqual(marker_before, (self.lab / ".hydra-mb-lab").read_text(),
                          "refused run still modified the existing lab")
 
     def test_failing_suite_reports_failure(self):
-        (self.repo / "tests" / "e2e" / "relay.py").write_text("raise SystemExit(7)\n")
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text("raise SystemExit(7)\n")
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay")
+                                 "--suites", "guard_pair")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL", result.stdout)
         self.assertIn("\t7\t", (self.lab / "artifacts" / "summary.tsv").read_text())
 
     def test_logs_are_not_printed(self):
-        (self.repo / "tests" / "e2e" / "relay.py").write_text(
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text(
             "print('CAPTURED-PAYLOAD-MARKER')\nraise SystemExit(0)\n")
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay")
+                                 "--suites", "guard_pair")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("CAPTURED-PAYLOAD-MARKER", result.stdout + result.stderr,
                          "suite output leaked to the transcript")
         self.assertIn("CAPTURED-PAYLOAD-MARKER",
-                      (self.lab / "logs" / "relay.log").read_text())
+                      (self.lab / "logs" / "guard_pair.log").read_text())
 
     def test_gate_token_not_exported_to_suites(self):
-        (self.repo / "tests" / "e2e" / "relay.py").write_text(
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text(
             "import os,sys\nsys.exit(9 if 'HYDRA_MB_TEAM1_CONFIRM' in os.environ else 0)\n")
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay")
+                                 "--suites", "guard_pair")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_stop_group_reaps_grandchild_and_keeps_parent_alive(self):
@@ -470,7 +470,7 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         involved: the only executable is `sleep`.
         """
         child_pid_file = self.lab.parent / "grandchild.pid"
-        (self.repo / "tests" / "e2e" / "relay.py").write_text(
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text(
             "import os, subprocess, sys\n"
             "p = subprocess.Popen(['sleep', '60'])\n"
             f"open({str(child_pid_file)!r}, 'w').write(str(p.pid))\n"
@@ -478,7 +478,7 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         )
         try:
             result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                     "--suites", "relay")
+                                     "--suites", "guard_pair")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(child_pid_file.exists(), "stub suite did not record its child")
             grandchild = int(child_pid_file.read_text().strip())
@@ -515,7 +515,7 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         instead of deleting binaries under it.
         """
         pid_file = self.lab.parent / "orphan.pid"
-        (self.repo / "tests" / "e2e" / "relay.py").write_text(
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text(
             "import subprocess, sys\n"
             f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)',\n"
             f"                      {str(self.lab / 'target')!r}],\n"
@@ -525,7 +525,7 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         )
         try:
             result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                     "--suites", "relay", "--remove-lab")
+                                     "--suites", "guard_pair", "--remove-lab")
             self.assertIn("REFUSING to remove lab", result.stderr,
                           f"lab was removed under a live orphan\n{result.stdout}{result.stderr}")
             self.assertNotEqual(result.returncode, 0, "run must not report success")
@@ -541,12 +541,12 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
 
     def test_lab_preserved_when_orphan_detector_fails(self):
         """Fail closed: a broken detector must not authorize lab removal."""
-        (self.repo / "tests" / "e2e" / "relay.py").write_text("raise SystemExit(0)\n")
+        (self.repo / "tests" / "e2e" / "guard_pair.py").write_text("raise SystemExit(0)\n")
         # A pgrep that reports an inventory failure rather than "no match".
         (self.shim / "pgrep").write_text("#!/bin/sh\nexit 3\n")
         (self.shim / "pgrep").chmod(0o700)
         result = self.run_runner("--lab", str(self.lab), "--bin-dir", str(self.bin_dir),
-                                 "--suites", "relay", "--remove-lab")
+                                 "--suites", "guard_pair", "--remove-lab")
         self.assertIn("ORPHAN-DETECTOR FAILED", result.stderr,
                       f"broken detector was treated as clean\n{result.stdout}{result.stderr}")
         self.assertNotEqual(result.returncode, 0)
@@ -579,7 +579,7 @@ echo '1: eth0    inet 10.58.57.1/24 scope global eth0'
         }
         result = subprocess.run(
             [str(minimal / "bash"), str(RUNNER), "--lab", str(self.lab),
-             "--bin-dir", str(self.bin_dir), "--suites", "relay"],
+             "--bin-dir", str(self.bin_dir), "--suites", "guard_pair"],
             cwd=str(self.tmp), env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

@@ -422,7 +422,7 @@ exit it:
 - removes the lab only with an explicit `--remove-lab` **and** a fully green
   run **and** a marker-owned root.
 
-It never stops, restarts, or reconfigures `hydra-core`, `hydra-proxy`, or
+It never stops, restarts, or reconfigures `hydra-core`,
 `hydra-guard`; never touches host addresses, routes, firewall, qdisc, or the
 production DB; and never restores or changes production interception.
 

@@ -671,7 +671,7 @@ def test_launch_argv() -> None:
               "the verified hop keeps the reviewed Guard config")
 
     core = uc.core_launch_argv(
-        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
         guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
         key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
         listen="127.0.0.1:28080", origin="https://localhost:28080",
@@ -1454,7 +1454,7 @@ def test_exec_shim_cli_contract() -> None:
            "the reviewed root-peer argv carries the uid-0 opt-in")
     for role, argv in (
         ("core", uc.core_launch_argv(
-            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
             guard_socket=f"{LAB}/run/guard.sock",
             database=f"{LAB}/core/core.sqlite3", key=f"{LAB}/core/jwt.pem",
             snapshot=f"{LAB}/core/snapshot.json", listen="127.0.0.1:28080",
@@ -1470,7 +1470,7 @@ def test_exec_shim_cli_contract() -> None:
     # Every dropped role publishes a readiness marker.
     for role, argv in (
         ("core", uc.core_launch_argv(
-            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
             guard_socket=f"{LAB}/run/guard.sock",
             database=f"{LAB}/core/core.sqlite3", key=f"{LAB}/core/jwt.pem",
             snapshot=f"{LAB}/core/snapshot.json", listen="127.0.0.1:28080",
@@ -1501,7 +1501,7 @@ def test_launch_argv_capability_verified() -> None:
         "guard": uc.guard_launch_argv("/lab/bin/hydra-guard",
                                       f"{LAB}/guard/guard.toml", lab_root=LAB),
         "core": uc.core_launch_argv(
-            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+            "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
             guard_socket=f"{LAB}/run/guard.sock",
             database=f"{LAB}/core/core.sqlite3", key=f"{LAB}/core/jwt.pem",
             snapshot=f"{LAB}/core/snapshot.json", listen="127.0.0.1:28080",
@@ -2313,7 +2313,7 @@ def test_binding_requires_artifacts() -> None:
 
 def test_core_argv_group_semantics() -> None:
     core = uc.core_launch_argv(
-        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
         guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
         key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
         listen="127.0.0.1:28080", origin="https://localhost:28080",
@@ -2323,7 +2323,7 @@ def test_core_argv_group_semantics() -> None:
     expect("--clear-groups" not in core,
            "Core argv never passes --clear-groups")
     core_none = uc.core_launch_argv(
-        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/proxy.sock",
+        "/lab/bin/hydra-core", lab_root=LAB, socket=f"{LAB}/run/guard-plane.sock",
         guard_socket=f"{LAB}/run/guard.sock", database=f"{LAB}/core/core.sqlite3",
         key=f"{LAB}/core/jwt.pem", snapshot=f"{LAB}/core/snapshot.json",
         listen="127.0.0.1:28080", origin="https://localhost:28080",

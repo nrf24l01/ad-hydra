@@ -1018,10 +1018,12 @@ allocate_api_port() {
 # Pure: the exact Core serve argv. Refuses an invalid port so an empty port can
 # never reach `--listen`/`--origin`.
 core_serve_argv() {
-  local core="$1" socket="$2" guard_socket="$3" database="$4" key="$5" snapshot="$6"
+  # The second positional is the removed-plane socket path, kept only so callers
+  # do not shift their arguments; Core has no such argument any more.
+  local core="$1" _removed_plane_socket="$2" guard_socket="$3" database="$4" key="$5" snapshot="$6"
   local port="$7"
   api_port_valid "$port" || return 1
-  printf '%s\0' "$core" --socket "$socket" --guard-socket "$guard_socket" \
+  printf '%s\0' "$core" --guard-socket "$guard_socket" \
     --database "$database" --key "$key" serve --snapshot "$snapshot" \
     --listen "127.0.0.1:$port" --origin "https://localhost:$port"
 }
