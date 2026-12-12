@@ -473,7 +473,7 @@ async fn eviction_raises_the_floor_and_watermark_in_the_same_transaction() {
     event.spool_epoch_id = "epoch".into();
     traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 7,
             events: vec![event],
@@ -537,7 +537,7 @@ async fn a_flow_eviction_records_a_bounded_flow_tombstone() {
     event.spool_epoch_id = "epoch".into();
     traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 3,
             events: vec![event],
@@ -627,7 +627,7 @@ async fn a_live_eviction_raises_the_floor_under_the_rows_own_epoch() {
     event.spool_epoch_id = "spool-1".into();
     traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "spool-1".into(),
             through_sequence: 5,
             events: vec![event],
@@ -680,7 +680,7 @@ async fn a_live_eviction_raises_the_floor_under_the_rows_own_epoch() {
     event.spool_epoch_id = "spool-1".into();
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "spool-1".into(),
             through_sequence: 5,
             events: vec![event],
@@ -705,7 +705,7 @@ async fn a_live_eviction_raises_the_floor_under_the_rows_own_epoch() {
     event.spool_epoch_id = "spool-1".into();
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "spool-1".into(),
             through_sequence: 5,
             events: vec![event],
@@ -743,7 +743,7 @@ async fn flow_eviction_removes_its_watermarks_and_the_table_is_capped() {
     event.spool_epoch_id = "epoch".into();
     traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 3,
             events: vec![event],
@@ -827,7 +827,7 @@ async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
     // A genuinely new sequence above the evicted watermark is retained.
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 9,
             events: vec![durable_event(9, "epoch", "reused")],
@@ -847,7 +847,7 @@ async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
     // A replay at or below the watermark in the same epoch is refused.
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 9,
             events: vec![durable_event(4, "epoch", "reused")],
@@ -870,7 +870,7 @@ async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
     event.spool_epoch_id = "epoch-2".into();
     let outcome = traffic
         .commit_durable(crate::modules::traffic::DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch-2".into(),
             through_sequence: 2,
             events: vec![event],

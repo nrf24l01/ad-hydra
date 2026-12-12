@@ -46,56 +46,31 @@ fn guard_service(id: &str) -> Service {
             inspection_mode: Some(InspectionMode::Observe),
             on_unavailable: hydra_domain::UnavailablePolicy::Allow,
         }),
-        forwarding: None,
-        tls: None,
         id: id.into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-    }
-}
-
-fn proxy_service(id: &str) -> Service {
-    Service {
-        backend: Backend::default(),
-        forwarding: None,
-        tls: None,
-        id: id.into(),
-        transport: hydra_domain::Transport::Tcp,
-        listen_address: Some("127.0.0.1:2001".parse().unwrap()),
-        upstream_address: Some("127.0.0.1:2002".parse().unwrap()),
-        protocol_id: "raw".into(),
-        enabled: true,
-        retain_history: true,
-        protection: None,
     }
 }
 
 #[test]
-fn guard_request_carries_only_guard_services_at_the_shared_revision() {
+fn guard_request_carries_guard_services_at_the_shared_revision() {
     let snapshot = ServiceSnapshot {
         revision: 42,
-        services: vec![proxy_service("p1"), guard_service("g1")],
+        services: vec![guard_service("g1")],
     };
     let request = guard_request(&snapshot);
     assert_eq!(request.revision, 42, "the shared revision is preserved");
-    assert_eq!(request.services.len(), 1, "the proxy service is excluded");
+    assert_eq!(request.services.len(), 1);
     assert_eq!(request.services[0].id, "g1");
-    assert!(
-        request.services[0].listen_address.is_empty(),
-        "a guard service has no proxy listener"
-    );
 }
 
 #[test]
 fn guard_request_is_empty_when_no_guard_service_is_configured() {
     let snapshot = ServiceSnapshot {
         revision: 3,
-        services: vec![proxy_service("p1")],
+        services: vec![],
     };
     let request = guard_request(&snapshot);
     assert!(request.services.is_empty());
@@ -230,17 +205,18 @@ async fn source_epochs_are_selected_per_backend() {
     .await
     .unwrap();
     assert_eq!(
-        traffic.capture_epoch_for(BackendKind::Proxy).await.unwrap(),
+        traffic
+            .capture_epoch_for(crate::modules::traffic::CaptureSourceKind::Proxy)
+            .await
+            .unwrap(),
         Some("proxy-epoch".into())
     );
     assert_eq!(
-        traffic.capture_epoch_for(BackendKind::Guard).await.unwrap(),
+        traffic
+            .capture_epoch_for(crate::modules::traffic::CaptureSourceKind::Guard)
+            .await
+            .unwrap(),
         Some("guard-epoch".into())
-    );
-    // The legacy no-argument accessor keeps its proxy meaning.
-    assert_eq!(
-        traffic.capture_epoch().await.unwrap(),
-        Some("proxy-epoch".into())
     );
 }
 

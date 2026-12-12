@@ -135,7 +135,10 @@ mod tests {
         let ready = readiness(&status("e2e", false)).unwrap();
         assert!(ready.ready);
         let source = ready.source.expect("a ready Guard has a source");
-        assert_eq!(source.kind, hydra_domain::BackendKind::Guard);
+        assert_eq!(
+            source.kind,
+            crate::modules::traffic::CaptureSourceKind::Guard
+        );
         assert_eq!(source.as_str(), "guard");
         assert_eq!(source.instance_id, "guard-instance");
 

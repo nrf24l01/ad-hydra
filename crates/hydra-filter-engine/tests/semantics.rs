@@ -3,17 +3,21 @@ use hydra_filter_engine::*;
 use std::collections::BTreeMap;
 fn service() -> Service {
     Service {
-        backend: hydra_domain::Backend::default(),
-        forwarding: None,
+        backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            service_ports: vec![8080],
+            // INLINE: the only surviving mode that evaluates decoded fields and
+            // enforces synchronously; the buffered proxy enforcement these tests
+            // originally exercised is gone.
+            inspection_mode: Some(hydra_domain::InspectionMode::Inline),
+            on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+        }),
         id: "s".into(),
         transport: Transport::Tcp,
-        listen_address: Some("127.0.0.1:1".parse().unwrap()),
-        upstream_address: Some("127.0.0.1:2".parse().unwrap()),
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     }
 }
 fn predicate(op: Comparison, expected: FieldValue) -> Expression {
@@ -91,14 +95,15 @@ fn one_rule_applies_to_each_selected_service_and_validates_every_transport() {
             .is_empty()
     );
     let mut wrong_transport = shared.clone();
-    wrong_transport.action = Action::DropConnection;
+    // A synthetic HTTP block is not enforceable on any surviving backend.
+    wrong_transport.action = Action::Block { http_status: 403 };
     assert!(compile_shared(wrong_transport).is_err());
     shared.additional_service_ids.push("s".into());
     assert!(compile_shared(shared).is_err());
 }
 #[test]
 fn missing_field_stays_unknown_under_not() {
-    let mut r = rule("a", Action::DropConnection);
+    let mut r = rule("a", Action::DropPacket);
     r.expression = Expression::Not {
         not: Box::new(r.expression),
     };
@@ -112,10 +117,10 @@ fn missing_field_stays_unknown_under_not() {
 }
 #[test]
 fn priority_tie_shadow_ttl_and_terminal() {
-    let mut a = rule("a", Action::DropConnection);
+    let mut a = rule("a", Action::DropPacket);
     a.mode = Mode::Shadow;
     let b = rule("b", Action::Allow);
-    let mut c = rule("c", Action::DropConnection);
+    let mut c = rule("c", Action::DropPacket);
     c.expires_at_ms = Some(100);
     let fields = BTreeMap::from([("protocol.x".into(), FieldValue::String("yes".into()))]);
     let result = compile(vec![c, b, a]).unwrap().evaluate(&context(&fields));
@@ -192,7 +197,7 @@ fn http_body_and_packet_size_fields_are_available_to_visual_rules() {
 
 #[test]
 fn streaming_size_evaluation_does_not_run_unrelated_rules_and_respects_allow_priority() {
-    let mut limit = rule("limit", Action::DropConnection);
+    let mut limit = rule("limit", Action::DropPacket);
     limit.expression = Expression::Predicate {
         field: "body.size".into(),
         op: Comparison::Gt,
@@ -206,7 +211,7 @@ fn streaming_size_evaluation_does_not_run_unrelated_rules_and_respects_allow_pri
     let compiled = compile(vec![normal, limit.clone()]).unwrap();
     let result = compiled.evaluate_stream_sizes(&context(&fields));
     assert_eq!(result.hits.len(), 1);
-    assert_eq!(result.action, Some(Action::DropConnection));
+    assert_eq!(result.action, Some(Action::DropPacket));
     let mut allow = rule("allow", Action::Allow);
     allow.priority = 20;
     assert_eq!(
@@ -319,24 +324,23 @@ fn rule_node_limits_and_bad_regex_reject_snapshot() {
     assert!(compile(vec![r]).is_err());
 }
 #[test]
-fn http_block_only_when_caller_guarantees_buffered_http() {
+fn http_block_is_refused_because_no_surviving_backend_synthesizes_a_response() {
+    // The buffered proxy was the only executor of `Block { http_status }`. The
+    // action stays in the schema (stored rows may reference it) but every
+    // surviving backend refuses it at compile time.
     let mut service = service();
     service.protocol_id = "http".into();
-    let snapshot = CompiledSnapshot::compile(
+    let error = CompiledSnapshot::compile(
         RuleSnapshot {
             revision: 1,
             rules: vec![rule("a", Action::Block { http_status: 403 })],
         },
         &[service],
     )
-    .unwrap();
-    let fields = BTreeMap::from([("protocol.x".into(), FieldValue::String("yes".into()))]);
-    assert!(snapshot.evaluate(&context(&fields)).hits.is_empty());
-    let mut c = context(&fields);
-    c.safe_http = true;
-    assert_eq!(
-        snapshot.evaluate(&c).action,
-        Some(Action::Block { http_status: 403 })
+    .expect_err("synthetic http status is not offered by the guard");
+    assert!(
+        error.0.contains("synthetic_http_status"),
+        "unhelpful error: {error}"
     );
 }
 #[test]
@@ -384,7 +388,7 @@ fn decoder_fields_compile_and_match_only_when_present() {
         "payload",
         "custom_field",
     ] {
-        let mut r = rule("a", Action::DropConnection);
+        let mut r = rule("a", Action::DropPacket);
         r.expression = Expression::Predicate {
             field: field.into(),
             op: Comparison::Eq,
@@ -468,7 +472,7 @@ fn bounded_rate_windows_separate_keys_and_missing_fields() {
         key: "network.src_ip".into(),
         requests: 2,
         window_ms: 1000,
-        on_exceed: Box::new(Action::DropConnection),
+        on_exceed: Box::new(Action::DropPacket),
     };
     let snapshot = compile(vec![rule("rate", action)]).unwrap();
     let mut fields = BTreeMap::from([
@@ -483,7 +487,7 @@ fn bounded_rate_windows_separate_keys_and_missing_fields() {
     assert!(!first.hits[0].blocked);
     assert!(snapshot.evaluate(&context(&fields)).action.is_none());
     let exceeded = snapshot.evaluate(&context(&fields));
-    assert_eq!(exceeded.action, Some(Action::DropConnection));
+    assert_eq!(exceeded.action, Some(Action::DropPacket));
     assert!(exceeded.hits[0].blocked);
     fields.insert(
         "network.src_ip".into(),
@@ -504,7 +508,7 @@ fn bounded_rate_windows_separate_keys_and_missing_fields() {
 #[test]
 fn condition_direction_scope_stays_nonmatching_on_other_side_even_under_negation() {
     let scoped:Expression=serde_json::from_value(serde_json::json!({"direction":"client_to_server","scoped":{"field":"protocol.x","op":"eq","value":{"type":"string","value":"yes"}}})).unwrap();
-    let mut r = rule("scoped", Action::DropConnection);
+    let mut r = rule("scoped", Action::DropPacket);
     r.expression = Expression::Not {
         not: Box::new(scoped),
     };
@@ -531,7 +535,7 @@ fn condition_direction_scopes_support_mixed_or_and_do_not_correlate_opposite_sid
         serde_json::from_value::<Expression>(serde_json::json!({"direction":side,"scoped":{"field":"protocol.x","op":"eq","value":{"type":"string","value":value}}})).unwrap()
     };
     for (all, expected) in [(false, 1), (true, 0)] {
-        let mut r = rule("scoped", Action::DropConnection);
+        let mut r = rule("scoped", Action::DropPacket);
         let children = vec![
             make("client_to_server", "request"),
             make("server_to_client", "reply"),
@@ -559,7 +563,7 @@ fn condition_direction_scopes_support_mixed_or_and_do_not_correlate_opposite_sid
 /// must still match on the window instead of silently becoming Unknown.
 #[test]
 fn live_rules_match_fields_larger_than_the_rule_input_cap() {
-    let mut r = rule("large", Action::DropConnection);
+    let mut r = rule("large", Action::DropPacket);
     r.expression = predicate(Comparison::Contains, FieldValue::Bytes(vec![0xde, 0xad]));
     let compiled = compile(vec![r]).unwrap();
     // 17_407 is the largest TCP raw window (16 KiB read plus the 1023-byte tail).
@@ -574,7 +578,7 @@ fn live_rules_match_fields_larger_than_the_rule_input_cap() {
             "size {size}"
         );
     }
-    let mut text = rule("large-text", Action::DropConnection);
+    let mut text = rule("large-text", Action::DropPacket);
     text.expression = predicate(Comparison::Contains, FieldValue::String("cmd=".into()));
     let compiled = compile(vec![text]).unwrap();
     let fields = BTreeMap::from([(
@@ -586,7 +590,7 @@ fn live_rules_match_fields_larger_than_the_rule_input_cap() {
 
 #[test]
 fn stream_text_pattern_blocks_http_profile_payloads() {
-    let mut pattern = rule("pattern", Action::DropConnection);
+    let mut pattern = rule("pattern", Action::DropPacket);
     pattern.name = "traversal".into();
     pattern.expression = Expression::Predicate {
         field: "stream.text".into(),
@@ -600,7 +604,7 @@ fn stream_text_pattern_blocks_http_profile_payloads() {
     )]);
     assert_eq!(
         compiled.evaluate(&context(&hit)).action,
-        Some(Action::DropConnection)
+        Some(Action::DropPacket)
     );
     let clean = BTreeMap::from([(
         "stream.text".to_string(),
@@ -613,7 +617,7 @@ fn stream_text_pattern_blocks_http_profile_payloads() {
 
 #[test]
 fn stream_text_pattern_respects_case_and_direction_scoping() {
-    let mut pattern = rule("case", Action::DropConnection);
+    let mut pattern = rule("case", Action::DropPacket);
     pattern.expression = Expression::Scoped {
         direction: hydra_domain::RuleDirection::ServerToClient,
         scoped: Box::new(Expression::Predicate {
@@ -635,7 +639,7 @@ fn stream_text_pattern_respects_case_and_direction_scoping() {
     ]);
     assert_eq!(
         compiled.evaluate(&context(&upper)).action,
-        Some(Action::DropConnection)
+        Some(Action::DropPacket)
     );
     let lower = BTreeMap::from([
         (

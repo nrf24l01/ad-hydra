@@ -21,16 +21,11 @@ fn inline_service() -> Service {
             inspection_mode: Some(hydra_domain::InspectionMode::Inline),
             on_unavailable: Default::default(),
         }),
-        forwarding: None,
         id: "svc".into(),
         transport: Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     }
 }
 

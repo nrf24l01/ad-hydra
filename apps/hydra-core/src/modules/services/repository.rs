@@ -59,6 +59,134 @@ pub struct Record {
     pub updated_at: String,
     pub hit_count: u64,
 }
+/// One service the startup migration removed, for the caller to audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemovedService {
+    pub id: String,
+}
+
+/// Single-plane startup migration for the services JSON store.
+///
+/// The proxy backend is gone. `control_state.services` still holds documents in the
+/// legacy-tolerant shape, so this function:
+/// (a) deletes every service whose `backend` is absent (omission meant the legacy
+///     proxy backend) or explicitly proxy-backed, one audit entry per deletion;
+/// (b) keeps guard-backed services, stripping the removed payload fields
+///     (`forwarding`, `listen_address`, `upstream_address`, `tls`, `protection`)
+///     which the strict `deny_unknown_fields` shape would hard-fail;
+/// (c) deserializes the result into the strict domain shape (a parse failure is a
+///     hard error, never a silent partial migration) and re-serializes it.
+///
+/// Returns the strict JSON to store and the deletions to audit; the caller bumps
+/// the desired revision so a running Guard re-applies the narrowed snapshot.
+pub(crate) fn migrate_services_json(raw: &str) -> anyhow::Result<(String, Vec<RemovedService>)> {
+    const REMOVED_FIELDS: [&str; 5] = [
+        "forwarding",
+        "listen_address",
+        "upstream_address",
+        "tls",
+        "protection",
+    ];
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    anyhow::ensure!(value.is_array(), "services store must be a JSON array");
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for service in value.as_array().expect("checked array") {
+        let Some(object) = service.as_object() else {
+            anyhow::bail!("service entry must be a JSON object");
+        };
+        let id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let backend_kind = object
+            .get("backend")
+            .and_then(|backend| backend.get("kind"))
+            .and_then(serde_json::Value::as_str);
+        match backend_kind {
+            // Absent backend: omission meant the legacy proxy backend.
+            None => {
+                removed.push(RemovedService { id });
+            }
+            Some("proxy") => {
+                removed.push(RemovedService { id });
+            }
+            Some("guard") => {
+                let mut clean = object.clone();
+                for field in REMOVED_FIELDS {
+                    clean.remove(field);
+                }
+                kept.push(serde_json::Value::Object(clean));
+            }
+            Some(other) => anyhow::bail!("unknown backend kind {other:?}"),
+        }
+    }
+    // The strict shape is the authority: anything that fails here is corruption
+    // the migration refuses to paper over.
+    let services: Vec<hydra_domain::Service> =
+        serde_json::from_value(serde_json::Value::Array(kept))?;
+    Ok((serde_json::to_string(&services)?, removed))
+}
+
+/// Apply [`migrate_services_json`] to the stored services and audit the deletions.
+///
+/// Runs once per Core startup, before any load. A change rewrites the store, bumps
+/// the shared desired revision (so a running Guard re-applies the narrowed snapshot)
+/// and writes one audit row per deleted service.
+async fn migrate_services_json_startup(
+    db: &crate::infrastructure::db::Database,
+) -> anyhow::Result<()> {
+    let (services_json, revision): (String, i64) = db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT services,revision FROM control_state WHERE id=1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await?;
+    let (migrated, removed) = migrate_services_json(&services_json)?;
+    if removed.is_empty() {
+        // Sanitization without deletion also changes the stored shape; compare to
+        // avoid rewriting identical content on every startup.
+        if migrated == services_json {
+            return Ok(());
+        }
+    }
+    let removed_for_write = removed.clone();
+    db.run(move |db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE control_state SET services=?1, revision=?2 WHERE id=1",
+            rusqlite::params![migrated, revision.saturating_add(1)],
+        )?;
+        let actor = Actor {
+            kind: "system".into(),
+            id: "startup-migration".into(),
+        };
+        let now = crate::modules::auth::now();
+        for service in removed_for_write {
+            audit::append(
+                &tx,
+                &actor,
+                "control.migrate.remove_proxy",
+                &service.id,
+                &uuid::Uuid::new_v4().to_string(),
+                true,
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    for service in &removed {
+        tracing::warn!(id = %service.id, "startup migration removed a proxy-backed service");
+    }
+    Ok(())
+}
+
 fn load(tx: &rusqlite::Connection) -> anyhow::Result<Desired> {
     let(revision,applied,error,services,rules,services_applied,rules_applied)=tx.query_row("SELECT revision,applied_revision,apply_error,services,rules,services_applied_revision,rules_applied_revision FROM control_state WHERE id=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?)))?;
     Ok(Desired {
@@ -157,6 +285,10 @@ impl Control {
         .await?;
         // Adds the per-backend table and backfills the proxy row on an existing installation.
         crate::infrastructure::backends::Registry::new(db.clone()).await?;
+        // Single-plane startup migration: the proxy backend is gone, so stored
+        // service documents naming it (explicitly or by omission) are deleted with
+        // an audit entry each, and guard documents lose the removed payload fields.
+        migrate_services_json_startup(&db).await?;
         Ok(Self {
             db,
             auth,
@@ -359,7 +491,7 @@ impl Control {
     where
         F: FnOnce(&mut Desired) -> anyhow::Result<()> + Send + 'static,
     {
-        let result=self.db.run(move|db|{let tx=db.transaction()?;let mut desired=load(&tx)?;if desired.services.revision!=expected{return Err(Conflict.into())}let before=serde_json::to_value(&desired)?;change(&mut desired)?;desired.services.revision=desired.services.revision.checked_add(1).filter(|v|*v<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("revision exhausted"))?;desired.rules.revision=desired.services.revision;desired.apply_error=None;desired.services.validate().map_err(anyhow::Error::msg)?;for service in &desired.services.services {if let Some(config)=&service.forwarding {hydra_rewrite::validate(config)?;}}hydra_filter_engine::CompiledSnapshot::compile(desired.rules.clone(),&desired.services.services)?;
+        let result=self.db.run(move|db|{let tx=db.transaction()?;let mut desired=load(&tx)?;if desired.services.revision!=expected{return Err(Conflict.into())}let before=serde_json::to_value(&desired)?;change(&mut desired)?;desired.services.revision=desired.services.revision.checked_add(1).filter(|v|*v<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("revision exhausted"))?;desired.rules.revision=desired.services.revision;desired.apply_error=None;desired.services.validate().map_err(anyhow::Error::msg)?;hydra_filter_engine::CompiledSnapshot::compile(desired.rules.clone(),&desired.services.services)?;
  let services=serde_json::to_string(&desired.services.services)?;let rules=serde_json::to_string(&desired.rules.rules)?;anyhow::ensure!(services.len()+rules.len()<=1024*1024,"snapshot quota exceeded");tx.execute("UPDATE control_state SET revision=?1,services=?2,rules=?3,apply_error=NULL WHERE id=1",params![desired.services.revision as i64,services,rules])?;let now=crate::modules::auth::now();if create{tx.execute("INSERT INTO control_attribution(kind,id,created_by,updated_by,created_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4)",params![kind,id,actor.id,now])?;}else if delete{tx.execute("DELETE FROM rule_tests WHERE id=?1",[&id])?;tx.execute("DELETE FROM control_attribution WHERE kind=?1 AND id=?2",params![kind,id])?;}else{tx.execute("UPDATE control_attribution SET updated_by=?3,updated_at=?4 WHERE kind=?1 AND id=?2",params![kind,id,actor.id,now])?;}
  if kind=="service" && let Some(name)=service_name {super::appearance::write_name(&tx,&actor,&id,&name,&request)?;}
  // Snapshot content may contain sensitive filter literals; only revisions and counts are audited.

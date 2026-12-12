@@ -500,16 +500,11 @@ mod tests {
                 inspection_mode: Some(InspectionMode::Observe),
                 on_unavailable: Default::default(),
             }),
-            forwarding: None,
-            tls: None,
             id: "svc".into(),
             transport: DomainTransport::Tcp,
-            listen_address: None,
-            upstream_address: None,
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: true,
-            protection: None,
         }
     }
 
@@ -587,9 +582,9 @@ mod tests {
             "capture_unavailable_for_family"
         );
         // The same scope is accepted in INLINE mode.
-        if let Backend::Guard(guard) = &mut service.backend {
-            guard.inspection_mode = Some(InspectionMode::Inline);
-        }
+        let Backend::Guard(mut guarded) = service.backend;
+        guarded.inspection_mode = Some(InspectionMode::Inline);
+        service.backend = Backend::Guard(guarded);
         assert!(validate_scope(&snapshot(service.clone()), true).is_ok());
         // (A None inspection mode is rejected upstream by the mode gate as
         // `unsupported_mode`; it never reaches the family gate.)
@@ -778,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unimplemented_modes_and_proxy_backends() {
+    fn refuses_unimplemented_modes() {
         for mode in [
             InspectionMode::Shadow,
             InspectionMode::Fast,
@@ -795,14 +790,9 @@ mod tests {
             let error = validate_scope(&snapshot(service), false).unwrap_err();
             assert_eq!(error.code, "unsupported_mode", "{mode:?}");
         }
-        let mut proxy = guard_service();
-        proxy.backend = Backend::default();
-        proxy.listen_address = Some("127.0.0.1:1".parse().unwrap());
-        proxy.upstream_address = Some("127.0.0.1:2".parse().unwrap());
-        assert_eq!(
-            validate_scope(&snapshot(proxy), false).unwrap_err().code,
-            "not_guard_backend"
-        );
+        // A proxy backend no longer parses at all; the strict deserializer refuses
+        // it, so `not_guard_backend` is unreachable from a parsed snapshot and the
+        // refusal lives at the deserializer (pinned in the domain tests).
     }
 
     #[test]

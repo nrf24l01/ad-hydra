@@ -963,7 +963,6 @@ dependencies = [
  "hydra-compression",
  "hydra-domain",
  "hydra-filter-engine",
- "hydra-rewrite",
  "hydra-wire",
  "hyper-util",
  "jsonwebtoken",
@@ -1052,17 +1051,6 @@ name = "hydra-request-checkers"
 version = "0.1.0"
 dependencies = [
  "tokio",
- "uuid",
-]
-
-[[package]]
-name = "hydra-rewrite"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hydra-domain",
- "regex",
- "regex-syntax",
  "uuid",
 ]
 

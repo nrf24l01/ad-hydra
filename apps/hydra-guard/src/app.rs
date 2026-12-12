@@ -136,15 +136,11 @@ pub async fn build_with_kernel_factory(
         let mut mirror_config = MirrorEngineConfig::new(config.mirror.archive_root.clone());
         mirror_config.max_workers = config.mirror.workers;
         mirror_config.local_allowlist = allowlist;
-        // A collector must never be the service it observes. A proxy service
-        // contributes its upstream; a Guard service has no proxy upstream, so its
-        // observed local endpoints are added explicitly. Otherwise an approved
-        // collector could target the Guard service's own address/port.
+        // A collector must never be the service it observes: every configured
+        // Guard service contributes its observed local endpoints, so an approved
+        // collector could not target the service's own address/port.
         let mut opposing: Vec<std::net::SocketAddr> = Vec::new();
         for service in &config.snapshot.services {
-            if let Some(upstream) = service.proxy_upstream() {
-                opposing.push(upstream);
-            }
             if let Some(guard) = service.guard() {
                 for address in &guard.local_addresses {
                     for port in &guard.service_ports {
@@ -592,16 +588,11 @@ mod tests {
                     inspection_mode: Some(hydra_domain::InspectionMode::Observe),
                     on_unavailable: Default::default(),
                 }),
-                forwarding: None,
-                tls: None,
                 id: "svc".into(),
                 transport: hydra_domain::Transport::Tcp,
-                listen_address: None,
-                upstream_address: None,
                 protocol_id: "raw".into(),
                 enabled: true,
                 retain_history: true,
-                protection: None,
             }],
         };
         let runtime = build(config).await.unwrap();

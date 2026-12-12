@@ -10,8 +10,8 @@ mod ws;
 pub use capture_body::{BodyChunk, BodyError};
 pub use http::TrafficApi;
 pub use repository::{
-    CaptureSource, DurableBatch, DurableOutcome, IngestResult, LiveCounters, LiveSockets, LossRow,
-    Page, Query, Traffic,
+    CaptureSource, CaptureSourceKind, DurableBatch, DurableOutcome, IngestResult, LiveCounters,
+    LiveSockets, LossRow, Page, Query, Traffic,
 };
 pub use search::{SearchCoverage, SearchCursor, SearchKind, SearchPage, SearchQuery, SearchScope};
 

@@ -2200,19 +2200,6 @@ components:
     BackendInput:
       oneOf:
       - type: object
-        description: Existing buffered relay. It has no inspection mode.
-        required:
-        - kind
-        properties:
-          inspection_mode:
-            oneOf:
-            - type: 'null'
-            - $ref: '#/components/schemas/InspectionModeInput'
-          kind:
-            type: string
-            enum:
-            - proxy
-      - type: object
         description: In-place observation/enforcement on a configured interface.
         required:
         - interfaces
@@ -2248,9 +2235,9 @@ components:
       description: |-
         Backend selector for a service.
 
-        A request that omits this field is a legacy proxy service, exactly as before. The tagged shape
-        keeps `backend_kind` separate from `inspection_mode`; capability validation happens on the
-        domain model, not here.
+        The tagged shape keeps `backend_kind` separate from `inspection_mode`; capability validation
+        happens on the domain model, not here. The proxy variant is gone: a request naming it fails
+        `deny_unknown_fields`/enum matching.
     BulkStateInput:
       type: object
       required:
@@ -2941,34 +2928,6 @@ components:
           type:
           - string
           - 'null'
-    ForwardUnavailableInput:
-      type: string
-      enum:
-      - deny
-      - fallback_local
-    ForwardingInput:
-      type: object
-      required:
-      - team_id
-      - target_port
-      - flag_pattern
-      - framing
-      properties:
-        flag_pattern:
-          type: string
-        framing:
-          type: object
-        on_unavailable:
-          $ref: '#/components/schemas/ForwardUnavailableInput'
-          description: Failure behaviour when the target cannot be reached. Omitted means `deny`.
-        target_port:
-          type: integer
-          format: int32
-          maximum: 65535
-          minimum: 1
-        team_id:
-          type: string
-      additionalProperties: false
     FromMessageInput:
       type: object
       required:
@@ -3696,36 +3655,6 @@ components:
           minimum: 0
         updated_by:
           type: string
-    ProtectionInput:
-      type: object
-      required:
-      - max_active_flows
-      - tcp_connections_per_second
-      - udp_datagrams_per_second
-      - bytes_per_second
-      - idle_timeout_ms
-      properties:
-        bytes_per_second:
-          type: integer
-          format: int64
-          minimum: 0
-        idle_timeout_ms:
-          type: integer
-          format: int64
-          minimum: 1
-        max_active_flows:
-          type: integer
-          format: int64
-          minimum: 1
-        tcp_connections_per_second:
-          type: integer
-          format: int64
-          minimum: 0
-        udp_datagrams_per_second:
-          type: integer
-          format: int64
-          minimum: 0
-      additionalProperties: false
     PythonRuntime:
       type: string
       enum:
@@ -3947,56 +3876,32 @@ components:
     ServiceInput:
       type: object
       required:
+      - backend
       - expected_revision
       - transport
       - protocol_id
       - enabled
       properties:
         backend:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/BackendInput'
-            description: Backend selector. Omitted means the legacy proxy backend.
+          $ref: '#/components/schemas/BackendInput'
+          description: 'Required: the proxy backend is gone, so there is no legacy default.'
         enabled:
           type: boolean
         expected_revision:
           type: integer
           format: int64
           minimum: 0
-        forwarding:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/ForwardingInput'
-        listen_address:
-          type:
-          - string
-          - 'null'
-          description: Proxy listener. Required for a proxy backend; a guard backend omits it.
         name:
           type:
           - string
           - 'null'
           description: Optional display name; omitted on update preserves the current name.
-        protection:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/ProtectionInput'
         protocol_id:
           type: string
         retain_history:
           type: boolean
-        tls:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/TlsInput'
-            description: TLS termination and/or upstream TLS. Omit to keep the service plaintext.
         transport:
           type: string
-        upstream_address:
-          type:
-          - string
-          - 'null'
-          description: Proxy upstream. Required for a proxy backend; a guard backend omits it.
       additionalProperties: false
     Session:
       type: object
@@ -4334,32 +4239,6 @@ components:
       properties:
         message_id:
           type: string
-      additionalProperties: false
-    TlsInput:
-      type: object
-      required:
-      - terminate
-      properties:
-        certificate_pem:
-          type:
-          - string
-          - 'null'
-          description: PEM chain the Proxy presents. Required when `terminate` is set.
-        insecure:
-          type: boolean
-        private_key_pem:
-          type:
-          - string
-          - 'null'
-          description: PEM private key. Omit on update to keep the stored key.
-        server_name:
-          type:
-          - string
-          - 'null'
-        terminate:
-          type: boolean
-        upstream:
-          type: boolean
       additionalProperties: false
     ToggleInput:
       type: object

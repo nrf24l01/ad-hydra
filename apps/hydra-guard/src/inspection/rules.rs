@@ -341,19 +341,14 @@ fn services_for(plan: &ScopePlan) -> Vec<Service> {
                 inspection_mode: Some(scope.inspection_mode),
                 on_unavailable: hydra_domain::UnavailablePolicy::Allow,
             }),
-            forwarding: None,
             id: scope.service_id.clone(),
             transport: match scope.transport {
                 crate::flows::Transport::Tcp => Transport::Tcp,
                 crate::flows::Transport::Udp => Transport::Udp,
             },
-            listen_address: None,
-            upstream_address: None,
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: false,
-            protection: None,
-            tls: None,
         })
         .collect()
 }

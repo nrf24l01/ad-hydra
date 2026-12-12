@@ -55,7 +55,7 @@ fn enforcement(action: &Action) -> &Action {
 }
 
 /// Capabilities a rule needs in order to mean what its author asked for.
-fn required(rule: &Rule, service: &Service) -> Vec<Capability> {
+fn required(rule: &Rule, _service: &Service) -> Vec<Capability> {
     let mut required = vec![Capability::PacketMetadata];
     if needs_stream(&rule.expression) {
         required.push(Capability::StreamRegex);
@@ -67,10 +67,7 @@ fn required(rule: &Rule, service: &Service) -> Vec<Capability> {
     // A shadow rule never enforces, so it never needs an enforcement capability. Which
     // enforcement capability is required depends on the *service's* backend, not on a rule string.
     if rule.mode == Mode::Enforce && is_enforcing(enforcement) {
-        required.push(match service.backend_kind() {
-            BackendKind::Proxy => Capability::BufferedEnforcement,
-            BackendKind::Guard => Capability::SynchronousEnforcement,
-        });
+        required.push(Capability::SynchronousEnforcement);
     }
     // DropPacket is only meaningful where a packet can be held and dropped in
     // the kernel path. Buffered proxy enforcement forwards whole messages and
@@ -82,9 +79,10 @@ fn required(rule: &Rule, service: &Service) -> Vec<Capability> {
 }
 
 fn describe(service: &Service) -> String {
-    let mode = service
-        .inspection_mode()
-        .map_or_else(|| "buffered".to_string(), |mode| mode.as_str().to_string());
+    let mode = service.inspection_mode().map_or_else(
+        || "unspecified".to_string(),
+        |mode| mode.as_str().to_string(),
+    );
     format!("{}/{}", service.backend_kind().as_str(), mode)
 }
 
@@ -150,7 +148,6 @@ pub fn capability_name(capability: Capability) -> &'static str {
         Capability::DiagnosticTag => "diagnostic_tag",
         Capability::CaptureCompleteness => "capture_completeness",
         Capability::SynchronousEnforcement => "synchronous_enforcement",
-        Capability::BufferedEnforcement => "buffered_enforcement",
         Capability::ResponseSuppression => "response_suppression",
     }
 }

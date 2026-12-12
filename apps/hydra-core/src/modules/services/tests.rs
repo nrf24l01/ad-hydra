@@ -31,53 +31,37 @@ fn guard_service(id: &str) -> Service {
             inspection_mode: Some(InspectionMode::Observe),
             on_unavailable: UnavailablePolicy::Allow,
         }),
-        forwarding: None,
         id: id.into(),
         transport: Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     }
 }
 fn service() -> Service {
     Service {
-        backend: Backend::default(),
-        forwarding: None,
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["lab1".into()],
+            local_addresses: vec!["192.0.2.20".parse().unwrap()],
+            service_ports: vec![9090],
+            inspection_mode: Some(InspectionMode::Observe),
+            on_unavailable: UnavailablePolicy::Allow,
+        }),
         id: "service".into(),
         transport: Transport::Tcp,
-        listen_address: Some("127.0.0.1:21001".parse().unwrap()),
-        upstream_address: Some("127.0.0.1:21002".parse().unwrap()),
-        protocol_id: "http".into(),
+        protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     }
 }
 
 #[tokio::test]
 async fn the_services_list_exposes_the_backend_kind_additively() {
-    // A client cannot tell a guard service from a proxy service without this: a plain proxy
-    // service deliberately omits the `backend` object so the stored document stays legacy-shaped.
-    // The response view therefore carries an explicit `backend_kind` (and the mode, when one
-    // applies) without changing what is stored or sent over the wire.
+    // The response view carries an explicit `backend_kind` (and the mode, when one
+    // applies) so a client never infers it from an absent field.
     let (control, path) = setup().await;
     control
         .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control
-        .put_service(
-            actor("alice"),
-            1,
-            guard_service("game"),
-            true,
-            "create".into(),
-        )
         .await
         .unwrap();
     let listed = super::http::list(
@@ -93,65 +77,8 @@ async fn the_services_list_exposes_the_backend_kind_additively() {
     .await
     .unwrap();
     let web = listed.items.iter().find(|i| i["id"] == "service").unwrap();
-    let game = listed.items.iter().find(|i| i["id"] == "game").unwrap();
-    assert_eq!(web["backend_kind"], serde_json::json!("proxy"));
-    assert_eq!(
-        web["inspection_mode"],
-        serde_json::Value::Null,
-        "the proxy has no inspection mode"
-    );
-    assert!(
-        web.get("backend").is_none(),
-        "the stored/viewed proxy document must stay legacy-shaped: {web}"
-    );
-    assert_eq!(game["backend_kind"], serde_json::json!("guard"));
-    assert_eq!(game["inspection_mode"], serde_json::json!("observe"));
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
-async fn a_cross_backend_filter_is_rejected_at_the_api() {
-    // The rule would be applied by neither plane, so the API must refuse it instead of storing a
-    // filter that is pending forever and enforces nowhere.
-    let (control, path) = setup().await;
-    control
-        .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control
-        .put_service(
-            actor("alice"),
-            1,
-            guard_service("game"),
-            true,
-            "create".into(),
-        )
-        .await
-        .unwrap();
-    let revision = control.desired().await.unwrap().services.revision;
-    let rule: hydra_domain::Rule = serde_json::from_value(serde_json::json!({
-        "id": "spanning",
-        "service_id": "service",
-        "additional_service_ids": ["game"],
-        "name": "spanning",
-        "description": "",
-        "enabled": true,
-        "mode": "shadow",
-        "priority": 1,
-        "expression": {"field": "network.src_ip", "op": "eq", "value": {"type": "string", "value": "192.0.2.50"}},
-        "action": {"type": "alert"},
-        "backend": "userspace"
-    }))
-    .unwrap();
-    let outcome = control
-        .put_rule(actor("alice"), revision, rule, true, "create".into())
-        .await;
-    let error = match outcome {
-        Ok(_) => panic!("a cross-backend filter scope must be refused"),
-        Err(error) => format!("{error:#}"),
-    };
-    assert!(error.contains("two backends"), "unhelpful error: {error}");
+    assert_eq!(web["backend_kind"], serde_json::json!("guard"));
+    assert_eq!(web["inspection_mode"], serde_json::json!("observe"));
     drop(control);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -373,7 +300,7 @@ fn rule() -> Rule {
             op: Comparison::Eq,
             value: FieldValue::String("/secret".into()),
         },
-        action: Action::Block { http_status: 403 },
+        action: Action::Alert,
         backend: "userspace".into(),
         expires_at_ms: None,
         filter_type: Default::default(),
@@ -596,7 +523,7 @@ async fn http_authorship_and_conflict_are_server_enforced() {
         .await
         .unwrap();
     let app = super::router(c.clone());
-    let payload = serde_json::json!({"expected_revision":0,"transport":"tcp","listen_address":"127.0.0.1:21001","upstream_address":"127.0.0.1:21002","protocol_id":"http","enabled":true});
+    let payload = serde_json::from_str::<serde_json::Value>(r#"{"expected_revision":0,"transport":"tcp","protocol_id":"http","enabled":true,"backend":{"kind":"guard","interfaces":["lab0"],"local_addresses":["192.0.2.10"],"service_ports":[8080],"inspection_mode":"observe"}}"#).unwrap();
     let response = app
         .clone()
         .oneshot(
@@ -799,71 +726,6 @@ async fn maximum_bulk_is_atomic_audited_and_revision_checked() {
 }
 
 #[tokio::test]
-async fn forwarding_resolves_only_enabled_catalog_teams_and_rejects_bad_formats() {
-    let (control, path) = setup().await;
-    let farm = crate::modules::farm::Farm::open(
-        control.auth.clone(),
-        path.join("uploads"),
-        std::sync::Arc::new(crate::modules::farm::UnavailableRunner),
-    )
-    .await
-    .unwrap();
-    control.db.run(|db|{db.execute("INSERT INTO farm_teams(id,name,host,enabled,revision,created_at,updated_at,author_id) VALUES('two','Team two','127.0.0.3',1,1,0,0,'owner')",[])?;Ok(())}).await.unwrap();
-    let input = |pattern: &str| super::forwarding::ForwardingInput {
-        team_id: "two".into(),
-        target_port: 9000,
-        flag_pattern: pattern.into(),
-        framing: hydra_domain::ForwardFraming::Http1,
-        on_unavailable: super::forwarding::ForwardUnavailableInput::Deny,
-    };
-    assert_eq!(
-        input("FLAG[A-Z0-9]{8}")
-            .resolve(&control)
-            .await
-            .unwrap()
-            .target_address,
-        "127.0.0.3:9000".parse().unwrap()
-    );
-    assert!(input("FLAG.*").resolve(&control).await.is_err());
-    // An omitted field means deny; an explicit value is carried through unchanged.
-    let omitted: super::forwarding::ForwardingInput = serde_json::from_value(serde_json::json!({
-        "team_id": "two",
-        "target_port": 9000,
-        "flag_pattern": "FLAG[A-Z0-9]{8}",
-        "framing": {"type": "http1"}
-    }))
-    .unwrap();
-    assert_eq!(
-        omitted.resolve(&control).await.unwrap().on_unavailable,
-        hydra_domain::ForwardUnavailable::Deny
-    );
-    let explicit: super::forwarding::ForwardingInput = serde_json::from_value(serde_json::json!({
-        "team_id": "two",
-        "target_port": 9000,
-        "flag_pattern": "FLAG[A-Z0-9]{8}",
-        "framing": {"type": "http1"},
-        "on_unavailable": "fallback_local"
-    }))
-    .unwrap();
-    assert_eq!(
-        explicit.resolve(&control).await.unwrap().on_unavailable,
-        hydra_domain::ForwardUnavailable::FallbackLocal
-    );
-    control
-        .db
-        .run(|db| {
-            db.execute("UPDATE farm_teams SET enabled=0 WHERE id='two'", [])?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert!(input("FLAG[A-Z0-9]{8}").resolve(&control).await.is_err());
-    drop(farm);
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
 async fn service_name_is_atomic_persistent_searchable_and_server_audited() {
     use axum::{
         body::{Body, to_bytes},
@@ -900,7 +762,7 @@ async fn service_name_is_atomic_persistent_searchable_and_server_audited() {
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    let mut input = serde_json::json!({"name":"  Docs frontend  ","expected_revision":0,"transport":"tcp","listen_address":"127.0.0.1:21001","upstream_address":"127.0.0.1:21002","protocol_id":"http","enabled":true});
+    let mut input = serde_json::from_str::<serde_json::Value>(r#"{"name":"  Docs frontend  ","expected_revision":0,"transport":"tcp","protocol_id":"http","enabled":true,"backend":{"kind":"guard","interfaces":["lab0"],"local_addresses":["192.0.2.10"],"service_ports":[8080],"inspection_mode":"observe"}}"#).unwrap();
     let response = app
         .clone()
         .oneshot(request("POST", "/api/v1/services", input.clone()))
@@ -1012,5 +874,148 @@ async fn service_name_is_atomic_persistent_searchable_and_server_audited() {
     drop(reopened);
     drop(app);
     drop(control);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn startup_migration_drops_proxy_services_and_sanitizes_guard_remnants() {
+    let (control, path) = setup().await;
+    // Seed control_state with a legacy-tolerant snapshot: (a) an explicit proxy
+    // service, (b) a backend-absent service (omission meant legacy proxy), and
+    // (c) a guard service carrying forwarding/listen/upstream remnants that the
+    // strict post-migration shape forbids.
+    let legacy = serde_json::json!([
+        {
+            "id": "legacy-explicit",
+            "transport": "tcp",
+            "protocol_id": "raw",
+            "enabled": true,
+            "listen_address": "127.0.0.1:2001",
+            "upstream_address": "127.0.0.1:2002",
+            "backend": {"kind": "proxy"}
+        },
+        {
+            "id": "legacy-absent",
+            "transport": "udp",
+            "protocol_id": "raw",
+            "enabled": true,
+            "listen_address": "127.0.0.1:2003",
+            "upstream_address": "127.0.0.1:2004"
+        },
+        {
+            "id": "guard-game",
+            "transport": "tcp",
+            "protocol_id": "raw",
+            "enabled": true,
+            "listen_address": "127.0.0.1:2005",
+            "upstream_address": "127.0.0.1:2006",
+            "forwarding": {
+                "team_id": "team",
+                "target_address": "192.0.2.9:9000",
+                "flag_pattern": "FLAG",
+                "framing": {"delimiter": "\n"}
+            },
+            "protection": {
+                "max_active_flows": 16,
+                "tcp_connections_per_second": 5,
+                "udp_datagrams_per_second": 5,
+                "bytes_per_second": 1024,
+                "idle_timeout_ms": 1000
+            },
+            "tls": {"terminate": true, "certificate_pem": "x", "private_key_pem": "y"},
+            "backend": {
+                "kind": "guard",
+                "interfaces": ["lab0"],
+                "local_addresses": ["192.0.2.10"],
+                "service_ports": [8080],
+                "inspection_mode": "observe"
+            }
+        }
+    ])
+    .to_string();
+    control
+        .db
+        .run(
+            move |db| Ok(db.execute("UPDATE control_state SET services=?1 WHERE id=1", [&legacy])?),
+        )
+        .await
+        .unwrap();
+
+    let before_revision = control
+        .db
+        .run(|db| {
+            Ok(
+                db.query_row("SELECT revision FROM control_state WHERE id=1", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap() as u64;
+    // The startup migration runs through Control::new; reopening applies it.
+    drop(control);
+    let reopened = Control::open(AuthState::new(
+        Database::open(path.join("db")).await.unwrap(),
+        Crypto::load(&path.join("key")).unwrap(),
+        "https://hydra.test".into(),
+    ))
+    .await
+    .unwrap();
+
+    let desired = reopened.desired().await.unwrap();
+    let ids: Vec<&str> = desired
+        .services
+        .services
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["guard-game"],
+        "proxy services (explicit or absent backend) are deleted"
+    );
+    let guard = desired.services.services[0]
+        .guard()
+        .expect("the surviving service is guard-shaped");
+    assert_eq!(guard.interfaces, ["lab0"]);
+
+    // The revision bumped so a running Guard re-applies the narrowed snapshot.
+    let revision = reopened.desired().await.unwrap().services.revision;
+    assert_eq!(
+        revision,
+        before_revision + 1,
+        "revision bumped by the migration"
+    );
+
+    // One audit entry per deleted service, attributed to the migration itself.
+    let audit = reopened
+        .db
+        .run(|db| {
+            let mut statement = db.prepare(
+                "SELECT target, action FROM audit WHERE action LIKE 'control.migrate%' ORDER BY target",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        audit,
+        [
+            (
+                "legacy-absent".to_string(),
+                "control.migrate.remove_proxy".to_string()
+            ),
+            (
+                "legacy-explicit".to_string(),
+                "control.migrate.remove_proxy".to_string()
+            ),
+        ]
+    );
+    drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }

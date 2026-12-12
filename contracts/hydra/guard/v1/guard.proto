@@ -541,22 +541,15 @@ enum InspectionFallback {
 message ServiceConfig {
   string id = 1;
   Transport transport = 2;
-  string listen_address = 3;
-  string upstream_address = 4;
   string protocol_id = 5;
   bool enabled = 6;
   bool retain_history = 7;
-  ServiceProtection protection = 8;
-  ForwardingConfig forwarding = 9;
-  ServiceTls tls = 10;
-  // Additive (M1). Absent means the legacy proxy backend, so an older Core keeps working.
-  // A guard service leaves listen_address/upstream_address empty and carries GuardScope.
-  optional ServiceBackend backend = 11;
+  // Required since the proxy removal: every service names its (guard) backend.
+  ServiceBackend backend = 11;
 }
 // Where a service's traffic is handled. Separate from the inspection mode.
 enum BackendKind {
-  BACKEND_KIND_UNSPECIFIED = 0;  // absent: the legacy proxy backend
-  BACKEND_KIND_PROXY = 1;
+  BACKEND_KIND_UNSPECIFIED = 0;
   BACKEND_KIND_GUARD = 2;
 }
 enum InspectionMode {
@@ -591,21 +584,6 @@ message GuardScope {
 }
 // TLS termination and/or upstream TLS for one service. PEM material stays on this
 // local socket and is never returned by the HTTP API.
-message ServiceTls {
-  bool terminate = 1;
-  bool upstream = 2;
-  bool insecure = 3;
-  string certificate_pem = 4;
-  string private_key_pem = 5;
-  string server_name = 6;
-}
-message ServiceProtection {
-  uint64 max_active_flows = 1;
-  uint64 tcp_connections_per_second = 2;
-  uint64 udp_datagrams_per_second = 3;
-  uint64 bytes_per_second = 4;
-  uint64 idle_timeout_ms = 5;
-}
 // Persistent per-service disk budget for completed compressed traffic, including metadata.
 message ApplyServiceSnapshotRequest {
   uint64 revision = 1;
@@ -857,34 +835,3 @@ message GetCaptureBodyReply {
   string state = 6;              // current producer parse state
   string reason = 7;             // bounded reason, empty when healthy
 }
-// Restore the service's configured native parser for new sessions only.
-// Idempotent raw archive mutation; capacity errors never evict existing pins.
- // ready, pending, partial (interrupted active snapshot), unavailable, removed
-
-// Opt-in application forwarding; destination was resolved from a Core team record.
-message ForwardingConfig {
-  string team_id = 1;
-  string target_address = 2;
-  string flag_pattern = 3;
-  oneof framing {
-    bool http1 = 4;
-    string delimiter = 5;
-    ForwardLengthPrefix length_prefix = 6;
-    bool datagram = 7;
-  }
-  // Failure behaviour when the target cannot be reached. Additive field: the
-  // zero value keeps the historical fail-closed meaning for every older peer.
-  ForwardUnavailable on_unavailable = 8;
-}
-// Additive enum. FORWARD_UNAVAILABLE_DENY must stay the zero value.
-enum ForwardUnavailable {
-  FORWARD_UNAVAILABLE_DENY = 0;
-  FORWARD_UNAVAILABLE_FALLBACK_LOCAL = 1;
-}
-message ForwardLengthPrefix {
-  uint32 offset = 1;
-  uint32 width = 2;
-  bool little_endian = 3;
-  bool length_includes_header = 4;
-}
-

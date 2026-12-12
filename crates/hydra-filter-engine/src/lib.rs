@@ -150,7 +150,10 @@ impl CompiledSnapshot {
                     || !(50..=3_600_000).contains(window_ms)
                     || !matches!(
                         on_exceed.as_ref(),
-                        Action::Block { .. } | Action::DropConnection | Action::DropDatagram
+                        Action::Block { .. }
+                            | Action::DropConnection
+                            | Action::DropDatagram
+                            | Action::DropPacket
                     ))
             {
                 return Err(invalid("invalid rate limit configuration"));

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/hydra-core", "apps/hydra-guard", "crates/hydra-domain", "crates/hydra-rewrite", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-request-checkers", "crates/hydra-capture", "crates/hydra-ebpf-common"]
+members = ["apps/hydra-core", "apps/hydra-guard", "crates/hydra-domain", "crates/hydra-compression", "crates/hydra-wire", "crates/hydra-filter-engine", "crates/hydra-request-checkers", "crates/hydra-capture", "crates/hydra-ebpf-common"]
 # `ebpf/hydra-ebpf` is an isolated nightly kernel build, never a workspace member.
 exclude = ["ebpf/hydra-ebpf"]
 
@@ -10,7 +10,6 @@ edition = "2024"
 rust-version = "1.99"
 
 [workspace.dependencies]
-hydra-rewrite = { path = "crates/hydra-rewrite" }
 hydra-capture = { path = "crates/hydra-capture" }
 hydra-ebpf-common = { path = "crates/hydra-ebpf-common" }
 anyhow = "1"

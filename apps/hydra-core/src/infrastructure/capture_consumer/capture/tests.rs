@@ -640,7 +640,7 @@ async fn the_consumer_resumes_from_the_injected_sources_own_epoch_and_cursor() {
     // The product's per-source selection, both directions, on one mixed fixture.
     assert_eq!(
         traffic
-            .capture_epoch_for(hydra_domain::BackendKind::Proxy)
+            .capture_epoch_for(crate::modules::traffic::CaptureSourceKind::Proxy)
             .await
             .unwrap(),
         Some("proxy-epoch".into()),
@@ -648,7 +648,7 @@ async fn the_consumer_resumes_from_the_injected_sources_own_epoch_and_cursor() {
     );
     assert_eq!(
         traffic
-            .capture_epoch_for(hydra_domain::BackendKind::Guard)
+            .capture_epoch_for(crate::modules::traffic::CaptureSourceKind::Guard)
             .await
             .unwrap(),
         Some("guard-epoch".into()),
@@ -2075,7 +2075,11 @@ async fn a_restart_resumes_from_the_committed_cursor() {
     }
     assert_eq!(cursor(&traffic, "epoch").await, Some(3));
     assert_eq!(
-        traffic.capture_epoch().await.unwrap().as_deref(),
+        traffic
+            .capture_epoch_for(crate::modules::traffic::CaptureSourceKind::Proxy)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("epoch")
     );
 
@@ -2167,7 +2171,7 @@ async fn a_late_replay_below_the_floor_never_resurrects_an_evicted_row() {
     // A replay of 1..=3 arrives again (duplicate delivery after a restart).
     let outcome = traffic
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 3,
             events: (1..=3)
@@ -2215,7 +2219,7 @@ async fn a_newer_sequence_above_the_floor_is_still_retained() {
         .unwrap();
     let outcome = traffic
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 4,
             events: vec![event(4, "epoch", "flow4", 4, 1)],
@@ -2268,7 +2272,7 @@ async fn an_active_flow_ordinal_watermark_blocks_only_the_trimmed_ordinal() {
     replay.body_ref.as_mut().unwrap().message_id = "flow:2:1".into();
     let outcome = traffic
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 5,
             events: vec![{
@@ -2290,7 +2294,7 @@ async fn an_active_flow_ordinal_watermark_blocks_only_the_trimmed_ordinal() {
     fresh.body_ref.as_mut().unwrap().message_id = "flow:2:2".into();
     let outcome = traffic
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 6,
             events: vec![{
@@ -2327,7 +2331,7 @@ async fn a_floor_from_an_older_epoch_does_not_block_the_current_epoch() {
         .unwrap();
     let outcome = traffic
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 1,
             events: vec![event(1, "epoch", "flow", 4, 1)],

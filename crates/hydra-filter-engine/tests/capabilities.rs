@@ -10,41 +10,24 @@ use hydra_domain::{
 };
 use hydra_filter_engine::*;
 
-fn service(id: &str) -> Service {
-    Service {
-        backend: Backend::default(),
-        forwarding: None,
-        id: id.into(),
-        transport: Transport::Tcp,
-        listen_address: Some("127.0.0.1:1".parse().unwrap()),
-        upstream_address: Some("127.0.0.1:2".parse().unwrap()),
-        protocol_id: "http".into(),
-        enabled: true,
-        retain_history: true,
-        protection: None,
-        tls: None,
-    }
+fn guard_service(id: &str, mode: InspectionMode) -> Service {
+    guard_service_on(id, "lab0", mode)
 }
 
-fn guard_service(id: &str, mode: InspectionMode) -> Service {
+fn guard_service_on(id: &str, interface: &str, mode: InspectionMode) -> Service {
     Service {
         backend: Backend::Guard(GuardBackend {
-            interfaces: vec!["lab0".into()],
+            interfaces: vec![interface.into()],
             local_addresses: vec!["192.0.2.10".parse().unwrap()],
             service_ports: vec![8080],
             inspection_mode: Some(mode),
             on_unavailable: UnavailablePolicy::Allow,
         }),
-        forwarding: None,
         id: id.into(),
         transport: Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     }
 }
 
@@ -73,19 +56,6 @@ fn rule(service_id: &str, action: Action) -> Rule {
 
 fn compile(services: &[Service], rules: Vec<Rule>) -> Result<CompiledSnapshot, CompileError> {
     CompiledSnapshot::compile(RuleSnapshot { revision: 1, rules }, services)
-}
-
-#[test]
-fn proxy_rules_keep_their_existing_semantics() {
-    let services = vec![service("web")];
-    assert!(
-        compile(
-            &services,
-            vec![rule("web", Action::Block { http_status: 403 })]
-        )
-        .is_ok()
-    );
-    assert!(compile(&services, vec![rule("web", Action::DropConnection)]).is_ok());
 }
 
 #[test]
@@ -186,13 +156,16 @@ fn the_capability_matrix_is_exposed_for_the_ui() {
 
 #[test]
 fn a_service_that_does_not_exist_is_still_refused() {
-    let services = vec![service("web")];
+    let services = vec![guard_service("game", InspectionMode::Fast)];
     assert!(compile(&services, vec![rule("missing", Action::Alert)]).is_err());
 }
 
 #[test]
 fn the_snapshot_reports_the_backend_it_validated_against() {
-    let services = vec![service("web"), guard_service("game", InspectionMode::Fast)];
+    let services = vec![
+        guard_service("game", InspectionMode::Fast),
+        guard_service_on("web", "lab1", InspectionMode::Shadow),
+    ];
     let snapshot = ServiceSnapshot {
         revision: 1,
         services: services.clone(),
@@ -214,35 +187,6 @@ fn packet_local_rule(service_id: &str) -> Rule {
 }
 
 #[test]
-fn a_rule_spanning_two_backends_is_rejected_not_silently_dropped() {
-    // A rule scoped to both a proxy and a guard service cannot be applied by either plane: the
-    // proxy never receives it and guard does not exist. Accepting it would leave the operator with
-    // a filter that is pending forever and enforces nowhere. SPEC requires the unsupported
-    // combination to be rejected with a structured error instead.
-    let services = vec![service("web"), guard_service("game", InspectionMode::Fast)];
-    let mut spanning = packet_local_rule("web");
-    spanning.additional_service_ids = vec!["game".into()];
-    let error = compile(&services, vec![spanning])
-        .expect_err("a cross-backend rule scope must be rejected");
-    let message = error.to_string();
-    assert!(
-        message.contains("proxy") && message.contains("guard"),
-        "the error must name both backends: {message}"
-    );
-}
-
-#[test]
-fn a_rule_shared_between_two_proxy_services_is_still_accepted() {
-    let services = vec![service("web"), service("db")];
-    let mut shared = packet_local_rule("web");
-    shared.additional_service_ids = vec!["db".into()];
-    assert!(
-        compile(&services, vec![shared]).is_ok(),
-        "proxy-only shared rules keep their existing semantics"
-    );
-}
-
-#[test]
 fn a_rule_shared_between_two_guard_services_is_still_accepted() {
     let services = vec![
         guard_service("game", InspectionMode::Fast),
@@ -259,21 +203,18 @@ fn a_rule_shared_between_two_guard_services_is_still_accepted() {
 // --- Task 2: DropPacket is Guard-only synchronous enforcement (2026-12-10) ---
 
 #[test]
-fn drop_packet_is_rejected_for_proxy_backend() {
-    let proxy_service = service("p");
-    assert!(matches!(
-        proxy_service.backend_kind(),
-        hydra_domain::BackendKind::Proxy
-    ));
+fn drop_packet_requires_a_synchronous_backend() {
+    // Observe advertises no enforcement capability, so a DropPacket rule is refused.
+    let observe_service = guard_service("p", InspectionMode::Observe);
     let snapshot = CompiledSnapshot::compile(
         RuleSnapshot {
             revision: 1,
             rules: vec![rule("p", hydra_domain::Action::DropPacket)],
         },
-        &[proxy_service],
+        &[observe_service],
     );
-    match snapshot {
-        Err(e) => println!("drop_packet proxy error: {e}"),
-        Ok(_) => panic!("proxy backend cannot synchronously drop packets"),
-    }
+    assert!(
+        snapshot.is_err(),
+        "observe cannot synchronously drop packets"
+    );
 }

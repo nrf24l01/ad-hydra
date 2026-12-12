@@ -1,39 +1,24 @@
 //! Typed backend model for a service.
 //!
-//! A service is either served by the existing buffered `hydra-proxy` or observed/enforced by the
-//! optional `hydra-guard` data plane. `backend_kind` is deliberately separate from
-//! `inspection_mode`: a kind is *where* the traffic is handled, a mode is *what guarantee* is
-//! claimed, and the two are validated independently.
-//!
-//! Compatibility contract (milestone M1):
-//!
-//! * A service document written before this model existed has no `backend` key, has both proxy
-//!   endpoints, and must deserialize to `BackendKind::Proxy` and serialize back unchanged.
-//! * A Guard service must never need a meaningless listener or upstream address, so the proxy
-//!   endpoints are optional at this level and required by proxy validation.
-//! * An unsupported combination is a structured error, never a silent downgrade.
+//! Since the 2026-12-12 proxy removal, `hydra-guard` is the only data plane. `backend_kind` is
+//! deliberately separate from `inspection_mode`: a kind is *where* the traffic is handled, a mode
+//! is *what guarantee* is claimed, and the two are validated independently.
 
 use crate::Transport;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 /// Where a service's traffic is handled.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord,
-)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
-    /// Existing buffered `hydra-proxy` relay.
-    #[default]
-    Proxy,
-    /// Optional `hydra-guard` kernel-backed observation/enforcement plane.
+    /// `hydra-guard` kernel-backed observation/enforcement plane.
     Guard,
 }
 
 impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Proxy => "proxy",
             Self::Guard => "guard",
         }
     }
@@ -107,8 +92,6 @@ pub enum Capability {
     CaptureCompleteness,
     /// Enforcement that happens on the packet path for the current packet.
     SynchronousEnforcement,
-    /// Buffered enforcement where full framing is available (the proxy's existing behaviour).
-    BufferedEnforcement,
     /// Response-byte suppression before the check completes.
     ResponseSuppression,
 }
@@ -120,15 +103,6 @@ impl Capability {
     /// never claim more than the data plane can honour: `strict_response` advertises no
     /// [`Capability::ResponseSuppression`] because the acceptance gates have not passed.
     pub fn for_backend(kind: BackendKind, mode: Option<InspectionMode>) -> &'static [Capability] {
-        const PROXY: &[Capability] = &[
-            Capability::PacketMetadata,
-            Capability::StreamRegex,
-            Capability::PythonChecker,
-            Capability::SyntheticHttpStatus,
-            Capability::DiagnosticTag,
-            Capability::CaptureCompleteness,
-            Capability::BufferedEnforcement,
-        ];
         // Observation evaluates captured content (including regex) but never enforces, so it
         // advertises the evaluation capability and not an enforcement one.
         const GUARD_OBSERVE: &[Capability] = &[
@@ -163,7 +137,6 @@ impl Capability {
             Capability::SynchronousEnforcement,
         ];
         match (kind, mode) {
-            (BackendKind::Proxy, _) => PROXY,
             (BackendKind::Guard, Some(InspectionMode::Observe)) => GUARD_OBSERVE,
             (BackendKind::Guard, Some(InspectionMode::Shadow)) => GUARD_SHADOW,
             (BackendKind::Guard, Some(InspectionMode::Fast)) => GUARD_FAST,
@@ -263,57 +236,32 @@ impl GuardBackend {
     }
 }
 
-/// The discriminated backend configuration of one service.
+/// The backend configuration of one service.
 ///
-/// Serialized internally tagged by `kind`. A proxy backend with no extra settings is skipped on
-/// serialization so pre-existing service documents keep their exact field set.
+/// Serialized internally tagged by `kind`. The proxy variant was removed with the
+/// 2026-12-12 proxy removal; a service document naming a proxy backend is rejected
+/// at the strict (post-migration) shape and deleted by the startup migration.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Backend {
-    Proxy {
-        /// The proxy has no inspection modes; a requested Guard mode here is an error.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        inspection_mode: Option<InspectionMode>,
-    },
     Guard(GuardBackend),
-}
-
-impl Default for Backend {
-    fn default() -> Self {
-        Self::Proxy {
-            inspection_mode: None,
-        }
-    }
 }
 
 impl Backend {
     pub fn kind(&self) -> BackendKind {
         match self {
-            Self::Proxy { .. } => BackendKind::Proxy,
             Self::Guard(_) => BackendKind::Guard,
         }
-    }
-
-    /// True when this backend adds nothing to the legacy proxy document.
-    pub fn is_plain_proxy(&self) -> bool {
-        matches!(
-            self,
-            Self::Proxy {
-                inspection_mode: None
-            }
-        )
     }
 
     pub fn guard(&self) -> Option<&GuardBackend> {
         match self {
             Self::Guard(guard) => Some(guard),
-            Self::Proxy { .. } => None,
         }
     }
 
     pub fn inspection_mode(&self) -> Option<InspectionMode> {
         match self {
-            Self::Proxy { inspection_mode } => *inspection_mode,
             Self::Guard(guard) => guard.inspection_mode,
         }
     }
@@ -322,59 +270,17 @@ impl Backend {
         Capability::for_backend(self.kind(), self.inspection_mode())
     }
 
-    /// Validate this backend on its own. The enclosing service validation adds the rules that
-    /// depend on the other fields (endpoints, TLS, forwarding, protection).
+    /// Validate this backend on its own.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Proxy { inspection_mode } => {
-                if let Some(mode) = inspection_mode {
-                    return Err(format!(
-                        "proxy backend does not support inspection_mode {}; buffered enforcement \
-                         is its only mode",
-                        mode.as_str()
-                    ));
-                }
-                Ok(())
-            }
             Self::Guard(guard) => guard.validate(),
         }
-    }
-}
-
-/// The proxy endpoints of a service, if it has any.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProxyEndpoints {
-    pub listen: SocketAddr,
-    pub upstream: SocketAddr,
-}
-
-impl ProxyEndpoints {
-    pub fn from_optional(listen: Option<SocketAddr>, upstream: Option<SocketAddr>) -> Option<Self> {
-        Some(Self {
-            listen: listen?,
-            upstream: upstream?,
-        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plain_proxy_backend_is_skipped_and_guard_is_not() {
-        assert!(Backend::default().is_plain_proxy());
-        assert!(
-            !Backend::Guard(GuardBackend {
-                interfaces: vec!["lab0".into()],
-                local_addresses: vec!["192.0.2.10".parse().unwrap()],
-                service_ports: vec![8080],
-                inspection_mode: Some(InspectionMode::Observe),
-                on_unavailable: UnavailablePolicy::Allow,
-            })
-            .is_plain_proxy()
-        );
-    }
 
     #[test]
     fn strict_response_is_never_advertised() {

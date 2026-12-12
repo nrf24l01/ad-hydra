@@ -1,10 +1,10 @@
-//! Milestone M1: typed service backend model.
+//! Typed service backend model, post proxy removal.
 //!
 //! The contract these tests pin:
 //!
-//! * every existing Proxy service document still deserializes and validates
-//!   exactly as before, with `backend_kind` defaulting to `proxy`;
-//! * a Guard service is expressible without a meaningless listener/upstream;
+//! * a Guard service is expressible without a meaningless listener/upstream and
+//!   is the only backend;
+//! * a proxy-shaped document (or an absent `backend`) fails the strict shape;
 //! * incompatible combinations are rejected with a structured error and never
 //!   silently downgraded (notably `strict_response`, which is unavailable);
 //! * capability questions are answered per service/backend/action tuple.
@@ -13,17 +13,6 @@ use hydra_domain::{
     BackendKind, Capability, GuardBackend, InspectionMode, Service, ServiceSnapshot, Transport,
     UnavailablePolicy,
 };
-
-fn proxy_json() -> serde_json::Value {
-    serde_json::json!({
-        "id": "web",
-        "transport": "tcp",
-        "listen_address": "127.0.0.1:2001",
-        "upstream_address": "127.0.0.1:2002",
-        "protocol_id": "http",
-        "enabled": true
-    })
-}
 
 fn guard_json() -> serde_json::Value {
     serde_json::json!({
@@ -47,35 +36,40 @@ fn snapshot(services: Vec<serde_json::Value>) -> ServiceSnapshot {
 }
 
 #[test]
-fn legacy_proxy_document_defaults_to_the_proxy_backend() {
-    let service: Service = serde_json::from_value(proxy_json()).unwrap();
-    assert_eq!(service.backend_kind(), BackendKind::Proxy);
-    assert_eq!(
-        service.proxy_listen().map(|a| a.to_string()).as_deref(),
-        Some("127.0.0.1:2001")
-    );
-    assert!(snapshot(vec![proxy_json()]).validate().is_ok());
+fn absent_backend_is_rejected_by_the_strict_shape() {
+    // Omission used to mean the legacy proxy backend; the strict shape requires
+    // the field, and the startup migration deletes such documents.
+    let raw = serde_json::json!({
+        "id": "web",
+        "transport": "tcp",
+        "protocol_id": "http",
+        "enabled": true
+    });
+    let error = serde_json::from_value::<Service>(raw)
+        .expect_err("missing backend must fail")
+        .to_string();
+    assert!(error.contains("backend"), "unhelpful error: {error}");
 }
 
 #[test]
-fn proxy_serialization_keeps_the_legacy_field_set() {
-    // An older Core or Proxy must still read what a new one writes.
-    let service: Service = serde_json::from_value(proxy_json()).unwrap();
-    let value = serde_json::to_value(&service).unwrap();
-    assert!(value.get("listen_address").is_some());
-    assert!(value.get("upstream_address").is_some());
-    assert!(
-        value.get("backend").is_none(),
-        "a proxy service must not grow a backend object: {value}"
-    );
+fn explicit_proxy_backend_is_rejected_by_the_strict_shape() {
+    let raw = serde_json::json!({
+        "id": "web",
+        "transport": "tcp",
+        "protocol_id": "http",
+        "enabled": true,
+        "backend": {"kind": "proxy"}
+    });
+    let error = serde_json::from_value::<Service>(raw)
+        .expect_err("proxy backend must fail")
+        .to_string();
+    assert!(error.contains("proxy"), "unhelpful error: {error}");
 }
 
 #[test]
 fn guard_document_needs_no_listener_or_upstream_and_validates() {
     let service: Service = serde_json::from_value(guard_json()).unwrap();
     assert_eq!(service.backend_kind(), BackendKind::Guard);
-    assert!(service.proxy_listen().is_none());
-    assert!(service.proxy_upstream().is_none());
     let guard = service.guard().expect("guard backend");
     assert_eq!(guard.interfaces, vec!["lab0".to_string()]);
     assert_eq!(guard.service_ports, vec![8080]);
@@ -94,16 +88,14 @@ fn guard_round_trips_through_json() {
 
 #[test]
 fn guard_with_a_listener_is_rejected_instead_of_ignored() {
+    // The strict shape has no listener field at all: deny_unknown_fields refuses it
+    // at deserialization, which is stricter than validation.
     let mut json = guard_json();
     json["listen_address"] = "127.0.0.1:2001".into();
-    let service: Service = serde_json::from_value(json).unwrap();
-    let error = snapshot(vec![serde_json::to_value(service).unwrap()])
-        .validate()
-        .expect_err("a guard service must not declare a proxy listener");
-    assert!(
-        error.contains("guard") && error.contains("listener"),
-        "unhelpful error: {error}"
-    );
+    let error = serde_json::from_value::<Service>(json)
+        .expect_err("a guard service must not declare a proxy listener")
+        .to_string();
+    assert!(error.contains("listen_address"), "unhelpful error: {error}");
 }
 
 #[test]
@@ -135,28 +127,6 @@ fn guard_requires_an_explicit_inspection_mode() {
         error.contains("inspection_mode"),
         "unhelpful error: {error}"
     );
-}
-
-#[test]
-fn proxy_rejects_guard_only_modes() {
-    let mut json = proxy_json();
-    json["backend"] = serde_json::json!({"kind": "proxy", "inspection_mode": "fast"});
-    let service: Service = serde_json::from_value(json).unwrap();
-    let error = snapshot(vec![serde_json::to_value(service).unwrap()])
-        .validate()
-        .expect_err("the proxy has no FAST mode");
-    assert!(error.contains("proxy"), "unhelpful error: {error}");
-}
-
-#[test]
-fn proxy_still_requires_both_endpoints() {
-    let mut json = proxy_json();
-    json.as_object_mut().unwrap().remove("upstream_address");
-    let service: Service = serde_json::from_value(json).unwrap();
-    let error = snapshot(vec![serde_json::to_value(service).unwrap()])
-        .validate()
-        .expect_err("a proxy service without an upstream is not usable");
-    assert!(error.contains("upstream"), "unhelpful error: {error}");
 }
 
 #[test]
@@ -203,7 +173,9 @@ fn guard_configuration_is_bounded() {
 }
 
 #[test]
-fn guard_rejects_proxy_only_features() {
+fn guard_rejects_removed_proxy_only_features() {
+    // The fields no longer exist in the strict shape: deny_unknown_fields rejects
+    // them at deserialization, which is stricter than validation.
     for (field, value) in [
         (
             "tls",
@@ -218,36 +190,19 @@ fn guard_rejects_proxy_only_features() {
                 "framing": {"type": "http1"}
             }),
         ),
+        ("listen_address", serde_json::json!("127.0.0.1:2001")),
     ] {
         let mut json = guard_json();
         json[field] = value;
-        let service: Service = serde_json::from_value(json).unwrap();
         assert!(
-            snapshot(vec![serde_json::to_value(service).unwrap()])
-                .validate()
-                .is_err(),
-            "{field} must not be accepted on a guard service"
+            serde_json::from_value::<Service>(json).is_err(),
+            "{field} must not deserialize onto a guard service"
         );
     }
 }
 
 #[test]
-fn proxy_and_guard_services_coexist_in_one_snapshot() {
-    assert!(
-        snapshot(vec![proxy_json(), guard_json()])
-            .validate()
-            .is_ok()
-    );
-}
-
-#[test]
 fn capabilities_are_reported_per_backend_and_mode() {
-    // The proxy keeps its existing buffered enforcement.
-    let proxy = Capability::for_backend(BackendKind::Proxy, None);
-    assert!(proxy.contains(&Capability::SyntheticHttpStatus));
-    assert!(proxy.contains(&Capability::StreamRegex));
-    assert!(proxy.contains(&Capability::PythonChecker));
-
     // Observation never claims enforcement.
     let observe = Capability::for_backend(BackendKind::Guard, Some(InspectionMode::Observe));
     assert!(!observe.contains(&Capability::SynchronousEnforcement));

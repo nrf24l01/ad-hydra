@@ -87,16 +87,11 @@ fn compile_rules(rules: Vec<Rule>) -> Arc<hydra_filter_engine::CompiledSnapshot>
             inspection_mode: Some(InspectionMode::Inline),
             on_unavailable: Default::default(),
         }),
-        forwarding: None,
         id: "svc".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     };
     Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
@@ -479,16 +474,11 @@ fn h_inline_service_refuses_drop_connection_rule() {
             inspection_mode: Some(InspectionMode::Inline),
             on_unavailable: Default::default(),
         }),
-        forwarding: None,
         id: "svc".into(),
         transport: hydra_domain::Transport::Tcp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     };
     let compiled = hydra_filter_engine::CompiledSnapshot::compile(
         RuleSnapshot {
@@ -690,16 +680,11 @@ fn udp_engine_with(
             inspection_mode: Some(InspectionMode::Inline),
             on_unavailable: Default::default(),
         }),
-        forwarding: None,
         id: "svc".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     };
     let compiled = Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
@@ -856,16 +841,11 @@ fn udp6_engine(local: &str) -> InlineEngine {
             inspection_mode: Some(InspectionMode::Inline),
             on_unavailable: Default::default(),
         }),
-        forwarding: None,
         id: "svc".into(),
         transport: hydra_domain::Transport::Udp,
-        listen_address: None,
-        upstream_address: None,
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
-        protection: None,
-        tls: None,
     };
     let compiled = Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])

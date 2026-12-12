@@ -12,7 +12,6 @@ default = []
 docs-ui = ["dep:utoipa-swagger-ui"]
 
 [dependencies]
-hydra-rewrite.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 axum-server.workspace = true

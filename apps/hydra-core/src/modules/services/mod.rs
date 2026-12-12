@@ -6,5 +6,4 @@ pub use http::{ControlApi, router};
 #[cfg(test)]
 mod tests;
 
-mod forwarding;
 mod retry;

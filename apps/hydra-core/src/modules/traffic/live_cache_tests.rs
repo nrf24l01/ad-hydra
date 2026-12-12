@@ -821,7 +821,7 @@ async fn commit_durable_never_consults_the_live_cache() {
     event.spool_epoch_id = "epoch".into();
     let outcome: DurableOutcome = t
         .commit_durable(DurableBatch {
-            source: crate::modules::traffic::CaptureSource::default(),
+            source: crate::modules::traffic::CaptureSource::proxy(),
             epoch: "epoch".into(),
             through_sequence: 1,
             events: vec![event],

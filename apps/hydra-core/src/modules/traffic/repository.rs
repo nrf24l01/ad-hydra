@@ -1775,27 +1775,45 @@ pub struct DurableBatch {
 /// Stable identity of the data plane that produced a durable batch.
 ///
 /// `instance_id` and `epoch` are the producer's own identity, so two concurrent
-/// backends (a mixed Proxy+Guard installation) never cross-attribute rows or
-/// advance each other's cursor. The default is the legacy proxy-backed source so
-/// pre-existing rows and callers keep their exact meaning.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// producers never cross-attribute rows or advance each other's cursor. `Proxy`
+/// survives only as the historical row kind: its plane is gone, its rows are
+/// inert history, and new batches are always Guard-sourced.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureSource {
-    pub kind: hydra_domain::BackendKind,
+    pub kind: CaptureSourceKind,
     /// Producer process instance id, empty if the producer does not send one.
     pub instance_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureSourceKind {
+    /// Historical rows from the removed proxy plane; never produced again.
+    #[default]
+    Proxy,
+    Guard,
+}
+
+impl CaptureSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Guard => "guard",
+        }
+    }
+}
+
 impl CaptureSource {
+    /// A historical proxy source. Only test fixtures and row parsing use it.
     pub fn proxy() -> Self {
         Self {
-            kind: hydra_domain::BackendKind::Proxy,
+            kind: CaptureSourceKind::Proxy,
             instance_id: String::new(),
         }
     }
 
     pub fn guard(instance_id: impl Into<String>) -> Self {
         Self {
-            kind: hydra_domain::BackendKind::Guard,
+            kind: CaptureSourceKind::Guard,
             instance_id: instance_id.into(),
         }
     }
@@ -1821,21 +1839,13 @@ pub struct DurableOutcome {
 }
 
 impl Traffic {
-    /// The epoch Core last committed against, so a restart resumes with it
-    /// instead of asking the spool for an unspecified epoch.
-    pub async fn capture_epoch(&self) -> anyhow::Result<Option<String>> {
-        self.capture_epoch_for(hydra_domain::BackendKind::Proxy)
-            .await
-    }
-
     /// The epoch Core last committed against for one source backend.
     ///
-    /// A mixed installation keeps one durable cursor per producer, so resuming the
-    /// Guard consumer never adopts the Proxy's epoch (which would cross-attribute
-    /// rows and could skip a real Guard range).
+    /// Each producer keeps its own durable cursor, so resuming the Guard
+    /// consumer never adopts the removed Proxy plane's epoch.
     pub async fn capture_epoch_for(
         &self,
-        kind: hydra_domain::BackendKind,
+        kind: CaptureSourceKind,
     ) -> anyhow::Result<Option<String>> {
         self.auth
             .db

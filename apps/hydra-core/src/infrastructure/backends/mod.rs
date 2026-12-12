@@ -32,19 +32,15 @@ pub struct BackendStatus {
 /// Exhaustive split of a snapshot by the backend that owns each service.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Routing {
-    pub proxy: Vec<String>,
     pub guard: Vec<String>,
 }
 
-/// Route every service to its backend. This is the seam a future apply loop uses: the Proxy apply
-/// takes [`Routing::proxy`], the Guard apply takes [`Routing::guard`], and neither can silently
-/// acquire the other's services.
+/// Route every service to its backend. The Guard apply takes [`Routing::guard`].
 pub fn route(snapshot: &ServiceSnapshot) -> Routing {
     let mut routing = Routing::default();
     for service in &snapshot.services {
-        match service.backend_kind() {
-            BackendKind::Proxy => routing.proxy.push(service.id.clone()),
-            BackendKind::Guard => routing.guard.push(service.id.clone()),
+        if service.backend_kind() == BackendKind::Guard {
+            routing.guard.push(service.id.clone());
         }
     }
     routing
@@ -68,15 +64,6 @@ pub fn snapshot_for(snapshot: &ServiceSnapshot, kind: BackendKind) -> ServiceSna
         revision: snapshot.revision,
         services: services_for(snapshot, kind).into_iter().cloned().collect(),
     }
-}
-
-/// True when every service in the snapshot is proxy-backed, i.e. one Proxy ACK applies the whole
-/// snapshot. A mixed snapshot is never fully applied by the Proxy alone.
-pub fn is_fully_proxy(snapshot: &ServiceSnapshot) -> bool {
-    snapshot
-        .services
-        .iter()
-        .all(|service| service.backend_kind() == BackendKind::Proxy)
 }
 
 /// Rules a single data plane may receive: only those whose entire service scope belongs to it.
@@ -107,17 +94,6 @@ pub fn rules_for(
     }
 }
 
-/// True when some rule is scoped to a backend other than Proxy, i.e. the Proxy cannot apply the
-/// complete rule set on its own.
-pub fn has_non_proxy_rule_scope(rules: &RuleSnapshot, snapshot: &ServiceSnapshot) -> bool {
-    let kept: HashSet<String> = rules_for(rules, snapshot, BackendKind::Proxy)
-        .rules
-        .iter()
-        .map(|rule| rule.id.clone())
-        .collect();
-    rules.rules.iter().any(|rule| !kept.contains(&rule.id))
-}
-
 /// The one writer for a successful acknowledgement.
 ///
 /// `applied_revision` only ever moves forward and a success clears the last error.
@@ -145,28 +121,6 @@ pub(crate) fn record_applied_tx(
 /// therefore advances monotonically (the operator did ask for it), while the applied revision keeps
 /// whatever last actually succeeded — a failure never invents or regresses applied state.
 pub(crate) fn record_error(
-    connection: &rusqlite::Connection,
-    kind: BackendKind,
-    desired_revision: i64,
-    error: &str,
-    now: i64,
-) -> anyhow::Result<()> {
-    connection.execute(
-        "INSERT INTO backend_instances (kind, desired_revision, applied_revision, connected, last_error, updated_ms) \
-         VALUES (?1, ?2, 0, 0, ?3, ?4) \
-         ON CONFLICT(kind) DO UPDATE SET \
-           desired_revision=MAX(desired_revision, excluded.desired_revision), \
-           connected=0, last_error=excluded.last_error, updated_ms=excluded.updated_ms",
-        rusqlite::params![kind.as_str(), desired_revision, error, now],
-    )?;
-    Ok(())
-}
-
-/// The one writer for "this backend cannot serve this revision in this build". The desired revision
-/// moves forward; the applied revision is never invented. Used on the synchronous SQL path; the
-/// async Guard reconcile uses [`record_desired_failure`] instead.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_unavailable(
     connection: &rusqlite::Connection,
     kind: BackendKind,
     desired_revision: i64,
@@ -315,6 +269,13 @@ impl Registry {
             include_str!("../../../../../migrations/0033_backend_instance_identity.sql"),
         )
         .await?;
+        // Single-plane migration: deletes the proxy backend row and narrows the
+        // schema CHECK to guard only.
+        db.migrate(
+            35,
+            include_str!("../../../../../migrations/0035_remove_proxy.sql"),
+        )
+        .await?;
         Ok(Self { db })
     }
 
@@ -345,7 +306,6 @@ impl Registry {
                 for row in rows {
                     let (kind, desired, applied, connected, last_error) = row?;
                     let kind = match kind.as_str() {
-                        "proxy" => BackendKind::Proxy,
                         "guard" => BackendKind::Guard,
                         other => anyhow::bail!("unknown backend kind {other}"),
                     };
