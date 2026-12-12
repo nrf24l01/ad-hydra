@@ -333,6 +333,15 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             applied_revision,
         )
         .await;
+        // The steady-state Guard is the shared ACK too: its applied revisions
+        // (both current) advance the control-plane columns the list reads.
+        let _ = control
+            .ack_revisions(
+                Some(applied_revision),
+                Some(status.applied_rules_revision),
+                rules_error.clone(),
+            )
+            .await;
         return GuardTick {
             connected: true,
             desired_revision,
