@@ -1,3 +1,4 @@
+use super::program_http;
 use crate::modules::services::{
     Control,
     http::{Error, ListQuery, ListResponse, Revision, actor, list, remove, request},
@@ -156,14 +157,13 @@ pub async fn create_filter(
     let rule = input
         .into_rule(uuid::Uuid::new_v4().to_string())
         .map_err(|e| Error::Invalid(anyhow::anyhow!(e)))?;
+    let filter_id = rule.id.clone();
     c.put_rule(a, revision, rule, true, request())
         .await
         .map(|v| {
-            (
-                StatusCode::ACCEPTED,
-                Json(crate::modules::services::http::public_desired(v)),
-            )
-                .into_response()
+            let mut response = crate::modules::services::http::public_desired(v);
+            response["filter_id"] = filter_id.into();
+            (StatusCode::ACCEPTED, Json(response)).into_response()
         })
         .map_err(Error::from)
 }
@@ -365,6 +365,9 @@ async fn from_message(
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(
+        program_http::get_program,
+        program_http::put_program,
+        program_http::delete_program,
         filters,
         create_filter,
         update_filter,
@@ -376,6 +379,9 @@ async fn from_message(
         from_message
     ),
     components(schemas(
+        super::program::Program,
+        program_http::ProgramInput,
+        program_http::ProgramReceipt,
         FilterInput,
         StateInput,
         TestInput,
@@ -387,6 +393,12 @@ async fn from_message(
 pub struct FilterApi;
 pub fn router(control: Control) -> Router {
     Router::new()
+        .route(
+            "/api/v1/filters/{id}/program",
+            get(program_http::get_program)
+                .put(program_http::put_program)
+                .delete(program_http::delete_program),
+        )
         .route("/api/v1/filters", get(filters).post(create_filter))
         .route(
             "/api/v1/filters/{id}",

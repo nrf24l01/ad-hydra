@@ -754,6 +754,84 @@ paths:
                 type: object
         '409':
           description: ''
+  /api/v1/filters/{id}/program:
+    get:
+      tags:
+      - filters
+      operationId: get_program
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Program'
+        '401':
+          description: ''
+        '404':
+          description: ''
+    put:
+      tags:
+      - filters
+      operationId: put_program
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProgramInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProgramReceipt'
+        '202':
+          description: Saved, Guard retry pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProgramReceipt'
+        '400':
+          description: Invalid Python program
+        '401':
+          description: ''
+        '409':
+          description: Program changed
+        '503':
+          description: Guard validation unavailable
+    delete:
+      tags:
+      - filters
+      operationId: delete_program
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '202':
+          description: Removal queued
+        '400':
+          description: ''
+        '401':
+          description: ''
+        '409':
+          description: ''
   /api/v1/filters/{id}/state:
     put:
       tags:
@@ -3654,6 +3732,47 @@ components:
           format: int64
           minimum: 0
         updated_by:
+          type: string
+    Program:
+      type: object
+      required:
+      - source
+      - sha256
+      - updated_by
+      - updated_at
+      properties:
+        sha256:
+          type: string
+        source:
+          type: string
+        updated_at:
+          type: integer
+          format: int64
+        updated_by:
+          type: string
+    ProgramInput:
+      type: object
+      required:
+      - source
+      properties:
+        expected_sha256:
+          type:
+          - string
+          - 'null'
+          description: Previous saved digest. Empty means create only.
+        source:
+          type: string
+          description: UTF-8 module, at most 65536 bytes.
+      additionalProperties: false
+    ProgramReceipt:
+      type: object
+      required:
+      - sha256
+      - applied
+      properties:
+        applied:
+          type: boolean
+        sha256:
           type: string
     PythonRuntime:
       type: string

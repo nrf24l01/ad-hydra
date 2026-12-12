@@ -27,6 +27,7 @@ use tonic::{
 use tower::service_fn;
 
 pub mod body;
+pub(crate) mod programs;
 
 /// Connect to the Guard UDS. Failure is a normal "not installed" condition, never a control-plane
 /// failure: the caller decides whether to retry.

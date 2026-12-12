@@ -296,6 +296,10 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
         }
     };
     let applied_revision = status.applied_services_revision;
+    let program_error = super::programs::sync(control, channel.clone(), &status)
+        .await
+        .err()
+        .map(|e| format!("Python program sync: {e}"));
     // The Guard's own rule-hit attribution feeds the Filters "Hits" column;
     // nothing else advances `control_attribution` now. Fold on EVERY tick with
     // a live status — steady state included — so hits accrued between config
@@ -358,6 +362,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             applied_revision,
             applied_snapshot: false,
             error: rules_error
+                .or(program_error)
                 .or_else(|| (!status.last_error.is_empty()).then(|| status.last_error.clone())),
             status: Some(status),
         };
@@ -418,6 +423,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                     }
                 }
             }
+            error = error.or(program_error);
             let outcome = if result.applied {
                 backends::record_applied(
                     &control.db,

@@ -56,6 +56,10 @@ export const operations = {
     "method": "DELETE",
     "path": "/api/v1/mirroring/policies/{id}"
   },
+  "delete_program": {
+    "method": "DELETE",
+    "path": "/api/v1/filters/{id}/program"
+  },
   "delete_run": {
     "method": "DELETE",
     "path": "/api/v1/farm/runs/{id}"
@@ -152,6 +156,10 @@ export const operations = {
     "method": "GET",
     "path": "/api/v1/filters/{id}"
   },
+  "get_program": {
+    "method": "GET",
+    "path": "/api/v1/filters/{id}/program"
+  },
   "guard_status": {
     "method": "GET",
     "path": "/api/v1/system/guard"
@@ -195,6 +203,10 @@ export const operations = {
   "messages": {
     "method": "GET",
     "path": "/api/v1/traffic/flows/{id}/messages"
+  },
+  "put_program": {
+    "method": "PUT",
+    "path": "/api/v1/filters/{id}/program"
   },
   "raw_approval": {
     "method": "POST",

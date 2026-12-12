@@ -36,6 +36,8 @@ impl std::fmt::Display for ServiceNotFound {
 impl std::error::Error for ServiceNotFound {}
 #[derive(Clone)]
 pub struct Control {
+    pub(crate) guard_socket: std::path::PathBuf,
+    pub(crate) program_lock: Arc<tokio::sync::Mutex<()>>,
     pub db: Database,
     pub auth: AuthState,
     pub changed: Arc<Notify>,
@@ -187,7 +189,7 @@ async fn migrate_services_json_startup(
     Ok(())
 }
 
-fn load(tx: &rusqlite::Connection) -> anyhow::Result<Desired> {
+pub(crate) fn load(tx: &rusqlite::Connection) -> anyhow::Result<Desired> {
     let(revision,applied,error,services,rules,services_applied,rules_applied)=tx.query_row("SELECT revision,applied_revision,apply_error,services,rules,services_applied_revision,rules_applied_revision FROM control_state WHERE id=1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?)))?;
     Ok(Desired {
         services: ServiceSnapshot {
@@ -346,7 +348,14 @@ impl Control {
         // service documents naming it (explicitly or by omission) are deleted with
         // an audit entry each, and guard documents lose the removed payload fields.
         migrate_services_json_startup(&db).await?;
+        db.migrate(
+            36,
+            include_str!("../../../../../migrations/0036_python_programs.sql"),
+        )
+        .await?;
         Ok(Self {
+            guard_socket: "/run/hydra-guard/guard.sock".into(),
+            program_lock: Default::default(),
             db,
             auth,
             changed: Arc::new(Notify::new()),
@@ -549,6 +558,9 @@ impl Control {
         F: FnOnce(&mut Desired) -> anyhow::Result<()> + Send + 'static,
     {
         let result=self.db.run(move|db|{let tx=db.transaction()?;let mut desired=load(&tx)?;if desired.services.revision!=expected{return Err(Conflict.into())}let before=serde_json::to_value(&desired)?;change(&mut desired)?;desired.services.revision=desired.services.revision.checked_add(1).filter(|v|*v<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("revision exhausted"))?;desired.rules.revision=desired.services.revision;desired.apply_error=None;desired.services.validate().map_err(anyhow::Error::msg)?;hydra_filter_engine::CompiledSnapshot::compile(desired.rules.clone(),&desired.services.services)?;
+ if kind=="filter" && !delete && desired.rules.rules.iter().any(|r|r.id==id && r.filter_type!=hydra_domain::FilterType::Python){
+     crate::modules::filters::program::clear(&tx,&id,&actor,&request)?;
+ }
  let services=serde_json::to_string(&desired.services.services)?;let rules=serde_json::to_string(&desired.rules.rules)?;anyhow::ensure!(services.len()+rules.len()<=1024*1024,"snapshot quota exceeded");tx.execute("UPDATE control_state SET revision=?1,services=?2,rules=?3,apply_error=NULL WHERE id=1",params![desired.services.revision as i64,services,rules])?;let now=crate::modules::auth::now();if create{tx.execute("INSERT INTO control_attribution(kind,id,created_by,updated_by,created_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4)",params![kind,id,actor.id,now])?;}else if delete{tx.execute("DELETE FROM rule_tests WHERE id=?1",[&id])?;tx.execute("DELETE FROM control_attribution WHERE kind=?1 AND id=?2",params![kind,id])?;}else{tx.execute("UPDATE control_attribution SET updated_by=?3,updated_at=?4 WHERE kind=?1 AND id=?2",params![kind,id,actor.id,now])?;}
  if kind=="service" && let Some(name)=service_name {super::appearance::write_name(&tx,&actor,&id,&name,&request)?;}
  // Snapshot content may contain sensitive filter literals; only revisions and counts are audited.

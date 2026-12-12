@@ -142,7 +142,8 @@ pub async fn run() -> anyhow::Result<()> {
                 ),
             )
             .await?;
-            let control = Control::open(auth.clone()).await?;
+            let mut control = Control::open(auth.clone()).await?;
+            control.guard_socket = args.guard_socket.clone();
             let mirroring = crate::modules::mirroring::Mirroring::open(
                 auth.clone(),
                 settings.mirror_allowlist.clone(),

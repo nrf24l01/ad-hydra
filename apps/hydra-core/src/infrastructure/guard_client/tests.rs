@@ -393,3 +393,14 @@ async fn a_steady_state_guard_status_advances_filter_hit_attribution() {
         .unwrap();
     assert_eq!(hits(&control).await, 9, "steady-state delta folds");
 }
+#[test]
+fn filters_reconcile_ships_drift_and_removes_orphans() {
+    use std::collections::HashMap;
+    let desired = HashMap::from([("one".into(), "a".into()), ("two".into(), "b".into())]);
+    let live = HashMap::from([("one".into(), "a".into()), ("three".into(), "c".into())]);
+    let (ship, remove) = super::programs::diff(&desired, &live);
+    assert_eq!(ship, ["two"]);
+    assert_eq!(remove, ["three"]);
+    let (ship, _) = super::programs::diff(&desired, &HashMap::new());
+    assert_eq!(ship.len(), 2);
+}

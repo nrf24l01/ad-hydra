@@ -308,6 +308,78 @@ fn rule() -> Rule {
     }
 }
 #[tokio::test]
+async fn filters_program_storage_audit_conflicts_and_cascade() {
+    use crate::modules::filters::program;
+    let (c, path) = setup().await;
+    c.put_service(actor("alice"), 0, service(), true, "create".into())
+        .await
+        .unwrap();
+    let mut r = rule();
+    r.filter_type = FilterType::Python;
+    r.enabled = false;
+    c.put_rule(actor("alice"), 1, r, true, "rule".into())
+        .await
+        .unwrap();
+    let write = async |user: &str, text: &str, hash: Option<String>| {
+        program::change(
+            &c,
+            actor(user),
+            "rule".into(),
+            Some(text.into()),
+            hash,
+            "test".into(),
+        )
+        .await
+    };
+    assert!(write("alice", &"é".repeat(32769), None).await.is_err());
+    write("alice", "first", None).await.unwrap();
+    let a = program::get(&c, actor("alice"), "rule".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.source, "first");
+    write("bob", "second", Some(a.sha256.clone()))
+        .await
+        .unwrap();
+    assert!(write("alice", "stale", Some(a.sha256)).await.is_err());
+    let b = program::get(&c, actor("bob"), "rule".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (b.source.as_str(), b.updated_by.as_str()),
+        ("second", "bob")
+    );
+    let n: i64 =
+        c.db.run(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='filter.program.store' AND target='rule'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    program::change(
+        &c,
+        actor("alice"),
+        "rule".into(),
+        None,
+        None,
+        "delete".into(),
+    )
+    .await
+    .unwrap();
+    assert!(program::inventory(&c).await.unwrap().is_empty());
+    write("bob", "third", None).await.unwrap();
+    c.delete(actor("alice"), 2, "filter", "rule".into(), "delete".into())
+        .await
+        .unwrap();
+    assert!(program::inventory(&c).await.unwrap().is_empty());
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[tokio::test]
 async fn colors_are_persistent_audited_and_independent_of_proxy_revisions() {
     let (c, path) = setup().await;
     c.put_service(actor("alice"), 0, service(), true, "create".into())
