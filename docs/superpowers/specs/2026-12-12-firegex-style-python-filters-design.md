@@ -202,3 +202,31 @@ a parser exists behind the protocol layer.
 - The module-cache eviction detail (mtime granularity, bounded cache size) within the worker's
   64 MiB budget.
 - Test file placement following existing crate test conventions.
+
+## Amendment (2026-12-12, explicit operator direction: "create them from ui")
+
+N3 is superseded: Core owns program distribution. The standing pattern (services, rules, mirror
+policies: authored in Core with provenance and audit, shipped over `guard.proto`, Guard owns local
+state) applies to programs too.
+
+- **Core storage:** migration `0036_python_programs.sql` — `python_programs(filter_id TEXT PRIMARY
+  KEY, source TEXT NOT NULL CHECK(length(source) <= 65536), sha256 TEXT NOT NULL, created_at,
+  updated_at, created_by, updated_by)`, `REFERENCES filters(id) ON DELETE CASCADE`. Programs are
+  keyed by the filter id (`program_root/<filter_id>.py` is the Guard path, unchanged).
+- **`guard.proto`:** `StorePythonProgram` (id, source ≤ 64 KiB, request_id, actor) and
+  `RemovePythonProgram` (id, request_id, actor), both returning `ApplyResult` semantics (honest
+  applied revision, structured `error_code`). `GuardStatus` gains
+  `python_programs: map<filter_id, sha256>` (bounded at 16) so Core's reconcile re-ships on drift
+  and removes orphaned files after a filter delete.
+- **Save-time validation (the spec's anti-goal, enforced):** on store, the Guard runs a one-shot
+  sandbox load pass (validation mode in the worker) and replies with the typed reason
+  (`syntax_error`, `no_handler`, `duplicate_handler`, `bad_return`) instead of accepting a silent
+  file; the Core API surfaces that error on the dialog. Store of a validated file writes
+  `program_root/<filter_id>.py` (mtime cache makes it live without a restart) and returns the
+  written sha256.
+- **UI:** the Filter editor gains a Python tab when `filter_type: python` is selected — code
+  editor for the program source, inline contract docs (the `hydra_filters` cheatsheet), and
+  save-time validation errors. Save order: save the filter (mints the id), then store the
+  program.
+- **Guard last-known-good:** programs are files, not config; a Guard restart re-reads whatever is
+  on disk. Core's reconcile re-ships on drift, so a reset Guard is repopulated automatically.
