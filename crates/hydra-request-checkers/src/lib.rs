@@ -15,7 +15,7 @@
 pub mod ipc;
 pub mod supervisor;
 
-pub use ipc::{MAX_REQUEST, read_decision, write_request};
+pub use ipc::{Decision, MAX_PAYLOAD, Metadata, Request};
 pub use supervisor::{
     CheckerSupervisor, RESTART_DELAY, Runtime, SpawnOptions, SupervisorError, Worker, WorkerSlot,
 };

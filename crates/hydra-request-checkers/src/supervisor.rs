@@ -6,7 +6,7 @@
 //! [`RESTART_DELAY`], so a broken checker cannot spin-restart or consume an
 //! abandoned decision.
 
-use crate::ipc::{MAX_REQUEST, read_decision, write_request};
+use crate::ipc::{Decision, MAX_PAYLOAD, Request, read_decision, write_request};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ pub struct SpawnOptions {
 /// callers map them onto their own fallback policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SupervisorError {
-    /// Request above [`MAX_REQUEST`]: rejected before any IPC.
+    /// Request above [`MAX_PAYLOAD`]: rejected before any IPC.
     Oversize,
     /// Another decision is already in flight on this slot.
     Busy,
@@ -158,8 +158,8 @@ impl Worker {
     }
 
     /// Send one request frame and read one decision.
-    pub async fn decide(&mut self, bytes: &[u8]) -> io::Result<bool> {
-        write_request(&mut self.input, bytes).await?;
+    pub async fn decide(&mut self, request: &Request) -> io::Result<Decision> {
+        write_request(&mut self.input, request).await?;
         read_decision(&mut self.output).await
     }
 
@@ -222,15 +222,15 @@ impl CheckerSupervisor {
     pub async fn decide(
         &self,
         options: &SpawnOptions,
-        bytes: &[u8],
+        request: &Request,
         deadline: Duration,
-    ) -> Result<bool, SupervisorError> {
-        if bytes.len() > MAX_REQUEST {
+    ) -> Result<Decision, SupervisorError> {
+        if request.payload.len() > MAX_PAYLOAD {
             return Err(SupervisorError::Oversize);
         }
         let mut slot = self.slot.try_lock().map_err(|_| SupervisorError::Busy)?;
         let mut worker = slot.take_or_spawn(options).await?;
-        match tokio::time::timeout(deadline, worker.decide(bytes)).await {
+        match tokio::time::timeout(deadline, worker.decide(request)).await {
             Ok(Ok(allow)) => {
                 slot.restore(worker);
                 Ok(allow)
