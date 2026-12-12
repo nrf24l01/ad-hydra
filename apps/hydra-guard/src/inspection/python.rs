@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod programs;
+
 /// Maximum concurrently processed python-rule checks.
 pub const MAX_PYTHON_WORKERS: usize = 2;
 
@@ -117,6 +119,7 @@ impl PythonPoolConfig {
 /// (deadline-bounded); the diagnostic evaluator awaits them off the capture
 /// hot path.
 pub struct PythonPool {
+    writes: tokio::sync::Mutex<()>,
     config: PythonPoolConfig,
     workers: Vec<Arc<CheckerSupervisor>>,
 }
@@ -127,7 +130,11 @@ impl PythonPool {
         let workers = (0..MAX_PYTHON_WORKERS)
             .map(|_| Arc::new(CheckerSupervisor::new()))
             .collect();
-        Ok(Self { config, workers })
+        Ok(Self {
+            config,
+            workers,
+            writes: Default::default(),
+        })
     }
 
     /// The program path a rule resolves to. Rules are ids validated at compile

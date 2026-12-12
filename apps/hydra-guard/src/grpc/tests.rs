@@ -162,6 +162,69 @@ fn guard_service(revision: u64) -> v1::ApplyServiceSnapshotRequest {
 }
 
 #[tokio::test]
+async fn python_program_save_validation_status_and_removal() {
+    if !std::path::Path::new("/usr/bin/bwrap").exists() {
+        return;
+    }
+    use crate::inspection::python::{PythonPool, PythonPoolConfig};
+    use sha2::{Digest, Sha256};
+    let root = temp_dir("program");
+    let mut rpc = rpc();
+    let rules = Arc::new(crate::inspection::rules::RuleCoordinator::new());
+    rules.set_python_pool(Arc::new(
+        PythonPool::new(PythonPoolConfig {
+            program_root: root.clone(),
+            deadline_ms: 500,
+        })
+        .unwrap(),
+    ));
+    rpc.rules = Some(rules);
+    let store = async |id: &str, source: &str, validate_only: bool| {
+        rpc.store_python_program(tonic::Request::new(v1::StorePythonProgramRequest {
+            filter_id: id.into(),
+            source: source.into(),
+            actor: Some(actor()),
+            request_id: "save".into(),
+            validate_only,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+    };
+    let code = "from hydra_filters import DROP\ndef raw_filter(p): return DROP";
+    let path = root.join("one.py");
+    assert!(!store("../bad", code, false).await.applied);
+    assert!(!store("one", &"x".repeat(65537), false).await.applied);
+    assert!(store("one", code, true).await.error_code.is_empty());
+    assert!(!path.exists());
+    assert!(store("one", code, false).await.applied);
+    let err = store("one", "def check(x): return True", false).await;
+    assert_eq!(err.error_code, "python_program_invalid");
+    assert_eq!(err.error_message, "no_handler");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), code);
+    let status = async || {
+        rpc.get_status(tonic::Request::new(GuardStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    assert_eq!(
+        status().await.python_programs["one"],
+        format!("{:x}", Sha256::digest(code))
+    );
+    rpc.remove_python_program(tonic::Request::new(v1::RemovePythonProgramRequest {
+        filter_id: "one".into(),
+        actor: Some(actor()),
+        request_id: "remove".into(),
+    }))
+    .await
+    .unwrap();
+    assert!(!path.exists());
+    assert!(status().await.python_programs.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn status_is_honest_on_an_objectless_build() {
     let rpc = rpc();
     let status = rpc

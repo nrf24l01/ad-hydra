@@ -94,10 +94,16 @@ struct GuardStub {
 
 #[tonic::async_trait]
 impl GuardControl for GuardStub {
-    async fn store_python_program(&self,_:Request<guard::StorePythonProgramRequest>)->Result<Response<guard::PythonProgramResult>,Status>{
+    async fn store_python_program(
+        &self,
+        _: Request<guard::StorePythonProgramRequest>,
+    ) -> Result<Response<guard::PythonProgramResult>, Status> {
         Err(Status::unimplemented("programs"))
     }
-    async fn remove_python_program(&self,_:Request<guard::RemovePythonProgramRequest>)->Result<Response<guard::PythonProgramResult>,Status>{
+    async fn remove_python_program(
+        &self,
+        _: Request<guard::RemovePythonProgramRequest>,
+    ) -> Result<Response<guard::PythonProgramResult>, Status> {
         Err(Status::unimplemented("programs"))
     }
     async fn get_status(

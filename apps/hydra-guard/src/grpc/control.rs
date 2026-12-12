@@ -29,16 +29,39 @@ const MAX_APPLY_ERROR_BYTES: usize = 64 * 1024;
 
 #[tonic::async_trait]
 impl GuardControl for Rpc {
-    async fn store_python_program(&self,request:Request<v1::StorePythonProgramRequest>)->Result<Response<v1::PythonProgramResult>,Status>{
-        let req=request.into_inner();
-        check_provenance(req.actor.as_ref(),&req.request_id)?;
-        Err(Status::failed_precondition("Python filters disabled"))
+    async fn store_python_program(
+        &self,
+        request: Request<v1::StorePythonProgramRequest>,
+    ) -> Result<Response<v1::PythonProgramResult>, Status> {
+        let req = request.into_inner();
+        check_provenance(req.actor.as_ref(), &req.request_id)?;
+        let pool = self
+            .rules
+            .as_ref()
+            .and_then(|r| r.python_checker())
+            .ok_or_else(|| Status::failed_precondition("Python filters disabled"))?
+            .pool;
+        Ok(program_result(
+            self,
+            pool.store(&req.filter_id, &req.source, req.validate_only)
+                .await,
+            !req.validate_only,
+        ))
     }
 
-    async fn remove_python_program(&self,request:Request<v1::RemovePythonProgramRequest>)->Result<Response<v1::PythonProgramResult>,Status>{
-        let req=request.into_inner();
-        check_provenance(req.actor.as_ref(),&req.request_id)?;
-        Err(Status::failed_precondition("Python filters disabled"))
+    async fn remove_python_program(
+        &self,
+        request: Request<v1::RemovePythonProgramRequest>,
+    ) -> Result<Response<v1::PythonProgramResult>, Status> {
+        let req = request.into_inner();
+        check_provenance(req.actor.as_ref(), &req.request_id)?;
+        let pool = self
+            .rules
+            .as_ref()
+            .and_then(|r| r.python_checker())
+            .ok_or_else(|| Status::failed_precondition("Python filters disabled"))?
+            .pool;
+        Ok(program_result(self, pool.remove(&req.filter_id), true))
     }
 
     async fn get_status(
@@ -96,9 +119,15 @@ impl GuardControl for Rpc {
                 + pipeline.mirror_dropped
                 + live.drain_loss_total(),
         };
+        let checker = self.rules.as_ref().and_then(|r| r.python_checker());
         Ok(Response::new(GuardStatus {
-            python_programs:Default::default(),
-            python_enabled:false,
+            python_programs: checker
+                .as_ref()
+                .map(|c| c.pool.hashes())
+                .transpose()
+                .map_err(|_| Status::internal("program inventory unavailable"))?
+                .unwrap_or_default(),
+            python_enabled: checker.is_some(),
             instance_id: self.state.instance_id.clone(),
             epoch_id: spool.map_or_else(String::new, |spool| spool.epoch().to_owned()),
             started_at: Some(self.state.started_at),
@@ -436,6 +465,34 @@ impl GuardControl for Rpc {
         };
         Ok(Response::new(status))
     }
+}
+
+fn program_result(
+    rpc: &Rpc,
+    result: Result<String, &str>,
+    apply: bool,
+) -> Response<v1::PythonProgramResult> {
+    let mut reply = v1::PythonProgramResult {
+        applied_revision: rpc.rules.as_ref().map_or(0, |r| r.applied_revision()),
+        ..Default::default()
+    };
+    match result {
+        Ok(hash) => {
+            reply.applied = apply;
+            reply.sha256 = hash;
+        }
+        Err(reason) => {
+            reply.error_code = match reason {
+                "busy" | "storage_error" | "worker_exited" | "spawn_failed" | "timeout" => {
+                    "python_program_unavailable"
+                }
+                _ => "python_program_invalid",
+            }
+            .into();
+            reply.error_message = reason.into();
+        }
+    }
+    Response::new(reply)
 }
 
 fn rejected(applied: u64, rejection: Rejection) -> ApplyResult {

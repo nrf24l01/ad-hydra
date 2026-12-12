@@ -547,6 +547,9 @@ def guard_config(core_uid):
         "\n"
         "[capture]\n"
         'spool_path="/var/lib/hydra-guard/spool"\n'
+        "[capture.python]\n"
+        'program_root="/var/lib/hydra-guard/programs"\n'
+        "deadline_ms=250\n"
         "\n"
         "# INLINE enforcement on by default so an enforced service works the\n"
         "# moment the install finishes; the guard unit runs as root and the\n"

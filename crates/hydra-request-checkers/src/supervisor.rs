@@ -212,6 +212,22 @@ impl CheckerSupervisor {
         Self::default()
     }
 
+    /// Validate in a fresh sandbox, never reusing a traffic interpreter or
+    /// returning candidate code to the pool. Charges one existing worker slot.
+    pub async fn validate_once(
+        &self,
+        options: &SpawnOptions,
+        request: &Request,
+    ) -> Result<Decision, SupervisorError> {
+        let mut slot = self.slot.try_lock().map_err(|_| SupervisorError::Busy)?;
+        slot.process.take();
+        let mut worker = Worker::start(options).map_err(|_| SupervisorError::SpawnFailed)?;
+        tokio::time::timeout(Duration::from_secs(1), worker.decide(request))
+            .await
+            .map_err(|_| SupervisorError::TimedOut)?
+            .map_err(|_| SupervisorError::WorkerExited)
+    }
+
     /// Decide one request. `deadline` bounds the whole decision; on timeout
     /// the worker is dropped (killed) and the slot gates restarts.
     pub async fn decide(
