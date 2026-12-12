@@ -130,8 +130,6 @@ pub(super) struct SelectFrame {
     pub(super) request_id: String,
     #[serde(default)]
     pub(super) flow_id: Option<String>,
-    #[serde(default)]
-    pub(super) active_bytes: bool,
 }
 
 #[derive(Deserialize)]

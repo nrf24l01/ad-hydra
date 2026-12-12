@@ -3,7 +3,7 @@
 //! The Guard serves at most one page of its raw capture prefix per call, using
 //! the same wire request/reply shape as the Proxy. This is deliberately a
 //! separate module from `guard_client::mod`: one narrow capability, mirroring
-//! [`crate::infrastructure::proxy_client::body`].
+//! The bounded body fetch mirrors the wire `GetCaptureBody` contract.
 
 use hydra_wire::hydra::guard::v1 as guard;
 use hydra_wire::v1;

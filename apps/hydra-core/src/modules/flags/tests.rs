@@ -86,8 +86,8 @@ async fn defensive_findings_replay_and_never_submit() {
         }],
         ..Default::default()
     };
-    f.ingest_proxy(&batch).await.unwrap();
-    f.ingest_proxy(&batch).await.unwrap();
+    f.ingest_capture(&batch).await.unwrap();
+    f.ingest_capture(&batch).await.unwrap();
     let actor = Actor::user("user".into());
     let rows = f.list(actor.clone(), "read".into()).await.unwrap();
     assert!(rows.is_empty());
@@ -146,7 +146,7 @@ async fn submission_is_idempotent_and_proxy_categories_are_ineligible() {
             None,
             Actor {
                 kind: "system".into(),
-                id: "proxy".into(),
+                id: "guard".into(),
             },
             "event".into(),
             None,
@@ -171,7 +171,7 @@ async fn unknown_triage_requires_target_and_defensive_digest_is_ineligible() {
             None,
             Actor {
                 kind: "system".into(),
-                id: "proxy".into(),
+                id: "guard".into(),
             },
             "event".into(),
             None,

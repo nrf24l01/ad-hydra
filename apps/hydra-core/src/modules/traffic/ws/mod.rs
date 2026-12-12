@@ -7,12 +7,11 @@
 //!
 //! Layout: `frames` (client frame shapes + live query), `session` (connection
 //! state + live-event filtering), `outbound` (bounded queue with explicit
-//! loss), `commands` (frame dispatch), `history` (audited active bytes) and
-//! `searching` (off-loop bounded search).
+//! loss), `commands` (frame dispatch) and `searching` (off-loop bounded
+//! search).
 mod commands;
 mod events;
 mod frames;
-mod history;
 mod outbound;
 mod searching;
 mod session;
@@ -158,14 +157,6 @@ async fn run(t: Traffic, mut socket: WebSocket, permit: OwnedSemaphorePermit) {
                         session.last_counters = Instant::now();
                         let sockets = t.live.counters();
                         out.emit(session.generation, counters_frame(&session, sockets));
-                    }
-                    if !session.paused
-                        && session.active_bytes
-                        && !session.history_done
-                        && session.last_poll.elapsed() >= POLL_EVERY
-                    {
-                        session.last_poll = Instant::now();
-                        history::poll_history(&t, &mut session, &out).await;
                     }
                     if session.last_heartbeat.elapsed() >= HEARTBEAT {
                         session.last_heartbeat = Instant::now();

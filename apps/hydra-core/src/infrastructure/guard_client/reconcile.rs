@@ -147,7 +147,7 @@ pub async fn apply_mirror(
         channel,
         revision,
         snapshot,
-        crate::infrastructure::proxy_client::system_actor(),
+        crate::infrastructure::capture_consumer::system_actor(),
         uuid::Uuid::new_v4().to_string(),
     )
     .await;
@@ -309,7 +309,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                 channel.clone(),
                 &desired.rules,
                 &desired.services,
-                crate::infrastructure::proxy_client::system_actor(),
+                crate::infrastructure::capture_consumer::system_actor(),
                 uuid::Uuid::new_v4().to_string(),
             )
             .await
@@ -348,7 +348,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
     let result = super::apply_services(
         channel.clone(),
         &desired.services,
-        crate::infrastructure::proxy_client::system_actor(),
+        crate::infrastructure::capture_consumer::system_actor(),
         uuid::Uuid::new_v4().to_string(),
     )
     .await;
@@ -361,7 +361,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                 channel,
                 &desired.rules,
                 &desired.services,
-                crate::infrastructure::proxy_client::system_actor(),
+                crate::infrastructure::capture_consumer::system_actor(),
                 uuid::Uuid::new_v4().to_string(),
             )
             .await,
@@ -460,12 +460,12 @@ pub fn spawn_capture_consumer(
             match super::connect(&socket).await {
                 Ok(channel) => {
                     let consumer =
-                        crate::infrastructure::proxy_client::capture::CaptureConsumer::new(
+                        crate::infrastructure::capture_consumer::capture::CaptureConsumer::new(
                             traffic.clone(),
                             Arc::new(super::session::GuardCaptureSession::new(socket.clone())),
                             Arc::new(GuardCaptureAck::new(channel)),
                             shutdown.clone(),
-                            crate::infrastructure::proxy_client::capture::ConsumerConfig::default(),
+                            crate::infrastructure::capture_consumer::capture::ConsumerConfig::default(),
                         );
                     consumer.run().await;
                 }

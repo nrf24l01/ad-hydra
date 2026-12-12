@@ -132,28 +132,6 @@ paths:
                 type: object
         '401':
           description: ''
-  /api/v1/diagnostics/probe:
-    post:
-      tags:
-      - services
-      operationId: diagnostic_probe
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ServiceProbeInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProbeOutput'
-        '400':
-          description: ''
-        '503':
-          description: ''
   /api/v1/farm/effectiveness:
     get:
       tags:
@@ -682,150 +660,6 @@ paths:
         '400':
           description: ''
         '409':
-          description: ''
-  /api/v1/filters/preview:
-    post:
-      tags:
-      - filters
-      operationId: preview_filter
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FilterPreviewInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-        '401':
-          description: ''
-  /api/v1/filters/request-checkers:
-    get:
-      tags:
-      - filters
-      operationId: request_checker_settings
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequestCheckerSettings'
-        '401':
-          description: ''
-        '503':
-          description: ''
-    put:
-      tags:
-      - filters
-      operationId: update_request_checker_settings
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RequestCheckerSettings'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequestCheckerSettings'
-        '400':
-          description: ''
-        '401':
-          description: ''
-        '409':
-          description: ''
-        '503':
-          description: ''
-  /api/v1/filters/request-checkers/programs:
-    get:
-      tags:
-      - filters
-      operationId: list_request_checker_programs
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequestCheckerPrograms'
-        '401':
-          description: ''
-        '503':
-          description: ''
-  /api/v1/filters/request-checkers/programs/{program_id}:
-    put:
-      tags:
-      - filters
-      operationId: put_request_checker_program
-      parameters:
-      - name: program_id
-        in: path
-        description: Managed checker identifier
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PutProgramInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequestCheckerPrograms'
-        '400':
-          description: ''
-        '401':
-          description: ''
-        '409':
-          description: ''
-        '503':
-          description: ''
-    delete:
-      tags:
-      - filters
-      operationId: delete_request_checker_program
-      parameters:
-      - name: program_id
-        in: path
-        description: Managed checker identifier
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DeleteProgramInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RequestCheckerPrograms'
-        '400':
-          description: ''
-        '401':
-          description: ''
-        '409':
-          description: ''
-        '503':
           description: ''
   /api/v1/filters/state:
     put:
@@ -1459,183 +1293,6 @@ paths:
                 $ref: '#/components/schemas/MirrorStatusView'
         '401':
           description: ''
-  /api/v1/protocol-profiles/{id}/{version}:
-    put:
-      tags:
-      - protocols
-      operationId: profile
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: version
-        in: path
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FramingProfileInput'
-        required: true
-      responses:
-        '202':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-  /api/v1/protocols:
-    get:
-      tags:
-      - protocols
-      operationId: list
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '401':
-          description: ''
-  /api/v1/protocols/activations/{service_id}:
-    delete:
-      tags:
-      - protocols
-      operationId: deactivate_protocol
-      parameters:
-      - name: service_id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Idempotency-Key
-        in: header
-        required: true
-        schema:
-          type: string
-      responses:
-        '202':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-        '401':
-          description: ''
-  /api/v1/protocols/{id}/{version}:
-    put:
-      tags:
-      - protocols
-      operationId: upload
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: version
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: X-SHA256
-        in: header
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/wasm:
-            schema:
-              type: string
-        required: true
-      responses:
-        '202':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-  /api/v1/protocols/{id}/{version}/activate:
-    post:
-      tags:
-      - protocols
-      operationId: activate
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: version
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: Idempotency-Key
-        in: header
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Activation'
-        required: true
-      responses:
-        '202':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-  /api/v1/protocols/{id}/{version}/test:
-    post:
-      tags:
-      - protocols
-      operationId: test_protocol
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: version
-        in: path
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ProtocolTest'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: ''
-        '410':
-          description: ''
   /api/v1/services:
     get:
       tags:
@@ -1765,34 +1422,6 @@ paths:
         '400':
           description: ''
         '401':
-          description: ''
-  /api/v1/services/{id}/probe:
-    post:
-      tags:
-      - services
-      operationId: probe
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ProbeInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProbeOutput'
-        '400':
-          description: ''
-        '503':
           description: ''
   /api/v1/services/{id}/retry:
     post:
@@ -2018,17 +1647,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuardView'
-  /api/v1/system/proxy:
-    get:
-      tags: []
-      operationId: proxy
-      responses:
-        '200':
-          description: Cached Proxy status; disconnected is explicit
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProxyView'
   /api/v1/system/settings:
     get:
       tags:
@@ -2234,88 +1852,6 @@ paths:
               schema:
                 type: object
         '404':
-          description: ''
-  /api/v1/traffic/flows/{id}/capture:
-    post:
-      tags:
-      - traffic
-      operationId: capture
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      responses:
-        '202':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Capture'
-        '404':
-          description: ''
-        '503':
-          description: ''
-  /api/v1/traffic/flows/{id}/favorite:
-    put:
-      tags:
-      - traffic
-      operationId: favorite
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/FavoriteInput'
-        required: true
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FavoriteResult'
-        '401':
-          description: ''
-        '403':
-          description: ''
-        '404':
-          description: ''
-        '409':
-          description: Favorite capacity or retained decoded data exceeds archive bounds
-        '503':
-          description: ''
-  /api/v1/traffic/flows/{id}/history:
-    get:
-      tags:
-      - traffic
-      operationId: flow_history
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FlowHistory'
-        '401':
-          description: ''
-        '404':
-          description: ''
-        '409':
-          description: Flow is active or history is still being saved
-        '503':
           description: ''
   /api/v1/traffic/flows/{id}/messages:
     get:
@@ -2532,28 +2068,6 @@ paths:
           description: Evicted, expired or unavailable
         '503':
           description: Proxy unavailable or busy
-  /api/v1/traffic/samples/{id}:
-    get:
-      tags:
-      - traffic
-      operationId: sample
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: ''
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Sample'
-        '410':
-          description: Sample expired, not yet captured, or unavailable
-        '503':
-          description: ''
   /api/v1/users:
     get:
       tags:
@@ -2641,14 +2155,6 @@ paths:
           description: ''
 components:
   schemas:
-    Activation:
-      type: object
-      required:
-      - service_id
-      properties:
-        service_id:
-          type: string
-      additionalProperties: false
     Actor:
       type: object
       required:
@@ -2763,121 +2269,12 @@ components:
           items:
             type: string
       additionalProperties: false
-    Capture:
-      type: object
-      required:
-      - sample_id
-      properties:
-        sample_id:
-          type: string
     CaptureLevelInput:
       type: string
       enum:
       - metadata_only
       - preview
       - full_frame
-    CaptureStatus:
-      type: object
-      description: |-
-        Capture and spool status, copied verbatim from `ProxyStatus` fields 21–35.
-
-        Every field is a *measurement*, never a derived guess. `capture_protocol_version`
-        is the Proxy's implemented protocol capability (`1` for a build that supports
-        the durable spool), so it stays `1` while the store/spool counters are `0`
-        because capture is disabled at runtime: a zero counter is not "unsupported".
-
-        The whole block is `None` only for an old Proxy that does not send these
-        fields at all, so a missing measurement is never reported as a zero.
-      required:
-      - store_bytes
-      - store_messages
-      - store_evicted
-      - spool_path_hash
-      - spool_durable_sequence
-      - spool_acked_floor
-      - spool_degraded
-      - spool_halted
-      - spool_halt_rejections
-      - spool_resumes
-      - spool_degraded_events
-      - spool_halted_ms
-      - worker_queue_depth
-      - reparse_lag
-      - protocol_version
-      properties:
-        protocol_version:
-          type: integer
-          format: int32
-          description: Capture protocol version this Proxy implements.
-          minimum: 0
-        reparse_lag:
-          type: integer
-          format: int64
-          description: Reparse jobs the bounded queue could not keep (honest lag signal).
-          minimum: 0
-        spool_acked_floor:
-          type: integer
-          format: int64
-          description: Highest sequence the Proxy has trimmed after Core's ACK.
-          minimum: 0
-        spool_degraded:
-          type: boolean
-          description: True when the spool is running degraded (write/IO failure, quota).
-        spool_degraded_events:
-          type: integer
-          format: int64
-          description: Healthy -> degraded transitions of the spool (lifetime).
-          minimum: 0
-        spool_durable_sequence:
-          type: integer
-          format: int64
-          description: Highest durably written spool sequence.
-          minimum: 0
-        spool_halt_rejections:
-          type: integer
-          format: int64
-          description: Admissions the spool refused because it was halted (lifetime).
-          minimum: 0
-        spool_halted:
-          type: boolean
-          description: |-
-            True while spool admission is stopped after a persistent write failure.
-            This is the "capture is halted" signal an operator needs.
-        spool_halted_ms:
-          type: integer
-          format: int64
-          description: |-
-            Total time the spool spent halted in milliseconds, every episode
-            including the current one.
-          minimum: 0
-        spool_path_hash:
-          type: string
-          description: SHA-256 of the spool path. The path itself is never published.
-        spool_resumes:
-          type: integer
-          format: int64
-          description: Times spool admission re-opened after a halt (lifetime).
-          minimum: 0
-        store_bytes:
-          type: integer
-          format: int64
-          description: Raw bytes held by the capture store.
-          minimum: 0
-        store_evicted:
-          type: integer
-          format: int64
-          description: Messages the capture store has evicted.
-          minimum: 0
-        store_messages:
-          type: integer
-          format: int64
-          description: Messages currently held by the capture store.
-          minimum: 0
-        worker_queue_depth:
-          type: integer
-          format: int64
-          description: Reparse jobs waiting in the bounded worker queue.
-          minimum: 0
     CheckerConfig:
       oneOf:
       - type: object
@@ -2987,16 +2384,6 @@ components:
           description: Password length is measured in UTF-8 bytes and must be 12..1024.
         username:
           type: string
-      additionalProperties: false
-    DeleteProgramInput:
-      type: object
-      required:
-      - revision
-      properties:
-        revision:
-          type: integer
-          format: int64
-          minimum: 0
       additionalProperties: false
     DestinationInput:
       type: object
@@ -3388,30 +2775,6 @@ components:
           type: integer
           format: int64
       additionalProperties: false
-    FavoriteInput:
-      type: object
-      required:
-      - favorite
-      properties:
-        favorite:
-          type: boolean
-      additionalProperties: false
-    FavoriteResult:
-      type: object
-      required:
-      - flow_id
-      - favorite
-      - raw_history_state
-      - decoded_incomplete
-      properties:
-        decoded_incomplete:
-          type: boolean
-        favorite:
-          type: boolean
-        flow_id:
-          type: string
-        raw_history_state:
-          type: string
     FilterInput:
       type: object
       required:
@@ -3504,52 +2867,6 @@ components:
           format: int32
           minimum: 0
       additionalProperties: false
-    FilterPreviewInput:
-      type: object
-      required:
-      - service_id
-      - flow_ids
-      - name
-      - description
-      - enabled
-      - mode
-      - priority
-      - expression
-      - action
-      - backend
-      properties:
-        action:
-          type: object
-        backend:
-          type: string
-        description:
-          type: string
-        enabled:
-          type: boolean
-        expires_at_ms:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        expression:
-          type: object
-          description: Expression AST supports all/any/not/predicate and {direction, scoped}; scoped conditions are inapplicable outside their direction, even under NOT.
-        flow_ids:
-          type: array
-          items:
-            type: string
-        mode:
-          type: string
-        name:
-          type: string
-        priority:
-          type: integer
-          format: int32
-          minimum: 0
-        service_id:
-          type: string
-      additionalProperties: false
     FlagCreated:
       type: object
       required:
@@ -3624,65 +2941,6 @@ components:
           type:
           - string
           - 'null'
-    FlowHistory:
-      type: object
-      required:
-      - transport
-      - datagrams_client_to_server
-      - datagrams_server_to_client
-      - flow_id
-      - service_id
-      - protocol_id
-      - opened_at_ms
-      - closed_at_ms
-      - bytes_client_to_server
-      - bytes_server_to_client
-      - segments
-      - truncated_client_to_server
-      - truncated_server_to_client
-      - history_truncated
-      properties:
-        bytes_client_to_server:
-          type: integer
-          format: int64
-          minimum: 0
-        bytes_server_to_client:
-          type: integer
-          format: int64
-          minimum: 0
-        closed_at_ms:
-          type: integer
-          format: int64
-        datagrams_client_to_server:
-          type: integer
-          format: int64
-          minimum: 0
-        datagrams_server_to_client:
-          type: integer
-          format: int64
-          minimum: 0
-        flow_id:
-          type: string
-        history_truncated:
-          type: boolean
-        opened_at_ms:
-          type: integer
-          format: int64
-        protocol_id:
-          type: string
-        segments:
-          type: array
-          items:
-            $ref: '#/components/schemas/HistorySegment'
-        service_id:
-          type: string
-        transport:
-          type: integer
-          format: int32
-        truncated_client_to_server:
-          type: boolean
-        truncated_server_to_client:
-          type: boolean
     ForwardUnavailableInput:
       type: string
       enum:
@@ -3710,101 +2968,6 @@ components:
           minimum: 1
         team_id:
           type: string
-      additionalProperties: false
-    ForwardingStats:
-      type: object
-      required:
-      - mappings
-      - reused
-      - restored
-      - errors
-      properties:
-        errors:
-          type: integer
-          format: int64
-          minimum: 0
-        mappings:
-          type: integer
-          format: int64
-          minimum: 0
-        restored:
-          type: integer
-          format: int64
-          minimum: 0
-        reused:
-          type: integer
-          format: int64
-          minimum: 0
-    FramingInput:
-      oneOf:
-      - type: object
-        required:
-        - kind
-        properties:
-          kind:
-            type: string
-            enum:
-            - raw
-      - type: object
-        required:
-        - delimiter
-        - kind
-        properties:
-          delimiter:
-            type: array
-            items:
-              type: integer
-              format: int32
-              minimum: 0
-          kind:
-            type: string
-            enum:
-            - delimiter
-      - type: object
-        required:
-        - size
-        - kind
-        properties:
-          kind:
-            type: string
-            enum:
-            - fixed_size
-          size:
-            type: integer
-            minimum: 0
-      - type: object
-        required:
-        - offset
-        - width
-        - little_endian
-        - includes_header
-        - kind
-        properties:
-          includes_header:
-            type: boolean
-          kind:
-            type: string
-            enum:
-            - length_prefix
-          little_endian:
-            type: boolean
-          offset:
-            type: integer
-            minimum: 0
-          width:
-            type: integer
-            minimum: 0
-    FramingProfileInput:
-      type: object
-      required:
-      - framing
-      - max_frame
-      properties:
-        framing:
-          $ref: '#/components/schemas/FramingInput'
-        max_frame:
-          type: integer
-          minimum: 0
       additionalProperties: false
     FromMessageInput:
       type: object
@@ -4067,33 +3230,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/HistoryEntryView'
-    HistorySegment:
-      type: object
-      required:
-      - direction
-      - data
-      - datagram
-      - occurred_at_ms
-      - sequence
-      properties:
-        data:
-          type: array
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-        datagram:
-          type: boolean
-        direction:
-          type: integer
-          format: int32
-        occurred_at_ms:
-          type: integer
-          format: int64
-        sequence:
-          type: integer
-          format: int64
-          minimum: 0
     HostRuntimeSettings:
       type: object
       required:
@@ -4560,48 +3696,6 @@ components:
           minimum: 0
         updated_by:
           type: string
-    ProbeInput:
-      type: object
-      required:
-      - transport
-      - payload
-      - timeout_ms
-      properties:
-        payload:
-          type: array
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-        timeout_ms:
-          type: integer
-          format: int32
-          minimum: 0
-        transport:
-          type: string
-      additionalProperties: false
-    ProbeOutput:
-      type: object
-      required:
-      - response
-      - truncated
-      - elapsed_ms
-      - error_code
-      properties:
-        elapsed_ms:
-          type: integer
-          format: int32
-          minimum: 0
-        error_code:
-          type: string
-        response:
-          type: array
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-        truncated:
-          type: boolean
     ProtectionInput:
       type: object
       required:
@@ -4631,132 +3725,6 @@ components:
           type: integer
           format: int64
           minimum: 0
-      additionalProperties: false
-    ProtocolTest:
-      type: object
-      required:
-      - sample_id
-      - direction
-      properties:
-        direction:
-          type: string
-        sample_id:
-          type: string
-      additionalProperties: false
-    ProxyView:
-      type: object
-      required:
-      - request_checker_errors
-      - last_request_checker_error
-      - service_metrics
-      - connected
-      - history_per_service_bytes
-      - history_dropped
-      - proxy_epoch_id
-      - active_flows
-      - applied_services_revision
-      - applied_rules_revision
-      - telemetry_dropped
-      - critical_spool_bytes
-      - critical_dropped
-      - sample_dropped
-      - rejected_flows
-      - dropped_udp_datagrams
-      - events_received
-      - indexing_dropped
-      properties:
-        active_flows:
-          type: integer
-          format: int32
-          minimum: 0
-        applied_rules_revision:
-          type: integer
-          format: int64
-          minimum: 0
-        applied_services_revision:
-          type: integer
-          format: int64
-          minimum: 0
-        capture:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/CaptureStatus'
-            description: Present only when the Proxy reports the additive capture fields.
-        connected:
-          type: boolean
-        critical_dropped:
-          type: integer
-          format: int64
-          minimum: 0
-        critical_spool_bytes:
-          type: integer
-          format: int64
-          minimum: 0
-        dropped_udp_datagrams:
-          type: integer
-          format: int64
-          minimum: 0
-        events_received:
-          type: integer
-          format: int64
-          minimum: 0
-        forwarding_stats:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/ForwardingStats'
-        history_compression_level:
-          type:
-          - integer
-          - 'null'
-          format: int32
-        history_dropped:
-          type: integer
-          format: int64
-          minimum: 0
-        history_per_service_bytes:
-          type: integer
-          format: int64
-          minimum: 0
-        indexing_dropped:
-          type: integer
-          format: int64
-          minimum: 0
-        last_request_checker_error:
-          type: string
-        proxy_epoch_id:
-          type: string
-        rejected_flows:
-          type: integer
-          format: int64
-          minimum: 0
-        request_checker_errors:
-          type: integer
-          format: int64
-          minimum: 0
-        sample_dropped:
-          type: integer
-          format: int64
-          minimum: 0
-        service_metrics:
-          type: array
-          items:
-            $ref: '#/components/schemas/ServiceMetrics'
-        telemetry_dropped:
-          type: integer
-          format: int64
-          minimum: 0
-    PutProgramInput:
-      type: object
-      required:
-      - revision
-      - source
-      properties:
-        revision:
-          type: integer
-          format: int64
-          minimum: 0
-        source:
-          type: string
       additionalProperties: false
     PythonRuntime:
       type: string
@@ -4817,73 +3785,6 @@ components:
           - 'null'
           format: int32
           minimum: 0
-    RequestCheckerPolicy:
-      type: object
-      required:
-      - id
-      - services
-      - timeout_ms
-      - allow_on_error
-      properties:
-        allow_on_error:
-          type: boolean
-        id:
-          type: string
-        services:
-          type: array
-          items:
-            type: string
-        timeout_ms:
-          type: integer
-          format: int64
-          minimum: 0
-      additionalProperties: false
-    RequestCheckerProgram:
-      type: object
-      required:
-      - id
-      - runtime
-      - managed
-      - source
-      properties:
-        id:
-          type: string
-        managed:
-          type: boolean
-        runtime:
-          type: string
-        source:
-          type: string
-      additionalProperties: false
-    RequestCheckerPrograms:
-      type: object
-      required:
-      - revision
-      - programs
-      properties:
-        programs:
-          type: array
-          items:
-            $ref: '#/components/schemas/RequestCheckerProgram'
-        revision:
-          type: integer
-          format: int64
-          minimum: 0
-    RequestCheckerSettings:
-      type: object
-      required:
-      - revision
-      - policies
-      properties:
-        policies:
-          type: array
-          items:
-            $ref: '#/components/schemas/RequestCheckerPolicy'
-        revision:
-          type: integer
-          format: int64
-          minimum: 0
-      additionalProperties: false
     RetryAccepted:
       type: object
       required:
@@ -4948,23 +3849,6 @@ components:
           type: string
         status:
           type: string
-    Sample:
-      type: object
-      required:
-      - data
-      - truncated
-      - expires_at
-      properties:
-        data:
-          type: array
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-        expires_at:
-          type: string
-        truncated:
-          type: boolean
     SecretUpdate:
       oneOf:
       - type: object
@@ -5114,71 +3998,6 @@ components:
           - 'null'
           description: Proxy upstream. Required for a proxy backend; a guard backend omits it.
       additionalProperties: false
-    ServiceMetrics:
-      type: object
-      required:
-      - service_id
-      - active_flows
-      - accepted_flows
-      - rejected_flows
-      - bytes_client_to_server
-      - bytes_server_to_client
-      - dropped_datagrams
-      - rate_limited
-      properties:
-        accepted_flows:
-          type: integer
-          format: int64
-          minimum: 0
-        active_flows:
-          type: integer
-          format: int64
-          minimum: 0
-        bytes_client_to_server:
-          type: integer
-          format: int64
-          minimum: 0
-        bytes_server_to_client:
-          type: integer
-          format: int64
-          minimum: 0
-        dropped_datagrams:
-          type: integer
-          format: int64
-          minimum: 0
-        rate_limited:
-          type: integer
-          format: int64
-          minimum: 0
-        rejected_flows:
-          type: integer
-          format: int64
-          minimum: 0
-        service_id:
-          type: string
-    ServiceProbeInput:
-      type: object
-      required:
-      - service_id
-      - transport
-      - payload
-      - timeout_ms
-      properties:
-        payload:
-          type: array
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-        service_id:
-          type: string
-        timeout_ms:
-          type: integer
-          format: int32
-          minimum: 0
-        transport:
-          type: string
-      additionalProperties: false
     Session:
       type: object
       required:
@@ -5203,8 +4022,6 @@ components:
       type: object
       required:
       - editable_config
-      - history_apply_pending
-      - compression_apply_pending
       - core_compression_level_applied
       - restart_required
       - configuration_editable
@@ -5229,8 +4046,6 @@ components:
         checker_batch_size:
           type: integer
           minimum: 0
-        compression_apply_pending:
-          type: boolean
         configuration_editable:
           type: boolean
         core_compression_level_applied:
@@ -5242,8 +4057,6 @@ components:
           type:
           - string
           - 'null'
-        history_apply_pending:
-          type: boolean
         host_runtime_configured:
           type: boolean
         readonly_reason:
@@ -5264,17 +4077,6 @@ components:
           type: array
           items:
             type: string
-        traffic_history_compression_level_applied:
-          type:
-          - integer
-          - 'null'
-          format: int32
-        traffic_history_per_service_mib_applied:
-          type:
-          - integer
-          - 'null'
-          format: int32
-          minimum: 0
         worker_concurrency:
           type: integer
           minimum: 0

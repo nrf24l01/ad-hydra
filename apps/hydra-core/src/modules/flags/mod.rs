@@ -229,7 +229,7 @@ impl Flags {
         )
         .await
     }
-    pub async fn ingest_proxy(&self, batch: &hydra_wire::v1::EventBatch) -> anyhow::Result<()> {
+    pub async fn ingest_capture(&self, batch: &hydra_wire::v1::EventBatch) -> anyhow::Result<()> {
         anyhow::ensure!(batch.events.len() <= 256, "batch too large");
         // Each committed event is replay safe; caller ACKs only after all writes succeed.
         for event in &batch.events {
@@ -268,7 +268,7 @@ impl Flags {
                     None,
                     Actor {
                         kind: "system".into(),
-                        id: "proxy".into(),
+                        id: "guard".into(),
                     },
                     key.clone(),
                     Some(key),

@@ -22,10 +22,6 @@ use utoipa::{OpenApi, ToSchema};
 #[derive(Clone, Serialize, ToSchema)]
 pub struct SettingsView {
     pub editable_config: EditableConfig,
-    pub traffic_history_per_service_mib_applied: Option<u32>,
-    pub history_apply_pending: bool,
-    pub traffic_history_compression_level_applied: Option<i32>,
-    pub compression_apply_pending: bool,
     pub core_compression_level_applied: i32,
     pub saved_revision: Option<String>,
     pub restart_required: bool,
@@ -55,10 +51,6 @@ impl SettingsView {
         Self {
             editable_config: EditableConfig::redacted(settings)
                 .expect("serializable operations config"),
-            traffic_history_per_service_mib_applied: None,
-            history_apply_pending: true,
-            traffic_history_compression_level_applied: None,
-            compression_apply_pending: true,
             core_compression_level_applied: settings.traffic_history_compression_level,
             saved_revision: None,
             restart_required: false,
@@ -82,7 +74,6 @@ pub struct Settings {
     pub view: SettingsView,
     pub file: Arc<Mutex<file::ConfigFile>>,
     history_policy: Option<tokio::sync::watch::Sender<(u64, i32)>>,
-    proxy_view: Option<crate::api::SharedView>,
     /// Live traffic state that caches the highlight pattern; refreshed on save
     /// so a `flag_pattern` change applies without a Core restart.
     traffic: Option<crate::modules::traffic::Traffic>,
@@ -153,17 +144,11 @@ impl Settings {
             view,
             file: Arc::new(Mutex::new(file::ConfigFile::new(path)?)),
             history_policy: None,
-            proxy_view: None,
             traffic: None,
         })
     }
-    pub fn with_history_policy(
-        mut self,
-        policy: tokio::sync::watch::Sender<(u64, i32)>,
-        view: crate::api::SharedView,
-    ) -> Self {
+    pub fn with_history_policy(mut self, policy: tokio::sync::watch::Sender<(u64, i32)>) -> Self {
         self.history_policy = Some(policy);
-        self.proxy_view = Some(view);
         self
     }
     /// Attach the traffic runtime so saved highlight patterns take effect live.
@@ -198,22 +183,6 @@ impl Settings {
             view.saved_revision = Some(revision);
             view.restart_required = restart;
         }
-        if let Some(proxy) = &self.proxy_view {
-            let proxy = proxy.read().await;
-            view.traffic_history_per_service_mib_applied = (proxy.connected
-                && proxy.history_per_service_bytes > 0)
-                .then_some((proxy.history_per_service_bytes / hydra_domain::history::MIB) as u32);
-            view.traffic_history_compression_level_applied = proxy
-                .connected
-                .then_some(proxy.history_compression_level)
-                .flatten();
-        }
-        view.history_apply_pending = view.traffic_history_per_service_mib_applied
-            != Some(view.editable_config.traffic_history_per_service_mib);
-        view.compression_apply_pending = view.core_compression_level_applied
-            != view.editable_config.traffic_history_compression_level
-            || view.traffic_history_compression_level_applied
-                != Some(view.editable_config.traffic_history_compression_level);
         view.configuration_editable = reason.is_none();
         view.readonly_reason = reason;
         Ok(view)

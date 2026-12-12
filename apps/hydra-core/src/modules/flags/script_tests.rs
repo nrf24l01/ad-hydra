@@ -606,7 +606,7 @@ async fn defensive_observation_does_not_store_values_or_transform_captures() {
     let f = &fixture.flags;
     configure(f, true).await;
     capture(f, 123).await;
-    f.ingest_proxy(&hydra_wire::v1::EventBatch {
+    f.ingest_capture(&hydra_wire::v1::EventBatch {
         proxy_epoch_id: "epoch".into(),
         critical: true,
         events: vec![hydra_wire::v1::Event {

@@ -1,5 +1,5 @@
 //! Per-connection session state and live-event filter evaluation.
-use super::super::{LiveCounters, Query, diagnostics::ActiveCursor, repository::LiveLease, text};
+use super::super::{LiveCounters, Query, repository::LiveLease, text};
 use super::{frames::LiveQuery, searching::SearchJob};
 use crate::modules::{audit, auth::now};
 use serde_json::Value;
@@ -30,17 +30,10 @@ pub(super) struct Session {
     pub(super) query: Option<LiveQuery>,
     pub(super) rx: Option<Receiver<Value>>,
     pub(super) selected: Option<String>,
-    pub(super) active_bytes: bool,
     pub(super) paused: bool,
-    pub(super) selection_request: Option<String>,
-    pub(super) cursor: Option<ActiveCursor>,
-    pub(super) history_done: bool,
-    pub(super) history_retries: u8,
-    pub(super) closed_poll: bool,
     pub(super) search: Option<SearchJob>,
     pub(super) counters: Counters,
     pub(super) last_counters: Instant,
-    pub(super) last_poll: Instant,
     pub(super) last_heartbeat: Instant,
 }
 
@@ -58,17 +51,10 @@ impl Session {
             query: None,
             rx: None,
             selected: None,
-            active_bytes: false,
             paused: false,
-            selection_request: None,
-            cursor: None,
-            history_done: true,
-            history_retries: 0,
-            closed_poll: false,
             search: None,
             counters: Counters::default(),
             last_counters: Instant::now(),
-            last_poll: Instant::now(),
             last_heartbeat: Instant::now(),
         }
     }
@@ -83,15 +69,9 @@ impl Session {
         );
     }
 
-    /// Clear the selection and any active-history polling state.
+    /// Clear the selection.
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
-        self.active_bytes = false;
-        self.history_done = true;
-        self.history_retries = 0;
-        self.cursor = None;
-        self.closed_poll = false;
-        self.selection_request = None;
     }
 }
 

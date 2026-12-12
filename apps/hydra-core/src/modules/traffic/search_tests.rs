@@ -22,7 +22,7 @@ async fn setup_with_pattern(pattern: Option<&str>) -> (Traffic, std::path::PathB
     let traffic = Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
         .await
         .unwrap()
-        .with_runtime(path.join("proxy.sock"), pattern.map(str::to_owned));
+        .with_highlight_pattern(pattern.map(str::to_owned));
     (traffic, path)
 }
 

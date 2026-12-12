@@ -21,74 +21,6 @@ pub(super) async fn setup() -> (Control, std::path::PathBuf) {
 fn actor(id: &str) -> Actor {
     Actor::user(id.into())
 }
-fn service() -> Service {
-    Service {
-        backend: Backend::default(),
-        forwarding: None,
-        id: "service".into(),
-        transport: Transport::Tcp,
-        listen_address: Some("127.0.0.1:21001".parse().unwrap()),
-        upstream_address: Some("127.0.0.1:21002".parse().unwrap()),
-        protocol_id: "http".into(),
-        enabled: true,
-        retain_history: true,
-        protection: None,
-        tls: None,
-    }
-}
-
-#[tokio::test]
-async fn a_proxy_ack_records_the_per_backend_applied_revision() {
-    let (control, path) = setup().await;
-    control
-        .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control.mark_services(1, None).await.unwrap();
-    let rows = |control: &Control| {
-        let db = control.db.clone();
-        async move {
-            db.run(|db| {
-                let mut statement = db.prepare(
-                    "SELECT kind, applied_revision, connected, last_error FROM backend_instances ORDER BY kind",
-                )?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, bool>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .await
-            .unwrap()
-        }
-    };
-    let recorded = rows(&control).await;
-    assert_eq!(recorded.len(), 1, "only proxy is configured: {recorded:?}");
-    assert_eq!(recorded[0].0, "proxy");
-    assert_eq!(recorded[0].1, 1);
-    assert!(recorded[0].2);
-    assert_eq!(recorded[0].3, None);
-
-    control
-        .mark_services(1, Some("listener bind failed".into()))
-        .await
-        .unwrap();
-    let failed = rows(&control).await;
-    assert_eq!(failed[0].3.as_deref(), Some("listener bind failed"));
-    assert!(!failed[0].2, "a failed apply is not a connected backend");
-    assert_eq!(
-        failed[0].1, 1,
-        "a failure must not regress the last applied revision"
-    );
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
-}
 
 fn guard_service(id: &str) -> Service {
     Service {
@@ -111,129 +43,20 @@ fn guard_service(id: &str) -> Service {
         tls: None,
     }
 }
-
-async fn backend_rows(control: &Control) -> Vec<(String, i64, i64, bool, Option<String>)> {
-    control
-        .db
-        .clone()
-        .run(|db| {
-            let mut statement = db.prepare(
-                "SELECT kind, desired_revision, applied_revision, connected, last_error \
-                 FROM backend_instances ORDER BY kind",
-            )?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, bool>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_mixed_snapshot_ack_is_never_recorded_as_applied_for_guard() {
-    let (control, path) = setup().await;
-    control
-        .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control
-        .put_service(
-            actor("alice"),
-            1,
-            guard_service("game"),
-            true,
-            "create".into(),
-        )
-        .await
-        .unwrap();
-    let revision = control.desired().await.unwrap().services.revision;
-    assert_eq!(revision, 2);
-    control.mark_services(revision, None).await.unwrap();
-
-    let rows = backend_rows(&control).await;
-    let proxy = rows.iter().find(|r| r.0 == "proxy").unwrap();
-    assert_eq!(
-        proxy.2, revision as i64,
-        "the proxy did acknowledge revision 2"
-    );
-    assert!(proxy.3);
-    // Guard state is owned by the Guard reconcile loop, not by the Proxy ACK. A Proxy ACK must
-    // never create, apply or mark the Guard row, so an unrun Guard reconcile leaves no guard row.
-    assert!(
-        !rows.iter().any(|r| r.0 == "guard"),
-        "the proxy ACK must never create or touch the guard backend row: {rows:?}"
-    );
-
-    // The list is honest: proxy service applied, guard service pending, status pending.
-    let listed = super::http::list(
-        &control,
-        actor("alice"),
-        super::http::ListQuery {
-            after: String::new(),
-            q: None,
-            limit: None,
-        },
-        "service",
-    )
-    .await
-    .unwrap();
-    assert_eq!(listed.apply_status, "pending");
-    let items = listed.items;
-    let web = items.iter().find(|i| i["id"] == "service").unwrap();
-    let game = items.iter().find(|i| i["id"] == "game").unwrap();
-    assert_eq!(
-        web["applied_enabled"],
-        serde_json::json!(true),
-        "a proxy service is applied even in a mixed snapshot"
-    );
-    assert_eq!(
-        game["applied_enabled"],
-        serde_json::Value::Null,
-        "a guard service must not claim to be applied"
-    );
-
-    // Dropping the guard service clears its row: guard is not a permanently configured backend.
-    control
-        .delete(
-            actor("alice"),
-            revision,
-            "service",
-            "game".into(),
-            "delete".into(),
-        )
-        .await
-        .unwrap();
-    let revision = control.desired().await.unwrap().services.revision;
-    control.mark_services(revision, None).await.unwrap();
-    let rows = backend_rows(&control).await;
-    assert!(
-        !rows.iter().any(|r| r.0 == "guard"),
-        "an unconfigured guard backend must not linger: {rows:?}"
-    );
-    let listed = super::http::list(
-        &control,
-        actor("alice"),
-        super::http::ListQuery {
-            after: String::new(),
-            q: None,
-            limit: None,
-        },
-        "service",
-    )
-    .await
-    .unwrap();
-    assert_eq!(listed.apply_status, "applied");
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
+fn service() -> Service {
+    Service {
+        backend: Backend::default(),
+        forwarding: None,
+        id: "service".into(),
+        transport: Transport::Tcp,
+        listen_address: Some("127.0.0.1:21001".parse().unwrap()),
+        upstream_address: Some("127.0.0.1:21002".parse().unwrap()),
+        protocol_id: "http".into(),
+        enabled: true,
+        retain_history: true,
+        protection: None,
+        tls: None,
+    }
 }
 
 #[tokio::test]
@@ -283,68 +106,6 @@ async fn the_services_list_exposes_the_backend_kind_additively() {
     );
     assert_eq!(game["backend_kind"], serde_json::json!("guard"));
     assert_eq!(game["inspection_mode"], serde_json::json!("observe"));
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
-async fn a_proxy_failure_never_leaves_a_stale_guard_row() {
-    // Guard bookkeeping must be independent of the Proxy outcome: if the Proxy rejects the
-    // revision, a Guard-backed service still has to be recorded as unavailable at that revision
-    // rather than keeping whatever stale state the previous ACK left behind.
-    let (control, path) = setup().await;
-    control
-        .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    let revision = control.desired().await.unwrap().services.revision;
-    control.mark_services(revision, None).await.unwrap();
-    assert!(backend_rows(&control).await.iter().all(|r| r.0 != "guard"));
-
-    // Add a guard service, then make the Proxy fail that revision.
-    control
-        .put_service(
-            actor("alice"),
-            revision,
-            guard_service("game"),
-            true,
-            "create".into(),
-        )
-        .await
-        .unwrap();
-    let revision = control.desired().await.unwrap().services.revision;
-    control
-        .mark_services(revision, Some("listener bind failed".into()))
-        .await
-        .unwrap();
-
-    let rows = backend_rows(&control).await;
-    let proxy = rows.iter().find(|r| r.0 == "proxy").expect("proxy row");
-    assert_eq!(
-        proxy.1, revision as i64,
-        "proxy desired advances on failure"
-    );
-    assert_eq!(
-        proxy.2,
-        revision as i64 - 1,
-        "proxy applied keeps the last success"
-    );
-    assert!(!proxy.3);
-    assert_eq!(proxy.4.as_deref(), Some("listener bind failed"));
-    // The Guard row is owned by the Guard reconcile loop. A Proxy failure must neither create a
-    // stale Guard row nor delete a real one; with no Guard reconcile running, there is no row.
-    assert!(
-        !rows.iter().any(|r| r.0 == "guard"),
-        "the proxy failure must never create a guard row: {rows:?}"
-    );
-
-    // A stale ACK for the previous revision changes nothing, and still never creates a Guard row.
-    control.mark_services(revision - 1, None).await.unwrap();
-    let rows = backend_rows(&control).await;
-    assert!(
-        !rows.iter().any(|r| r.0 == "guard"),
-        "a stale proxy ACK must still not touch the guard row: {rows:?}"
-    );
     drop(control);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -413,11 +174,9 @@ async fn a_guard_scoped_rule_keeps_the_apply_status_pending() {
         .await
         .unwrap();
     let revision = control.desired().await.unwrap().services.revision;
-    control.mark_services(revision, None).await.unwrap();
-    control.mark_rules(revision, None).await.unwrap();
 
-    // A rule whose scope is a guard service is excluded from the proxy request, so the proxy can
-    // never report the complete rule set as applied.
+    // A rule whose scope is a guard service keeps the apply status pending: nothing but the
+    // Guard itself may acknowledge it, and its apply path is the Guard reconcile loop.
     let rule: hydra_domain::Rule = serde_json::from_value(serde_json::json!({
         "id": "guard-alert",
         "service_id": "game",
@@ -435,9 +194,6 @@ async fn a_guard_scoped_rule_keeps_the_apply_status_pending() {
         .put_rule(actor("alice"), revision, rule, true, "create".into())
         .await
         .unwrap();
-    let revision = control.desired().await.unwrap().rules.revision;
-    control.mark_services(revision, None).await.unwrap();
-    control.mark_rules(revision, None).await.unwrap();
     let listed = super::http::list(
         &control,
         actor("alice"),
@@ -459,68 +215,10 @@ async fn a_guard_scoped_rule_keeps_the_apply_status_pending() {
 }
 
 #[tokio::test]
-async fn repeated_proxy_acknowledgements_do_not_write_duplicate_audit_rows() {
-    let (control, path) = setup().await;
-    control
-        .seed_snapshot(ServiceSnapshot {
-            revision: 1,
-            services: vec![service()],
-        })
-        .await
-        .unwrap();
-    for _ in 0..3 {
-        control.mark_services(1, None).await.unwrap();
-        control.mark_rules(1, None).await.unwrap();
-        control.mark_applied(1, None).await.unwrap();
-    }
-    let count = |control: &Control| {
-        let db = control.db.clone();
-        async move {
-            db.run(|db| {
-                Ok(db.query_row(
-                    "SELECT count(*) FROM audit WHERE action='control.apply'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?)
-            })
-            .await
-            .unwrap()
-        }
-    };
-    assert_eq!(count(&control).await, 2);
-    for _ in 0..3 {
-        control
-            .mark_services(1, Some("upstream unavailable".into()))
-            .await
-            .unwrap();
-    }
-    assert_eq!(count(&control).await, 3);
-    control
-        .mark_services(0, Some("stale error".into()))
-        .await
-        .unwrap();
-    control.mark_rules(2, None).await.unwrap();
-    assert_eq!(count(&control).await, 3);
-    assert_eq!(
-        control.desired().await.unwrap().apply_error.as_deref(),
-        Some("upstream unavailable")
-    );
-    control.mark_services(1, None).await.unwrap();
-    assert_eq!(count(&control).await, 4);
-    assert!(control.desired().await.unwrap().apply_error.is_none());
-    drop(control);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
 async fn retry_service_audits_and_wakes_sync_without_changing_snapshot() {
     let (control, path) = setup().await;
     control
         .put_service(actor("alice"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control
-        .mark_services(1, Some("Address already in use (os error 98)".into()))
         .await
         .unwrap();
     let before = control.desired().await.unwrap();
@@ -598,10 +296,6 @@ async fn retry_endpoint_is_authenticated_and_rejects_stale_revisions() {
         .access_token;
     control
         .put_service(actor("retry-user"), 0, service(), true, "create".into())
-        .await
-        .unwrap();
-    control
-        .mark_services(1, Some("Address already in use (os error 98)".into()))
         .await
         .unwrap();
     let app = super::router(control.clone());
@@ -793,13 +487,6 @@ async fn revision_conflicts_atomic_reference_validation_and_real_ack() {
         .is_err()
     );
     assert_eq!(c.desired().await.unwrap().services.revision, 2);
-    c.mark_services(2, None).await.unwrap();
-    let d = c.desired().await.unwrap();
-    assert_eq!(d.services_applied_revision, 2);
-    assert_eq!(d.rules_applied_revision, 0);
-    assert_eq!(d.applied_revision, 0);
-    c.mark_rules(2, None).await.unwrap();
-    assert_eq!(c.desired().await.unwrap().applied_revision, 2);
     let records = c.attribution().await.unwrap();
     assert_eq!(
         records.iter().find(|r| r.id == "rule").unwrap().created_by,

@@ -5,7 +5,6 @@
 //! and never names a generated gRPC client, so the same consumer serves the Guard pair. The
 //! per-epoch ACK contract and the bounded reorder window live in [`capture`].
 
-pub mod body;
 pub mod capture;
 
 pub use capture::{AckFuture, CaptureAck, CaptureConsumer, ConsumerConfig, ConsumerCounters};

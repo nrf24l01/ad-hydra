@@ -1,6 +1,4 @@
 mod capture_body;
-pub mod diagnostics;
-mod favorites;
 mod http;
 pub mod ingest;
 mod repository;

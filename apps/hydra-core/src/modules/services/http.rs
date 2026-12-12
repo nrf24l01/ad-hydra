@@ -109,8 +109,6 @@ impl From<BackendInput> for Backend {
 pub enum Error {
     Auth(AuthFailure),
     Missing,
-    Status(StatusCode),
-    Checker(StatusCode, String),
     Invalid(anyhow::Error),
 }
 impl From<anyhow::Error> for Error {
@@ -126,16 +124,6 @@ impl IntoResponse for Error {
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "Record not found".into(),
-            ),
-            Self::Checker(status, message) => (status, "checker_settings", message),
-            Self::Status(status) => (
-                status,
-                if status == StatusCode::SERVICE_UNAVAILABLE {
-                    "proxy_unavailable"
-                } else {
-                    "preview_failed"
-                },
-                "Filter preview could not be completed".into(),
             ),
             Self::Invalid(e) => {
                 if e.downcast_ref::<Conflict>().is_some() {

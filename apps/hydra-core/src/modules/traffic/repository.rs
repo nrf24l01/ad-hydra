@@ -99,7 +99,6 @@ impl Drop for LiveLease {
 }
 #[derive(Default)]
 struct Runtime {
-    socket: Option<PathBuf>,
     /// Compiled highlight regex. Refreshed by the settings save path so a
     /// runtime `flag_pattern` change applies without a Core restart.
     highlight: RwLock<Option<regex::Regex>>,
@@ -237,16 +236,12 @@ impl Traffic {
                 crate::modules::traffic::ingest::consumer_probe::ConsumerProbe::disabled(),
         })
     }
-    /// Attach process wiring used by Streams (Proxy socket and highlight pattern).
-    pub fn with_runtime(
-        mut self,
-        socket: impl Into<PathBuf>,
-        flag_pattern: Option<String>,
-    ) -> Self {
+    /// Attach process wiring used by Streams (highlight pattern).
+    pub fn with_highlight_pattern(mut self, flag_pattern: Option<String>) -> Self {
         let highlight = super::text::compile_pattern(flag_pattern.as_deref());
         // Preserve the committed-ID cache: it is per-instance performance state,
-        // and `with_runtime` runs before ingest today. Resetting it here would be
-        // a silent footgun if the order ever changed.
+        // and `with_highlight_pattern` runs before ingest today. Resetting it here
+        // would be a silent footgun if the order ever changed.
         let committed_live_ids = self.runtime.committed_live_ids.clone();
         #[cfg(test)]
         let tx_attempts = self.runtime.tx_attempts.clone();
@@ -257,7 +252,6 @@ impl Traffic {
         #[cfg(test)]
         let fail_next_commit = self.runtime.fail_next_commit.clone();
         self.runtime = Arc::new(Runtime {
-            socket: Some(socket.into()),
             highlight: RwLock::new(highlight),
             committed_live_ids,
             #[cfg(test)]
@@ -295,10 +289,6 @@ impl Traffic {
             *slot = compiled;
         }
     }
-    pub(crate) fn proxy_socket(&self) -> Option<&std::path::Path> {
-        self.runtime.socket.as_deref()
-    }
-    /// Attach the Guard diagnostics socket used for guard-captured body reads.
     /// Guard body reads without a socket are an honest `unavailable`, never a
     /// proxy fallback.
     pub fn with_guard_socket(mut self, socket: impl Into<PathBuf>) -> Self {

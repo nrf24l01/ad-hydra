@@ -1,15 +1,13 @@
 //! Bounded, authenticated raw capture body fetch.
 //!
-//! Raw bytes stay in the Proxy capture store. Core only resolves the message
+//! Raw bytes stay in the Guard capture spool. Core only resolves the message
 //! row (flow, service and bounded `body_ref`), authenticates the operator,
-//! audits one metadata-only row per read and proxies a single bounded chunk.
-//! There is no path, store id or arbitrary destination in the public route.
+//! audits one metadata-only row per read and serves a single bounded chunk
+//! over the Guard diagnostics socket. There is no path, store id or arbitrary
+//! destination in the public route.
 
 use super::Traffic;
-use crate::{
-    infrastructure::proxy_client,
-    modules::{audit, auth::AuthFailure},
-};
+use crate::modules::{audit, auth::AuthFailure};
 use axum::{
     Json,
     body::Body,
@@ -82,7 +80,7 @@ impl BodyError {
     }
 }
 
-fn proxy_error(status: tonic::Status) -> BodyError {
+fn body_error(status: tonic::Status) -> BodyError {
     match status.code() {
         tonic::Code::NotFound => BodyError::NotFound,
         tonic::Code::FailedPrecondition => match status.message() {
@@ -92,7 +90,7 @@ fn proxy_error(status: tonic::Status) -> BodyError {
             "store_tail_lost" => BodyError::Evicted("store_tail_lost"),
             "stale" | "store_evicted" | "capture_store_evicted" => BodyError::Evicted("evicted"),
             "capture_disabled" => BodyError::Unavailable("capture_disabled"),
-            _ => BodyError::Unavailable("proxy_precondition"),
+            _ => BodyError::Unavailable("body_precondition"),
         },
         tonic::Code::Unavailable => {
             // `store_unavailable` is a transient store condition (I/O error,
@@ -102,12 +100,12 @@ fn proxy_error(status: tonic::Status) -> BodyError {
             BodyError::Unavailable(if status.message() == "store_unavailable" {
                 "store_unavailable"
             } else {
-                "proxy_unavailable"
+                "body_unavailable"
             })
         }
-        tonic::Code::DeadlineExceeded => BodyError::Unavailable("proxy_timeout"),
+        tonic::Code::DeadlineExceeded => BodyError::Unavailable("body_timeout"),
         tonic::Code::ResourceExhausted => BodyError::Unavailable("busy"),
-        _ => BodyError::Unavailable("proxy_unavailable"),
+        _ => BodyError::Unavailable("body_unavailable"),
     }
 }
 
@@ -215,10 +213,6 @@ struct BodyTarget {
     flow_id: String,
     reference_message_id: String,
     generation: u64,
-    /// Producing data plane, resolved from the message's spool epoch via the
-    /// `capture_source` registry. The default is `proxy` so pre-M2 rows (and
-    /// rows whose epoch is unknown) keep their exact meaning.
-    producer: &'static str,
 }
 
 fn wire_actor(actor: &audit::Actor) -> v1::Actor {
@@ -284,39 +278,15 @@ impl Traffic {
         {
             return Err(BodyError::GenerationMismatch);
         }
-        // Provenance routing: the producing data plane serves its own bytes.
-        if target.producer == "guard" {
-            return self
-                .fetch_guard_chunk(&target, generation, offset, limit, actor, request_id)
-                .await;
-        }
-        let socket = self
-            .proxy_socket()
-            .map(std::path::Path::to_path_buf)
-            .ok_or(BodyError::Unavailable("proxy_unavailable"))?;
-        let channel = proxy_client::connect(&socket)
+        // Provenance routing: the Guard serves its own bytes. A Guard that is
+        // absent or unreachable is an honest `unavailable`.
+        self.fetch_guard_chunk(&target, generation, offset, limit, actor, request_id)
             .await
-            .map_err(|_| BodyError::Unavailable("proxy_unavailable"))?;
-        let reply = proxy_client::body::capture_body(
-            channel,
-            v1::GetCaptureBodyRequest {
-                flow_id: target.flow_id.clone(),
-                message_id: target.reference_message_id.clone(),
-                generation,
-                offset,
-                limit,
-                actor: Some(wire_actor(actor)),
-                request_id: request_id.to_owned(),
-            },
-        )
-        .await
-        .map_err(proxy_error)?;
-        validate_reply(reply, generation, offset, limit)
     }
 
-    /// Body fetch for a guard-produced message: same request shape, guard
-    /// socket, same reply validation. A guard that is absent or unreachable is
-    /// an honest `unavailable` — never a silent proxy fallback.
+    /// Body fetch over the Guard diagnostics socket: bounded request, same
+    /// reply validation. A guard that is absent or unreachable is an honest
+    /// `unavailable`.
     async fn fetch_guard_chunk(
         &self,
         target: &BodyTarget,
@@ -347,7 +317,7 @@ impl Traffic {
             },
         )
         .await
-        .map_err(proxy_error)?;
+        .map_err(body_error)?;
         validate_reply(reply, generation, offset, limit)
     }
 
@@ -433,37 +403,13 @@ impl Traffic {
         if parsed.flow_id != flow_id {
             return Err(BodyError::Unavailable("body_ref_flow"));
         }
-        // Provenance: the spool epoch names the data plane that produced the
-        // bytes. An unknown epoch defaults to `proxy` so pre-M2 rows keep
-        // their exact meaning.
-        let producer = match spool_epoch.clone() {
-            Some(epoch) if !epoch.is_empty() => {
-                let kind = self
-                    .auth
-                    .db
-                    .run(move |db| {
-                        Ok(db
-                            .query_row(
-                                "SELECT backend_kind FROM capture_source WHERE epoch=?1",
-                                [epoch],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?)
-                    })
-                    .await
-                    .map_err(|_| BodyError::Unavailable("row_lookup"))?;
-                match kind.as_deref() {
-                    Some("guard") => "guard",
-                    _ => "proxy",
-                }
-            }
-            _ => "proxy",
-        };
+        // The Guard is the only producing plane; every body routes there, and an
+        // absent Guard reports an honest `unavailable`.
+        let _ = spool_epoch;
         Ok(BodyTarget {
             flow_id,
             reference_message_id,
             generation,
-            producer,
         })
     }
 
@@ -709,11 +655,7 @@ mod tests {
         http::{Request, StatusCode},
     };
     use hydra_wire::hydra::guard::v1 as guard;
-    use hydra_wire::v1::{
-        self as proto,
-        event::Payload,
-        proxy_diagnostics_server::{ProxyDiagnostics, ProxyDiagnosticsServer},
-    };
+    use hydra_wire::v1::{self as proto, event::Payload};
     use std::{collections::HashMap, os::unix::fs::PermissionsExt, path::PathBuf};
     use tokio_stream::wrappers::UnixListenerStream;
     use tonic::{Request as RpcRequest, Response as RpcResponse, Status};
@@ -878,8 +820,7 @@ mod tests {
     }
 
     /// A guard-produced message routes its body read through the Guard
-    /// diagnostics socket — never the proxy — and a proxy-produced row keeps
-    /// the proxy path. Provenance comes from the row's spool epoch in
+    /// diagnostics socket. Provenance comes from the row's spool epoch in
     /// `capture_source`, not from the current service registry.
     #[tokio::test]
     async fn guard_provenance_routes_the_body_through_the_guard_client() {
@@ -923,9 +864,9 @@ mod tests {
     }
 
     /// A guard-produced message without a reachable Guard is honestly
-    /// unavailable, never silently served from (or mapped onto) the proxy path.
+    /// unavailable.
     #[tokio::test]
-    async fn guard_body_without_a_guard_is_unavailable_not_a_proxy_fallback() {
+    async fn guard_body_without_a_guard_is_unavailable() {
         let (_traffic, path) = setup().await;
         let traffic = seeded_guard(&path, b"abc").await;
         let error = traffic
@@ -942,12 +883,12 @@ mod tests {
         assert_eq!(error, BodyError::Unavailable("guard_unavailable"));
     }
 
-    /// A proxy-produced row keeps the exact proxy routing (unreachable proxy,
-    /// no guard socket configured: proxy_unavailable, not guard_unavailable).
+    /// Unknown provenance (legacy rows, absent epoch) routes to the Guard and
+    /// reports an honest `guard_unavailable` — Review-Focus-4 pin.
     #[tokio::test]
-    async fn proxy_provenance_keeps_the_proxy_path() {
+    async fn unknown_provenance_routes_to_the_guard() {
         let (traffic, _path) = setup().await;
-        // Legacy ingest path: no epoch stamp, unknown provenance -> proxy.
+        // Legacy ingest path: no epoch stamp, unknown provenance -> guard.
         traffic
             .ingest(proto::EventBatch {
                 events: vec![capture_event()],
@@ -962,11 +903,11 @@ mod tests {
                 0,
                 DEFAULT_BODY_LIMIT,
                 actor(),
-                "req-proxy".into(),
+                "req-guard".into(),
             )
             .await
             .unwrap_err();
-        assert_eq!(error, BodyError::Unavailable("proxy_unavailable"));
+        assert_eq!(error, BodyError::Unavailable("guard_unavailable"));
     }
 
     /// A transient store condition must never be reported as permanent loss.
@@ -979,14 +920,14 @@ mod tests {
     /// `failed_precondition("store_evicted")` and must stay `410`.
     #[test]
     fn transient_store_failure_is_503_while_real_eviction_stays_410() {
-        let transient = proxy_error(tonic::Status::unavailable("store_unavailable"));
+        let transient = body_error(tonic::Status::unavailable("store_unavailable"));
         assert_eq!(transient, BodyError::Unavailable("store_unavailable"));
         assert_eq!(transient.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(transient.code(), "unavailable");
 
-        // A proxy that is simply unreachable is also retryable.
+        // A plane that is simply unreachable is also retryable.
         assert_eq!(
-            proxy_error(tonic::Status::unavailable("proxy down")).status(),
+            body_error(tonic::Status::unavailable("plane down")).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
 
@@ -998,7 +939,7 @@ mod tests {
             ("expired", "expired"),
             ("store_tail_lost", "store_tail_lost"),
         ] {
-            let error = proxy_error(tonic::Status::failed_precondition(message));
+            let error = body_error(tonic::Status::failed_precondition(message));
             assert_eq!(error.status(), StatusCode::GONE, "{message}");
             assert_eq!(error.code(), code, "{message}");
         }
@@ -1202,7 +1143,7 @@ mod tests {
         assert_eq!(BodyError::NotFound.status(), StatusCode::NOT_FOUND);
         assert_eq!(BodyError::GenerationMismatch.status(), StatusCode::CONFLICT);
         assert_eq!(
-            BodyError::Unavailable("proxy_unavailable").status(),
+            BodyError::Unavailable("guard_unavailable").status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(BodyError::Evicted("evicted").code(), "evicted");
@@ -1269,7 +1210,7 @@ mod tests {
                 request_id.clone(),
             )
             .await;
-        assert_eq!(result, Err(BodyError::Unavailable("proxy_unavailable")));
+        assert_eq!(result, Err(BodyError::Unavailable("guard_unavailable")));
         let rows = traffic
             .auth
             .db
@@ -1428,7 +1369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_rejects_invalid_bounds_without_touching_the_proxy() {
+    async fn route_rejects_invalid_bounds_without_touching_the_guard() {
         let (traffic, path) = setup().await;
         crate::modules::users::create(
             &traffic.auth.db,
@@ -1476,61 +1417,19 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct FixtureProxy {
+    struct FixtureGuard {
         data: Vec<u8>,
-        /// Simulated store outcome for the served message, so the route can be
-        /// driven through the real Proxy error vocabulary.
+        /// Simulated spool outcome for the served message, so the route can be
+        /// driven through the real Guard error vocabulary.
         fail: Option<Status>,
     }
 
     #[tonic::async_trait]
-    impl ProxyDiagnostics for FixtureProxy {
-        async fn test_protocol(
-            &self,
-            _: RpcRequest<v1::TestProtocolRequest>,
-        ) -> Result<RpcResponse<v1::TestProtocolReply>, Status> {
-            unimplemented!()
-        }
-        async fn capture_sample(
-            &self,
-            _: RpcRequest<v1::CaptureSampleRequest>,
-        ) -> Result<RpcResponse<v1::CaptureSampleReply>, Status> {
-            unimplemented!()
-        }
-        async fn get_sample(
-            &self,
-            _: RpcRequest<v1::GetSampleRequest>,
-        ) -> Result<RpcResponse<v1::GetSampleReply>, Status> {
-            unimplemented!()
-        }
+    impl guard::guard_diagnostics_server::GuardDiagnostics for FixtureGuard {
         async fn get_flow_history(
             &self,
             _: RpcRequest<v1::GetFlowHistoryRequest>,
         ) -> Result<RpcResponse<v1::GetFlowHistoryReply>, Status> {
-            unimplemented!()
-        }
-        async fn get_active_flow_history(
-            &self,
-            _: RpcRequest<v1::GetActiveFlowHistoryRequest>,
-        ) -> Result<RpcResponse<v1::GetActiveFlowHistoryReply>, Status> {
-            unimplemented!()
-        }
-        async fn set_flow_favorite(
-            &self,
-            _: RpcRequest<v1::SetFlowFavoriteRequest>,
-        ) -> Result<RpcResponse<v1::SetFlowFavoriteReply>, Status> {
-            unimplemented!()
-        }
-        async fn preview_filter(
-            &self,
-            _: RpcRequest<v1::PreviewFilterRequest>,
-        ) -> Result<RpcResponse<v1::PreviewFilterReply>, Status> {
-            unimplemented!()
-        }
-        async fn probe_service(
-            &self,
-            _: RpcRequest<v1::ProbeServiceRequest>,
-        ) -> Result<RpcResponse<v1::ProbeServiceReply>, Status> {
             unimplemented!()
         }
         async fn get_capture_body(
@@ -1544,7 +1443,7 @@ mod tests {
             if request.flow_id != "flow" || request.message_id != "flow:1:0" {
                 return Err(Status::failed_precondition("store_evicted"));
             }
-            // Mirror the real Proxy: a requested generation is an immutable
+            // Mirror the real Guard: a requested generation is an immutable
             // prefix snapshot. Older is legal, newer-than-admitted is refused.
             let admitted = self.data.len() as u64;
             if let Some(generation) = request.generation
@@ -1582,7 +1481,12 @@ mod tests {
         let incoming = UnixListenerStream::new(listener);
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(ProxyDiagnosticsServer::new(FixtureProxy { data, fail }))
+                .add_service(
+                    guard::guard_diagnostics_server::GuardDiagnosticsServer::new(FixtureGuard {
+                        data,
+                        fail,
+                    }),
+                )
                 .serve_with_incoming(incoming)
                 .await;
         })
@@ -1610,9 +1514,9 @@ mod tests {
             .unwrap()
             .response
             .access_token;
-        let socket = path.join("proxy.sock");
+        let socket = path.join("guard.sock");
         let server = serve_fixture(&socket, b"0123456789".to_vec()).await;
-        let traffic = traffic.with_runtime(socket, None);
+        let traffic = traffic.with_guard_socket(&socket);
         let app = crate::modules::traffic::http::router(traffic.clone());
 
         let response = app
@@ -1710,10 +1614,10 @@ mod tests {
             .unwrap()
             .response
             .access_token;
-        let socket = path.join("proxy.sock");
+        let socket = path.join("guard.sock");
         let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
         let server = serve_fixture(&socket, data.clone()).await;
-        let traffic = traffic.with_runtime(socket, None);
+        let traffic = traffic.with_guard_socket(&socket);
         let app = crate::modules::traffic::http::router(traffic.clone());
 
         let response = app
@@ -1867,9 +1771,9 @@ mod tests {
         ] {
             let (traffic, path) = seeded().await;
             let token = owner_token(&traffic).await;
-            let socket = path.join("proxy.sock");
+            let socket = path.join("guard.sock");
             let server = serve_fixture_failing(&socket, b"0123456789".to_vec(), Some(fail)).await;
-            let traffic = traffic.with_runtime(socket, None);
+            let traffic = traffic.with_guard_socket(&socket);
             let app = crate::modules::traffic::http::router(traffic.clone());
 
             let response = app
@@ -1945,9 +1849,9 @@ mod tests {
             .unwrap()
             .response
             .access_token;
-        let socket = path.join("proxy.sock");
+        let socket = path.join("guard.sock");
         let server = serve_fixture(&socket, Vec::new()).await;
-        let traffic = traffic.with_runtime(socket, None);
+        let traffic = traffic.with_guard_socket(&socket);
         let app = crate::modules::traffic::http::router(traffic.clone());
 
         let response = app

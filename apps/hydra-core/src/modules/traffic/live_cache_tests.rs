@@ -328,8 +328,8 @@ async fn live_cache_preserves_lifecycle_frame_order() {
 }
 
 #[tokio::test]
-async fn live_cache_survives_with_runtime() {
-    // C1: `with_runtime` rebuilds `Runtime`; it must clone the same cache.
+async fn live_cache_survives_with_highlight_pattern() {
+    // C1: `with_highlight_pattern` rebuilds `Runtime`; it must clone the same cache.
     let (t, path) = setup().await;
     assert_eq!(
         t.ingest(batch(vec![opened("e-a", "flow-a")]))
@@ -338,7 +338,7 @@ async fn live_cache_survives_with_runtime() {
             .accepted,
         1
     );
-    let t = t.with_runtime(path.join("proxy.sock"), None);
+    let t = t.with_highlight_pattern(None);
     assert!(t.committed_ids_contains_for_test("e-a"));
     let tx = t.tx_attempts_for_test();
     let again = t

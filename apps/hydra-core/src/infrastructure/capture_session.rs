@@ -1,6 +1,6 @@
 //! Backend-neutral durable capture transport seam.
 //!
-//! The shared [`crate::infrastructure::proxy_client::capture::CaptureConsumer`] owns every
+//! The shared [`crate::infrastructure::capture_consumer::capture::CaptureConsumer`] owns every
 //! correctness rule of the durable path (epoch selection, reorder window, definitive gap proof,
 //! commit-then-ACK, resync). What differs per data plane is only *how* a stream is obtained: the
 //! Proxy speaks `hydra.proxy.v1`, the Guard speaks `hydra.guard.v1` on its own protected socket.

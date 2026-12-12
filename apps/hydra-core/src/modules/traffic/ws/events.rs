@@ -1,12 +1,10 @@
 //! Live event forwarding with subscription-scope filtering and counters.
 use super::super::Traffic;
 use super::{
-    POLL_EVERY,
     outbound::Outbound,
     session::{Session, annotate_message, event_matches},
 };
 use serde_json::{Value, json};
-use std::time::Instant;
 
 pub(super) async fn handle_event(t: &Traffic, session: &mut Session, out: &Outbound, event: Value) {
     if session.paused {
@@ -101,17 +99,6 @@ pub(super) async fn handle_event(t: &Traffic, session: &mut Session, out: &Outbo
                     {
                         session.counters.bytes_s2c =
                             session.counters.bytes_s2c.saturating_add(bytes);
-                    }
-                    if session.selected.as_deref() == Some(flow_id.as_str()) && session.active_bytes
-                    {
-                        // Stop live polling; the next read returns persisted history.
-                        session.cursor = None;
-                        session.closed_poll = true;
-                        session.history_done = false;
-                        session.history_retries = 0;
-                        session.last_poll = Instant::now()
-                            .checked_sub(POLL_EVERY)
-                            .unwrap_or_else(Instant::now);
                     }
                 }
                 _ => {}

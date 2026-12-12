@@ -67,7 +67,7 @@ impl Priority {
                 | Payload::Flag(_)
                 | Payload::Loss(_),
             ) => Self::High,
-            Some(Payload::Counters(_) | Payload::Message(_)) => Self::Mid,
+            Some(Payload::Message(_)) => Self::Mid,
             None => Self::Low,
         }
     }

@@ -104,76 +104,8 @@ impl Control {
     pub async fn open(auth: AuthState) -> anyhow::Result<Self> {
         Self::new(auth.db.clone(), auth).await
     }
-    pub async fn mark_services(&self, revision: u64, error: Option<String>) -> anyhow::Result<()> {
-        self.mark_part("services", revision, error).await
-    }
-    pub async fn mark_rules(&self, revision: u64, error: Option<String>) -> anyhow::Result<()> {
-        self.mark_part("rules", revision, error).await
-    }
-    async fn mark_part(
-        &self,
-        kind: &'static str,
-        revision: u64,
-        error: Option<String>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(revision <= i64::MAX as u64, "revision too large");
-        self.db.run(move |db| {
-            let tx = db.transaction()?;
-            let desired = load(&tx)?;
-            if desired.services.revision != revision {
-                return Ok(());
-            }
-            let error = error.map(|e| e.chars().take(2048).collect::<String>());
-            let applied = if kind == "services" { desired.services_applied_revision } else { desired.rules_applied_revision };
-            if (error.is_none() && desired.apply_error.is_none() && applied >= revision)
-                || (error.is_some() && error == desired.apply_error)
-            {
-                return Ok(());
-            }
-            let success = error.is_none();
-            if let Some(error) = error {
-                tx.execute("UPDATE control_state SET apply_error=?1 WHERE id=1", params![error])?;
-                if kind == "services" {
-                    // The Proxy failed this revision. Its desired revision still advances (the
-                    // operator asked for it) while the applied revision keeps the last success.
-                    crate::infrastructure::backends::record_error(
-                        &tx,
-                        hydra_domain::BackendKind::Proxy,
-                        revision as i64,
-                        &error,
-                        crate::modules::auth::now(),
-                    )?;
-                }
-            } else {
-                let column = if kind == "services" { "services_applied_revision" } else { "rules_applied_revision" };
-                tx.execute(&format!("UPDATE control_state SET {column}=MAX({column},?1),apply_error=NULL WHERE id=1"), [revision as i64])?;
-                tx.execute("UPDATE control_state SET applied_revision=MIN(services_applied_revision,rules_applied_revision) WHERE id=1", [])?;
-                if kind == "services" {
-                    // Per-backend view of the same acknowledgement, through the one shared
-                    // writer. Only the Proxy acknowledged this snapshot: the global services
-                    // revision is the Proxy's, and a Guard-backed service stays unapplied in its
-                    // own row (see `backends::Registry`).
-                    crate::infrastructure::backends::record_applied_tx(
-                        &tx,
-                        hydra_domain::BackendKind::Proxy,
-                        revision as i64,
-                        crate::modules::auth::now(),
-                    )?;
-                }
-            }
-            // Guard state is owned by the Guard reconcile loop, not by the Proxy ACK. The only
-            // thing this path may do is remove a stale Guard row when no service is Guard-backed
-            // any more; it must never overwrite a live Guard's real applied revision with a
-            // fabricated "unavailable" state (M2: Guard is a real default backend).
-            if kind == "services"
-                && crate::infrastructure::backends::is_fully_proxy(&desired.services)
-            {
-                tx.execute("DELETE FROM backend_instances WHERE kind='guard'", [])?;
-            }
-            audit::append(&tx, &Actor { kind: "service".into(), id: "proxy_sync".into() }, "control.apply", kind, "proxy-sync", success, crate::modules::auth::now())?;
-            tx.commit()?;
-            Ok(())
-        }).await
+    pub async fn desired(&self) -> anyhow::Result<Desired> {
+        self.db.run(|db| load(db)).await
     }
     pub async fn observe_counters(
         &self,
@@ -231,32 +163,6 @@ impl Control {
             changed: Arc::new(Notify::new()),
         })
     }
-    pub async fn desired(&self) -> anyhow::Result<Desired> {
-        self.db.run(|db| load(db)).await
-    }
-    pub async fn mark_applied(&self, revision: u64, error: Option<String>) -> anyhow::Result<()> {
-        anyhow::ensure!(revision <= i64::MAX as u64, "revision too large");
-        self.db.run(move |db| {
-            let error = error.map(|s| s.chars().take(2048).collect::<String>());
-            let tx = db.transaction()?;
-            let desired = load(&tx)?;
-            if desired.services.revision != revision
-                || (error.is_none() && desired.apply_error.is_none() && desired.applied_revision >= revision)
-                || (error.is_some() && error == desired.apply_error)
-            {
-                return Ok(());
-            }
-            if error.is_none() {
-                tx.execute("UPDATE control_state SET applied_revision=MAX(applied_revision,?1),apply_error=NULL WHERE id=1", [revision as i64])?;
-            } else {
-                tx.execute("UPDATE control_state SET apply_error=?1 WHERE id=1", params![error])?;
-            }
-            audit::append(&tx, &Actor { kind: "service".into(), id: "proxy_sync".into() }, "control.apply", "snapshot", "proxy-sync", error.is_none(), crate::modules::auth::now())?;
-            tx.commit()?;
-            Ok(())
-        }).await
-    }
-
     /// Reapply the current enabled service snapshot without changing desired state.
     pub async fn retry_service(
         &self,

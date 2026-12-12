@@ -1,9 +1,9 @@
 use crate::{
-    api::{self, ProxyView},
-    infrastructure::{crypto::Crypto, db::Database, proxy_client as proxy},
+    api,
+    infrastructure::{crypto::Crypto, db::Database},
     modules::{auth::AuthState, services::Control, users},
 };
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::RwLock;
@@ -11,8 +11,6 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(version, about = "Hydra control plane; authenticated control plane")]
 struct Args {
-    #[arg(long, default_value = "/run/hydra/proxy.sock")]
-    socket: PathBuf,
     /// Guard data-plane socket. Only used when a guard-backed service is configured; an absent
     /// socket is a reported "not installed" state, never a control-plane failure.
     #[arg(long, default_value = "/run/hydra-guard/guard.sock")]
@@ -30,13 +28,9 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    Status,
     Create {
         #[command(subcommand)]
         command: CreateCommand,
-    },
-    Apply {
-        snapshot: PathBuf,
     },
     Serve {
         #[arg(long)]
@@ -53,10 +47,6 @@ enum Command {
         tls_key: Option<PathBuf>,
     },
     Openapi,
-    Events {
-        #[arg(long, default_value_t = 2)]
-        count: usize,
-    },
 }
 #[derive(Subcommand)]
 enum CreateCommand {
@@ -65,6 +55,19 @@ enum CreateCommand {
         password: Option<String>,
     },
 }
+
+/// Load and validate a snapshot file (bounded, schema-validated JSON).
+async fn load_snapshot(path: &std::path::Path) -> anyhow::Result<hydra_domain::ServiceSnapshot> {
+    anyhow::ensure!(
+        tokio::fs::metadata(path).await?.len() <= 256 * 1024,
+        "snapshot exceeds 256 KiB"
+    );
+    let snapshot: hydra_domain::ServiceSnapshot =
+        serde_json::from_slice(&tokio::fs::read(path).await?)?;
+    snapshot.validate().map_err(anyhow::Error::msg)?;
+    Ok(snapshot)
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
@@ -84,44 +87,6 @@ pub async fn run() -> anyhow::Result<()> {
             println!("{id}");
         }
         Command::Openapi => print!("{}", api::openapi_yaml()?),
-        Command::Status => {
-            let status = proxy::status(proxy::connect(&args.socket).await?).await?;
-            println!(
-                "{}",
-                serde_json::to_string(&ProxyView::from_status(status))?
-            );
-        }
-        Command::Apply { snapshot } => {
-            let snapshot = proxy::load_snapshot(&snapshot).await?;
-            let result =
-                crate::infrastructure::maintenance::apply(&args.database, &args.socket, &snapshot)
-                    .await?;
-            println!(
-                "{}",
-                serde_json::json!({ "applied": result.applied, "applied_revision": result.applied_revision,
-                "error_code": result.error_code, "error_message": result.error_message })
-            );
-            if !result.applied {
-                bail!("snapshot rejected");
-            }
-        }
-        Command::Events { count } => {
-            ensure!((1..=10000).contains(&count), "count must be 1..10000");
-            let mut stream = proxy::events(proxy::connect(&args.socket).await?).await?;
-            for _ in 0..count {
-                let batch = stream
-                    .message()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("stream ended"))?;
-                for event in batch.events {
-                    println!(
-                        "{}",
-                        serde_json::json!({"event_id": event.event_id, "flow_id": event.flow_id,
-                        "service_id": event.service_id, "payload": format!("{:?}", event.payload)})
-                    );
-                }
-            }
-        }
         Command::Serve {
             operations,
             listen,
@@ -135,7 +100,7 @@ pub async fn run() -> anyhow::Result<()> {
                 "management API with trusted documentation must bind to loopback; use an HTTPS reverse proxy"
             );
             let snapshot = match snapshot {
-                Some(path) => Some(proxy::load_snapshot(&path).await?),
+                Some(path) => Some(load_snapshot(&path).await?),
                 None => None,
             };
             ensure!(
@@ -148,16 +113,15 @@ pub async fn run() -> anyhow::Result<()> {
             let settings =
                 crate::infrastructure::operations::Settings::load(operations.as_deref())?;
             hydra_compression::set_level(settings.traffic_history_compression_level)?;
-            let view = Arc::new(RwLock::new(ProxyView::default()));
             let guard_view = Arc::new(RwLock::new(crate::api::GuardView::default()));
-            let (history_policy, history_receiver) = tokio::sync::watch::channel((
+            let (history_policy, _history_receiver) = tokio::sync::watch::channel((
                 u64::from(settings.traffic_history_per_service_mib) * hydra_domain::history::MIB,
                 settings.traffic_history_compression_level,
             ));
             let settings_view = crate::modules::settings::SettingsView::from_settings(&settings);
             let settings_state =
                 crate::modules::settings::Settings::new(auth.clone(), settings_view, operations)?
-                    .with_history_policy(history_policy, view.clone());
+                    .with_history_policy(history_policy);
             // Migration ordering is a product invariant, not an SQL workaround:
             // `Flags::open` applies 0018, which rebuilds `flag_events`. The
             // favorites triggers created by `Traffic::open` (0024/0025) reference
@@ -186,7 +150,6 @@ pub async fn run() -> anyhow::Result<()> {
             .await?;
             let mut traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
-                .with_runtime(args.socket.clone(), settings.flag_pattern.clone())
                 .with_guard_socket(args.guard_socket.clone());
             // r12: one bounded capture-consumer probe for the whole process, read
             // from `HYDRA_CONSUMER_PROBE` exactly once. Deliberately NOT the r11
@@ -212,16 +175,6 @@ pub async fn run() -> anyhow::Result<()> {
             if let Some(snapshot) = snapshot.as_ref() {
                 control.seed_snapshot(snapshot.clone()).await?;
             }
-            let protocols = crate::modules::protocols::Protocols::open(
-                auth.clone(),
-                control.clone(),
-                args.socket.clone(),
-                args.database
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("protocols"),
-            )
-            .await?;
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let shutdown = CancellationToken::new();
             let submitter_flags = flags.clone();
@@ -231,26 +184,9 @@ pub async fn run() -> anyhow::Result<()> {
                     async move { submitter_flags.run_submitter(submitter_shutdown).await },
                 );
             let farm_task = tokio::spawn(farm.clone().background(shutdown.child_token()));
-            let task = tokio::spawn(proxy::reconcile(
-                args.socket.clone(),
-                history_receiver,
-                view.clone(),
-                shutdown.clone(),
-                control.clone(),
-                traffic.clone(),
-                flags.clone(),
-            ));
-            // Durable capture is its own stream and task: it must never block, or
-            // be blocked by, control-plane reconciliation, and it only ACKs after
-            // its SQLite commit returned.
-            let capture_task = proxy::spawn_capture_consumer(
-                args.socket.clone(),
-                traffic.clone(),
-                shutdown.clone(),
-            );
             // Guard is an independent data plane. A missing Guard socket is a reported degraded
-            // state, never a control-plane failure, so these tasks run beside the Proxy ones and
-            // never gate them.
+            // state, never a control-plane failure, so these tasks run alone and never gate the
+            // server below.
             let guard_task =
                 tokio::spawn(crate::infrastructure::guard_client::reconcile::reconcile(
                     args.guard_socket.clone(),
@@ -287,27 +223,16 @@ pub async fn run() -> anyhow::Result<()> {
                 stopping.cancelled().await;
                 server_handle.graceful_shutdown(Some(std::time::Duration::from_secs(3)));
             });
-            let diagnostics = crate::modules::traffic::diagnostics::Diagnostics {
+            let router = api::router(api::Modules {
                 auth: auth.clone(),
-                socket: args.socket,
-                traffic: Some(traffic.clone()),
-            };
-            diagnostics.resume_favorites(shutdown.clone());
-            let router = api::router(
-                view,
-                api::Modules {
-                    auth: auth.clone(),
-                    control,
-                    traffic,
-                    protocols,
-                    flags,
-                    farm,
-                    diagnostics,
-                    settings: settings_state,
-                    guard: guard_view.clone(),
-                    mirroring,
-                },
-            );
+                control,
+                traffic,
+                flags,
+                farm,
+                settings: settings_state,
+                guard: guard_view.clone(),
+                mirroring,
+            });
             let listener = listener.into_std()?;
             let result = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
                 let _ = rustls::crypto::ring::default_provider().install_default();
@@ -350,8 +275,6 @@ pub async fn run() -> anyhow::Result<()> {
             }
             // Preserve all join/error outcomes until the diagnostic flush. A failed
             // join/server must not silently skip the one enabled trace summary.
-            let reconcile_result = task.await;
-            let capture_result = capture_task.await;
             let _guard_result = guard_task.await;
             let _guard_capture_result = guard_capture_task.await;
             let submitter_result = submitter_task.await;
@@ -378,16 +301,12 @@ pub async fn run() -> anyhow::Result<()> {
                 tracing::info!(
                     %summary,
                     shutdown_joins_complete = true,
-                    reconcile_ok = reconcile_result.is_ok(),
-                    capture_ok = capture_result.is_ok(),
                     submitter_ok = matches!(&submitter_result, Ok(Ok(()))),
                     farm_ok = farm_result.is_ok(),
                     server_ok = result.is_ok(),
                     "core ingest probe trace"
                 );
             }
-            reconcile_result?;
-            capture_result?;
             submitter_result??;
             farm_result?;
             result?;

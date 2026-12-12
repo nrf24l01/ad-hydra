@@ -14,7 +14,7 @@
 //! * the Guard ACK is sent only after that commit, at the batch epoch.
 
 use super::*;
-use crate::infrastructure::proxy_client::capture::{CaptureConsumer, ConsumerConfig};
+use crate::infrastructure::capture_consumer::capture::{CaptureConsumer, ConsumerConfig};
 use crate::infrastructure::{crypto::Crypto, db::Database};
 use crate::modules::{auth::AuthState, traffic::Query};
 use hydra_wire::guard::guard_control_server::{GuardControl, GuardControlServer};

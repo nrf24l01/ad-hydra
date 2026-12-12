@@ -5,10 +5,8 @@ package hydra.guard.v1;
 // The single canonical wire contract of the product (Core <-> Guard). 2026-12-12:
 // the proxy data plane was removed and this file absorbed every type the proxy
 // contract carried (verbatim, same field numbers) — the former
-// `hydra/proxy/v1/proxy.proto` is gone. Proxy-only messages that survived the
-// fold are dead weight pending deletion by the tasks removing their Core
-// consumers; proxy *services* (ProxyControl/ProxyTelemetry/ProxyDiagnostics)
-// were deleted, not moved.
+// `hydra/proxy/v1/proxy.proto` is gone. The temporary proxy *services* and
+// every proxy-only message were pruned together with their Core consumers.
 //
 // Transport: one protected Unix domain socket per data plane
 // (`/run/hydra-guard/guard.sock`). The Guard authenticates the local Core
@@ -25,45 +23,6 @@ package hydra.guard.v1;
 //   * `STRICT_RESPONSE` is carried so an operator intent can be rejected
 //     explicitly; `supported_inspection_modes` never advertises it.
 import "google/protobuf/timestamp.proto";
-
-// 2026-12-12: the proxy data plane is being removed. These three services are
-// **temporary**: their client/server stubs are still consumed by Core's
-// `proxy_client` until that module is deleted (Tasks 3–4 of the removal plan);
-// then the services and the dead proxy-only messages are pruned together.
-service ProxyControl {
-  rpc GetStatus(GetStatusRequest) returns (ProxyStatus);
-  rpc ConfigureHistory(ConfigureHistoryRequest) returns (ConfigureHistoryReply);
-  rpc GetRequestCheckerSettings(GetRequestCheckerSettingsRequest) returns (RequestCheckerSettings);
-  rpc SetRequestCheckerSettings(SetRequestCheckerSettingsRequest) returns (RequestCheckerSettings);
-  rpc ListRequestCheckerPrograms(GetRequestCheckerSettingsRequest) returns (RequestCheckerPrograms);
-  rpc PutRequestCheckerProgram(PutRequestCheckerProgramRequest) returns (RequestCheckerPrograms);
-  rpc DeleteRequestCheckerProgram(DeleteRequestCheckerProgramRequest) returns (RequestCheckerPrograms);
-  rpc ApplyConfigSnapshot(ApplyConfigSnapshotRequest) returns (ApplyResult);
-  rpc ApplyServiceSnapshot(ApplyServiceSnapshotRequest) returns (ApplyResult);
-  rpc ApplyRuleSnapshot(ApplyRuleSnapshotRequest) returns (ApplyResult);
-  rpc InstallProtocol(InstallProtocolRequest) returns (InstallProtocolResult);
-  rpc ActivateProtocol(ActivateProtocolRequest) returns (ApplyResult);
-  rpc DeactivateProtocol(DeactivateProtocolRequest) returns (ApplyResult);
-  rpc AckCapture(AckCaptureRequest) returns (AckCaptureReply);
-}
-
-service ProxyTelemetry {
-  rpc StreamTelemetry(StreamTelemetryRequest) returns (stream EventBatch);
-  rpc StreamCritical(StreamCriticalRequest) returns (stream EventBatch);
-  rpc AckCritical(AckCriticalRequest) returns (AckCriticalReply);
-}
-
-service ProxyDiagnostics {
-  rpc TestProtocol(TestProtocolRequest) returns (TestProtocolReply);
-  rpc CaptureSample(CaptureSampleRequest) returns (CaptureSampleReply);
-  rpc GetSample(GetSampleRequest) returns (GetSampleReply);
-  rpc GetFlowHistory(GetFlowHistoryRequest) returns (GetFlowHistoryReply);
-  rpc GetActiveFlowHistory(GetActiveFlowHistoryRequest) returns (GetActiveFlowHistoryReply);
-  rpc SetFlowFavorite(SetFlowFavoriteRequest) returns (SetFlowFavoriteReply);
-  rpc PreviewFilter(PreviewFilterRequest) returns (PreviewFilterReply);
-  rpc ProbeService(ProbeServiceRequest) returns (ProbeServiceReply);
-  rpc GetCaptureBody(GetCaptureBodyRequest) returns (GetCaptureBodyReply);
-}
 
 service GuardControl {
   // Live, honest status of this Guard process and its kernel attachments.
@@ -647,93 +606,7 @@ message ServiceProtection {
   uint64 bytes_per_second = 4;
   uint64 idle_timeout_ms = 5;
 }
-message ServiceMetrics {
-  string service_id = 1;
-  uint64 active_flows = 2;
-  uint64 accepted_flows = 3;
-  uint64 rejected_flows = 4;
-  uint64 bytes_client_to_server = 5;
-  uint64 bytes_server_to_client = 6;
-  uint64 dropped_datagrams = 7;
-  uint64 rate_limited = 8;
-}
 // Persistent per-service disk budget for completed compressed traffic, including metadata.
-message ConfigureHistoryRequest {
-  uint64 per_service_bytes = 1;
-  Actor actor = 2;
-  string request_id = 3;
-  int32 compression_level = 4;
-}
-message ConfigureHistoryReply {
-  uint64 per_service_bytes = 1;
-  int32 compression_level = 2;
-}
-message GetStatusRequest {}
-message ProxyStatus {
-  string proxy_instance_id = 1;
-  string proxy_epoch_id = 2;
-  uint64 applied_rules_revision = 3;
-  uint64 applied_services_revision = 4;
-  uint32 active_flows = 5;
-  uint64 dropped_telemetry_events = 6;
-  uint64 critical_spool_bytes = 7;
-  google.protobuf.Timestamp started_at = 8;
-  uint64 rejected_flows = 9;
-  uint64 dropped_udp_datagrams = 10;
-  map<string, uint64> rule_hit_counts = 11;
-  uint64 critical_dropped = 12;
-  uint64 sample_dropped = 13;
-  uint64 history_per_service_bytes = 14;
-  uint64 history_dropped = 15;
-  int32 history_compression_level = 16;
-  repeated ServiceMetrics service_metrics = 17;
-  ForwardingStats forwarding_stats = 18;
-  uint64 request_checker_errors = 19;
-  string last_request_checker_error = 20;
-  // Additive capture/spool status. Paths are reported only as hashes.
-  uint64 capture_store_bytes = 21;
-  uint64 capture_store_messages = 22;
-  uint64 capture_store_evicted = 23;
-  string capture_spool_path_hash = 24;
-  uint64 capture_spool_durable_sequence = 25;
-  uint64 capture_spool_acked_floor = 26;
-  bool capture_spool_degraded = 27;
-  uint64 capture_worker_queue_depth = 28;
-  uint64 capture_reparse_lag = 29;
-  uint32 capture_protocol_version = 30;
-  // Additive capture-halt status. `capture_halt_rejections`,
-  // `capture_spool_resumes` and `capture_degraded_events` are lifetime counters;
-  // `capture_spool_halted`/`capture_halted_ms` describe the halted episode
-  // (halted_ms accumulates every episode, the current one included).
-  bool capture_spool_halted = 31;
-  uint64 capture_halt_rejections = 32;
-  uint64 capture_spool_resumes = 33;
-  uint64 capture_degraded_events = 34;
-  uint64 capture_halted_ms = 35;
-}
-message RequestCheckerPolicy {
-  string id = 1;
-  repeated string services = 2;
-  uint64 timeout_ms = 3;
-  bool allow_on_error = 4;
-}
-message RequestCheckerSettings {
-  uint64 revision = 1;
-  repeated RequestCheckerPolicy policies = 2;
-}
-message GetRequestCheckerSettingsRequest {
-  Actor actor = 1;
-  string request_id = 2;
-}
-message SetRequestCheckerSettingsRequest {
-  RequestCheckerSettings settings = 1;
-  Actor actor = 2;
-  string request_id = 3;
-}
-message RequestCheckerProgram { string id = 1; string runtime = 2; bool managed = 3; string source = 4; }
-message RequestCheckerPrograms { uint64 revision = 1; repeated RequestCheckerProgram programs = 2; }
-message PutRequestCheckerProgramRequest { Actor actor = 1; string request_id = 2; uint64 revision = 3; string id = 4; string source = 5; }
-message DeleteRequestCheckerProgramRequest { Actor actor = 1; string request_id = 2; uint64 revision = 3; string id = 4; }
 message ApplyServiceSnapshotRequest {
   uint64 revision = 1;
   string request_id = 2;
@@ -747,10 +620,6 @@ message ApplyRuleSnapshotRequest {
   repeated Rule rules = 4;
 }
 // Atomic dependent services and rules; both nested revisions must agree.
-message ApplyConfigSnapshotRequest {
-  ApplyServiceSnapshotRequest services = 1;
-  ApplyRuleSnapshotRequest rules = 2;
-}
 message ApplyResult {
   uint64 applied_revision = 1;
   bool applied = 2;
@@ -758,40 +627,11 @@ message ApplyResult {
   string error_message = 4;
   google.protobuf.Timestamp applied_at = 5;
 }
-message InstallProtocolRequest {
-  string protocol_id = 1;
-  string version = 2;
-  string sha256_hex = 3;
-  string framing_profile_json = 7; // mutually exclusive with wasm; bounded declarative profile
-  bytes wasm = 4;              // hard cap 4 MiB, validate digest and runtime budgets
-  string request_id = 5;
-  Actor actor = 6;
-}
-message InstallProtocolResult {
-  string metadata_json = 6; // optional bounded typed schema; null for legacy ABI v1 parsers
-  string protocol_id = 1;
-  string version = 2;
-  string sha256_hex = 3;
-  bool installed = 4;
-  string error_message = 5;
-}
-message ActivateProtocolRequest {
-  string protocol_id = 1;
-  string version = 2;
-  string service_id = 3;
-  string request_id = 4;
-  Actor actor = 5;
-}
-
 message StreamTelemetryRequest {
   uint32 max_events_per_batch = 1;
   uint32 capture_protocol_version = 2;
   string spool_epoch_id = 3;
   uint64 after_sequence = 4;
-}
-message StreamCriticalRequest {
-  string proxy_epoch_id = 1;
-  uint64 after_sequence = 2;
 }
 message EventBatch {
   string proxy_epoch_id = 1;
@@ -812,7 +652,6 @@ message Event {
     ParsedMessage message = 12;
     RuleHit rule_hit = 13;
     FlagFinding flag = 14;
-    ProxyCounters counters = 15;
     EventLoss loss = 16;
     CaptureMessage capture = 17;
   }
@@ -859,54 +698,6 @@ message GetFlowHistoryReply {
   uint64 datagrams_server_to_client = 14;
 }
 // Additive active-flow contract. Field numbers are frozen by the Streams design.
-message GetActiveFlowHistoryRequest {
-  string flow_id = 1;
-  Actor actor = 2;          // audit provenance, never from user input
-  string request_id = 3;    // Core request id, for correlation
-  ActiveBytesCursor cursor = 4; // optional; omit for a full tail snapshot
-}
-message ActiveBytesCursor {
-  uint64 client_sequence = 1;
-  uint64 server_sequence = 2;
-  uint64 client_head_dropped = 3;
-  uint64 server_head_dropped = 4;
-}
-message GetActiveFlowHistoryReply {
-  string flow_id = 1;
-  string service_id = 2;
-  string protocol_id = 3;
-  int64 opened_at_ms = 4;
-  bool active = 5;
-  repeated HistorySegment segments = 6;   // same message as GetFlowHistoryReply.segments
-  bool truncated_client_to_server = 7;
-  bool truncated_server_to_client = 8;
-  uint64 retained_client_to_server_bytes = 9;
-  uint64 retained_server_to_client_bytes = 10;
-  bool reset = 11;                        // true => replace, do not append
-  uint64 client_sequence = 12;
-  uint64 server_sequence = 13;
-  uint64 client_head_dropped = 14;
-  uint64 server_head_dropped = 15;
-  int64 generated_at_ms = 16;
-}
-message FilterPreviewTarget {
-  string flow_id = 1;
-  FieldObject network_fields = 2;
-}
-message PreviewFilterRequest {
-  repeated FilterPreviewTarget targets = 1;
-  Rule rule = 2;
-  Actor actor = 3;
-  string request_id = 4;
-}
-message FilterPreviewResult {
-  string flow_id = 1;
-  string state = 2; // ready, partial, active, not_retained, decoder_error
-  bool matched = 3;
-  bool would_block = 4;
-  uint32 matched_messages = 5;
-}
-message PreviewFilterReply { repeated FilterPreviewResult results = 1; }
 message HeaderField { string name = 1; string value = 2; }
 
 message CaptureBodyRef {
@@ -1022,12 +813,6 @@ message FlagFinding {
   string message_id = 4;
   Direction direction = 5;
 }
-message ProxyCounters {
-  uint64 active_flows = 1;
-  uint64 total_flows = 2;
-  uint64 rule_hits = 3;
-  uint64 telemetry_dropped = 4;
-}
 message EventLoss {
   uint64 count = 1;
   string reason = 2;
@@ -1035,11 +820,6 @@ message EventLoss {
   uint64 last_sequence = 4;
   string spool_epoch_id = 5;
 }
-message AckCriticalRequest {
-  string proxy_epoch_id = 1;
-  uint64 through_sequence = 2; // ack only after Core SQLite commit
-}
-message AckCriticalReply { uint64 acknowledged_through = 1; }
 message AckCaptureRequest {
   string proxy_epoch_id = 1;   // spool epoch Core committed through
   uint64 through_sequence = 2; // ack only after Core SQLite commit
@@ -1050,10 +830,6 @@ message AckCaptureReply {
   uint64 acknowledged_through = 1; // durable ACK floor after this call
   string proxy_epoch_id = 2;       // epoch the floor belongs to
 }
-message TestProtocolRequest { string protocol_id = 1; string version = 2; string sample_id = 3; Direction direction = 4; string request_id = 5; Actor actor = 6; }
-message TestProtocolReply { repeated ParsedMessage messages = 1; }
-message CaptureSampleRequest { string flow_id = 1; string request_id = 2; Actor actor = 3; }
-message CaptureSampleReply { string sample_id = 1; }
 message GetCaptureBodyRequest {
   string flow_id = 1;
   string message_id = 2;
@@ -1081,42 +857,9 @@ message GetCaptureBodyReply {
   string state = 6;              // current producer parse state
   string reason = 7;             // bounded reason, empty when healthy
 }
-message GetSampleRequest { string sample_id = 1; }
-message GetSampleReply {
-  bytes data = 1;
-  bool truncated = 2;
-  google.protobuf.Timestamp expires_at = 3;
-}
-message ProbeServiceRequest {
-  string service_id = 1;     // selects configured upstream; no arbitrary destination
-  Transport transport = 2;
-  bytes payload = 3;         // application data, not forged IP packets
-  uint32 timeout_ms = 4;
-  string request_id = 5;
-  Actor actor = 6;
-}
-message ProbeServiceReply {
-  bytes response = 1;
-  bool truncated = 2;
-  uint32 elapsed_ms = 3;
-  string error_code = 4;
-}
-
 // Restore the service's configured native parser for new sessions only.
-message DeactivateProtocolRequest {
-  string service_id = 1;
-  string request_id = 2;
-  Actor actor = 3;
-}
-
 // Idempotent raw archive mutation; capacity errors never evict existing pins.
-message SetFlowFavoriteRequest {
-  string flow_id = 1;
-  bool favorite = 2;
-  Actor actor = 3;
-  string request_id = 4;
-}
-message SetFlowFavoriteReply { string state = 1; } // ready, pending, partial (interrupted active snapshot), unavailable, removed
+ // ready, pending, partial (interrupted active snapshot), unavailable, removed
 
 // Opt-in application forwarding; destination was resolved from a Core team record.
 message ForwardingConfig {
@@ -1145,9 +888,3 @@ message ForwardLengthPrefix {
   bool length_includes_header = 4;
 }
 
-message ForwardingStats {
-  uint64 mappings = 1;
-  uint64 reused = 2;
-  uint64 restored = 3;
-  uint64 errors = 4;
-}

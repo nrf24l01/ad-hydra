@@ -8,7 +8,6 @@ use super::{
         AuthFrame, MessagesFrame, PageFrame, ResumeFrame, ResyncFrame, SearchFrame, SelectFrame,
         SubscribeFrame,
     },
-    history::{audit_selection, poll_history},
     outbound::{Outbound, emit_page, error_frame},
     searching,
     session::Session,
@@ -16,7 +15,6 @@ use super::{
 };
 use crate::modules::traffic::Traffic;
 use serde_json::{Value, json};
-use std::time::Instant;
 
 /// Returns a close instruction when the connection must end.
 pub(super) async fn handle_frame(
@@ -207,33 +205,9 @@ pub(super) async fn handle_frame(
                 return None;
             }
             session.selected = Some(flow_id.clone());
-            session.active_bytes = frame.active_bytes;
-            session.cursor = None;
-            session.history_done = !frame.active_bytes;
-            session.history_retries = 0;
-            session.closed_poll = false;
-            session.selection_request = Some(frame.request_id.clone());
-            if frame.active_bytes {
-                // Audited sensitive read first: an audit failure stops the read.
-                if !audit_selection(t, session, &flow_id, &frame.request_id).await {
-                    error_frame(
-                        out,
-                        session.generation,
-                        &frame.request_id,
-                        "audit_unavailable",
-                        false,
-                    );
-                    session.clear_selection();
-                    return None;
-                }
-                session.last_poll = Instant::now();
-                emit_selected(t, session, out, &frame.request_id, &flow_id).await;
-                poll_history(t, session, out).await;
-            } else {
-                // Out-of-page search hits get the real flow record, never a
-                // placeholder transport/closure state.
-                emit_selected(t, session, out, &frame.request_id, &flow_id).await;
-            }
+            // Out-of-page search hits get the real flow record, never a
+            // placeholder transport/closure state.
+            emit_selected(t, session, out, &frame.request_id, &flow_id).await;
         }
         "search" => {
             let Ok(frame) = serde_json::from_value::<SearchFrame>(value) else {

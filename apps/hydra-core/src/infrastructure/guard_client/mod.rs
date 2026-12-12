@@ -1,10 +1,11 @@
 //! Guard data-plane adapter (milestone M2).
 //!
-//! This is the Core-side twin of [`crate::infrastructure::proxy_client`]: it speaks the
-//! `hydra.guard.v1` contract over the Guard's protected Unix socket, applies its own scoped service
-//! snapshot, and reports honest status. It never imports `hydra-guard`, never writes Guard state,
-//! and never fabricates an "applied" revision: an absent Guard is reported as *not installed*, and
-//! a Guard that rejects a snapshot leaves its previous applied revision in place.
+//! This is the Core-side twin of the neutral [`crate::infrastructure::capture_consumer`]
+//! machinery: it speaks the `hydra.guard.v1` contract over the Guard's protected Unix socket,
+//! applies its own scoped service snapshot, and reports honest status. It never imports `hydra-guard`,
+//! never writes Guard state, and never fabricates an "applied" revision: an absent Guard is
+//! reported as *not installed*, and a Guard that rejects a snapshot leaves its previous applied
+//! revision in place.
 //!
 //! Dependency direction preserved: Core → wire only. The `hydra.guard.v1` client types come from
 //! `hydra-wire`, exactly like the proxy client types.
@@ -60,9 +61,9 @@ pub async fn status(channel: Channel) -> anyhow::Result<guard::GuardStatus> {
 
 /// The Guard request Core actually sends: only guard-backed services, with the revision preserved.
 ///
-/// This is the mirror image of `proxy_client::proxy_request`. A proxy service is *excluded* so a
-/// Guard never observes a service it does not own, and the shared revision names the snapshot the
-/// Guard acknowledges.
+/// This is the mirror image of the old `proxy_request` scoping (see git history): a proxy service
+/// is *excluded* so a Guard never observes a service it does not own, and the shared revision
+/// names the snapshot the Guard acknowledges.
 pub fn guard_request(snapshot: &ServiceSnapshot) -> v1::ApplyServiceSnapshotRequest {
     let owned = crate::infrastructure::backends::snapshot_for(snapshot, BackendKind::Guard);
     v1::ApplyServiceSnapshotRequest::from(&owned)
@@ -159,17 +160,17 @@ impl GuardCaptureAck {
     pub fn new(channel: Channel) -> Self {
         Self {
             channel,
-            actor: crate::infrastructure::proxy_client::system_actor(),
+            actor: crate::infrastructure::capture_consumer::system_actor(),
         }
     }
 }
 
-impl crate::infrastructure::proxy_client::capture::CaptureAck for GuardCaptureAck {
+impl crate::infrastructure::capture_consumer::capture::CaptureAck for GuardCaptureAck {
     fn ack(
         &self,
         epoch: String,
         through_sequence: u64,
-    ) -> crate::infrastructure::proxy_client::capture::AckFuture<'_> {
+    ) -> crate::infrastructure::capture_consumer::capture::AckFuture<'_> {
         Box::pin(async move {
             let reply = guard::guard_control_client::GuardControlClient::new(self.channel.clone())
                 .ack_capture(request(v1::AckCaptureRequest {
