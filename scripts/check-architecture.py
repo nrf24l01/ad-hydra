@@ -7,12 +7,9 @@ root = pathlib.Path(__file__).resolve().parents[1]
 metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=root))
 allowed = {
     'hydra-domain': set(),
-    'hydra-rewrite': {'hydra-domain'},
     'hydra-compression': set(),
     'hydra-wire': {'hydra-domain'},
     'hydra-filter-engine': {'hydra-domain'},
-    'hydra-protocol-sdk': set(),
-    'hydra-protocol-runtime': {'hydra-domain', 'hydra-protocol-sdk'},
     # Kernel/userspace ABI: no application, Tokio, HTTP or DB dependencies (enforced below).
     'hydra-ebpf-common': set(),
     # Shared bounded durable capture spool. Depends only on the wire contract and serialization.
@@ -20,7 +17,7 @@ allowed = {
     # Shared bounded sandboxed checker subprocess pool: a Guard-side capability,
     # no data-plane state, no networking, no storage.
     'hydra-request-checkers': set(),
-    'hydra-core': {'hydra-rewrite', 'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine'},
+    'hydra-core': {'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine'},
     # Guard shares domain/wire/ABI/capture but never imports Core or a data plane.
     'hydra-guard': {'hydra-compression', 'hydra-domain', 'hydra-wire', 'hydra-filter-engine', 'hydra-ebpf-common', 'hydra-capture', 'hydra-request-checkers'},
 }

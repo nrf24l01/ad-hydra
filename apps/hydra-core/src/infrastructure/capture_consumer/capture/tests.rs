@@ -452,7 +452,7 @@ impl CaptureSession for UnusedSession {
 ///
 /// It exists to prove the consumer reads the **injected** transport and stamps the
 /// producer identity returned by the injected readiness. The pre-fix consumer
-/// hard-wired `proxy_client::connect` + `ProxyTelemetryClient`, so this test could
+/// hard-wired transport clients, so this test could
 /// not even be expressed against it.
 struct FakeSession {
     source: Option<CaptureSource>,

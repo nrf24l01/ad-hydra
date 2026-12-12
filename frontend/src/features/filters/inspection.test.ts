@@ -86,7 +86,7 @@ describe('guard inspection payload part', () => {
     })
   })
 
-  it('emits nothing for proxy (non-guard) rules', () => {
+  it('emits nothing for non-guard rules', () => {
     expect(guardInspectionPayloadPart(undefined, false, draft)).toEqual({})
     expect(guardInspectionPayloadPart('regex', false, draft)).toEqual({})
   })

@@ -122,3 +122,5 @@ On the running current Core, list services and confirm every item reports the `p
 any reports `guard`, use option 1 or 2 above. Runtime verification of the downgrade itself has not
 been performed for this milestone and must be done on an authorized host, not assumed from unit
 tests.
+
+> **Retired history (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes the pre-removal multi-backend registry semantics and is kept only as history.

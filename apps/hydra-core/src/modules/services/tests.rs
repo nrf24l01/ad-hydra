@@ -1019,3 +1019,120 @@ async fn startup_migration_drops_proxy_services_and_sanitizes_guard_remnants() {
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn a_guard_ack_advances_the_shared_applied_revision_and_flips_apply_status() {
+    // The Guard's apply_service_snapshot carries the shared revision: in the
+    // single-plane product its ACK is the shared ACK. Deleting the proxy-ACK
+    // writer must not leave the operator-visible list pending forever.
+    let (control, path) = setup().await;
+    control
+        .put_service(actor("alice"), 0, service(), true, "create".into())
+        .await
+        .unwrap();
+    let revision = control.desired().await.unwrap().services.revision;
+    let listed = super::http::list(
+        &control,
+        actor("alice"),
+        super::http::ListQuery {
+            after: String::new(),
+            q: None,
+            limit: None,
+        },
+        "service",
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.apply_status, "pending", "pending before any ack");
+
+    // Mirror the guard reconcile's writer pair: the backend row plus the
+    // shared-revision columns.
+    control
+        .db
+        .run(move |db| {
+            crate::infrastructure::backends::record_applied_tx(
+                db,
+                hydra_domain::BackendKind::Guard,
+                revision as i64,
+                crate::modules::auth::now(),
+            )
+        })
+        .await
+        .unwrap();
+    control
+        .ack_revisions(Some(revision), Some(revision), None)
+        .await
+        .unwrap();
+    let desired = control.desired().await.unwrap();
+    assert_eq!(desired.services_applied_revision, revision);
+    assert_eq!(desired.rules_applied_revision, revision);
+    assert_eq!(desired.apply_error, None);
+    let listed = super::http::list(
+        &control,
+        actor("alice"),
+        super::http::ListQuery {
+            after: String::new(),
+            q: None,
+            limit: None,
+        },
+        "service",
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.apply_status, "applied", "the Guard ACK applies");
+
+    // A stale ACK never regresses.
+    control.ack_revisions(Some(1), Some(1), None).await.unwrap();
+    assert_eq!(
+        control.desired().await.unwrap().services_applied_revision,
+        revision
+    );
+
+    // A failure records the structured error without touching applied state
+    // (the reconcile passes None acked revisions on a failure path).
+    control
+        .ack_revisions(None, None, Some("kernel lost".into()))
+        .await
+        .unwrap();
+    let desired = control.desired().await.unwrap();
+    assert_eq!(desired.apply_error.as_deref(), Some("kernel lost"));
+    assert_eq!(desired.services_applied_revision, revision);
+
+    drop(control);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn migrate_services_json_rejects_malformed_input_loudly() {
+    use super::repository::migrate_services_json;
+    for bad in [
+        "not json",
+        "{}",                                       // not an array
+        r#"[42]"#,                                  // entry not an object
+        r#"[{"id":"x","backend":{"kind":"wat"}}]"#, // unknown backend kind
+        r#"[{"backend":{"kind":"guard"}}]"#,        // missing id is fine at Value level,
+                                                    // but the strict parse rejects it
+    ] {
+        assert!(
+            migrate_services_json(bad).is_err(),
+            "malformed input must fail loudly: {bad}"
+        );
+    }
+}
+
+#[test]
+fn migrate_services_json_sanitize_only_still_bumps_and_idempotent() {
+    use super::repository::migrate_services_json;
+    let guard_with_remnant = r#"[{"id":"g","transport":"tcp","protocol_id":"raw","enabled":true,
+        "listen_address":"127.0.0.1:2001","upstream_address":"127.0.0.1:2002",
+        "backend":{"kind":"guard","interfaces":["lab0"],"local_addresses":["192.0.2.10"],
+        "service_ports":[8080],"inspection_mode":"observe"}}]"#;
+    let (migrated, removed) = migrate_services_json(guard_with_remnant).unwrap();
+    assert!(removed.is_empty(), "sanitize-only removes nothing");
+    assert!(!migrated.contains("listen_address"), "remnants stripped");
+    // The strict output re-parses and re-migrates identically: a second startup
+    // with the migrated JSON must be a byte-for-byte no-op.
+    let (second, removed2) = migrate_services_json(&migrated).unwrap();
+    assert!(removed2.is_empty());
+    assert_eq!(second, migrated, "second startup is a no-op");
+}

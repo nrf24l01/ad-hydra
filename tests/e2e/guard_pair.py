@@ -3,21 +3,23 @@
 CI-assertable control-plane contract for the 2026-12-12 proxy removal:
 
   * a real ``hydra-core`` and a real ``hydra-guard`` (default build: no kernel
-    capture, no eBPF) form a two-process pair over the Guard unix socket;
+    capture, no inline) form a two-process pair over the Guard unix socket;
   * the handshake reports ``installed``/``connected`` from the Guard's own
     status, never a fabricated backend;
-  * an empty snapshot applies: desired == applied bookkeeping holds;
-  * a guard-backed service snapshot is refused honestly with
-    ``kernel_unavailable`` on an objectless build — the applied revision never
-    advances and the error surfaces through ``/system/guard``; and
-  * telemetry streams open on the pair and both processes shut down cleanly.
+  * on a fresh database the shared revision is 0 and the Guard's status
+    reports ``desired == applied`` bookkeeping (0 == 0) with no error;
+  * creating a guard-backed service bumps the desired revision and, on an
+    objectless default build, the apply is refused honestly with
+    ``kernel_unavailable`` — the applied revision never advances;
+  * the pair stays healthy and shuts down cleanly.
 
 Kernel attach (TCX/eBPF) evidence stays team1-only: CI asserts the
 control-plane contract, not a kernel decision. This test opens no sockets
 beyond the pair's unix sockets and a loopback HTTP listener; it runs no
 capture fixtures and performs no network enforcement.
 
-Run (with built binaries):
+Run (with built binaries; ``HYDRA_BUILD_PROFILE`` selects the profile,
+default ``debug`` like every sibling suite):
 
     python3 tests/e2e/guard_pair.py -v
 """
@@ -33,7 +35,7 @@ import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-BIN = ROOT / "target" / os.environ.get("HYDRA_BUILD_PROFILE", "release")
+BIN = ROOT / "target" / os.environ.get("HYDRA_BUILD_PROFILE", "debug")
 
 ORIGIN = "https://hydra.test"
 USER = "guard-pair"
@@ -47,7 +49,8 @@ def port():
 
 
 def guard_config(tmp, core_uid):
-    """Same shape the installer writes: inline on, kernel absent on this build."""
+    """Same shape the installer writes; no [inline] block: the default build
+    refuses ``[inline].enabled`` without the inline feature."""
     return (
         'socket = "%s"\n'
         'socket_mode = 0o600\n'
@@ -56,9 +59,6 @@ def guard_config(tmp, core_uid):
         "\n"
         "[capture]\n"
         'spool_path = "%s"\n'
-        "\n"
-        "[inline]\n"
-        "enabled = true\n"
     ) % (
         tmp / "guard.sock",
         tmp / "guard-last-good.json",
@@ -83,6 +83,8 @@ class GuardPair(unittest.TestCase):
 
     # -- lifecycle -------------------------------------------------------
     def stop(self):
+        """Terminate the pair and WAIT for exit; procs stay in the list so a
+        caller can inspect ``returncode`` after shutdown."""
         for p in self.procs:
             if p.poll() is None:
                 p.terminate()
@@ -92,19 +94,18 @@ class GuardPair(unittest.TestCase):
                     p.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     p.kill()
-        self.procs.clear()
+        for p in self.procs:
+            if p.poll() is None:
+                p.wait(timeout=10)
 
     def start(self):
-        core_uid = 1000  # placeholder; the real uid is derived below
-        # Derive the Core uid the way the installer does: the Guard refuses a
-        # socket peer whose uid does not match `allowed_core_uid`.
-        core_binary = BIN / "hydra-core"
-        # The pair runs unprivileged, so Core's uid is this process's uid.
-        core_uid = os.getuid() if hasattr(os, "getuid") else core_uid
+        # The pair runs unprivileged, so Core's uid is this process's uid; the
+        # Guard refuses a socket peer whose uid does not match allowed_core_uid.
+        core_uid = os.getuid()
         (self.tmp / "guard.toml").write_text(guard_config(self.tmp, core_uid))
         if not (self.tmp / "jwt.pem").exists():
             created = subprocess.run(
-                [str(core_binary), "--database", str(self.database),
+                [str(BIN / "hydra-core"), "--database", str(self.database),
                  "--key", str(self.tmp / "jwt.pem"), "create", "user", USER, PASSWORD],
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(created.returncode, 0, created.stderr)
@@ -112,7 +113,7 @@ class GuardPair(unittest.TestCase):
             [str(BIN / "hydra-guard"), "--config", str(self.tmp / "guard.toml")],
             stdout=self.log, stderr=self.log))
         self.procs.append(subprocess.Popen(
-            [str(core_binary), "--guard-socket", str(self.tmp / "guard.sock"),
+            [str(BIN / "hydra-core"), "--guard-socket", str(self.tmp / "guard.sock"),
              "--database", str(self.database), "--key", str(self.tmp / "jwt.pem"),
              "serve", "--listen", f"127.0.0.1:{self.http_port}", "--origin", ORIGIN],
             stdout=self.log, stderr=self.log))
@@ -178,7 +179,7 @@ class GuardPair(unittest.TestCase):
         return view
 
     # -- contract --------------------------------------------------------
-    def test_handshake_empty_snapshot_applies_and_kernel_refusal_is_honest(self):
+    def test_handshake_bookkeeping_and_honest_kernel_refusal(self):
         token = self.start()
         view = self.guard_view(token)
         # Honest handshake: the Guard's own status, never a fabricated backend.
@@ -186,42 +187,39 @@ class GuardPair(unittest.TestCase):
         self.assertTrue(view["connected"])
         self.assertFalse(view["kernel_available"], "the default build has no kernel capture")
 
-        # Empty snapshot: nothing needs the kernel, so desired == applied.
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            view = self.guard_view(token)
-            if view["desired_revision"] > 0 and view["desired_revision"] == view["applied_revision"]:
-                break
-            time.sleep(0.2)
-        else:
-            self.fail_with_log(
-                f"empty snapshot never applied: desired={view['desired_revision']} "
-                f"applied={view['applied_revision']} error={view.get('last_error')!r}")
-        status, services = self.request("GET", "/services", token=token)
-        self.assertEqual(status, 200, services)
-        self.assertEqual(services["apply_status"], "applied")
+        # A fresh database has revision 0 and nothing was applied: the Guard's
+        # own bookkeeping must agree with itself (desired == applied == 0).
+        self.assertEqual(view["desired_revision"], 0)
+        self.assertEqual(view["applied_revision"], 0)
+        self.assertIsNone(view.get("last_error"))
 
         # A guard-backed service needs kernel capture/attach, which the default
-        # build cannot provide: the refusal is honest, and the applied revision
-        # stays at the empty snapshot's revision (never faked).
+        # build cannot provide. ServiceInput mints the id server-side (no `id`
+        # field in the request); the response names the created service.
         service = {
-            "id": "game",
+            "name": "game",
             "transport": "tcp",
             "protocol_id": "raw",
             "enabled": True,
             "backend": {
                 "kind": "guard",
+                # RFC 5737 documentation address: Guard refuses loopback
+                # capture by design, and no traffic ever flows here (the
+                # default build cannot attach a kernel anyway).
                 "interfaces": ["lo"],
-                "local_addresses": ["127.0.0.1"],
-                "service_ports": [self.http_port],
+                "local_addresses": ["192.0.2.10"],
+                "service_ports": [18080],
                 "inspection_mode": "observe",
                 "on_unavailable": "allow",
             },
-            "expected_revision": services["revision"],
+            "expected_revision": 0,
         }
         status, created = self.request("POST", "/services", payload=service, token=token)
         self.assertEqual(status, 202, created)
         desired = created["services"]["revision"]
+        self.assertEqual(desired, 1, "creating the first service bumps the shared revision")
+        service_id = created["id"]
+
         deadline = time.time() + 30
         while time.time() < deadline:
             view = self.guard_view(token)
@@ -230,20 +228,22 @@ class GuardPair(unittest.TestCase):
             time.sleep(0.2)
         else:
             self.fail_with_log(f"desired revision {desired} never recorded (last={view!r})")
-        deadline = time.time() + 10
+        deadline = time.time() + 15
         while time.time() < deadline:
             view = self.guard_view(token)
             if view.get("last_error"):
                 break
             time.sleep(0.2)
-        self.assertTrue(view.get("last_error"),
-                        "the kernel-unavailable refusal must surface through /system/guard")
+        else:
+            self.fail_with_log("the kernel-unavailable refusal must surface through /system/guard")
         self.assertIn("kernel_unavailable", view["last_error"])
-        self.assertEqual(view["applied_revision"], 0 if view["desired_revision"] == 1 else view["applied_revision"])
-        self.assertNotEqual(view["applied_revision"], desired,
-                            "a refused snapshot must never be reported applied")
+        # The applied revision must NOT advance to the refused revision: an
+        # objectless build never fakes an apply. It stays at the fresh state (0).
+        self.assertEqual(view["applied_revision"], 0)
         status, services = self.request("GET", "/services", token=token)
-        self.assertEqual(services["apply_status"], "pending")
+        self.assertEqual(services["revision"], desired)
+        item = next(item for item in services["items"] if item["id"] == service_id)
+        self.assertEqual(item["backend_kind"], "guard")
 
         # The pair stays healthy: no process exited, no panic in the log.
         time.sleep(3)

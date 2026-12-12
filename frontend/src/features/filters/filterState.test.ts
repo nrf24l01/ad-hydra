@@ -9,7 +9,7 @@ test('enabled desired state is pending until the same revision is acknowledged',
   expect(filterApplication(enabled, 'applied')).toEqual({ state: 'enabled', label: 'Applied: enabled' })
 })
 
-test('a proxy error overrides previously acknowledged state without calling it active', () => {
+test('an application error overrides previously acknowledged state without calling it active', () => {
   expect(filterApplication(enabled, 'error')).toEqual({ state: 'error', label: 'Application error' })
   expect(filterApplication({ ...enabled, desired_enabled: false, applied_enabled: false }, 'applied')).toEqual({ state: 'disabled', label: 'Applied: disabled' })
   expect(filterApplication({ ...enabled, applied_enabled: false }, 'applied').state).toBe('pending')

@@ -229,3 +229,5 @@ anonymous or bulk-export path.
 
 Related references: [traffic view](traffic-view.md), [configuration](CONFIGURATION.md),
 [install](INSTALL.md), [ADR-C](adr/ADR-C-capture-rework.md), [decisions 039](../DECISIONS.md).
+
+> **Retired history (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document describes the removed mechanism and is kept only as history.

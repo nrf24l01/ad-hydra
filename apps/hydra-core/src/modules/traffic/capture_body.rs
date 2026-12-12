@@ -447,7 +447,7 @@ impl Traffic {
     }
 }
 
-/// Validate the Proxy reply against the exact request and the documented
+/// Validate the Guard reply against the exact request and the documented
 /// bounds. This is the proof that a single response can never fetch the whole
 /// 8 MiB message or claim bytes outside the requested range.
 fn validate_reply(
@@ -539,7 +539,7 @@ impl IntoResponse for BodyHttpError {
     }
 }
 
-#[utoipa::path(get,path="/api/v1/traffic/messages/{id}/body",operation_id="traffic_capture_body",params(("id"=String,Path),BodyQuery),responses((status=200,description="Bounded raw capture prefix; total/generation/eof describe the served snapshot",content_type="application/octet-stream",body=Vec<u8>,headers(("X-Hydra-Total-Len"=String,description="Length of the served snapshot: the requested generation when given (an immutable prefix, normally older than the current committed prefix), else the current committed prefix"),("X-Hydra-Generation"=String,description="Generation of the served snapshot (echoes the requested generation when given)"),("X-Hydra-Eof"=String,description="true when this chunk reaches the end of the served snapshot"),("x-request-id"=String,description="Trace identifier for this read"))),(status=400,description="Invalid offset or limit"),(status=401),(status=404,description="Unknown message"),(status=409,description="Pending or generation mismatch"),(status=410,description="Evicted, expired or unavailable"),(status=503,description="Proxy unavailable or busy")),tag="traffic")]
+#[utoipa::path(get,path="/api/v1/traffic/messages/{id}/body",operation_id="traffic_capture_body",params(("id"=String,Path),BodyQuery),responses((status=200,description="Bounded raw capture prefix; total/generation/eof describe the served snapshot",content_type="application/octet-stream",body=Vec<u8>,headers(("X-Hydra-Total-Len"=String,description="Length of the served snapshot: the requested generation when given (an immutable prefix, normally older than the current committed prefix), else the current committed prefix"),("X-Hydra-Generation"=String,description="Generation of the served snapshot (echoes the requested generation when given)"),("X-Hydra-Eof"=String,description="true when this chunk reaches the end of the served snapshot"),("x-request-id"=String,description="Trace identifier for this read"))),(status=400,description="Invalid offset or limit"),(status=401),(status=404,description="Unknown message"),(status=409,description="Pending or generation mismatch"),(status=410,description="Evicted, expired or unavailable"),(status=503,description="Guard unavailable or busy")),tag="traffic")]
 pub(super) async fn body(
     State(t): State<Traffic>,
     headers: HeaderMap,
@@ -579,7 +579,7 @@ pub(super) async fn body(
             request_id,
         ));
     }
-    // Concurrency is bounded by the Proxy's diagnostics permit, which fails
+    // Concurrency is bounded by the Guard's diagnostics permit, which fails
     // fast instead of queueing; a Core-side permit here would only steal
     // live-stream capacity from SSE/WS.
     let chunk = t
@@ -912,7 +912,7 @@ mod tests {
 
     /// A transient store condition must never be reported as permanent loss.
     ///
-    /// The Proxy's `store_status` maps `Io`/`FsyncFailed`/`Unavailable`/`Closed`
+    /// The Guard's `store_status` maps `Io`/`FsyncFailed`/`Unavailable`/`Closed`
     /// to `unavailable("store_unavailable")`. Those are retryable: the message
     /// can still be present. Mapping them to `410 Gone` would tell the operator
     /// the bytes are permanently gone, and the UI would print its "only the last
@@ -1753,7 +1753,7 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
-    /// The route keeps the Proxy's store vocabulary intact: real eviction after
+    /// The route keeps the Guard's store vocabulary intact: real eviction after
     /// publish stays permanent `410`, and a transient store fault stays `503`.
     #[tokio::test]
     async fn route_keeps_real_eviction_410_and_transient_store_error_503() {

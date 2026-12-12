@@ -96,7 +96,7 @@ cd frontend && bun test && bun run build
 cd ..
 cargo test -p hydra-core --lib
 cargo clippy -p hydra-core --all-targets -- -D warnings
-cargo build --locked -p hydra-core -p hydra-proxy
+cargo build --locked -p hydra-core -p hydra-guard
 python3 tests/e2e/farm_host.py
 scripts/check-contracts.sh
 ```
@@ -126,7 +126,7 @@ Submission history uses authenticated `GET /api/v1/submitter/batches?offset=0&li
 For harmless end-to-end verification with real uv and a pinned dependency:
 
 ```sh
-cargo build --locked -p hydra-core -p hydra-proxy
+cargo build --locked -p hydra-core -p hydra-guard
 python3 tests/e2e/python_submitter.py
 ```
 

@@ -601,46 +601,6 @@ async fn paused_submitter_retains_queue_without_starting_a_child() {
 }
 
 #[tokio::test]
-async fn defensive_observation_does_not_store_values_or_transform_captures() {
-    let fixture = fixture(b"exit 0\n").await;
-    let f = &fixture.flags;
-    configure(f, true).await;
-    capture(f, 123).await;
-    f.ingest_capture(&hydra_wire::v1::EventBatch {
-        proxy_epoch_id: "epoch".into(),
-        critical: true,
-        events: vec![hydra_wire::v1::Event {
-            event_id: "defensive-event".into(),
-            payload: Some(hydra_wire::v1::event::Payload::Flag(
-                hydra_wire::v1::FlagFinding {
-                    flag_value: "FLAG123".into(),
-                    source_kind: "own_exposed".into(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }],
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    due(f).await;
-    f.dispatch_cycle(CancellationToken::new()).await.unwrap();
-    let state = f
-        .auth
-        .db
-        .run(|db| {
-            Ok(db.query_row("SELECT state FROM submissions", [], |r| {
-                r.get::<_, String>(0)
-            })?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(state, "accepted");
-    assert_eq!(counts(f).await, (1, 0, 1));
-}
-
-#[tokio::test]
 async fn pausing_during_first_child_leaves_remaining_chunk_queued() {
     let fixture = fixture(b"sleep 0.3\nprintf 'done\\n'\n").await;
     let f = &fixture.flags;

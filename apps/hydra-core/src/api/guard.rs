@@ -68,7 +68,6 @@ impl GuardView {
         self.desired_revision = desired_revision;
         self.applied_revision = applied_revision;
         self.connected = connected;
-        self.last_error = error;
         if connected {
             self.installed = true;
         }
@@ -80,6 +79,12 @@ impl GuardView {
             // `applied_revision` from the live status is authoritative; `record` already set the
             // committed value, so re-assert the live one to be explicit.
             self.applied_revision = applied_revision;
+            // The reconcile outcome error (why the desired revision is not applied — e.g. an
+            // apply refusal) is the authority for last_error; the live status overwrites the
+            // whole struct, whose own last_error field is only the Guard's persistent one.
+            self.last_error = error;
+        } else {
+            self.last_error = error;
         }
     }
 

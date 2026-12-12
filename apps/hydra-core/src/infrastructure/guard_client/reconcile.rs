@@ -1,8 +1,6 @@
 //! Guard control-plane reconcile loop.
 //!
-//! A separate task from the Proxy reconcile because the two data planes are independent: a missing
-//! or failing Guard must never block, stall or fail Proxy reconciliation, and vice versa. The loop
-//! is idempotent and revision-aware:
+//! The loop is idempotent and revision-aware:
 //!
 //! * desired-guard-revision is the snapshot Core stores;
 //! * applied-guard-revision is what the Guard's own `GetStatus` reports;
@@ -384,12 +382,22 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             });
             // A rule apply failure is surfaced, never swallowed: the operator
             // must see that a saved filter is not active on the Guard.
-            if let Some(Err(rule_error)) = rules_result {
-                let failure = format!("guard rule apply failed: {rule_error}");
-                error = Some(match error {
-                    Some(existing) => format!("{existing}; {failure}"),
-                    None => failure,
-                });
+            let mut rules_outcome: Option<Option<u64>> = None;
+            if let Some(ref rule_result) = rules_result {
+                match rule_result {
+                    Ok(applied) if applied.applied => {
+                        rules_outcome = Some(Some(applied.applied_revision))
+                    }
+                    Ok(_) => rules_outcome = Some(None),
+                    Err(rule_error) => {
+                        let failure = format!("guard rule apply failed: {rule_error}");
+                        error = Some(match error {
+                            Some(existing) => format!("{existing}; {failure}"),
+                            None => failure,
+                        });
+                        rules_outcome = Some(None);
+                    }
+                }
             }
             let outcome = if result.applied {
                 backends::record_applied(
@@ -408,6 +416,26 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                 )
                 .await
             };
+            // The Guard's ACK is the shared ACK in the single-plane product:
+            // advance the control-plane applied columns the list projection
+            // reads (services from the service ACK, rules from the rule ACK).
+            // On any failure nothing advances; the structured error is
+            // recorded when it changed.
+            let rules_acked = rules_outcome.flatten();
+            let services_acked = result
+                .applied
+                .then_some(result.applied_revision)
+                .filter(|_| rules_outcome.as_ref().is_none_or(|acked| acked.is_some()));
+            let _ = control
+                .ack_revisions(services_acked, rules_acked, error.clone())
+                .await;
+            // The Guard's own rule-hit attribution feeds the Filters "Hits"
+            // column; nothing else advances `control_attribution` now.
+            if !status.rule_hits.is_empty() {
+                let _ = control
+                    .observe_counters(status.epoch_id.clone(), status.rule_hits.clone())
+                    .await;
+            }
             GuardTick {
                 connected: true,
                 desired_revision,
@@ -427,6 +455,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
                 &error,
             )
             .await;
+            let _ = control.ack_revisions(None, None, Some(error.clone())).await;
             GuardTick {
                 connected: true,
                 desired_revision,

@@ -45,7 +45,7 @@ The first run populates the new caches; a later run is required to measure warm-
 | Region | `example-region` |
 | Bucket | `example-hydra-bucket` |
 | Core object | `hydra-core` |
-| Proxy object | `hydra-proxy` |
+| Proxy object | `hydra-guard` |
 
 Only these two fixed keys are written. Each successful build overwrites them; no commit prefixes, archives, manifests or timestamped objects are uploaded to S3. Other existing bucket contents are untouched. Both objects carry `commit`, `sha256` and `target` metadata and a revalidation cache policy.
 
@@ -76,3 +76,5 @@ scripts/publish-s3.sh /path/to/hydra-linux-x86_64-musl.tar.gz
 ```
 
 For routine publication, push to main or manually dispatch **Rust verification** on main. Tests must pass before the upload job starts.
+
+> **Retired history (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document is a historical delivery record (pre proxy removal) and is not a current guide and is kept only as history.

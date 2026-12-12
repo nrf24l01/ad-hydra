@@ -2067,7 +2067,7 @@ paths:
         '410':
           description: Evicted, expired or unavailable
         '503':
-          description: Proxy unavailable or busy
+          description: Guard unavailable or busy
   /api/v1/users:
     get:
       tags:

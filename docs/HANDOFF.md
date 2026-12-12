@@ -511,3 +511,5 @@ change the harness's metadata budget or its status label (`NOT_MEASURED_METADATA
 lag, never `store_evicted`) — and that needs authorisation because it touches the measurement path. The 8 s
 metadata budget and the 8/15/60/90 gates are **unchanged**; no cap sweep, no re-run and no product change is
 authorised.
+
+> **Retired history (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document is a historical delivery record (pre proxy removal) and is not a current guide and is kept only as history.

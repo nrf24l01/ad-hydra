@@ -235,6 +235,63 @@ impl Control {
     pub async fn desired(&self) -> anyhow::Result<Desired> {
         self.db.run(|db| load(db)).await
     }
+
+    /// Record one data-plane acknowledgement of the shared revisions.
+    ///
+    /// In the single-plane product the Guard is the only acker: its
+    /// `apply_service_snapshot`/`apply_rule_snapshot` carry the shared revision,
+    /// so its ACK is the shared ACK. On success (`error == None`) the given
+    /// acked revisions advance `MAX(applied, acked)` monotonically and the
+    /// structured apply error clears. On failure (`error == Some`) nothing
+    /// advances — a failure never invents or regresses applied state — and the
+    /// error is recorded when it changed. A no-op call writes nothing.
+    pub async fn ack_revisions(
+        &self,
+        services: Option<u64>,
+        rules: Option<u64>,
+        error: Option<String>,
+    ) -> anyhow::Result<()> {
+        let error = error.map(|e| e.chars().take(2048).collect::<String>());
+        let advance = |column: &'static str, acked: Option<u64>| -> Option<String> {
+            error.is_none().then(|| {
+                acked.map(|revision| {
+                    format!(
+                        "UPDATE control_state SET {column}=MAX({column},?1),apply_error=NULL WHERE id=1"
+                    )
+                    .replace("?1", &format!("{}", revision.min(i64::MAX as u64) as i64))
+                })
+            }).flatten()
+        };
+        let services_sql = advance("services_applied_revision", services);
+        let rules_sql = advance("rules_applied_revision", rules);
+        self.db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                let current_error: Option<String> = tx.query_row(
+                    "SELECT apply_error FROM control_state WHERE id=1",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )?;
+                if let Some(sql) = &services_sql {
+                    tx.execute(sql, [])?;
+                }
+                if let Some(sql) = &rules_sql {
+                    tx.execute(sql, [])?;
+                }
+                match &error {
+                    Some(error) if error != &current_error.unwrap_or_default() => {
+                        tx.execute(
+                            "UPDATE control_state SET apply_error=?1 WHERE id=1",
+                            params![error],
+                        )?;
+                    }
+                    _ => {}
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
     pub async fn observe_counters(
         &self,
         epoch: String,

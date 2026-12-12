@@ -226,8 +226,8 @@ pub(crate) async fn list(
     } else {
         desired.rules_applied_revision
     };
-    // Applied state is per backend: the Proxy acknowledges its own services, and a Guard-backed
-    // service is not applied until a Guard data plane acknowledges it (never in this build).
+    // Applied state is per backend: the Guard ACK advances both the backend row and the
+    // shared applied columns (ack_revisions).
     let backends = crate::infrastructure::backends::Registry::attach(control.db.clone())
         .status()
         .await?;

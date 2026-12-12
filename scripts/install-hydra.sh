@@ -389,8 +389,9 @@ def fetch_bundle(directory, url=None, token=''):
         match=re.fullmatch(r'([0-9a-fA-F]{64}) [ *](hydra-(?:core|guard)-linux-x86_64-musl)',line)
         require(match and match[2] not in checks,'Invalid binary checksum manifest')
         checks[match[2]]=match[1].lower()
-    has_guard_binary = (unpacked / GUARD).is_file()
-    require({CORE, GUARD} <= set(checks), 'checksum')
+    require({CORE, GUARD} <= set(checks), 'Core and Guard checksums required')
+    require((unpacked / CORE).is_file() and (unpacked / GUARD).is_file(),
+            'checksum manifest names a binary the archive does not contain')
     verify_binaries(unpacked,checks)
     return unpacked
 
@@ -604,7 +605,7 @@ def install(bundle,directory):
     # installation must not keep its unit, binary or state; stop, disable and
     # remove them before installing the Core+Guard pair (Review-Focus-3).
     proxy_unit=pathlib.Path('/etc/systemd/system/hydra-proxy.service')
-    if proxy_unit.is_file() or run('systemctl','unit-exists','hydra-proxy.service',check=False).returncode==0:
+    if proxy_unit.is_file() or run('systemctl','list-unit-files','--no-legend','hydra-proxy.service',check=False).returncode==0 and run('systemctl','list-unit-files','--no-legend','hydra-proxy.service',check=False).stdout.strip():
         run('systemctl','stop','hydra-proxy',check=False)
         run('systemctl','disable','hydra-proxy',check=False)
     uv_path,uv_binary=prepare_uv(directory)
@@ -643,7 +644,7 @@ def install(bundle,directory):
         # Remove the removed plane's unit and state on every reinstall.
         for legacy in [pathlib.Path('/etc/systemd/system/hydra-proxy.service'),ROOT/'proxy.json']:
             if legacy.is_file() or legacy.is_symlink():
-                metadata=path.stat() if legacy.exists() else None
+                metadata=legacy.stat() if legacy.exists() else None
                 if metadata:
                     copy=backup/legacy.relative_to('/');copy.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(legacy,copy)
                 legacy.unlink()

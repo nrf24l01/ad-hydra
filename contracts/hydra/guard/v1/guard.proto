@@ -164,7 +164,7 @@ message InlineCounters {
 // ---------------------------------------------------------------------------
 // Mirror control. Core owns policy, validation, revisions, actor attribution
 // and audit. Guard owns queues, workers, collector connections and archive
-// bytes. These messages are Guard-specific: the proxy contract has no mirror
+// bytes. These messages are Guard-specific:
 // surface and must not grow one.
 // ---------------------------------------------------------------------------
 
@@ -380,8 +380,8 @@ enum Direction {
   DIRECTION_CLIENT_TO_SERVER = 1;
   DIRECTION_SERVER_TO_CLIENT = 2;
 }
-// Additive capture contract. One capture shape; raw bytes live in the Proxy
-// capture store and are fetched separately in bounded chunks.
+// Additive capture contract. One capture shape; raw bytes live in the Guard
+// spool and are fetched separately in bounded chunks.
 enum CaptureState {
   CAPTURE_STATE_UNSPECIFIED = 0;
   CAPTURE_STATE_STARTED = 1;
@@ -412,9 +412,8 @@ enum Action {
   ACTION_RATE_LIMIT = 6;
   ACTION_TAG = 7;
   ACTION_LOG = 8;
-  // Guard packet-INLINE only: drop the current queued packet. Buffered proxy
-  // enforcement can never honour it; the engine's capability check refuses it
-  // for proxy-backed services.
+  // Guard packet-INLINE only: drop the current queued packet; no other mode
+  // can honour a synchronous single-packet drop.
   ACTION_DROP_PACKET = 9;
 }
 enum Comparison {
@@ -553,7 +552,7 @@ enum BackendKind {
   BACKEND_KIND_GUARD = 2;
 }
 enum InspectionMode {
-  INSPECTION_MODE_UNSPECIFIED = 0;  // proxy, or an explicit validation error for guard
+  INSPECTION_MODE_UNSPECIFIED = 0;  // absent mode; an explicit validation error for guard
   INSPECTION_MODE_OBSERVE = 1;
   INSPECTION_MODE_SHADOW = 2;
   INSPECTION_MODE_FAST = 3;
@@ -582,9 +581,6 @@ message GuardScope {
   repeated uint32 service_ports = 3;
   UnavailablePolicy on_unavailable = 4;
 }
-// TLS termination and/or upstream TLS for one service. PEM material stays on this
-// local socket and is never returned by the HTTP API.
-// Persistent per-service disk budget for completed compressed traffic, including metadata.
 message ApplyServiceSnapshotRequest {
   uint64 revision = 1;
   string request_id = 2;

@@ -2,20 +2,20 @@
 
 Use the versions in `rust-toolchain.toml` and `.github/workflows/ci.yml`. Install prerequisites from the [developer guide](DEVELOPMENT.md). The workflow file is the exact CI command reference; the commands below are its application checks, run from repository root.
 
-Release binaries are reproducible with no build flags. `crates/hydra-wire/build.rs` generates the canonical protobuf module into `<repository>/target/generated/hydra-wire` and exports that path as `OUT_DIR` through `cargo:rustc-env`, so the only path string the generated module contributes to `.rodata` is the relative `crates/hydra-wire/src/../../../target/generated/hydra-wire/hydra.proxy.v1.rs`. Nothing under `CARGO_TARGET_DIR` or the checkout directory reaches the binary through that module, which removes the earlier need for `--remap-path-prefix`.
+Release binaries are reproducible with no build flags. `crates/hydra-wire/build.rs` generates the canonical protobuf module into `<repository>/target/generated/hydra-wire` and exports that path as `OUT_DIR` through `cargo:rustc-env`, so the only path string the generated module contributes to `.rodata` is the relative `crates/hydra-wire/src/../../../target/generated/hydra-wire/hydra.guard.v1.rs`. Nothing under `CARGO_TARGET_DIR` or the checkout directory reaches the binary through that module, which removes the earlier need for `--remap-path-prefix`.
 
 Reproduce it from a clean checkout of one commit with an unchanged `frontend/dist`:
 
 ```bash
 python3 -m pip install -r scripts/requirements.txt
 (cd frontend && bun install --frozen-lockfile && bun run build)
-CARGO_TARGET_DIR=/tmp/repro-a cargo build --locked --release -p hydra-core -p hydra-proxy
-CARGO_TARGET_DIR=/tmp/repro-b cargo build --locked --release -p hydra-core -p hydra-proxy
+CARGO_TARGET_DIR=/tmp/repro-a cargo build --locked --release -p hydra-core -p hydra-guard
+CARGO_TARGET_DIR=/tmp/repro-b cargo build --locked --release -p hydra-core -p hydra-guard
 sha256sum /tmp/repro-a/release/hydra-core /tmp/repro-b/release/hydra-core \
-          /tmp/repro-a/release/hydra-proxy /tmp/repro-b/release/hydra-proxy
+          /tmp/repro-a/release/hydra-guard /tmp/repro-b/release/hydra-guard
 ```
 
-Measured 2026-11-29 on Rust 1.99.0, `x86_64-unknown-linux-gnu`, `--release`, default features, one identical `frontend/dist` (sha256 of every asset compared first): two independent clones of commit `be906fd` building into two fresh target directories produced `hydra-core` `4f41f0dcbf5e30146596c476bfc6c605be96022bbb2ecf2a19d0a58a3d972e94` (21 931 624 bytes) and `hydra-proxy` `c93d071d96a4cf43a7b003ba61733bd211b468206694442958052ae86ba9ae19` (12 625 952 bytes) in both. Earlier, with the target-directory path still embedded, the same pair differed only in that one `.rodata` string plus the ~56 KB of shifted data and the `.rela.dyn`/`.text` words that referenced it. The hashes change with the source and with the frontend bundle, so compare two builds of one commit, not against these literal values.
+Measured 2026-11-29 on Rust 1.99.0, `x86_64-unknown-linux-gnu`, `--release`, default features, one identical `frontend/dist` (sha256 of every asset compared first): two independent clones of commit `be906fd` building into two fresh target directories produced `hydra-core` `4f41f0dcbf5e30146596c476bfc6c605be96022bbb2ecf2a19d0a58a3d972e94` (21 931 624 bytes) and the (now retired) `hydra-proxy` `c93d071d…` (12 625 952 bytes) in both — the proxy measurement predates the 2026-12-12 removal. Earlier, with the target-directory path still embedded, the same pair differed only in that one `.rodata` string plus the ~56 KB of shifted data and the `.rela.dyn`/`.text` words that referenced it. The hashes change with the source and with the frontend bundle, so compare two builds of one commit, not against these literal values.
 
 What is not guaranteed: cross-toolchain or cross-host byte equality, and builds with a different `CARGO_HOME`. Third-party crates still contribute absolute `~/.cargo/registry/src/<registry>-<hash>/<crate>-<version>/...` panic locations, so equality holds for a fixed toolchain and registry path, which is what CI's single pinned toolchain provides. `--features docs-ui` is the exception: it still embeds `<target>/release/build/utoipa-swagger-ui-<hash>/out/embed.rs`, a panic location from that dependency's own build script writing into its `OUT_DIR`. Measured 2026-11-29 that this single string is the only difference between two `docs-ui` builds of one commit, and that `RUSTFLAGS="--remap-path-prefix=<target dir>=/build"` restores equality there. The feature is default-off and never enabled for release artifacts, so it does not affect a plain release build.
 
@@ -77,3 +77,5 @@ python3 tests/e2e/udp_history.py
 ```
 
 Proxy sizes Tokio workers from available CPUs and bounds its blocking pool; Core uses its configured two workers. The relay test additionally sets two CPU affinity slots. Results and limitations belong in PROGRESS.md. Do not infer sustained performance from this short check.
+
+> **Updated 2026-12-12 (proxy removal).** The pair evidence is `tests/e2e/guard_pair.py` (Core+Guard); the historical proxy-pair suites it referenced are retired with the plane (see `DECISIONS.md` 061).

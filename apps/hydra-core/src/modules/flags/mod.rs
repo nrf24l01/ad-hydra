@@ -26,7 +26,6 @@ pub struct Settings {
 pub struct Flags {
     pub auth: AuthState,
     settings: Arc<Settings>,
-    regex: Option<Regex>,
     farm_regex: Arc<std::sync::RwLock<Option<Regex>>>,
     script: Arc<std::sync::RwLock<Option<script_config::SubmitterConfig>>>,
     configuration: Arc<tokio::sync::Mutex<()>>,
@@ -38,7 +37,7 @@ impl Flags {
             !settings.auto_submit_captured || settings.checker.is_some(),
             "automatic submission requires configured checker"
         );
-        let regex = settings
+        let settings_regex = settings
             .pattern
             .as_ref()
             .map(|p| {
@@ -116,11 +115,10 @@ impl Flags {
             .as_ref()
             .map(|s| s.validate())
             .transpose()?
-            .or_else(|| regex.clone());
+            .or(settings_regex);
         Ok(Self {
             auth,
             settings: Arc::new(settings),
-            regex,
             farm_regex: Arc::new(std::sync::RwLock::new(farm_regex)),
             script: Arc::new(std::sync::RwLock::new(script)),
             configuration: Arc::new(tokio::sync::Mutex::new(())),
@@ -229,69 +227,7 @@ impl Flags {
         )
         .await
     }
-    pub async fn ingest_capture(&self, batch: &hydra_wire::v1::EventBatch) -> anyhow::Result<()> {
-        anyhow::ensure!(batch.events.len() <= 256, "batch too large");
-        // Each committed event is replay safe; caller ACKs only after all writes succeed.
-        for event in &batch.events {
-            if let Some(hydra_wire::v1::event::Payload::Flag(f)) = &event.payload {
-                if f.source_kind == "own_exposed" {
-                    let key = format!("{}:{}", batch.proxy_epoch_id, event.event_id);
-                    anyhow::ensure!(
-                        key.len() <= 512 && !event.event_id.is_empty(),
-                        "invalid event identity"
-                    );
-                    let flow = event.flow_id.clone();
-                    let service = event.service_id.clone();
-                    self.auth.db.run(move|db| { let tx=db.transaction()?;
-                        if tx.query_row("SELECT count(*) FROM flag_events",[],|r|r.get::<_,i64>(0))? >= 1000000 {
-                            tx.execute("DELETE FROM flag_events WHERE rowid IN (SELECT rowid FROM flag_events ORDER BY rowid LIMIT 1000)",[])?;
-                        }
-                        tx.execute("INSERT OR IGNORE INTO flag_events(event_id,flag_id,flow_id,service_id) VALUES(?1,NULL,?2,?3)",rusqlite::params![key,flow,service])?;
-                        tx.commit()?;Ok(()) }).await?;
-                    continue;
-                }
-                Self::validate_with(self.regex.as_ref(), &f.flag_value)?;
-                let category = if f.source_kind == "own_exposed" {
-                    "own_exposed"
-                } else {
-                    "unknown"
-                };
-                let key = format!("{}:{}", batch.proxy_epoch_id, event.event_id);
-                anyhow::ensure!(
-                    key.len() <= 512 && !event.event_id.is_empty(),
-                    "invalid event identity"
-                );
-                self.insert(
-                    f.flag_value.clone(),
-                    category.into(),
-                    None,
-                    None,
-                    Actor {
-                        kind: "system".into(),
-                        id: "guard".into(),
-                    },
-                    key.clone(),
-                    Some(key),
-                    false,
-                )
-                .await?;
-                let flow = event.flow_id.clone();
-                let service = event.service_id.clone();
-                let key = format!("{}:{}", batch.proxy_epoch_id, event.event_id);
-                self.auth
-                    .db
-                    .run(move |db| {
-                        db.execute(
-                            "UPDATE flag_events SET flow_id=?2,service_id=?3 WHERE event_id=?1",
-                            rusqlite::params![key, flow, service],
-                        )?;
-                        Ok(())
-                    })
-                    .await?;
-            }
-        }
-        Ok(())
-    }
+
     pub async fn record_farm_captured(
         &self,
         value: String,

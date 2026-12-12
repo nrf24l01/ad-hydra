@@ -67,39 +67,6 @@ async fn captured_dedup_allowlist_and_redaction() {
     drop(f);
     std::fs::remove_dir_all(dir).unwrap();
 }
-#[tokio::test]
-async fn defensive_findings_replay_and_never_submit() {
-    let (f, dir) = fixture().await;
-    let batch = hydra_wire::v1::EventBatch {
-        proxy_epoch_id: "epoch".into(),
-        critical: true,
-        events: vec![hydra_wire::v1::Event {
-            event_id: "event".into(),
-            payload: Some(hydra_wire::v1::event::Payload::Flag(
-                hydra_wire::v1::FlagFinding {
-                    flag_value: "FLAG123".into(),
-                    source_kind: "own_exposed".into(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    f.ingest_capture(&batch).await.unwrap();
-    f.ingest_capture(&batch).await.unwrap();
-    let actor = Actor::user("user".into());
-    let rows = f.list(actor.clone(), "read".into()).await.unwrap();
-    assert!(rows.is_empty());
-    assert!(
-        f.submissions(actor, "read".into())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    drop(f);
-    std::fs::remove_dir_all(dir).unwrap();
-}
 
 #[tokio::test]
 async fn submission_is_idempotent_and_proxy_categories_are_ineligible() {
