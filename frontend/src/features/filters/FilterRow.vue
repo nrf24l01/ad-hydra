@@ -13,7 +13,10 @@ const props = defineProps<{ filter: FilterRule; serviceName: string; serviceColo
 const emit = defineEmits<{ select: [checked: boolean]; state: [enabled: boolean]; edit: []; test: []; enforce: []; remove: [] }>()
 const row = computed(() => rowFromExpression(props.filter.expression))
 const pattern = computed(() => row.value?.pattern ?? '')
-const direction = computed(() => directionLabel(row.value?.direction ?? 'both'))
+const direction = computed(() => {
+  const side = props.filter.filter_type === 'python' ? props.filter.inspection?.direction : row.value?.direction
+  return directionLabel(side === 'client_to_server' || side === 'server_to_client' ? side : 'both')
+})
 const application = computed(() => filterApplication(props.filter, props.applyStatus))
 const statusId = computed(() => `filter-application-${props.filter.id}`)
 </script>
@@ -23,7 +26,8 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     <Checkbox :model-value="selected" :disabled="disabled" :aria-label="'Select ' + filter.name" @update:model-value="emit('select', $event === true)" />
     <Switch :model-value="filter.desired_enabled" :disabled="disabled" :aria-label="'Enable ' + filter.name" :aria-describedby="statusId" :aria-busy="saving" @update:model-value="emit('state', $event)" />
     <span data-filter-desired :data-enabled="filter.desired_enabled" class="sr-only">{{ filter.desired_enabled ? 'Desired: enabled' : 'Desired: disabled' }}</span>
-    <code v-if="pattern" class="max-w-80 truncate font-mono">{{ pattern }}</code>
+    <code v-if="filter.filter_type === 'python'">Python</code>
+    <code v-else-if="pattern" class="max-w-80 truncate font-mono">{{ pattern }}</code>
     <span v-else class="text-muted-foreground">Advanced condition</span>
     <span class="max-w-60 truncate text-[11px] text-muted-foreground">{{ filter.name }}</span>
     <span class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">{{ direction }}</span>
@@ -39,7 +43,7 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     </span>
     <div class="flex items-center gap-1">
       <Button variant="ghost" size="xs" :disabled="disabled" @click="emit('edit')">Edit</Button>
-      <Button variant="ghost" size="xs" :disabled="disabled" @click="emit('test')">Test</Button>
+      <Button v-if="filter.filter_type !== 'python'" variant="ghost" size="xs" :disabled="disabled" @click="emit('test')">Test</Button>
       <Button v-if="filter.mode === 'shadow'" variant="ghost" size="xs" :disabled="disabled" @click="emit('enforce')">Enforce</Button>
       <Button variant="ghost" size="xs" class="text-destructive" :disabled="disabled" @click="emit('remove')">Delete</Button>
     </div>

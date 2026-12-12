@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import type { FilterInput } from '@/generated/contracts'
+import type { FilterInput, Program } from '@/generated/contracts'
+import { starter, programError, type Draft } from './programState'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -25,7 +26,7 @@ import {
 import CodeEditor from '@/components/CodeEditor.vue'
 import { fieldsForService } from './fieldCatalog'
 import type { RuleField } from './ruleBuilder'
-import { api, errorMessage } from '@/shared/api/client'
+import { api, ApiError, errorMessage } from '@/shared/api/client'
 import FilterStreamWorkspace, { type StreamPreviewResult } from './FilterStreamWorkspace.vue'
 import { serviceProtocol } from '@/features/traffic/traffic'
 
@@ -37,8 +38,8 @@ export interface FilterRecord extends Omit<FilterInput, 'expected_revision'> {
 }
 interface ServiceOption { id: string; name: string; transport: string; protocol_id: string; backend?: { kind: 'guard'; inspection_mode?: string } }
 const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; filter?: FilterRecord; initialServiceId?: string; initialFlowIds?: string[] }>()
-const emit = defineEmits<{ 'update:open': [value: boolean]; save: [value: Omit<FilterInput, 'expected_revision'>] }>()
-const isOpen = computed({ get: () => props.open, set: value => emit('update:open', value) })
+const emit = defineEmits<{ 'update:open': [value: boolean]; save: [value: Omit<FilterInput, 'expected_revision'>, draft?: Draft] }>()
+const isOpen = computed({ get: () => props.open, set: value => { if (!props.busy) emit('update:open', value) } })
 const hasSelectedStreams = computed(() => Boolean(props.initialFlowIds?.length))
 const streamProtocol = computed(() => {
   const service = props.services.find(item => item.id === props.initialServiceId)
@@ -57,14 +58,14 @@ const inspection = reactive<InspectionDraft>({ ...DEFAULT_INSPECTION })
 const inspectionError = computed(() => validateInspectionDraft(
   inspection,
   selectedServices.value.map(service => service.transport === 'udp' ? 'udp' as const : 'tcp' as const),
-  form.actionType === 'drop_packet',
+  form.actionType === 'drop_packet' && !(isPythonRule.value && inspection.scope === 'datagram'),
 ))
 const inspectionSection = computed(() => ({
   scopes: [
     { value: 'packet_payload', label: 'Packet payload (one queued packet)' },
     { value: 'datagram', label: 'Datagram (whole UDP datagram)' },
     { value: 'stream_window', label: 'Stream window (reconstructed direction)' },
-  ] as const,
+  ].filter(option => !isPythonRule.value || option.value !== 'stream_window'),
   directions: [
     { value: 'both', label: 'Both directions' },
     { value: 'client_to_server', label: 'Client to server' },
@@ -77,7 +78,26 @@ const inspectionSection = computed(() => ({
   showWindow: inspection.scope === 'stream_window',
   banner: inspection.scope === 'packet_payload' ? PACKET_ENFORCEMENT_BANNER : '',
 }))
-const isPythonRule = computed(() => props.filter?.filter_type === 'python')
+const tab = ref<'regex' | 'python'>('regex')
+const isPythonRule = computed(() => tab.value === 'python')
+const draft = ref<Draft>({ source: starter, expected_sha256: '' })
+const loadingSource = ref(false)
+const sourceError = ref('')
+watch(() => [props.open, props.filter?.id] as const, async ([open, id], _, cleanup) => {
+  let cancelled = false
+  cleanup(() => { cancelled = true })
+  sourceError.value = ''
+  loadingSource.value = false
+  draft.value = { source: starter, expected_sha256: '' }
+  if (!open || !id || props.filter?.filter_type !== 'python') return
+  loadingSource.value = true
+  try {
+    const saved = await api<Program>(`/filters/${encodeURIComponent(id)}/program`)
+    if (!cancelled) draft.value = { source: saved.source, expected_sha256: saved.sha256 }
+  } catch (cause) {
+    if (!cancelled && !(cause instanceof ApiError && cause.status === 404)) sourceError.value = errorMessage(cause)
+  } finally { if (!cancelled) loadingSource.value = false }
+})
 const availableFields = computed<RuleField[]>(() => {
   const catalogs = selectedServices.value.map(service => fieldsForService(service))
   const [first, ...rest] = catalogs
@@ -114,7 +134,18 @@ const form = reactive({
   service_id: '', additional_service_ids: [] as string[], name: '', description: '', enabled: true, mode: 'enforce', priority: 10,
   actionType: 'block', httpStatus: 403, tag: '', expires: '', rules: createGroup(),
 })
-const tab = ref<'regex'>('regex')
+function chooseType(type: 'regex' | 'python') {
+  if (props.filter || draft.value.filterId || props.busy || type === tab.value) return
+  tab.value = type
+  ruleError.value = ''
+  form.actionType = allGuardInline.value ? 'drop_packet' : 'alert'
+  if (type === 'python') {
+    inspection.scope = 'packet_payload'
+    inspection.window_bytes = null
+    if (!allGuardInline.value) form.mode = 'shadow'
+  }
+  schedulePreview()
+}
 const patternMode = ref(true)
 const row = reactive({ pattern: '', direction: 'both' as RowDirection })
 const directionOptions: Array<{ value: RowDirection; label: string }> = [
@@ -140,7 +171,7 @@ function schedulePreview() {
   const generation = ++previewGeneration
   previewRows.value = []
   previewError.value = ''
-  if (!props.open || !flowIds.length || !form.service_id) { previewBusy.value = false; return }
+  if (!props.open || isPythonRule.value || !flowIds.length || !form.service_id) { previewBusy.value = false; return }
   previewBusy.value = true
   previewTimer = setTimeout(async () => {
     try {
@@ -186,7 +217,7 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   form.tag = typeof action.tag === 'string' ? action.tag : ''
   const localExpiration = filter?.expires_at_ms ? new Date(filter.expires_at_ms - new Date().getTimezoneOffset() * 60_000) : null
   form.expires = localExpiration ? localExpiration.toISOString().slice(0, 16) : ''
-  tab.value = 'regex'
+  tab.value = filter?.filter_type === 'python' ? 'python' : 'regex'
   const savedRow = filter ? rowFromExpression(filter.expression) : null
   patternMode.value = filter ? Boolean(savedRow) : true
   row.pattern = savedRow?.pattern ?? ''
@@ -200,6 +231,7 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   inspection.on_incomplete = savedInspection?.on_incomplete === 'deny' ? 'deny' : 'allow'
   inspection.on_error = savedInspection?.on_error === 'deny' ? 'deny' : 'allow'
   inspection.window_bytes = typeof savedInspection?.window_bytes === 'number' ? savedInspection.window_bytes : null
+  if (isPythonRule.value) return
   try { form.rules = filter ? fromExpression(filter.expression) : createGroup('all', defaultField.value, availableFields.value) }
   catch {
     form.rules = createGroup()
@@ -224,7 +256,14 @@ function ensureSharedPattern() {
 
 function save() {
 
-  if (!expressionEditable.value) return
+  if (!expressionEditable.value || loadingSource.value || sourceError.value || props.busy) return
+  if (isPythonRule.value) {
+    ruleError.value = programError(draft.value.source)
+    if (!allGuardServices.value) ruleError.value = 'Select a Guard service.'
+    if (inspection.scope === 'stream_window') ruleError.value = 'Python requires a packet or datagram scope.'
+    if (form.mode === 'enforce' && !allGuardInline.value) ruleError.value = 'Choose Shadow or select only INLINE services.'
+    if (ruleError.value) return
+  }
   if (!supportsChosenAction.value) {
     ruleError.value = 'Choose an action supported by every selected service.'
     return
@@ -235,11 +274,12 @@ function save() {
   }
   let expression: Record<string, unknown>
   try {
-    if (form.additional_service_ids.length) {
+    if (!isPythonRule.value && form.additional_service_ids.length) {
       if (patternMode.value) ensureSharedPattern()
       else ensureSharedFields(form.rules)
     }
-    expression = currentExpression()
+    // The wire rule requires an expression. Python verdicts bypass this field.
+    expression = isPythonRule.value ? props.filter?.expression ?? { field: 'direction', op: 'eq', value: { type: 'string', value: 'client_to_server' } } : currentExpression()
     ruleError.value = ''
   }
   catch (cause) { ruleError.value = cause instanceof Error ? cause.message : 'Invalid rules'; return }
@@ -247,10 +287,17 @@ function save() {
     ? { type: 'block', http_status: form.httpStatus }
     : form.actionType === 'tag' ? { type: 'tag', tag: form.tag }
       : { type: form.actionType }
-  emit('save', buildPayload({ expression, action }))
+  emit('save', buildPayload({ expression, action }), isPythonRule.value ? draft.value : undefined)
 }
+watch(allGuardInline, inline => {
+  if (isPythonRule.value && !props.filter) {
+    form.actionType = inline ? 'drop_packet' : 'alert'
+    if (!inline) form.mode = 'shadow'
+  }
+})
 watch(() => form.service_id, id => {
   if (form.additional_service_ids.includes(id)) changeService(id, false)
+  if (isPythonRule.value) return
   if (!props.filter && availableFields.value.length) form.rules = createGroup('all', defaultField.value, availableFields.value)
   if (!props.filter && ['drop_connection', 'drop_datagram', 'drop_packet'].includes(form.actionType)) {
     const chosen = props.services.find(service => service.id === id)
@@ -263,7 +310,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
   // Guard content rules declare their byte source explicitly; legacy rows keep
   // the legacy shape (no filter_type, no inspection) unchanged. An existing
   // python rule keeps its checker-decided type instead of being rewritten.
-  const guardInspection = guardInspectionPayloadPart(props.filter?.filter_type, showInspectionControls.value, inspection)
+  const guardInspection = guardInspectionPayloadPart(tab.value, showInspectionControls.value, inspection)
   return {
     service_id: form.service_id, additional_service_ids: form.additional_service_ids, name: form.name, description: form.description,
     enabled: form.enabled, mode: form.mode, priority: form.priority,
@@ -284,12 +331,16 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
       </DialogHeader>
       <div :class="hasSelectedStreams ? 'grid min-h-0 flex-1 gap-4 overflow-y-auto lg:grid-cols-2 lg:overflow-hidden' : ''">
       <form id="filter-editor-form" class="min-w-0 space-y-5" :class="hasSelectedStreams ? 'lg:overflow-y-auto lg:pr-3' : ''" @submit.prevent="save">
-        <div class="flex gap-1" role="tablist">
-          <button type="button" role="tab" :aria-selected="tab === 'regex'" class="rounded-md border px-3 py-1 text-sm" :class="tab === 'regex' ? 'bg-secondary' : 'border-transparent text-muted-foreground'" @click="tab = 'regex'">Regex</button>
+        <div class="flex gap-1" role="group" aria-label="Filter type">
+          <Button v-for="kind in (['regex', 'python'] as const)" :key="kind" type="button" size="sm"
+            :aria-pressed="tab === kind" :variant="tab === kind ? 'secondary' : 'ghost'"
+            :disabled="busy || (tab !== kind && !!(filter || draft.filterId))" @click="chooseType(kind)">
+            {{ kind === 'python' ? 'Python' : 'Regex' }}
+          </Button>
         </div>
 
-        <div v-if="tab === 'regex'" class="grid gap-4 md:grid-cols-2">
-          <div class="space-y-2"><Label for="filter-name">{{ patternMode ? 'Tag' : 'Name' }}</Label><Input id="filter-name" v-model="form.name" :required="!patternMode" :placeholder="patternMode ? 'tag (optional)' : ''" maxlength="256" /></div>
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="space-y-2"><Label for="filter-name">{{ patternMode && !isPythonRule ? 'Tag' : 'Name' }}</Label><Input id="filter-name" v-model="form.name" :required="isPythonRule || !patternMode" :placeholder="patternMode && !isPythonRule ? 'tag (optional)' : ''" maxlength="256" /></div>
           <div class="space-y-2"><Label>Service</Label><Select v-model="form.service_id" :disabled="hasSelectedStreams"><SelectTrigger aria-label="Filter service"><SelectValue placeholder="Choose service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.name }}</SelectItem></SelectContent></Select></div>
           <fieldset v-if="services.length > 1" class="space-y-2 md:col-span-2">
             <legend class="text-sm font-medium">Also apply to</legend>
@@ -308,7 +359,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
             <p class="text-xs text-muted-foreground">The rule editor shows fields available on every selected service.</p>
           </fieldset>
           <div class="space-y-2"><Label for="filter-mode">Mode</Label><Select v-model="form.mode"><SelectTrigger id="filter-mode"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="shadow">Shadow (observe only)</SelectItem><SelectItem value="enforce">Enforce</SelectItem></SelectContent></Select></div>
-          <div v-if="!patternMode" class="space-y-2"><Label for="filter-priority">Priority</Label><Input id="filter-priority" v-model.number="form.priority" type="number" min="0" max="1000000" /></div>
+          <div v-if="isPythonRule || !patternMode" class="space-y-2"><Label for="filter-priority">Priority</Label><Input id="filter-priority" v-model.number="form.priority" type="number" min="0" max="1000000" /></div>
           <div v-if="!patternMode" class="space-y-2 md:col-span-2"><Label for="filter-description">Description</Label><Textarea id="filter-description" v-model="form.description" maxlength="4096" rows="2" /></div>
         </div>
 
@@ -323,6 +374,33 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
           <Button type="button" variant="outline" size="sm" @click="patternMode = true">Simple pattern</Button>
         </section>
 
+        <section v-else class="script-editor min-w-0 space-y-2">
+          <Label for="python-filter">Python program</Label>
+          <p v-if="loadingSource" role="status">Loading program…</p>
+          <p v-else-if="sourceError" role="alert" class="text-sm text-destructive">{{ sourceError }}</p>
+          <template v-else>
+            <p v-if="filter && !draft.expected_sha256" role="note" class="text-sm">No program installed. Until you save, Guard uses the inspection error policy.</p>
+            <CodeEditor id="python-filter" v-model="draft.source" aria-label="Python filter source" language="python" :disabled="busy" />
+            <p class="text-xs text-muted-foreground">Up to 64 KiB. <code>DROP</code> matches the rule; <code>ACCEPT</code> continues to the next rule.</p>
+            <details class="text-sm">
+              <summary class="cursor-pointer">hydra_filters reference</summary>
+              <p class="mt-2"><code>raw_filter(packet: RawPacket)</code> receives <code>data</code> (bytes), <code>transport</code> (tcp or udp), <code>direction</code>, <code>is_input</code> (true for client → server) and <code>truncated</code>.</p>
+              <p>Only raw_filter runs. The later http_filter and history_filter handlers are reserved.</p>
+            </details>
+          </template>
+          <p v-if="draft.filterId" role="status" class="text-sm">A disabled draft was created. Save again to finish.</p>
+          <div class="flex flex-wrap items-center gap-4">
+            <Label for="python-action">On match</Label>
+            <Select v-model="form.actionType"><SelectTrigger id="python-action" class="w-56"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem v-if="allGuardInline" value="drop_packet">Drop packet (INLINE)</SelectItem>
+                <SelectItem value="alert">Alert</SelectItem>
+                <SelectItem v-if="!['alert', 'drop_packet'].includes(form.actionType)" :value="form.actionType">Keep existing action</SelectItem>
+              </SelectContent>
+            </Select>
+            <label class="flex items-center gap-2 text-sm"><Checkbox v-model="form.enabled" />Enabled</label>
+          </div>
+        </section>
         <div v-if="tab === 'regex'" class="grid gap-4 md:grid-cols-2">
           <div class="space-y-2"><Label>Action</Label><Select v-model="form.actionType"><SelectTrigger aria-label="Filter action"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-if="!supportsChosenAction" :value="form.actionType" disabled>Action unavailable for selected services</SelectItem><SelectItem v-if="form.actionType === '__preserve__'" value="__preserve__">Keep existing advanced action</SelectItem><SelectItem v-if="supportsHttp" value="block">Block HTTP request</SelectItem><SelectItem value="alert">Alert</SelectItem><SelectItem value="log">Log</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem v-if="supportsTcp" value="drop_connection">Block transfer (close TCP connection)</SelectItem><SelectItem v-if="supportsUdp" value="drop_datagram">Block transfer (drop UDP datagram)</SelectItem><SelectItem v-if="allGuardInline" value="drop_packet">Drop packet (NFQUEUE, before delivery)</SelectItem><SelectItem value="tag">Tag</SelectItem></SelectContent></Select></div>
           <div v-if="form.actionType === 'block'" class="space-y-2"><Label for="filter-status">HTTP block status</Label><Input id="filter-status" v-model.number="form.httpStatus" type="number" min="400" max="599" /></div>
@@ -330,9 +408,9 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
           <div v-if="!patternMode" class="space-y-2"><Label for="filter-expires">Expires (optional)</Label><Input id="filter-expires" v-model="form.expires" type="datetime-local" /></div>
           <label class="flex items-center gap-2 self-end pb-2"><Checkbox :model-value="form.enabled" @update:model-value="value => form.enabled = value === true" /><span class="text-sm">Enabled</span></label>
         </div>
-        <section v-if="tab === 'regex' && showInspectionControls" class="space-y-3 rounded-sm border p-3" data-guard-inspection>
+        <section v-if="showInspectionControls" class="space-y-3 rounded-sm border p-3" data-guard-inspection>
           <h3 class="text-sm font-medium">Guard inspection scope</h3>
-          <p class="text-xs text-muted-foreground">Guard rules inspect raw bytes captured by the Guard data plane. The scope names which bytes the pattern runs over.</p>
+          <p class="text-xs text-muted-foreground">The scope selects the bytes Guard inspects.</p>
           <div class="grid gap-4 md:grid-cols-2">
             <div class="space-y-2"><Label>Scope</Label><Select v-model="inspection.scope"><SelectTrigger aria-label="Inspection scope"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.scopes" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
             <div class="space-y-2"><Label>Inspection direction</Label><Select v-model="inspection.direction"><SelectTrigger aria-label="Inspection direction"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.directions" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
@@ -341,13 +419,13 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
             <div class="space-y-2"><Label>On inspection error</Label><Select v-model="inspection.on_error"><SelectTrigger aria-label="On inspection error"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in inspectionSection.fallbacks" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent></Select></div>
           </div>
           <p v-if="isPythonRule" role="note" class="text-xs text-sky-400">
-            This rule is decided by the checker program provisioned for it on the Guard host; the pattern field is not evaluated on Guard. "On inspection error" decides the packet when the checker times out or is unavailable: allow releases it (fail open), deny drops it (fail closed). Either outcome is counted in the Guard status.
+            On an INLINE inspection error or timeout, Allow releases the packet and Deny drops it. Shadow only records matches.
           </p>
           <p v-if="inspectionSection.banner" role="note" class="text-xs text-amber-400">{{ inspectionSection.banner }}</p>
           <p v-if="inspectionError" role="alert" class="text-xs text-destructive">{{ inspectionError }}</p>
         </section>
         <p v-if="ruleError || error" role="alert" class="text-sm text-destructive">{{ ruleError || error }}</p>
-        <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || !form.service_id || !expressionEditable">{{ busy ? 'Saving…' : 'Save filter' }}</Button></DialogFooter>
+        <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || loadingSource || !!sourceError || !form.service_id || !expressionEditable">{{ busy ? 'Saving…' : 'Save filter' }}</Button></DialogFooter>
       </form>
       <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" />
       </div>

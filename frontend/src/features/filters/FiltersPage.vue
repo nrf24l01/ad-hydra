@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { FilterInput, ListResponse } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
 import { enforceSavedFilter } from './filterWorkflow'
+import { saveDraft, type Draft } from './programState'
 import FilterEditorDialog, { type FilterRecord } from './FilterEditorDialog.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -98,16 +99,18 @@ async function load(cursor = after.value) {
   finally { busy.value = false; reconciliation.resume() }
 }
 function edit(filter?: Filter) {
+  error.value = ''
   editing.value = filter
   editorOpen.value = true
 }
-async function saveFilter(value: Omit<FilterInput, 'expected_revision'>) {
+async function saveFilter(value: Omit<FilterInput, 'expected_revision'>, draft?: Draft) {
+  if (busy.value) return
   reconciliation.invalidate()
   busy.value = true
   error.value = ''
   try {
     const current = await api<ListResponse>('/filters')
-    await api(`/filters${editing.value ? '/' + encodeURIComponent(editing.value.id) : ''}`, editing.value ? 'PATCH' : 'POST', { ...value, expected_revision: current.revision })
+    await saveDraft(api, value, current.revision, editing.value?.id, draft)
     editorOpen.value = false
     notice.value = value.mode === 'enforce' ? 'Saved. Enforcement is requested; check the applied revision.' : 'Saved in Shadow (observe only).'
     await load('')
