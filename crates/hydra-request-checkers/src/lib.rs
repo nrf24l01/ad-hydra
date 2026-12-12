@@ -1,16 +1,5 @@
-//! Confined request-checker workers, shared by the proxy and the guard.
-//!
-//! A checker is a small user-supplied program (`check(request: bytes) -> bool`)
-//! executed in a bubblewrap sandbox with an env-clear, network-less,
-//! syscall-filtered Python or WASI runtime. The sandbox invocation, the
-//! persistent-worker slot (one process per checker, restarted after failure
-//! with a fixed delay) and the length-prefixed IPC framing live here so both
-//! data planes reuse exactly the same confinement and protocol.
-//!
-//! The runner (`worker.py`) is compiled into this crate verbatim and passed to
-//! the sandbox interpreter; the *user's* checker script is a separate file
-//! bound read-only at `/checker`, with a private per-checker state directory
-//! bound at `/state`.
+//! Guard's confined Python filters. Persistent workers read programs from a
+//! read-only mount and return typed verdicts over a bounded pipe.
 
 pub mod ipc;
 pub mod supervisor;

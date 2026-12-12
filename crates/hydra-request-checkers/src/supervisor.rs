@@ -27,12 +27,10 @@ pub enum Runtime {
     Python,
 }
 
-/// What to spawn: the user's checker file (bound read-only at `/checker`) and
-/// the checker's private state directory (bound at `/state`).
+/// Only the private program directory is visible to the worker, read-only.
 #[derive(Clone, Debug)]
 pub struct SpawnOptions {
-    pub script: PathBuf,
-    pub state: PathBuf,
+    pub program_root: PathBuf,
     pub runtime: Runtime,
 }
 
@@ -110,11 +108,8 @@ impl Worker {
             .args(["--ro-bind-try", "/lib", "/lib"])
             .args(["--ro-bind-try", "/lib64", "/lib64"])
             .arg("--ro-bind")
-            .arg(&options.script)
-            .arg("/checker")
-            .arg("--bind")
-            .arg(&options.state)
-            .arg("/state");
+            .arg(&options.program_root)
+            .arg("/programs");
         match options.runtime {
             Runtime::Python => {
                 command.args([
@@ -124,7 +119,7 @@ impl Worker {
                     "--remount-ro",
                     "/",
                     "--chdir",
-                    "/state",
+                    "/",
                     "--",
                     "/usr/bin/python3",
                     "-I",
