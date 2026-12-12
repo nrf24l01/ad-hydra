@@ -197,10 +197,6 @@ impl RuleCoordinator {
         snapshot: &Arc<CompiledSnapshot>,
         context: &hydra_domain::EvaluationContext<'_>,
     ) {
-        let payload = match context.fields.get("raw.bytes") {
-            Some(hydra_domain::FieldValue::Bytes(bytes)) => bytes.clone(),
-            _ => return,
-        };
         let rule_ids = snapshot
             .python_rule_ids_for(context.service_id, &context.transport)
             .into_iter()
@@ -209,6 +205,9 @@ impl RuleCoordinator {
         if rule_ids.is_empty() {
             return;
         }
+        let Some(mut request) = super::python::raw_request(context) else {
+            return;
+        };
         let pool = self
             .python
             .lock()
@@ -235,7 +234,12 @@ impl RuleCoordinator {
                     return;
                 };
                 for id in &rule_ids {
-                    match pool.check(&super::python::raw_request(id,&payload)).await {
+                    request.metadata.rule_id.clone_from(id);
+                    let outcome = pool.check(&request).await;
+                    if generation.load(std::sync::atomic::Ordering::Relaxed) != spawn_generation {
+                        return;
+                    }
+                    match outcome {
                         crate::inspection::python::PythonOutcome::Match => stats.hit(id),
                         crate::inspection::python::PythonOutcome::NoMatch => {}
                         crate::inspection::python::PythonOutcome::Unknown(reason) => {
@@ -463,7 +467,7 @@ mod tests {
         crate::inspection::python::prepare_program_root(&root).unwrap();
         std::fs::write(
             root.join("flag-rule.py"),
-            "def raw_filter(p): return 'drop' if b'FLAGAB12CD99' in p.data else 'accept'",
+            "def raw_filter(p): return 'drop' if p.truncated and b'FLAGAB12CD99' in p.data else 'accept'",
         )
         .unwrap();
         let coordinator = RuleCoordinator::new();
@@ -481,7 +485,7 @@ mod tests {
             .apply(&rule_request_with_type(9, "svc", 2, 2 /* python */), &plan)
             .expect("python rule compiles");
 
-        evaluate(&coordinator, b"junk FLAGAB12CD99 tail", false);
+        evaluate(&coordinator, b"junk FLAGAB12CD99 tail", true);
         // The outcome is recorded from the spawned check task.
         let mut hits = None;
         for _ in 0..100 {
@@ -527,9 +531,18 @@ mod tests {
         });
         // A missing program is a typed unknown through the blocking path —
         // proving the handle is usable from a plain (non-runtime) thread.
-        let outcome = std::thread::spawn(move || checker.check_blocking(&crate::inspection::python::raw_request("absent-rule", b"x")))
-            .join()
-            .unwrap();
+        let outcome = std::thread::spawn(move || {
+            checker.check_blocking(&hydra_request_checkers::Request {
+                metadata: hydra_request_checkers::Metadata {
+                    rule_id: "absent-rule".into(),
+                    kind: "raw".into(),
+                    ..Default::default()
+                },
+                payload: vec![],
+            })
+        })
+        .join()
+        .unwrap();
         assert_eq!(
             outcome,
             crate::inspection::python::PythonOutcome::Unknown("no_program")

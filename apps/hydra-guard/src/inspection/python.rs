@@ -22,7 +22,7 @@
 //! Unknown (counted per rule), never silently skipped.
 
 use hydra_request_checkers::{CheckerSupervisor, Decision, Runtime, SpawnOptions, SupervisorError};
-pub use hydra_request_checkers::{Metadata,Request as CheckRequest};
+pub use hydra_request_checkers::{Metadata, Request as CheckRequest};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,12 +30,39 @@ use std::time::Duration;
 /// Maximum concurrently processed python-rule checks.
 pub const MAX_PYTHON_WORKERS: usize = 2;
 
-pub fn valid_id(id:&str)->bool{
-    (1..=128).contains(&id.len()) && id.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_'))
+pub fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-pub fn raw_request(id:&str,data:&[u8])->CheckRequest{
-    CheckRequest{metadata:Metadata{rule_id:id.into(),kind:"raw".into(),..Default::default()},payload:data.to_vec()}
+pub fn raw_request(context: &hydra_domain::EvaluationContext<'_>) -> Option<CheckRequest> {
+    use hydra_domain::{FieldValue, Transport};
+    let FieldValue::Bytes(data) = context.fields.get("raw.bytes")? else {
+        return None;
+    };
+    let direction = match context.fields.get("direction") {
+        Some(FieldValue::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let transport = match context.transport {
+        Transport::Tcp => "tcp",
+        Transport::Udp => "udp",
+    };
+    Some(CheckRequest {
+        metadata: Metadata {
+            kind: "raw".into(),
+            direction,
+            transport: Some(transport.into()),
+            truncated: matches!(
+                context.fields.get("raw.truncated"),
+                Some(FieldValue::Bool(true))
+            ),
+            ..Default::default()
+        },
+        payload: data.clone(),
+    })
 }
 
 /// Default per-check deadline.
@@ -111,8 +138,8 @@ impl PythonPool {
 
     /// Check one rule's payload. `payload` is the captured bytes of the
     /// message/packet the rule governs.
-    pub async fn check(&self, request:&CheckRequest) -> PythonOutcome {
-        let rule_id=&request.metadata.rule_id;
+    pub async fn check(&self, request: &CheckRequest) -> PythonOutcome {
+        let rule_id = &request.metadata.rule_id;
         if !valid_id(rule_id) {
             return PythonOutcome::Unknown("invalid_rule_id");
         }
@@ -121,7 +148,7 @@ impl PythonPool {
             return PythonOutcome::Unknown("no_program");
         }
         let options = SpawnOptions {
-            program_root:self.config.program_root.clone(),
+            program_root: self.config.program_root.clone(),
             runtime: Runtime::Python,
         };
         // Round-robin across the bounded pool: the first worker whose slot is
@@ -137,8 +164,13 @@ impl PythonPool {
                 .await
             {
                 Ok(Decision::Match) => return PythonOutcome::Match,
+                Ok(Decision::NoMatch) if request.metadata.truncated => {
+                    return PythonOutcome::Unknown("truncated_input");
+                }
                 Ok(Decision::NoMatch) => return PythonOutcome::NoMatch,
-                Ok(Decision::Failure(reason)) => return PythonOutcome::Unknown(failure_code(&reason)),
+                Ok(Decision::Failure(reason)) => {
+                    return PythonOutcome::Unknown(failure_code(&reason));
+                }
                 Err(SupervisorError::Busy) => continue,
                 Err(SupervisorError::Oversize) => return PythonOutcome::Unknown("oversize"),
                 Err(SupervisorError::Restarting) => continue,
@@ -157,8 +189,20 @@ impl PythonPool {
 }
 
 // Keep untrusted replies out of metric labels and operator-facing errors.
-pub fn failure_code(reason:&str)->&'static str{
-    ["no_handler","duplicate_handler","bad_signature","bad_return","no_program","syntax_error","oversize","invalid_rule_id"].into_iter().find(|r|*r==reason).unwrap_or("worker_error")
+pub fn failure_code(reason: &str) -> &'static str {
+    [
+        "no_handler",
+        "duplicate_handler",
+        "bad_signature",
+        "bad_return",
+        "no_program",
+        "syntax_error",
+        "oversize",
+        "invalid_rule_id",
+    ]
+    .into_iter()
+    .find(|r| *r == reason)
+    .unwrap_or("worker_error")
 }
 
 /// A pool handle plus the runtime handle needed to run its async `check`
@@ -179,7 +223,7 @@ impl PythonChecker {
     /// Run one check to completion, bounded by the pool's per-check deadline.
     /// A missing runtime handle means the pool cannot be reached for blocking
     /// calls at all — a typed `Unknown("no_pool")`, never a silent skip.
-    pub fn check_blocking(&self, request:&CheckRequest) -> PythonOutcome {
+    pub fn check_blocking(&self, request: &CheckRequest) -> PythonOutcome {
         match &self.handle {
             Some(handle) => handle.block_on(self.pool.check(request)),
             None => PythonOutcome::Unknown("no_pool"),
@@ -208,24 +252,38 @@ pub fn prepare_program_root(root: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn raw(id:&str,data:&[u8])->CheckRequest{
-        CheckRequest{metadata:Metadata{rule_id:id.into(),kind:"raw".into(),direction:Some("server_to_client".into()),transport:Some("udp".into()),truncated:false},payload:data.to_vec()}
+    fn raw(id: &str, data: &[u8]) -> CheckRequest {
+        CheckRequest {
+            metadata: Metadata {
+                rule_id: id.into(),
+                kind: "raw".into(),
+                direction: Some("server_to_client".into()),
+                transport: Some("udp".into()),
+                truncated: false,
+            },
+            payload: data.to_vec(),
+        }
     }
 
     #[tokio::test]
-    async fn pool_forwards_metadata_and_selects_each_rule_independently(){
-        if !Path::new("/usr/bin/bwrap").is_file(){return}
-        let root=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    async fn pool_forwards_metadata_and_selects_each_rule_independently() {
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            return;
+        }
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         prepare_program_root(&root).unwrap();
-        let pool=pool(&root);
+        let pool = pool(&root);
         std::fs::write(root.join("a.py"),"def raw_filter(p): return 'drop' if p.is_input is False and p.transport == 'udp' and p.truncated else 'accept'").unwrap();
-        std::fs::write(root.join("b.py"),"def raw_filter(p): return 'accept'").unwrap();
-        std::fs::write(root.join("c.py"),"def check(p): return True").unwrap();
-        let mut a=raw("a",b"");
-        a.metadata.truncated=true;
-        assert_eq!(pool.check(&a).await,PythonOutcome::Match);
-        assert_eq!(pool.check(&raw("b",b"")).await,PythonOutcome::NoMatch);
-        assert_eq!(pool.check(&raw("c",b"")).await,PythonOutcome::Unknown("no_handler"));
+        std::fs::write(root.join("b.py"), "def raw_filter(p): return 'accept'").unwrap();
+        std::fs::write(root.join("c.py"), "def check(p): return True").unwrap();
+        let mut a = raw("a", b"");
+        a.metadata.truncated = true;
+        assert_eq!(pool.check(&a).await, PythonOutcome::Match);
+        assert_eq!(pool.check(&raw("b", b"")).await, PythonOutcome::NoMatch);
+        assert_eq!(
+            pool.check(&raw("c", b"")).await,
+            PythonOutcome::Unknown("no_handler")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -265,7 +323,8 @@ mod tests {
         let pool = pool(&root);
         assert!(pool.has_program("flag-rule"));
         assert_eq!(
-            pool.check(&raw("flag-rule", b"prefix FLAGAB12CD99 suffix")).await,
+            pool.check(&raw("flag-rule", b"prefix FLAGAB12CD99 suffix"))
+                .await,
             PythonOutcome::Match
         );
         assert_eq!(

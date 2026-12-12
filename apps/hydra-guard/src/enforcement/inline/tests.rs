@@ -1102,6 +1102,36 @@ fn marker_packet(ticket: u32) -> QueuedPacket {
 }
 
 #[test]
+fn python_raw_filter_drops_only_outgoing_direction() {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file() {
+        return;
+    }
+    let (mut engine, _, release, root) = py_engine(
+        vec![python_rule(
+            "py-out",
+            1,
+            hydra_domain::Action::DropPacket,
+            InspectionFallback::Allow,
+        )],
+        Some(
+            "def raw_filter(p): return 'drop' if p.is_input is False and p.transport == 'tcp' and not p.truncated else 'accept'",
+        ),
+        500,
+    );
+    assert_eq!(
+        engine.process_packet(marker_packet(1)),
+        InlineVerdict::Accept
+    );
+    assert_eq!(
+        engine.process_packet(reply_packet(PYMARKER)),
+        InlineVerdict::Drop
+    );
+    assert_eq!(engine.counters().snapshot()["checker_fail_allow"], 0);
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn python_match_with_drop_packet_drops_and_records_the_hit() {
     if !std::path::Path::new("/usr/bin/bwrap").is_file()
         || !std::path::Path::new("/usr/bin/python3").is_file()

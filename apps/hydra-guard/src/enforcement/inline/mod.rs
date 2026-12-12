@@ -359,9 +359,8 @@ impl InlineEngine {
         if rule_ids.is_empty() {
             return InlineVerdict::Accept;
         }
-        let payload = match context.fields.get("raw.bytes") {
-            Some(hydra_domain::FieldValue::Bytes(bytes)) => bytes.as_slice(),
-            _ => return InlineVerdict::Accept,
+        let Some(mut request) = crate::inspection::python::raw_request(context) else {
+            return InlineVerdict::Accept;
         };
         let stats = self.rules.as_ref().map(|rules| rules.stats());
         // A missing coordinator or pool is the capture path's `no_pool`
@@ -369,8 +368,9 @@ impl InlineEngine {
         // counts, so a disabled pool never silently skips rules.
         let checker = self.rules.as_ref().and_then(|rules| rules.python_checker());
         for rule_id in rule_ids {
+            rule_id.clone_into(&mut request.metadata.rule_id);
             let outcome = match checker.as_ref() {
-                Some(checker) => checker.check_blocking(&crate::inspection::python::raw_request(rule_id, payload)),
+                Some(checker) => checker.check_blocking(&request),
                 None => crate::inspection::python::PythonOutcome::Unknown("no_pool"),
             };
             match outcome {
