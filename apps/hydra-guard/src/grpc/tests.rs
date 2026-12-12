@@ -170,6 +170,8 @@ async fn status_is_honest_on_an_objectless_build() {
         .unwrap()
         .into_inner();
     assert_eq!(status.instance_id, "guard-instance");
+    assert!(status.python_programs.is_empty());
+    assert!(!status.python_enabled);
     assert!(!status.kernel_available);
     assert_eq!(
         status.supported_inspection_modes,

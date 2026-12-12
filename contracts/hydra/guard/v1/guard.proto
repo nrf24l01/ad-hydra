@@ -25,6 +25,8 @@ package hydra.guard.v1;
 import "google/protobuf/timestamp.proto";
 
 service GuardControl {
+  rpc StorePythonProgram(StorePythonProgramRequest) returns (PythonProgramResult);
+  rpc RemovePythonProgram(RemovePythonProgramRequest) returns (PythonProgramResult);
   // Live, honest status of this Guard process and its kernel attachments.
   rpc GetStatus(GuardStatusRequest) returns (GuardStatus);
   // Replace the desired service snapshot.
@@ -57,6 +59,26 @@ service GuardDiagnostics {
 }
 
 message GuardStatusRequest {}
+
+message StorePythonProgramRequest {
+  string filter_id = 1;
+  bytes source = 2; // UTF-8, at most 65536 bytes.
+  string request_id = 3;
+  Actor actor = 4;
+  bool validate_only = 5;
+}
+message RemovePythonProgramRequest {
+  string filter_id = 1;
+  string request_id = 2;
+  Actor actor = 3;
+}
+message PythonProgramResult {
+  uint64 applied_revision = 1; // Rule revision, never advanced by a file operation.
+  bool applied = 2;
+  string error_code = 3;
+  string error_message = 4;
+  string sha256 = 5; // Validated or stored source digest.
+}
 
 // Result of the TCX capability probe. Guard creates and immediately drops a TCX
 // link on the target interface before any real attachment, so an unprobeable
@@ -139,6 +161,8 @@ message GuardStatus {
   // this build has no inline enforcement. These make an enforced drop — and
   // every fail-open accept reason — observable instead of inferred.
   InlineCounters inline_counters = 18;
+  map<string, string> python_programs = 19; // At most 16 filter IDs -> SHA-256.
+  bool python_enabled = 20;
 }
 
 // Cumulative INLINE packet-decision counters since process start. Each accept

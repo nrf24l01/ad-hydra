@@ -29,6 +29,18 @@ const MAX_APPLY_ERROR_BYTES: usize = 64 * 1024;
 
 #[tonic::async_trait]
 impl GuardControl for Rpc {
+    async fn store_python_program(&self,request:Request<v1::StorePythonProgramRequest>)->Result<Response<v1::PythonProgramResult>,Status>{
+        let req=request.into_inner();
+        check_provenance(req.actor.as_ref(),&req.request_id)?;
+        Err(Status::failed_precondition("Python filters disabled"))
+    }
+
+    async fn remove_python_program(&self,request:Request<v1::RemovePythonProgramRequest>)->Result<Response<v1::PythonProgramResult>,Status>{
+        let req=request.into_inner();
+        check_provenance(req.actor.as_ref(),&req.request_id)?;
+        Err(Status::failed_precondition("Python filters disabled"))
+    }
+
     async fn get_status(
         &self,
         _: Request<GuardStatusRequest>,
@@ -85,6 +97,8 @@ impl GuardControl for Rpc {
                 + live.drain_loss_total(),
         };
         Ok(Response::new(GuardStatus {
+            python_programs:Default::default(),
+            python_enabled:false,
             instance_id: self.state.instance_id.clone(),
             epoch_id: spool.map_or_else(String::new, |spool| spool.epoch().to_owned()),
             started_at: Some(self.state.started_at),
