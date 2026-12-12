@@ -163,6 +163,8 @@ message GuardStatus {
   InlineCounters inline_counters = 18;
   map<string, string> python_programs = 19; // At most 16 filter IDs -> SHA-256.
   bool python_enabled = 20;
+  // When true, the map is unknown, not an empty inventory. Retry next tick.
+  bool python_inventory_unavailable = 21;
 }
 
 // Cumulative INLINE packet-decision counters since process start. Each accept

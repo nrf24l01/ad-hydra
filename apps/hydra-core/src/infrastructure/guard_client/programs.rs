@@ -48,6 +48,10 @@ pub async fn sync(
     channel: Channel,
     status: &guard::GuardStatus,
 ) -> anyhow::Result<()> {
+    ensure!(
+        !status.python_inventory_unavailable,
+        "Guard program inventory unavailable"
+    );
     let Ok(_lock) = control.program_lock.try_lock() else {
         return Ok(());
     };

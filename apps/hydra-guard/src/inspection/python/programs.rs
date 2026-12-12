@@ -20,6 +20,8 @@ impl Drop for Candidate {
 
 impl PythonPool {
     pub fn hashes(&self) -> std::io::Result<HashMap<String, String>> {
+        // Recover a deleted root, but never trust a replacement with unsafe ownership or mode.
+        prepare_program_root(&self.config.program_root).map_err(std::io::Error::other)?;
         let mut hashes = HashMap::new();
         for (index, entry) in fs::read_dir(&self.config.program_root)?.enumerate() {
             if index >= 128 {

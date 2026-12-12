@@ -162,13 +162,58 @@ fn guard_service(revision: u64) -> v1::ApplyServiceSnapshotRequest {
 }
 
 #[tokio::test]
+async fn python_inventory_failure_preserves_status_and_recovers_after_reset() {
+    use crate::inspection::python::{PythonPool, PythonPoolConfig};
+    let dir = temp_dir("inventory");
+    let root = dir.join("programs");
+    let mut rpc = rpc();
+    let rules = Arc::new(crate::inspection::rules::RuleCoordinator::new());
+    rules.set_python_pool(Arc::new(
+        PythonPool::new(PythonPoolConfig {
+            program_root: root.clone(),
+            deadline_ms: 500,
+        })
+        .unwrap(),
+    ));
+    rules.stats().hit("active");
+    rpc.rules = Some(rules);
+    let status = async || {
+        rpc.get_status(tonic::Request::new(GuardStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    std::fs::write(&root, b"not a directory").unwrap();
+    let failed = status().await;
+    assert!(failed.python_inventory_unavailable);
+    assert_eq!(failed.rule_hits["active"], 1);
+    assert!(failed.last_error.contains("program inventory unavailable"));
+    std::fs::remove_file(&root).unwrap();
+    let restored = status().await;
+    assert!(!restored.python_inventory_unavailable);
+    assert!(restored.last_error.is_empty());
+    assert!(restored.python_programs.is_empty());
+    assert!(root.is_dir());
+    for i in 0..17 {
+        std::fs::write(root.join(format!("{i}.py")), b"").unwrap();
+    }
+    let full = status().await;
+    assert!(full.python_inventory_unavailable);
+    assert!(full.last_error.contains("program inventory unavailable"));
+    assert!(full.python_programs.is_empty());
+    assert_eq!(full.rule_hits["active"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn python_program_save_validation_status_and_removal() {
     if !std::path::Path::new("/usr/bin/bwrap").exists() {
         return;
     }
     use crate::inspection::python::{PythonPool, PythonPoolConfig};
     use sha2::{Digest, Sha256};
-    let root = temp_dir("program");
+    let dir = temp_dir("program");
+    let root = dir.join("programs");
     let mut rpc = rpc();
     let rules = Arc::new(crate::inspection::rules::RuleCoordinator::new());
     rules.set_python_pool(Arc::new(
@@ -221,7 +266,7 @@ async fn python_program_save_validation_status_and_removal() {
     .unwrap();
     assert!(!path.exists());
     assert!(status().await.python_programs.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

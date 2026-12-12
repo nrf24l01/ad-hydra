@@ -8,6 +8,7 @@
 
 use crate::ipc::{Decision, MAX_PAYLOAD, Request, read_decision, write_request};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::{
@@ -81,6 +82,7 @@ impl std::fmt::Display for SupervisorError {
 
 /// One sandboxed worker process.
 pub struct Worker {
+    program_directory: (u64, u64),
     process: Child,
     input: ChildStdin,
     output: ChildStdout,
@@ -90,6 +92,7 @@ impl Worker {
     /// Spawn a sandboxed worker. The confinement flags are load-bearing and
     /// identical to the proxy's original invocation; do not relax them here.
     pub fn start(options: &SpawnOptions) -> io::Result<Self> {
+        let program_directory = directory_identity(options)?;
         let mut command = Command::new("/usr/bin/bwrap");
         command
             .env_clear()
@@ -146,6 +149,7 @@ impl Worker {
             .take()
             .ok_or_else(|| io::Error::other("missing checker stdout"))?;
         Ok(Self {
+            program_directory,
             process,
             input,
             output,
@@ -162,6 +166,16 @@ impl Worker {
     pub fn has_exited(&mut self) -> bool {
         matches!(self.process.try_wait(), Ok(Some(_)))
     }
+}
+
+// A read-only directory bind survives removal of the host path. Reusing that
+// worker after a restore would evaluate a stale tree, even at the same path.
+fn directory_identity(options: &SpawnOptions) -> io::Result<(u64, u64)> {
+    let meta = options.program_root.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("invalid program directory"));
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 /// One reusable worker slot with the restart-delay gate.
@@ -188,6 +202,7 @@ impl WorkerSlot {
         self.retry_after = Some(Instant::now() + RESTART_DELAY);
         if let Some(mut worker) = self.process.take()
             && !worker.has_exited()
+            && directory_identity(options).is_ok_and(|id| id == worker.program_directory)
         {
             return Ok(worker);
         }

@@ -303,6 +303,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_rebinds_after_program_directory_replacement() {
+        if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        prepare_program_root(&root).unwrap();
+        let pool = pool(&root);
+        std::fs::write(root.join("a.py"), "def raw_filter(p): return 'drop'").unwrap();
+        let req = raw("a", b"sample");
+        assert_eq!(pool.check(&req).await, PythonOutcome::Match);
+        std::fs::remove_dir_all(&root).unwrap();
+        prepare_program_root(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def raw_filter(p): return 'accept'").unwrap();
+        let result = pool.check(&req).await;
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result, PythonOutcome::NoMatch);
+    }
+
+    #[tokio::test]
     async fn missing_program_is_unknown_not_a_silent_skip() {
         let root = std::env::temp_dir().join(format!("hydra-py-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();

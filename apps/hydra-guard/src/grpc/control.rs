@@ -120,13 +120,15 @@ impl GuardControl for Rpc {
                 + live.drain_loss_total(),
         };
         let checker = self.rules.as_ref().and_then(|r| r.python_checker());
+        // An unavailable inventory must not hide revisions, counters or connectivity.
+        let inventory = checker.as_ref().map(|c| c.pool.hashes()).transpose();
+        let mut last_error = self.state.last_error();
+        if inventory.is_err() && last_error.is_empty() {
+            last_error = "Python program inventory unavailable".into();
+        }
         Ok(Response::new(GuardStatus {
-            python_programs: checker
-                .as_ref()
-                .map(|c| c.pool.hashes())
-                .transpose()
-                .map_err(|_| Status::internal("program inventory unavailable"))?
-                .unwrap_or_default(),
+            python_inventory_unavailable: inventory.is_err(),
+            python_programs: inventory.ok().flatten().unwrap_or_default(),
             python_enabled: checker.is_some(),
             instance_id: self.state.instance_id.clone(),
             epoch_id: spool.map_or_else(String::new, |spool| spool.epoch().to_owned()),
@@ -165,7 +167,7 @@ impl GuardControl for Rpc {
             active_flows: live.active_flows,
             rejected_flows: pipeline.dropped_flow_events,
             dropped_telemetry_events: pipeline.dropped_admission,
-            last_error: self.state.last_error(),
+            last_error,
             // Derived from the engine's actual health, not a stale persisted
             // toggle that could disagree with `GetMirrorStatus`.
             mirror_enabled,
