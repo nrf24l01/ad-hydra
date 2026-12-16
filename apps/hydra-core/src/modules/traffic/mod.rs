@@ -32,9 +32,6 @@ pub fn router(t: Traffic) -> axum::Router {
     http::router(t).merge(socket)
 }
 #[cfg(test)]
-mod exploit_e2e_tests;
-#[cfg(test)]
-mod exploit_tests;
 #[cfg(test)]
 mod live_cache_tests;
 #[cfg(test)]

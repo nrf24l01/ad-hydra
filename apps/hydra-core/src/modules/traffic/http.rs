@@ -143,10 +143,26 @@ async fn stream(State(t): State<Traffic>, h: HeaderMap) -> Result<Response, Erro
     );
     Ok(response)
 }
+/// Optional changes to what the generator detected.
+#[derive(Clone, Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExploitInput {
+    #[serde(default)]
+    pub edits: Vec<super::exploit::Edit>,
+    /// `requests`, `raw` or `pwntools`. Omitted picks the one that fits the stream.
+    pub backend: Option<String>,
+    /// A fixed seed makes every generated value reproducible.
+    pub seed: Option<u64>,
+    /// Change the order of form fields and JSON keys when the script runs.
+    #[serde(default)]
+    pub shuffle: bool,
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/traffic/flows/{id}/exploit",
     params(("id" = String, Path)),
+    request_body = ExploitInput,
     responses(
         (status = 200, body = super::exploit::ExploitView),
         (status = 401),
@@ -161,6 +177,7 @@ async fn generate_exploit(
     State(t): State<Traffic>,
     h: HeaderMap,
     Path(id): Path<String>,
+    input: Option<Json<ExploitInput>>,
 ) -> Result<Json<super::exploit::ExploitView>, ExploitError> {
     let token = match authorize(&t, &h).await {
         Ok(token) => token,
@@ -178,7 +195,7 @@ async fn generate_exploit(
         .map_err(|_| ExploitError::Unavailable)?
         .ok_or(ExploitError::NotFound)?;
     let rows = t
-        .stream_messages(id, actor, request_id)
+        .stream_messages(id.clone(), actor, request_id)
         .await
         .map_err(|_| ExploitError::Unavailable)?;
     let captured = super::exploit::captured_messages(&rows);
@@ -186,9 +203,42 @@ async fn generate_exploit(
     let service = flow["upstream"]["ip"].as_str().unwrap_or_default();
     // Checked after the stream is found, so a missing stream is reported as missing.
     let flag_pattern = t.flag_pattern().ok_or(ExploitError::NoFlagPattern)?;
-    super::exploit::generate(&captured, &flag_pattern, client, service)
-        .map(|exploit| Json(super::exploit::ExploitView::from(exploit)))
-        .map_err(ExploitError::Refused)
+    let input = input.map_or_else(ExploitInput::default, |Json(input)| input);
+    let backend = match input.backend.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => Some(
+            super::exploit::Backend::parse(name).ok_or_else(|| {
+                ExploitError::Invalid(format!(
+                    "unknown backend {}",
+                    name.chars().take(32).collect::<String>()
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let options = super::exploit::Options {
+        flag_pattern,
+        client_address: client.to_owned(),
+        service_address: service.to_owned(),
+        flow_id: id,
+        service: flow["service_id"].as_str().unwrap_or_default().to_owned(),
+        port: flow["upstream"]["port"].as_u64().unwrap_or_default() as u16,
+        backend,
+        seed: input.seed,
+        edits: input.edits,
+        shuffle: input.shuffle,
+    };
+    super::exploit::generate(&captured, &options)
+        .map(Json)
+        .map_err(ExploitError::from)
+}
+
+impl From<super::exploit::Error> for ExploitError {
+    fn from(error: super::exploit::Error) -> Self {
+        match error {
+            super::exploit::Error::Invalid(reason) => Self::Invalid(reason),
+            reason => Self::Refused(reason),
+        }
+    }
 }
 
 /// Failures of the exploit endpoint, each with its own error code.
@@ -198,40 +248,43 @@ enum ExploitError {
     NotFound,
     Unavailable,
     NoFlagPattern,
+    Invalid(String),
     Refused(super::exploit::Error),
 }
 
 impl IntoResponse for ExploitError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self {
-            Self::Unauthorized => (
+        // Every failure answers with a stable code and a plain sentence.
+        let (status, code, message): (StatusCode, &str, String) = match self {
+            Self::Unauthorized | Self::Auth(StatusCode::UNAUTHORIZED) => (
                 StatusCode::UNAUTHORIZED,
                 "authentication_failed",
-                "Authentication failed",
+                "Authentication failed".into(),
             ),
-            Self::Auth(status) => (
-                status,
-                if status == StatusCode::UNAUTHORIZED {
-                    "authentication_failed"
-                } else {
-                    "traffic_request_failed"
-                },
-                "The request could not be authorized.",
+            Self::Auth(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authentication_unavailable",
+                "Authentication is temporarily unavailable. Try again.".into(),
             ),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 "exploitgen_not_found",
-                "This stream is not available. Refresh Traffic and select a current stream.",
+                "This stream is not available. Refresh Traffic and select a current stream.".into(),
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "exploitgen_unavailable",
-                "The stream could not be read. The Guard may be unreachable or its capture has expired. Try again.",
+                "The stream could not be read. The Guard may be unreachable or its capture has expired. Try again.".into(),
             ),
             Self::NoFlagPattern => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "exploitgen_no_flag_pattern",
-                "No flag pattern is configured, so the script could not recognise a flag. Set a flag pattern in Settings first.",
+                "No flag pattern is configured, so the script could not recognise a flag. Set a flag pattern in Settings first.".into(),
+            ),
+            Self::Invalid(reason) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "exploitgen_invalid",
+                format!("The change could not be applied: {reason}"),
             ),
             Self::Refused(reason) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -258,7 +311,12 @@ impl IntoResponse for ExploitError {
         stream,
         generate_exploit
     ),
-    components(schemas(Page, super::exploit::ExploitView))
+    components(schemas(
+        Page,
+        super::exploit::ExploitView,
+        ExploitInput,
+        super::exploit::Edit
+    ))
 )]
 pub struct TrafficApi;
 pub fn router(t: Traffic) -> Router {
