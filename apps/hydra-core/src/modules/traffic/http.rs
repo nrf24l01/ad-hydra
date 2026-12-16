@@ -205,14 +205,12 @@ async fn generate_exploit(
     let flag_pattern = t.flag_pattern().ok_or(ExploitError::NoFlagPattern)?;
     let input = input.map_or_else(ExploitInput::default, |Json(input)| input);
     let backend = match input.backend.as_deref().filter(|name| !name.is_empty()) {
-        Some(name) => Some(
-            super::exploit::Backend::parse(name).ok_or_else(|| {
-                ExploitError::Invalid(format!(
-                    "unknown backend {}",
-                    name.chars().take(32).collect::<String>()
-                ))
-            })?,
-        ),
+        Some(name) => Some(super::exploit::Backend::parse(name).ok_or_else(|| {
+            ExploitError::Invalid(format!(
+                "unknown backend {}",
+                name.chars().take(32).collect::<String>()
+            ))
+        })?),
         None => None,
     };
     let options = super::exploit::Options {
@@ -311,12 +309,7 @@ impl IntoResponse for ExploitError {
         stream,
         generate_exploit
     ),
-    components(schemas(
-        Page,
-        super::exploit::ExploitView,
-        ExploitInput,
-        super::exploit::Edit
-    ))
+    components(schemas(Page, super::exploit::ExploitView, ExploitInput, super::exploit::Edit))
 )]
 pub struct TrafficApi;
 pub fn router(t: Traffic) -> Router {
