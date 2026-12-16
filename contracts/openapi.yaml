@@ -2017,6 +2017,12 @@ paths:
         required: true
         schema:
           type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExploitInput'
+        required: true
       responses:
         '200':
           description: ''
@@ -2394,6 +2400,13 @@ components:
           type: boolean
         target:
           type: string
+    Backend:
+      type: string
+      description: How the script talks to the service.
+      enum:
+      - requests
+      - raw
+      - pwntools
     BackendInput:
       oneOf:
       - type: object
@@ -2669,11 +2682,92 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DestinationView'
+    Diff:
+      type: object
+      description: One difference between the attacker's request and what the script sends.
+      required:
+      - step
+      - path
+      - original
+      - replacement
+      - reason
+      properties:
+        original:
+          type: string
+        path:
+          type: string
+        reason:
+          type: string
+        replacement:
+          type: string
+        step:
+          type: integer
+          format: int32
+          minimum: 0
     DirectionInput:
       type: string
       enum:
       - client_to_server
       - server_to_client
+    Edit:
+      oneOf:
+      - type: object
+        description: Treat every occurrence of this value path as this kind.
+        required:
+        - path
+        - kind
+        - action
+        properties:
+          action:
+            type: string
+            enum:
+            - kind
+          kind:
+            type: string
+          path:
+            type: string
+      - type: object
+        description: 'Never change this value: it is part of the attack.'
+        required:
+        - path
+        - action
+        properties:
+          action:
+            type: string
+            enum:
+            - payload
+          path:
+            type: string
+      - type: object
+        description: Send this exact value instead.
+        required:
+        - path
+        - value
+        - action
+        properties:
+          action:
+            type: string
+            enum:
+            - custom
+          path:
+            type: string
+          value:
+            type: string
+      - type: object
+        description: Leave this step out of the script.
+        required:
+        - step
+        - action
+        properties:
+          action:
+            type: string
+            enum:
+            - exclude
+          step:
+            type: integer
+            format: int32
+            minimum: 0
+      description: A manual change to what the generator detected.
     EditableConfig:
       type: object
       required:
@@ -2930,27 +3024,83 @@ components:
         version:
           type: string
       additionalProperties: false
+    ExploitInput:
+      type: object
+      description: Optional changes to what the generator detected.
+      properties:
+        backend:
+          type:
+          - string
+          - 'null'
+          description: |-
+            `requests`, `raw` or `pwntools`. Omitted uses `requests`, the only
+            backend built so far; the other two are refused as not available.
+        edits:
+          type: array
+          items:
+            $ref: '#/components/schemas/Edit'
+        seed:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: A fixed seed makes every generated value reproducible.
+          minimum: 0
+        shuffle:
+          type: boolean
+          description: Change the order of form fields and JSON keys when the script runs.
+      additionalProperties: false
     ExploitView:
       type: object
-      description: Everything the endpoint learned about one stream, for the UI.
+      description: A generated exploit and everything the result window shows about it.
       required:
       - script
-      - replaced
-      - extracted
+      - adkit
+      - backend
+      - values
+      - steps
+      - report
+      - notes
+      - packages
       properties:
-        extracted:
+        adkit:
+          type: string
+          description: The `adkit.py` the script imports, to save next to it.
+        backend:
+          $ref: '#/components/schemas/Backend'
+        notes:
           type: array
           items:
             type: string
-          description: Paths of the values read back from the service's responses.
-        replaced:
+          description: What the generator could not explain or do.
+        packages:
           type: array
           items:
             type: string
-          description: Paths of the values replaced with generated ones.
+          description: What the script needs installed.
+        report:
+          type: array
+          items:
+            $ref: '#/components/schemas/Diff'
+          description: What the script changed and why.
         script:
           type: string
           description: The generated Python script.
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/StepView'
+        syntax_ok:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Whether the script compiled as Python. `None` when no Python was
+            available to check it.
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/ValueView'
     FarmService:
       type: object
       required:
@@ -4443,6 +4593,27 @@ components:
           format: int64
           minimum: 0
       additionalProperties: false
+    StepView:
+      type: object
+      description: One request of the stream, as shown in the result window.
+      required:
+      - index
+      - side
+      - summary
+      - excluded
+      properties:
+        excluded:
+          type: boolean
+        index:
+          type: integer
+          format: int32
+          minimum: 0
+        side:
+          type: string
+          description: '`client` or `server`.'
+        summary:
+          type: string
+          description: A short description, such as `POST /login`.
     StreamResult:
       type: object
       required:
@@ -4813,6 +4984,49 @@ components:
           type: string
         username:
           type: string
+    ValueView:
+      type: object
+      description: One value the operator can change, as shown in the result window.
+      required:
+      - path
+      - original
+      - kind
+      - variable
+      - reason
+      - steps
+      - ambiguous
+      - choices
+      properties:
+        ambiguous:
+          type: boolean
+          description: The value was found in more than one place of an earlier response.
+        choices:
+          type: array
+          items:
+            type: string
+          description: Kinds the operator can choose for this value.
+        kind:
+          type: string
+          description: What the script does with it, such as `nick` or `session`.
+        original:
+          type: string
+          description: The value as the attacker sent it.
+        path:
+          type: string
+          description: Where the value sits, such as `body.username` or `cookie.session`.
+        reason:
+          type: string
+          description: Why the generator chose this kind.
+        steps:
+          type: array
+          items:
+            type: integer
+            format: int32
+            minimum: 0
+          description: Steps the value appears in.
+        variable:
+          type: string
+          description: The name of the variable in the script.
   securitySchemes:
     AccessJWT:
       type: http

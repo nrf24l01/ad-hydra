@@ -149,7 +149,8 @@ async fn stream(State(t): State<Traffic>, h: HeaderMap) -> Result<Response, Erro
 pub struct ExploitInput {
     #[serde(default)]
     pub edits: Vec<super::exploit::Edit>,
-    /// `requests`, `raw` or `pwntools`. Omitted picks the one that fits the stream.
+    /// `requests`, `raw` or `pwntools`. Omitted uses `requests`, the only
+    /// backend built so far; the other two are refused as not available.
     pub backend: Option<String>,
     /// A fixed seed makes every generated value reproducible.
     pub seed: Option<u64>,

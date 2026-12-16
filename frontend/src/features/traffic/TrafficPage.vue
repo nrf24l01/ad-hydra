@@ -13,6 +13,7 @@ import SessionList from './SessionList.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import CaptureStatusBanner from './CaptureStatusBanner.vue'
 import ExploitDialog from './ExploitDialog.vue'
+import type { ExploitView } from '@/generated/contracts'
 import { generateExploit } from './exploitApi'
 import { flowRows,mergeFlows,messageRows,visibleFlows,text,type Flow } from './traffic'
 import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
@@ -323,12 +324,12 @@ async function copySelectedLink(){
  try{await navigator.clipboard.writeText(objectLink('traffic',selected.value.flow_id));linkNotice.value='Stream link copied to the clipboard.'}
  catch{linkNotice.value='Copying the stream link failed.'}
 }
-const exploitOpen=ref(false),exploitScript=ref(''),exploitError=ref(''),exploitLoading=ref(false)
+const exploitOpen=ref(false),exploitView=ref<ExploitView|null>(null),exploitError=ref(''),exploitLoading=ref(false)
 async function generateExploitForSelected(){
   const flow=selected.value
   if(!flow||exploitLoading.value)return
-  exploitOpen.value=true;exploitLoading.value=true;exploitError.value='';exploitScript.value=''
-  try{exploitScript.value=(await generateExploit(flow.flow_id)).script}
+  exploitOpen.value=true;exploitLoading.value=true;exploitError.value='';exploitView.value=null
+  try{exploitView.value=await generateExploit(flow.flow_id)}
   catch(e){exploitError.value=errorMessage(e)}
   finally{exploitLoading.value=false}
 }
@@ -423,6 +424,6 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
    </section>
    <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Read a conversation</h2><p class="text-sm text-muted-foreground">Select a stream on the left to see requests and responses.</p></div></section>
   </TrafficWorkspace></div>
-  <ExploitDialog :open="exploitOpen" :script="exploitScript" :error="exploitError" :loading="exploitLoading" @close="exploitOpen=false" />
+  <ExploitDialog :open="exploitOpen" :view="exploitView" :error="exploitError" :loading="exploitLoading" @close="exploitOpen=false" />
  </section>
 </template>
