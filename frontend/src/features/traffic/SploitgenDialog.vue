@@ -7,7 +7,8 @@
  * Editing an edit, the seed, shuffle or the tab regenerates and overwrites
  * the editor; Copy and Download take the editor as it stands.
  */
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { api } from '@/shared/api/client'
 import type { Backend, Edit, ExploitView, ValueView } from '@/generated/contracts'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -21,7 +22,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { addToFarm, generateExploit } from './exploitApi'
+import { addToFarm, farmRuns, finished, generateExploit, runAgainstAllTeams, type FarmRun } from './exploitApi'
 
 const props = defineProps<{ open: boolean; flowId: string }>()
 const emit = defineEmits<{ close: []; saved: [value: { exploit_id: string; version: string }] }>()
@@ -177,8 +178,8 @@ async function copy() {
 
 // ---- Farm -------------------------------------------------------------------
 
-async function addFarm() {
-  if (!props.flowId || saving.value) return
+async function addFarm(silent = false): Promise<{ exploit_id: string } | undefined> {
+  if (!props.flowId || saving.value) return undefined
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(name.value.trim())) {
     error.value = 'The name must be 1 to 64 letters, digits, - or _.'
     return
@@ -194,18 +195,125 @@ async function addFarm() {
     }
     if (seed.value.trim() && Number.isSafeInteger(Number(seed.value))) request.seed = Number(seed.value)
     const result = await addToFarm(props.flowId, request)
-    saved.value = `Saved to Farm as ${result.exploit_id}.`
+    savedId.value = result.exploit_id
+    if (!silent) saved.value = `Saved to Farm as ${result.exploit_id}.`
     emit('saved', result)
+    return result
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'The exploit could not be saved to Farm.'
+    return undefined
   } finally {
     saving.value = false
   }
 }
 
+// ---- Test against all teams ---------------------------------------------------
+
+interface TeamRow {
+  team: string
+  host: string
+  flags: string
+  result: string
+  error: string
+  output: string
+}
+
+const testing = ref(false)
+const testError = ref('')
+const rows = ref<TeamRow[]>([])
+const testSummary = ref('')
+let poll: ReturnType<typeof setInterval> | undefined
+let teams: { id: string; name: string; host: string }[] = []
+
+function stopPolling() {
+  if (poll) clearInterval(poll)
+  poll = undefined
+}
+
+/** Save the tab if needed, then run it once against every enabled team. */
+async function testAll() {
+  if (!props.flowId || testing.value) return
+  testing.value = true
+  testError.value = ''
+  rows.value = []
+  testSummary.value = ''
+  try {
+    // Already saved and unchanged: run that exploit. Otherwise save it first.
+    const exploitId = savedId.value || (await addFarm(true))?.exploit_id
+    if (!exploitId) return
+    teams = await loadTeams()
+    await runAgainstAllTeams(exploitId, 1)
+    await waitForRuns(exploitId)
+  } catch (cause) {
+    testError.value = cause instanceof Error ? cause.message : 'The test could not be run.'
+  } finally {
+    testing.value = false
+    stopPolling()
+  }
+}
+
+const savedId = ref('')
+
+async function loadTeams(): Promise<{ id: string; name: string; host: string }[]> {
+  const page = (await api<{ items: { id: string; name?: string; host?: string; enabled?: boolean }[] }>('/farm/teams?limit=100')) as { items: { id: string; name?: string; host?: string; enabled?: boolean }[] }
+  return (page.items ?? []).filter(team => team.enabled !== false).map(team => ({ id: team.id, name: team.name ?? team.id, host: team.host ?? '' }))
+}
+
+/** Poll until the runs of this exploit are all finished, then lay them out per team. */
+async function waitForRuns(exploitId: string) {
+  const deadline = Date.now() + 120_000
+  await new Promise<void>((resolve, reject) => {
+    poll = setInterval(async () => {
+      if (Date.now() > deadline) {
+        stopPolling()
+        reject(new Error('The runs did not finish in time.'))
+        return
+      }
+      const runs = await farmRuns(exploitId)
+      if (runs.length && runs.every(finished)) {
+        stopPolling()
+        show(runs)
+        resolve()
+      }
+    }, 1500)
+  })
+}
+
+function show(runs: FarmRun[]) {
+  const out: TeamRow[] = []
+  for (const run of runs) {
+    const perTeam = run.flag_counts?.length ? run.flag_counts : [{ target_id: run.target_id, new_flags: run.new_flags ?? 0, existing_flags: run.existing_flags ?? 0 }]
+    for (const entry of perTeam) {
+      const team = teams.find(item => item.id === entry.target_id)
+      const failed = run.status !== 'succeeded'
+      out.push({
+        team: team?.name ?? entry.target_id,
+        host: team?.host ?? '',
+        flags: entry.new_flags + entry.existing_flags ? `${entry.new_flags + entry.existing_flags} flag${entry.new_flags + entry.existing_flags === 1 ? '' : 's'} (${entry.new_flags} new, ${entry.existing_flags} duplicate)` : '—',
+        result: failed ? 'error' : 'ok',
+        error: failed ? firstError(run) : '',
+        output: run.stdout,
+      })
+    }
+  }
+  rows.value = out
+  const flags = out.reduce((sum, row) => sum + Number(row.flags.split(' ')[0]) || 0, 0)
+  const errors = out.filter(row => row.result === 'error').length
+  testSummary.value = `${flags} flag${flags === 1 ? '' : 's'} found · ${errors} error${errors === 1 ? '' : 's'}`
+}
+
+function firstError(run: FarmRun): string {
+  const line = run.stderr.split('\n').find(text => text.trim() && !text.startsWith('[target')) ?? run.stderr.trim()
+  return line.replace(/^\s*\w*Error:\s*/, 'error: ').trim().slice(0, 160) || `status: ${run.status}`
+}
+
+onBeforeUnmount(stopPolling)
+
 function close() {
   copied.value = ''
   saved.value = ''
+  savedId.value = ''
+  stopPolling()
   emit('close')
 }
 
@@ -361,6 +469,34 @@ function close() {
           </div>
         </div>
       </template>
+
+      <section v-if="view" class="space-y-2 rounded-md border p-3" data-testid="sploitgen-test">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p class="text-sm font-medium">Test against all teams</p>
+            <p class="text-xs text-muted-foreground">Runs this tab against every enabled enemy team, one run each.</p>
+          </div>
+          <Button :disabled="testing" data-testid="sploitgen-test-run" @click="testAll">{{ testing ? 'Testing…' : 'Test' }}</Button>
+        </div>
+        <p v-if="testError" role="alert" class="text-xs text-destructive">{{ testError }}</p>
+        <template v-if="rows.length">
+          <p class="text-xs text-muted-foreground" data-testid="sploitgen-test-summary">Test finished · {{ testSummary }}</p>
+          <table class="w-full text-left text-xs">
+            <thead><tr class="text-muted-foreground"><th class="py-1 pr-3 font-normal">Team</th><th class="py-1 pr-3 font-normal">Host</th><th class="py-1 pr-3 font-normal">Flags</th><th class="py-1 font-normal">Result</th></tr></thead>
+            <tbody>
+              <tr v-for="row in rows" :key="row.team" class="border-t">
+                <td class="py-2 pr-3">{{ row.team }}</td>
+                <td class="py-2 pr-3 font-mono">{{ row.host }}</td>
+                <td class="py-2 pr-3" :class="row.flags.startsWith('—') ? 'text-muted-foreground' : 'text-green-500'">{{ row.flags }}</td>
+                <td class="py-2">
+                  <details v-if="row.output"><summary class="cursor-pointer" :class="row.result === 'error' ? 'text-destructive' : ''">{{ row.result === 'error' ? row.error : 'ok' }} · Output</summary><pre class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted p-2 font-mono text-[11px]">{{ row.output }}</pre></details>
+                  <span v-else :class="row.result === 'error' ? 'text-destructive' : ''">{{ row.result === 'error' ? row.error : 'ok' }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </section>
 
       <p v-if="saved" role="status" class="text-sm text-muted-foreground" data-testid="sploitgen-saved">{{ saved }}</p>
       <p v-if="copied" role="status" class="text-xs text-muted-foreground">{{ copied }}</p>
