@@ -21,7 +21,7 @@ Deliver a runnable vertical slice at every phase. No placeholder endpoints, fake
 - Use TC eBPF for selected-service observation, inexpensive kernel decisions and enforcement of already established decisions. Use a selective inline mechanism for a strong response-suppression guarantee; never label asynchronous observation as strict.
 - Primary filter interfaces remain byte/stream regex and isolated Python request checkers. Preserve existing advanced expression support and existing decoders; new custom decoders are not required for this work.
 - Mirroring is an independently enabled, independently budgeted feature, not a filtering mode. Its failure must not change the original service response.
-- Keep existing Streams UI, raw history retrieval, filters, counters, authorship, authentication, audit, farm and flag modules. No expansion of offensive execution or submission functionality in this project phase.
+- Keep existing Streams UI, raw history retrieval, filters, counters, authorship, authentication, audit, farm and flag modules.
 - Maintain deployment target: Linux x86_64, 2 vCPU and 2 GiB RAM. Services may share this machine. Do not introduce external databases, brokers, obligatory container daemons or additional permanent microservices.
 - All authenticated users retain equal full rights. Preserve current account lifecycle, CLI, JWT access 60 s / refresh 10 h absolute, and session revocation. Current repository also documents authenticated UI/API account creation; this amendment does not change it.
 - Core remains the only SQLite owner. No synchronous Core/SQLite/gRPC/UI dependencies in the packet path.

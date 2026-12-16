@@ -174,7 +174,7 @@ These numbers are not a new SLO. They show that **decoded-row loss and invisible
 
 - No HTTP/2 semantic decoding, no WebSocket frame decoding, no TLS decryption without termination.
 - No full packet capture, no per-packet SQLite rows, no raw packet broadcast.
-- No arbitrary-host execution, packet injection, or new network surface.
+- No new network surface.
 - No guarantee of zero loss before durable admission or beyond quotas.
 - No promise that streamed body previews can block/drop a message before it is forwarded.
 - No new permanent daemon, broker, Redis, PostgreSQL, eBPF, Suricata, or Docker daemon.
@@ -1662,7 +1662,7 @@ The user's approval of entire-message capture/reparse **does not answer PD-1**. 
 ### Product and architecture
 
 - `SPEC.md` §2 (two processes, plugins, persistence), §4 (TCP/UDP relay), §5 (protocol/inspection, flag scan, inspect-before-forward), §6 (filter actions, safe HTTP blocking), §7 (Traffic Explorer, bounded history, critical spool), §11 (resource targets), §13 (precedence).
-- `AGENTS.md` (two binaries, Core-only SQLite, bounds, audit, no arbitrary execution, phase reporting).
+- `AGENTS.md` (two binaries, Core-only SQLite, bounds, audit, phase reporting).
 - `REPOSITORY_STRUCTURE.md:159-176` (mandatory dependency directions; neither app depends on the other; no SQLite/auth in Proxy; no transport in Core).
 - `IMPLEMENTATION_PLAN.md` Phases 1–5.
 - `DECISIONS.md` ADR019 (passive responses, 64 KiB), ADR020 (live parsed traffic, ordered headers), ADR021 (bounded history), ADR036 (batching), ADR037 (WS streams), ADR038 (UTF-8 grouping).

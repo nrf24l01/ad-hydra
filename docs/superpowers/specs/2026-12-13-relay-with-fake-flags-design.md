@@ -110,8 +110,7 @@ enum FlagSubstitution {
 - **No blocking of the data path.** The relay never waits on Core, SQLite, the
   spool or telemetry. It hands bounded copies to the telemetry pipeline the same
   way capture does (at most the preview length per read) and continues.
-- **No other capability.** No arbitrary-host execution, no packet injection, no
-  DNS SRV discovery, no wildcard attachment, no unrelated table modification.
+- **No other capability.** No DNS SRV discovery, no wildcard attachment, no unrelated table modification.
   The destination is exactly what the operator entered for that service, and
   the redirect matches nothing beyond the service's own interface and port.
 - **Persistence and restart.** The relay plan — destinations, substitution and

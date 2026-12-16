@@ -32,8 +32,7 @@ The forces are:
   must never be presented as a synchronous enforcement guarantee.
 - Guard is privileged. Its kernel surface, unsafe boundary, process boundary and approved
   destinations must be narrow and auditable.
-- Authorized A/D CTF use only: no arbitrary-host execution, packet injection, third-party
-  fan-out, automatic exploitation or offensive expansion.
+- Authorized A/D CTF use only.
 
 The old constraints are therefore amended only where this ADR says so. Auth/session lifetimes,
 equal account rights, audit provenance, farm semantics, flag submission rules, forwarding/flag

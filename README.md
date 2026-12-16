@@ -1,6 +1,6 @@
 # Hydra
 
-Hydra is a lightweight operations console for authorized Attack/Defense CTF competitions. Use it to observe your own services in place on the wire with the Guard data plane, inspect captured conversations, and apply defensive filters.
+Hydra is a lightweight operations console for authorized Attack/Defense CTF competitions. Use it to observe your own services in place on the wire with the Guard data plane, inspect captured conversations, and filter traffic.
 
 Hydra runs as **two native processes** — `hydra-core` (control plane) and `hydra-guard` (data plane) — on x86_64 Linux. Its design target is **2 vCPU and 2 GiB RAM**. The Vue console is built into the Core binary, and Core uses local SQLite. The VM needs no frontend runtime, external database, or container daemon.
 

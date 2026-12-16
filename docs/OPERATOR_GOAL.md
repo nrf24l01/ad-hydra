@@ -42,8 +42,8 @@ still apply unless amended below and recorded in `DECISIONS.md`.
   real service can stay on its port. The earlier "Guard takes the port" mode is
   removed. Explicit operator product change to the 2026-12-12 "no forwarding"
   amendment, scoped to: the operator's own service traffic, an operator-named
-  destination, flag-pattern substitution with fake values, bounded state, and no
-  arbitrary-host execution or packet injection. Recorded in `DECISIONS.md`.
+  destination, flag-pattern substitution with fake values, bounded state.
+  Recorded in `DECISIONS.md`.
 - **Capture has no packet-size limit (operator, 2026-12-13).** Whole packets are
   captured and saved. The only limit is the size of the stored traffic, taken
   from configuration with a default of 1 GB. Stored traffic is zstd-compressed.

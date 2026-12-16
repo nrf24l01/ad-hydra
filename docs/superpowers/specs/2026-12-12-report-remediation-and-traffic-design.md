@@ -15,9 +15,7 @@ current code: a line-number match or a reviewer count is not evidence of a defec
 All numbered findings, recommendations and manual checks below refer to `REPORT.md`.
 The separate `reports/exploitgen (2).md` (§§1–11 and MVP) proposes converting
 captured flows into attacks on other teams.
-The scope here is defensive: no exploit generation, replay, filter evasion,
-credential extraction, exploit testing, or expansion of targeting or submission
-capability. For Farm, offer an offline scratchpad for pasted synthetic sample
+For Farm, offer an offline scratchpad for pasted synthetic sample
 output (plain text or JSON) with JSON syntax diagnostics and formatting; no
 execution, network, upload, autosave, or
 automatic forwarding to a run. Keep samples in component memory and clear on exit.

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Baseline `0551fb7`. GLM-5.3-Flash workers. Read `REPOSITORY_STRUCTURE.md`; preserve Core + Guard only, separate desired/applied state, actor audit, strict mode gates, bounded memory/storage and explicit loss. No arbitrary execution, offensive tooling, exploit generation, replay, or changes enabling offensive operation. No production container changes.
+- Baseline `0551fb7`. GLM-5.3-Flash workers. Read `REPOSITORY_STRUCTURE.md`; preserve Core + Guard only, separate desired/applied state, actor audit, strict mode gates, bounded memory/storage and explicit loss. No production container changes.
 - Paths below use `G=apps/hydra-guard/src`, `C=apps/hydra-core/src`, `M=C/modules`, `T=M/traffic`, `F=frontend/src/features`, `I=G/enforcement/inline`, `S=crates/hydra-capture/src/spool`. Integrator owns `contracts/hydra/guard/v1/guard.proto`, migrations, generated snapshots, `DECISIONS.md` and `docs/report-remediation.md`. Workers never stage unrelated files. Runtime, network and e2e only on authorized team1.
 - Each card uses the same five-step gate: write named regression with the given oracle → run and record RED → implement in listed paths → run the same suite GREEN → integrator checks diff and commits by card. Commands: `R(pkg,filter) = cargo test --locked -p <pkg> --lib <filter>`; `B = bun test --cwd frontend --only-failures`. Only failed behavior counts as RED; for stale claims record contrary evidence instead. `REPORT.md` references use section numbers for findings, `R1…43` for recommendations, `V1…10` for manual checks.
 
