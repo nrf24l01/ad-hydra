@@ -19,6 +19,7 @@ export type EffectivenessMatrix = { "cells": Array<EffectivenessCell>; "generate
 export type EffectivenessRow = { "exploit_id": string; "name": string; "service_id"?: string | null; "service_name": string };
 export type EffectivenessTeam = { "host"?: string | null; "id": string; "key": string; "name": string };
 export type Exploit = { "enabled": boolean; "id": string; "interval_seconds"?: number | null; "manifest": Manifest; "name": string; "revision": number; "service_id"?: string | null; "target_ids"?: Array<string>; "team_ids"?: Array<string>; "version": string };
+export type ExploitView = { "extracted": Array<string>; "replaced": Array<string>; "script": string };
 export type FarmService = { "enabled"?: boolean; "id": string; "name": string; "port": number; "revision"?: number; "transport"?: string };
 export type FarmTeam = { "enabled"?: boolean; "host": string; "id": string; "name": string; "revision"?: number };
 export type FilterInput = { "action": Record<string, unknown>; "additional_service_ids"?: Array<string>; "backend": string; "description": string; "enabled": boolean; "expected_revision": number; "expires_at_ms"?: number | null; "expression": Record<string, unknown>; "filter_type"?: string | null; "inspection"?: (null | FilterInspectionInput); "mode": string; "name": string; "priority": number; "service_id": string };

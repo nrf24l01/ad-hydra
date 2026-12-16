@@ -12,6 +12,8 @@ import FlowConversation from './FlowConversation.vue'
 import SessionList from './SessionList.vue'
 import GlobalSearch from './GlobalSearch.vue'
 import CaptureStatusBanner from './CaptureStatusBanner.vue'
+import ExploitDialog from './ExploitDialog.vue'
+import { generateExploit } from './exploitApi'
 import { flowRows,mergeFlows,messageRows,visibleFlows,text,type Flow } from './traffic'
 import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
 import { eventMessage,liveEvent,mergeMessages,receiveMessageUpdate,updateFlows } from './live'
@@ -321,6 +323,15 @@ async function copySelectedLink(){
  try{await navigator.clipboard.writeText(objectLink('traffic',selected.value.flow_id));linkNotice.value='Stream link copied to the clipboard.'}
  catch{linkNotice.value='Copying the stream link failed.'}
 }
+const exploitOpen=ref(false),exploitScript=ref(''),exploitError=ref(''),exploitLoading=ref(false)
+async function generateExploitForSelected(){
+  const flow=selected.value
+  if(!flow||exploitLoading.value)return
+  exploitOpen.value=true;exploitLoading.value=true;exploitError.value='';exploitScript.value=''
+  try{exploitScript.value=(await generateExploit(flow.flow_id)).script}
+  catch(e){exploitError.value=errorMessage(e)}
+  finally{exploitLoading.value=false}
+}
 function retryPending(){if(pendingSelect.value)startPendingSelection(pendingSelect.value.flow_id)}
 function search(value:string){
  advanced.value=false
@@ -386,6 +397,7 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
     <Button size="sm" variant="outline" :aria-pressed="paused" title="Pause updates in this view. Capture continues." @click="togglePause">{{paused?'Resume live':'Pause live'}}</Button>
     <Button variant="outline" size="sm" :aria-expanded="advanced" @click="advanced=!advanced;searchOpen=false" data-traffic-more-filters>{{advanced?'Hide filters':query?'Filters active':'More filters'}}</Button>
     <Button v-if="selected" variant="outline" size="sm" @click="copySelectedLink">Copy link</Button>
+    <Button v-if="selected" id="traffic-generate-exploit" variant="outline" size="sm" title="Create a Python exploit from this stream's requests" @click="generateExploitForSelected">Generate exploit</Button>
     <Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button>
     <Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button>
     <Button v-if="filterSelection || selected" size="sm" @click="createFilterFromStreams">{{filterSelection && filterSelection.flow_ids.length>1 ? `Create filter from ${filterSelection.flow_ids.length} streams` : 'Create filter from stream'}}</Button>
@@ -411,5 +423,6 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
    </section>
    <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Read a conversation</h2><p class="text-sm text-muted-foreground">Select a stream on the left to see requests and responses.</p></div></section>
   </TrafficWorkspace></div>
+  <ExploitDialog :open="exploitOpen" :script="exploitScript" :error="exploitError" :loading="exploitLoading" @close="exploitOpen=false" />
  </section>
 </template>

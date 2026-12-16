@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response, Sse, sse::Event},
-    routing::get,
+    routing::{get, post},
 };
 use serde_json::Value;
 use std::{convert::Infallible, time::Duration};
@@ -143,10 +143,122 @@ async fn stream(State(t): State<Traffic>, h: HeaderMap) -> Result<Response, Erro
     );
     Ok(response)
 }
+#[utoipa::path(
+    post,
+    path = "/api/v1/traffic/flows/{id}/exploit",
+    params(("id" = String, Path)),
+    responses(
+        (status = 200, body = super::exploit::ExploitView),
+        (status = 401),
+        (status = 404),
+        (status = 422)
+    ),
+    tag = "traffic"
+)]
+/// Generate a Python exploit that repeats this stream's requests against
+/// another team.
+async fn generate_exploit(
+    State(t): State<Traffic>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<super::exploit::ExploitView>, ExploitError> {
+    let token = match authorize(&t, &h).await {
+        Ok(token) => token,
+        Err(error) => return Err(ExploitError::Auth(error.0)),
+    };
+    let actor = t
+        .auth
+        .authenticate(&token)
+        .await
+        .map_err(|_| ExploitError::Unauthorized)?;
+    let request_id = crate::modules::audit::request_id();
+    let flow = t
+        .flow(id.clone())
+        .await
+        .map_err(|_| ExploitError::Unavailable)?
+        .ok_or(ExploitError::NotFound)?;
+    let rows = t
+        .stream_messages(id, actor, request_id)
+        .await
+        .map_err(|_| ExploitError::Unavailable)?;
+    let captured = super::exploit::captured_messages(&rows);
+    let client = flow["client"]["ip"].as_str().unwrap_or_default();
+    let service = flow["upstream"]["ip"].as_str().unwrap_or_default();
+    // Checked after the stream is found, so a missing stream is reported as missing.
+    let flag_pattern = t.flag_pattern().ok_or(ExploitError::NoFlagPattern)?;
+    super::exploit::generate(&captured, &flag_pattern, client, service)
+        .map(|exploit| Json(super::exploit::ExploitView::from(exploit)))
+        .map_err(ExploitError::Refused)
+}
+
+/// Failures of the exploit endpoint, each with its own error code.
+enum ExploitError {
+    Unauthorized,
+    Auth(StatusCode),
+    NotFound,
+    Unavailable,
+    NoFlagPattern,
+    Refused(super::exploit::Error),
+}
+
+impl IntoResponse for ExploitError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "authentication_failed",
+                "Authentication failed",
+            ),
+            Self::Auth(status) => (
+                status,
+                if status == StatusCode::UNAUTHORIZED {
+                    "authentication_failed"
+                } else {
+                    "traffic_request_failed"
+                },
+                "The request could not be authorized.",
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "exploitgen_not_found",
+                "This stream is not available. Refresh Traffic and select a current stream.",
+            ),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "exploitgen_unavailable",
+                "The stream could not be read. The Guard may be unreachable or its capture has expired. Try again.",
+            ),
+            Self::NoFlagPattern => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "exploitgen_no_flag_pattern",
+                "No flag pattern is configured, so the script could not recognise a flag. Set a flag pattern in Settings first.",
+            ),
+            Self::Refused(reason) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                reason.code(),
+                reason.message(),
+            ),
+        };
+        (
+            status,
+            Json(serde_json::json!({"error":{"code":code,"message":message}})),
+        )
+            .into_response()
+    }
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(flows, flow, messages, message, super::capture_body::body, stream),
-    components(schemas(Page))
+    paths(
+        flows,
+        flow,
+        messages,
+        message,
+        super::capture_body::body,
+        stream,
+        generate_exploit
+    ),
+    components(schemas(Page, super::exploit::ExploitView))
 )]
 pub struct TrafficApi;
 pub fn router(t: Traffic) -> Router {
@@ -160,5 +272,6 @@ pub fn router(t: Traffic) -> Router {
             get(super::capture_body::body),
         )
         .route("/api/v1/traffic/events/stream", get(stream))
+        .route("/api/v1/traffic/flows/{id}/exploit", post(generate_exploit))
         .with_state(t)
 }

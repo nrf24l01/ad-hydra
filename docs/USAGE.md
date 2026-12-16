@@ -171,6 +171,10 @@ cover the entire recorded prefix. It does not mean the capture was complete.
   The link works while the stream is retained. **Expand traffic** fills the
   screen. Select up to 50 streams using the checkboxes to **Create filter
   from N streams**.
+- **Generate exploit** writes a Python script from the selected stream.
+  The script repeats the attacker's requests against whichever team you run
+  it on, and prints any flag it finds. See [Generating an exploit from a
+  stream](#generating-an-exploit-from-a-stream).
 
 Farm page
 : titled **Exploit farm**. Work top to bottom:
@@ -268,6 +272,46 @@ Python, rate counters and rolling windows require live data.
 
 See §5. The relay state per service is shown on the Services page
 ("Relay — service …: Running/Failed").
+
+### Generating an exploit from a stream
+
+Select a stream that shows a working attack on your own service and click
+**Generate exploit**. Hydra reads the stream's requests and writes a Python
+script that repeats them. Copy or download the script, read it, then add it
+to Farm or run it yourself with `python3 exploit.py <host> <port>`.
+
+What the script does differently from the attacker:
+
+- It takes the target from its arguments. The attacker's and your service's
+  addresses never appear in the script.
+- Account names, passwords and email addresses in the requests are replaced
+  with new values each run, so the script registers its own account. A name
+  used in several requests is one value in all of them.
+- A cookie or header value that the service issued earlier in the stream is
+  read from the service's own answer at run time, not replayed. The script
+  logs in as itself and uses the session it is given.
+- Headers that identify the tool (`User-Agent`, `X-Forwarded-For` and
+  similar) are dropped and replaced with a browser's headers.
+- Every response is searched for your flag pattern. Matches are printed one
+  per line, which is what Farm and the Flag Vault read.
+
+What it does not do:
+
+- **Only HTTP.** A stream that is not HTTP has nothing to generate and the
+  button explains so.
+- **Repeats requests, it does not invent them.** If the attack lay in a
+  crafted value the script leaves alone (a payload, an offset), read the
+  script and add it yourself.
+- **No loops.** A stream with a hundred similar requests becomes a hundred
+  requests in the script.
+- **A captured address inside a request body is left as it is.** Only headers
+  are cleaned.
+
+The script needs the `requests` library. In Farm, add `requests` to the
+exploit's Python dependencies.
+
+A flag pattern must be configured in Settings; without one the script could
+not recognise a flag, and the button says so.
 
 ### Mirroring
 
@@ -577,8 +621,6 @@ readable contract at `/openapi.yaml` for scripted use.
 
 - **Strict response** blocking mode — shown in the strictness list but
   disabled; it cannot be saved until its acceptance gates pass.
-- **Generating exploits from captured traffic** — exploits are only what you
-  upload or paste; there is no exploit generator.
 - **Sandboxed exploit execution** — the only execution mode is host child
   processes; there is no sandbox mode to configure. (Files a run writes in
   its working directory are removed when it finishes; only in host execution

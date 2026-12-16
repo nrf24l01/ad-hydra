@@ -54,9 +54,15 @@ still apply unless amended below and recorded in `DECISIONS.md`.
   Settings) with a scripted browser, and write `docs/USAGE.md`. Production
   containers on team1 are never touched.
 
-- **Exploits are supplied by the operator.** Hydra runs what is uploaded or pasted
-  against teams the operator added. The separate `reports/exploitgen (2).md`
-  proposal (generating exploits from captured traffic) is not implemented.
+- **Exploits are supplied by the operator.** Hydra runs what is uploaded or
+  pasted against teams the operator added. On request (2026-12-16, operator),
+  a **Generate exploit** button on the Traffic page turns one selected stream
+  into a Python `requests` script that repeats the attacker's requests with
+  fresh account values and prints any flag. It covers HTTP streams only; the
+  wider `reports/exploitgen (2).md` proposal (value tables, manual edits, loop
+  folding, other backends) is not implemented. The script is shown to the
+  operator to copy; Hydra does not save it to Farm. See
+  `docs/USAGE.md`, "Generating an exploit from a stream".
 - **Relay is a new product surface**, implemented as an nftables redirect only
   (see Rulings).
 - **Flagged streams.** Guard forwards every byte it observes to Core, so the flag

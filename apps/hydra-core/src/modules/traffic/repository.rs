@@ -317,10 +317,9 @@ impl Traffic {
         });
         self
     }
-    /// Test-only view of the configured highlight source. Reads the compiled
-    /// runtime regex so a settings refresh is reflected instead of a stale
-    /// duplicate of the startup string.
-    #[cfg(test)]
+    /// The configured flag pattern as text, read from the compiled runtime
+    /// regex so a settings refresh is reflected instead of a stale duplicate
+    /// of the startup string. `None` means no pattern is configured.
     pub(crate) fn flag_pattern(&self) -> Option<String> {
         self.highlight().map(|pattern| pattern.as_str().to_owned())
     }
@@ -781,6 +780,68 @@ impl Traffic {
     }
     pub async fn message(&self, id: String) -> anyhow::Result<Option<Value>> {
         self.one("traffic_messages", id).await
+    }
+
+    /// Every message of one stream, oldest first, with whole bytes. A message
+    /// too large to be stored in its row is fetched from the Guard in pages.
+    pub(crate) async fn stream_messages(
+        &self,
+        flow: String,
+        actor: crate::modules::audit::Actor,
+        request_id: String,
+    ) -> anyhow::Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        let mut after: Option<i64> = None;
+        loop {
+            let page = self
+                .messages(
+                    flow.clone(),
+                    Query {
+                        limit: Some(100),
+                        after,
+                        ..Query::default()
+                    },
+                )
+                .await?;
+            let next = page.next_cursor;
+            rows.extend(page.items);
+            match next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        for row in &mut rows {
+            if row.get("preview_hex").is_none() {
+                let id = row["message_id"].as_str().unwrap_or_default().to_owned();
+                let generation = row["generation"].as_u64();
+                let mut bytes = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let chunk = self
+                        .capture_body(
+                            id.clone(),
+                            generation,
+                            offset,
+                            65536,
+                            actor.clone(),
+                            request_id.clone(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!("capture body read failed: {}", error.code())
+                        })?;
+                    bytes.extend_from_slice(&chunk.data);
+                    if chunk.eof || chunk.data.is_empty() {
+                        break;
+                    }
+                    offset += chunk.data.len() as u64;
+                }
+                row["preview_hex"] =
+                    Value::String(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+                row["preview_truncated"] = Value::Bool(false);
+            }
+        }
+        Ok(rows)
     }
     async fn one(&self, table: &'static str, id: String) -> anyhow::Result<Option<Value>> {
         anyhow::ensure!(id.len() <= 128, "invalid id");

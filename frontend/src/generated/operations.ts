@@ -152,6 +152,10 @@ export const operations = {
     "method": "POST",
     "path": "/api/v1/filters/from-message"
   },
+  "generate_exploit": {
+    "method": "POST",
+    "path": "/api/v1/traffic/flows/{id}/exploit"
+  },
   "get_filter": {
     "method": "GET",
     "path": "/api/v1/filters/{id}"

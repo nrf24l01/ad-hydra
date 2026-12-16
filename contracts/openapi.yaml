@@ -2003,6 +2003,33 @@ paths:
                 type: object
         '404':
           description: ''
+  /api/v1/traffic/flows/{id}/exploit:
+    post:
+      tags:
+      - traffic
+      summary: |-
+        Generate a Python exploit that repeats this stream's requests against
+        another team.
+      operationId: generate_exploit
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExploitView'
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '422':
+          description: ''
   /api/v1/traffic/flows/{id}/messages:
     get:
       tags:
@@ -2903,6 +2930,27 @@ components:
         version:
           type: string
       additionalProperties: false
+    ExploitView:
+      type: object
+      description: Everything the endpoint learned about one stream, for the UI.
+      required:
+      - script
+      - replaced
+      - extracted
+      properties:
+        extracted:
+          type: array
+          items:
+            type: string
+          description: Paths of the values read back from the service's responses.
+        replaced:
+          type: array
+          items:
+            type: string
+          description: Paths of the values replaced with generated ones.
+        script:
+          type: string
+          description: The generated Python script.
     FarmService:
       type: object
       required:
