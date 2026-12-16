@@ -154,7 +154,8 @@ pub struct ExploitInput {
     pub backend: Option<String>,
     /// A fixed seed makes every generated value reproducible.
     pub seed: Option<u64>,
-    /// Change the order of form fields and JSON keys when the script runs.
+    /// Order the parts of a form or JSON body randomly when the script runs
+    /// (`adkit` reads `HYDRA_SHUFFLE`).
     #[serde(default)]
     pub shuffle: bool,
 }
