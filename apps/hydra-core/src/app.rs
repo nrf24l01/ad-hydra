@@ -317,7 +317,8 @@ pub async fn run() -> anyhow::Result<()> {
             .await?;
             let traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
-                .with_guard_socket(args.guard_socket.clone());
+                .with_guard_socket(args.guard_socket.clone())
+                .with_farm(farm.clone());
             // The operations file's flag pattern is active from the first
             // captured stream: seed it before any ingest starts (lab finding 4).
             // A settings save still refreshes the pattern live.

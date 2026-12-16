@@ -37,6 +37,10 @@ pub struct Manifest {
     /// PyPI package names, optionally pinned with ==version, prepared by uv.
     #[serde(default)]
     pub python_packages: Vec<String>,
+    /// Written by Hydra's exploit generator: Farm puts `adkit.py` beside the
+    /// script so its `import adkit` works. Not part of the version binding.
+    #[serde(default)]
+    pub generated: bool,
 }
 impl Manifest {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -268,6 +272,23 @@ impl Farm {
         }
         self.auth.db.run(move|db|{let tx=db.transaction()?;if let Some(service)=&e.service_id {anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_services WHERE id=?1 AND enabled=1)",[service],|r|r.get::<_,bool>(0))?,"service unavailable");if !e.team_ids.is_empty(){super::catalog::resolve(&tx,service,&e.team_ids,None)?;}}let old:Option<i64>=tx.query_row("SELECT revision FROM farm_exploits WHERE id=?1",[&e.id],|r|r.get(0)).optional()?;anyhow::ensure!(old.unwrap_or(0)==e.revision,"revision conflict");let binding = serde_json::to_string(&(e.manifest.runtime.as_str(), &e.manifest.python_packages))?; let previous:Option<Option<String>>=tx.query_row("SELECT runtime_binding FROM farm_versions WHERE exploit_id=?1 AND version=?2",params![e.id,e.version],|r|r.get(0)).optional()?; if let Some(previous)=previous {anyhow::ensure!(previous.as_ref().is_none_or(|old|old==&binding),"immutable version runtime/packages differ; upload a new version");tx.execute("UPDATE farm_versions SET runtime_binding=?3 WHERE exploit_id=?1 AND version=?2 AND runtime_binding IS NULL",params![e.id,e.version,binding])?;} let count:i64=tx.query_row("SELECT count(*) FROM farm_exploits",[],|r|r.get(0))?;anyhow::ensure!(old.is_some() || count<64,"exploit quota exhausted");let mut endpoints = std::collections::HashSet::new();for id in &e.target_ids {if e.manifest.mode == "batch" {let endpoint:(String,u16,String)=tx.query_row("SELECT host,port,transport FROM farm_targets WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;anyhow::ensure!(endpoints.insert(endpoint),"duplicate batch target endpoint: selected target aliases share an address and transport");}anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_targets WHERE id=?1 AND enabled=1)",[id],|r|r.get::<_,bool>(0))?,"target unavailable");}tx.execute("INSERT INTO farm_exploits(id,name,enabled,revision,version,manifest,target_ids,interval_seconds,next_run,initiated_by,created_at,updated_at) VALUES(?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,revision=farm_exploits.revision+1,version=excluded.version,manifest=excluded.manifest,target_ids=excluded.target_ids,interval_seconds=excluded.interval_seconds,next_run=excluded.next_run,initiated_by=excluded.initiated_by,updated_at=excluded.updated_at",params![e.id,e.name,e.enabled,e.version,serde_json::to_string(&e.manifest)?,serde_json::to_string(&e.target_ids)?,e.interval_seconds.map(|n|n as i64),e.interval_seconds.map(|n|now()+n as i64),a.id,now()])?;tx.execute("UPDATE farm_exploits SET service_id=?2,team_ids=?3 WHERE id=?1",params![e.id,e.service_id,serde_json::to_string(&e.team_ids)?])?;audit::append(&tx,&a,"farm.exploit.write",&e.id,"farm",true,now())?;tx.commit()?;Ok(())}).await
     }
+    /// The library of a generated exploit, saved beside its artifact so a run
+    /// finds it next to `exploit.py`. Farm owns the directory layout.
+    pub async fn upload_library(
+        &self,
+        id: String,
+        version: String,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        identifier(&id)?;
+        identifier(&version)?;
+        anyhow::ensure!(bytes.len() <= 2 * 1024 * 1024, "library size invalid");
+        let target = self.directory.join(format!("{id}-{version}-adkit.py"));
+        std::fs::write(&target, bytes)?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
     pub async fn upload(
         &self,
         a: Actor,

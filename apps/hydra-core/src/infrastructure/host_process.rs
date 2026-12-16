@@ -87,6 +87,16 @@ pub(crate) async fn run(
     });
     std::fs::write(&entrypoint, bytes)?;
     std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+    // A generated exploit imports adkit; the library goes beside it, with the
+    // flag pattern Hydra is configured with.
+    // A generated exploit imports adkit; its library was saved beside the
+    // artifact as `<artifact>.adkit` when it was added to Farm.
+    let saved = job.artifact.with_extension("adkit");
+    if job.manifest.generated && saved.is_file() {
+        let library = directory.join("adkit.py");
+        std::fs::write(&library, std::fs::read(&saved)?)?;
+        std::fs::set_permissions(&library, std::fs::Permissions::from_mode(0o600))?;
+    }
     let targets_file = directory.join("targets.json");
     if job.manifest.mode == "batch" {
         std::fs::write(&targets_file, serde_json::to_vec(&job.targets)?)?;
@@ -505,6 +515,7 @@ mod tests {
                 memory_mib: 32,
                 cpu_percent: 10,
                 python_packages: vec![],
+                generated: false,
             },
             targets: vec![farm::Target {
                 id: "team".into(),
@@ -829,6 +840,72 @@ printf 'error-output' >&2
         assert_eq!(output.status, "timeout");
         assert!(output.stdout.ends_with(b"started"));
         assert_eq!(output.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn generated_exploit_gets_adkit_beside_it() {
+        // A generated exploit imports adkit; Farm writes the library beside it,
+        // with the stream's flag pattern, so the import works.
+        let (_directory, settings, mut job, flags, db) = fixture(
+            b"import adkit, pathlib \nprint(adkit.FLAG_PATTERN, pathlib.Path(adkit.__file__).resolve().parent == pathlib.Path(__file__).resolve().parent)\n",
+        )
+        .await;
+        job.manifest.runtime = "python".into();
+        job.manifest.generated = true;
+        job.manifest.timeout_seconds = 60;
+        // The route that adds an exploit to Farm saves the library beside the
+        // artifact.
+        std::fs::write(
+            job.artifact.with_extension("adkit"),
+            crate::modules::traffic::exploit::render_adkit(
+                &crate::modules::traffic::exploit::AdkitConfig {
+                    flag_pattern: "[A-Z0-9]{31}=".into(),
+                    seed: None,
+                },
+            ),
+        )
+        .unwrap();
+        // The real Python on this machine, as Farm's `system` launcher uses it.
+        let python = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("print(1)")
+            .output()
+            .expect("python3");
+        if !python.status.success() {
+            eprintln!("adkit-beside-exploit: SKIPPED, python3 is not available");
+            return;
+        }
+        let mut settings = settings;
+        settings.python_runtime = PythonRuntime::System;
+        let output = run(settings, job, CancellationToken::new(), flags, db.clone())
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            stdout.contains("True"),
+            "adkit is imported from beside the exploit: {stdout:?} / {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("[A-Z0-9]{31}="),
+            "the library carries the stream's flag pattern: {stdout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ungenerated_exploit_gets_no_adkit() {
+        let (_directory, settings, job, flags, db) = fixture(
+            b"import pathlib \nprint(sorted(p.name for p in pathlib.Path(__file__).parent.iterdir()))\n",
+        )
+        .await;
+        let output = run(settings, job, CancellationToken::new(), flags, db.clone())
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            !stdout.contains("adkit.py"),
+            "no library for a plain exploit: {stdout:?}"
+        );
     }
 
     #[tokio::test]

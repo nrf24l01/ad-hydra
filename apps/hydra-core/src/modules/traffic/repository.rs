@@ -24,6 +24,9 @@ pub struct Traffic {
     /// Guard diagnostics socket for guard-captured body reads. `None` (and an
     /// absent Guard) is an honest `unavailable`, never a proxy fallback.
     pub(crate) guard_socket: Option<PathBuf>,
+    /// Farm, for the exploit generator's "Add to Farm". Set after both
+    /// modules are open; `None` when Farm is not running.
+    pub(crate) farm: Option<crate::modules::farm::Farm>,
     runtime: Arc<Runtime>,
     /// Bounded capture-consumer wall-clock probe. Default OFF; owned per instance
     /// (never a process-wide static) so two instances cannot share counters.
@@ -283,6 +286,7 @@ impl Traffic {
             searches: Arc::new(Semaphore::new(2)),
             live: Arc::new(LiveSockets::default()),
             guard_socket: None,
+            farm: None,
             runtime: Arc::new(Runtime::default()),
             consumer_probe:
                 crate::modules::traffic::ingest::consumer_probe::ConsumerProbe::disabled(),
@@ -344,6 +348,11 @@ impl Traffic {
     /// proxy fallback.
     pub fn with_guard_socket(mut self, socket: impl Into<PathBuf>) -> Self {
         self.guard_socket = Some(socket.into());
+        self
+    }
+    /// Attach Farm so a generated exploit can be saved as a Farm exploit.
+    pub fn with_farm(mut self, farm: crate::modules::farm::Farm) -> Self {
+        self.farm = Some(farm);
         self
     }
     /// Redacted metadata only; called after durable critical finding commit.

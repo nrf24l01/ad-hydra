@@ -1,5 +1,9 @@
 // Generated from contracts/openapi.yaml; do not edit.
 export const operations = {
+  "add_exploit_to_farm": {
+    "method": "POST",
+    "path": "/api/v1/traffic/flows/{id}/exploit/farm"
+  },
   "audit_events": {
     "method": "GET",
     "path": "/api/v1/audit"

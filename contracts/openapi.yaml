@@ -2036,6 +2036,42 @@ paths:
           description: ''
         '422':
           description: ''
+  /api/v1/traffic/flows/{id}/exploit/farm:
+    post:
+      tags:
+      - traffic
+      summary: |-
+        Save the generated exploit as a Farm exploit on the stream's service. It
+        runs once per enabled team, with `adkit.py` beside it when the tab needs
+        the library.
+      operationId: add_exploit_to_farm
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExploitFarmInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExploitFarmView'
+        '401':
+          description: ''
+        '404':
+          description: ''
+        '409':
+          description: ''
+        '422':
+          description: ''
   /api/v1/traffic/flows/{id}/messages:
     get:
       tags:
@@ -2407,6 +2443,7 @@ components:
       - requests
       - raw
       - pwntools
+      - adkit
     BackendInput:
       oneOf:
       - type: object
@@ -3024,6 +3061,36 @@ components:
         version:
           type: string
       additionalProperties: false
+    ExploitFarmInput:
+      allOf:
+      - $ref: '#/components/schemas/ExploitInput'
+      - type: object
+        required:
+        - name
+        properties:
+          name:
+            type: string
+            description: The exploit's name in Farm; 1 to 64 letters, digits, `-` or `_`.
+      description: 'What "Add to Farm" saves: the chosen tab as a Farm exploit.'
+    ExploitFarmView:
+      type: object
+      description: The Farm exploit that was saved.
+      required:
+      - exploit_id
+      - version
+      - backend
+      - packages
+      properties:
+        backend:
+          $ref: '#/components/schemas/Backend'
+        exploit_id:
+          type: string
+        packages:
+          type: array
+          items:
+            type: string
+        version:
+          type: string
     ExploitInput:
       type: object
       description: Optional changes to what the generator detected.
@@ -3048,7 +3115,9 @@ components:
           minimum: 0
         shuffle:
           type: boolean
-          description: Change the order of form fields and JSON keys when the script runs.
+          description: |-
+            Order the parts of a form or JSON body randomly when the script runs
+            (`adkit` reads `HYDRA_SHUFFLE`).
       additionalProperties: false
     ExploitView:
       type: object
@@ -3078,6 +3147,13 @@ components:
           items:
             type: string
           description: What the script needs installed.
+        raw_view:
+          type: array
+          items:
+            $ref: '#/components/schemas/RawLine'
+          description: |-
+            The raw tab's view of the request bytes: hex and text, with the
+            replaced ranges marked. Empty for the other tabs.
         report:
           type: array
           items:
@@ -3918,6 +3994,11 @@ components:
           type: integer
           format: int64
           minimum: 0
+        generated:
+          type: boolean
+          description: |-
+            Written by Hydra's exploit generator: Farm puts `adkit.py` beside the
+            script so its `import adkit` works. Not part of the version binding.
         memory_mib:
           type: integer
           format: int64
@@ -4203,6 +4284,47 @@ components:
         approved:
           type: boolean
       additionalProperties: false
+    RawLine:
+      type: object
+      description: 'One line of the raw view: 16 bytes of the request as hex and as text.'
+      required:
+      - offset
+      - hex
+      - text
+      - replaced
+      properties:
+        hex:
+          type: string
+          description: The bytes as two-digit hex, separated by spaces.
+        offset:
+          type: integer
+          description: Where the line starts in the request, in bytes.
+          minimum: 0
+        replaced:
+          type: array
+          items:
+            $ref: '#/components/schemas/RawRange'
+          description: The ranges in this line that the script replaces, by offset in the request.
+        text:
+          type: string
+          description: The bytes as text; a byte that is not printable is `·`.
+    RawRange:
+      type: object
+      description: A replaced range in the raw view.
+      required:
+      - start
+      - end
+      - variable
+      properties:
+        end:
+          type: integer
+          minimum: 0
+        start:
+          type: integer
+          minimum: 0
+        variable:
+          type: string
+          description: The variable the script puts there.
     RedactionInput:
       oneOf:
       - type: object

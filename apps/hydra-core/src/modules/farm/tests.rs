@@ -46,6 +46,7 @@ pub(super) fn exploit() -> Exploit {
             memory_mib: 32,
             cpu_percent: 10,
             python_packages: vec![],
+            generated: false,
         },
         target_ids: vec!["local".into()],
         service_id: None,
@@ -107,6 +108,27 @@ async fn persisted_queue_audit_idempotency_and_fail_closed() {
                 |r| r.get(0),
             )?;
             assert!(n >= 4);
+    // A generated exploit is marked so Farm writes adkit.py beside it. The
+    // mark is not part of the immutable version binding.
+    {
+        let mut manifest = crate::modules::farm::Manifest {
+            runtime: "python".into(),
+            mode: "per_target".into(),
+            timeout_seconds: 60,
+            memory_mib: 64,
+            cpu_percent: 50,
+            python_packages: vec![],
+            generated: true,
+        };
+        assert!(manifest.validate().is_ok());
+        manifest.generated = false;
+        assert!(!manifest.generated);
+        let plain: crate::modules::farm::Manifest = serde_json::from_str(
+            r#"{"runtime":"python","mode":"per_target","timeout_seconds":60,"memory_mib":64,"cpu_percent":50}"#,
+        )
+        .unwrap();
+        assert!(!plain.generated, "an older exploit record defaults to false");
+    }
             let system:i64=db.query_row("SELECT count(*) FROM audit WHERE actor_kind='system' AND actor_id='farm-scheduler' AND json_extract(metadata,'$.initiated_by')='operator'",[],|r|r.get(0))?;
             assert!(system>=2);
             Ok(())

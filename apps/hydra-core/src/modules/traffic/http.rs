@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{convert::Infallible, time::Duration};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
-struct Error(StatusCode);
+pub(super) struct Error(pub(super) StatusCode);
 fn query_error(operation: &'static str, error: anyhow::Error) -> Error {
     tracing::warn!(
         request_id = %crate::modules::audit::request_id(),
@@ -42,7 +42,7 @@ impl IntoResponse for Error {
             .into_response()
     }
 }
-async fn authorize(t: &Traffic, h: &HeaderMap) -> Result<String, Error> {
+pub(super) async fn authorize(t: &Traffic, h: &HeaderMap) -> Result<String, Error> {
     let token = h
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -242,12 +242,14 @@ impl From<super::exploit::Error> for ExploitError {
 }
 
 /// Failures of the exploit endpoint, each with its own error code.
-enum ExploitError {
+pub(super) enum ExploitError {
     Unauthorized,
     Auth(StatusCode),
     NotFound,
     Unavailable,
     NoFlagPattern,
+    /// Farm is not running, so the exploit cannot be saved.
+    NoFarm,
     Invalid(String),
     Refused(super::exploit::Error),
 }
@@ -281,6 +283,11 @@ impl IntoResponse for ExploitError {
                 "exploitgen_no_flag_pattern",
                 "No flag pattern is configured, so the script could not recognise a flag. Set a flag pattern in Settings first.".into(),
             ),
+            Self::NoFarm => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "exploitgen_no_farm",
+                "Farm is not running, so the exploit could not be saved.".into(),
+            ),
             Self::Invalid(reason) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "exploitgen_invalid",
@@ -309,9 +316,17 @@ impl IntoResponse for ExploitError {
         message,
         super::capture_body::body,
         stream,
-        generate_exploit
+        generate_exploit,
+        super::exploit_farm::add_exploit_to_farm
     ),
-    components(schemas(Page, super::exploit::ExploitView, ExploitInput, super::exploit::Edit))
+    components(schemas(
+        Page,
+        super::exploit::ExploitView,
+        ExploitInput,
+        super::exploit_farm::ExploitFarmInput,
+        super::exploit_farm::ExploitFarmView,
+        super::exploit::Edit
+    ))
 )]
 pub struct TrafficApi;
 pub fn router(t: Traffic) -> Router {
@@ -326,5 +341,9 @@ pub fn router(t: Traffic) -> Router {
         )
         .route("/api/v1/traffic/events/stream", get(stream))
         .route("/api/v1/traffic/flows/{id}/exploit", post(generate_exploit))
+        .route(
+            "/api/v1/traffic/flows/{id}/exploit/farm",
+            post(super::exploit_farm::add_exploit_to_farm),
+        )
         .with_state(t)
 }
