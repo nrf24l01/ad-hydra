@@ -7,7 +7,7 @@ subagent/commit. Gate 3 remains **FAILED at r12's 39.058 s**; r13 is **NOT RUN**
 Inputs: [`r13 design`](multi-backend-r13-live-ingest-design.md),
 [`my design review`](multi-backend-r13-live-ingest-design-review.md) (S1–S5),
 [`r13 implementation`](multi-backend-r13-implementation.md),
-[`plan`](../superpowers/plans/2026-12-03-r13-live-ingest.md).
+`plan` (`2026-12-03-r13-live-ingest.md`, deleted in 06ca67d).
 
 **Verdict: APPROVE BUILD at `4700cb1a86edccfd94fe0e94827e5380b936848c8501ad9269066b35ebc219fb` (551 inputs).**
 No Important blocker. Three non-blocking evidence/documentation notes and one

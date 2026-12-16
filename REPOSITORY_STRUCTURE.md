@@ -23,7 +23,6 @@ hydra/
 ├── AGENTS.md                           # Binding coding-agent engineering rules
 ├── SPEC.md                             # Product source of truth
 ├── REPOSITORY_STRUCTURE.md             # This architecture contract
-├── IMPLEMENTATION_PLAN.md
 ├── START_HERE.md
 ├── DECISIONS.md                        # Architecture decision log (ADR index)
 │

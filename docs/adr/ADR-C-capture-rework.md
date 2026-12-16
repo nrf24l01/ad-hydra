@@ -4,8 +4,8 @@ Status: **Accepted** (engineering sign-off for implementation; operator rollout 
 Date: 2026-11-28 (approved) / 2026-11-29 (recorded).
 Scope: Proxy capture of raw HTTP message prefixes, bounded reparse, bounded body fetch, durable
 event spool, Core projection. Source of truth: `SPEC.md`; design:
-[`docs/superpowers/specs/2026-11-28-heavy-load-streaming-capture-design.md`](../superpowers/specs/2026-11-28-heavy-load-streaming-capture-design.md);
-plan: [`docs/superpowers/plans/2026-11-28-visible-traffic-capture.md`](../superpowers/plans/2026-11-28-visible-traffic-capture.md).
+`docs/superpowers/specs/2026-11-28-heavy-load-streaming-capture-design.md` (`2026-11-28-heavy-load-streaming-capture-design.md`, deleted in 06ca67d);
+plan: `docs/superpowers/plans/2026-11-28-visible-traffic-capture.md` (`2026-11-28-visible-traffic-capture.md`, deleted in 06ca67d).
 Operator guide: [`docs/visible-traffic.md`](../visible-traffic.md).
 
 These decisions are recorded here, not in `SPEC.md`. `SPEC.md` changes only on explicit user

@@ -12,7 +12,7 @@ the authorized runtime acceptance: every live NFQUEUE/scenario result remains
 NOT RUN (root + team1-only; see `docs/guard-live-lab-check.md`). The original
 audit text follows unchanged.
 
-Follow-up design: [`docs/superpowers/specs/2026-12-09-guard-content-filtering-design.md`](superpowers/specs/2026-12-09-guard-content-filtering-design.md).
+Follow-up design: `docs/superpowers/specs/2026-12-09-guard-content-filtering-design.md` (`2026-12-09-guard-content-filtering-design.md`, deleted in 06ca67d).
 The shared-engine approach is user-approved; the complete design awaits approval.
 The follow-up inspection is grounded at `942d7c6`, after the existing Guard work
 was committed outside this task; the dirty-checkout description below is the

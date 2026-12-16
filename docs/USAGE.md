@@ -171,10 +171,10 @@ cover the entire recorded prefix. It does not mean the capture was complete.
   The link works while the stream is retained. **Expand traffic** fills the
   screen. Select up to 50 streams using the checkboxes to **Create filter
   from N streams**.
-- **Generate exploit** writes a Python script from the selected stream.
-  The script repeats the attacker's requests against whichever team you run
-  it on, and prints any flag it finds. See [Generating an exploit from a
-  stream](#generating-an-exploit-from-a-stream).
+- **Create exploit** opens the Sploitgen editor for the selected stream:
+  four forms of the same exploit (requests, pwntools, adkit, raw), the
+  values and steps you can change, and the script as text. See [Generating
+  an exploit from a stream](#generating-an-exploit-from-a-stream).
 
 Farm page
 : titled **Exploit farm**. Work top to bottom:
@@ -276,9 +276,21 @@ See §5. The relay state per service is shown on the Services page
 ### Generating an exploit from a stream
 
 Select a stream that shows a working attack on your own service and click
-**Generate exploit**. Hydra reads the stream's requests and writes a Python
-script that repeats them. Copy or download the script, read it, then add it
-to Farm or run it yourself with `python3 exploit.py <host> <port>`.
+**Create exploit**. The **Sploitgen** window builds an exploit from the
+stream's requests. Read it, change what you need, then **Add to Farm** or
+**Download** it and run it with `python3 exploit.py <host> <port>`.
+
+The window has four tabs, each the same stream in a different form:
+
+| Tab | Needs | What it is |
+| --- | --- | --- |
+| **requests** | `adkit.py`, `requests` | HTTP through the `requests` library |
+| **pwntools** | `adkit.py`, `pwntools` | The request sent as bytes over a pwntools `remote` |
+| **adkit** | `adkit.py`, `requests` | The plan as data, run by `adkit.run`; the shortest script |
+| **raw** | nothing | The captured bytes, sent as they are over a socket |
+
+**Download** saves the script and, for the first three tabs, `adkit.py` next
+to it. Keep the two files together.
 
 What the script does differently from the attacker:
 
@@ -286,84 +298,52 @@ What the script does differently from the attacker:
   addresses never appear in the script.
 - Account names, passwords and email addresses in the requests are replaced
   with new values each run, so the script registers its own account. A name
-  used in several requests is one value in all of them.
+  used in several requests is one value in all of them. If the service says
+  the name is taken, the script tries another.
 - A cookie or header value that the service issued earlier in the stream is
   read from the service's own answer at run time, not replayed. The script
   logs in as itself and uses the session it is given.
 - Headers that identify the tool (`User-Agent`, `X-Forwarded-For` and
-  similar) are dropped and replaced with a browser's headers.
+  similar) are dropped.
 - Every response is searched for your flag pattern. Matches are printed one
   per line, which is what Farm and the Flag Vault read.
+- A run of similar requests (a hundred transfers, say) becomes one loop. The
+  loop has a count at the top of the script (`N`, then `N2` for a second
+  loop) that you can change by hand.
+
+The window shows what the script changes and why, and lets you change it:
+
+- **Values** lists every value with what the script does with it. Choose
+  another treatment, or mark a value as **part of the attack** so it is
+  never changed.
+- **Steps** lists the requests. Untick one to leave it out.
+- **Seed** makes the generated values the same on every run. **Shuffle**
+  orders the fields of a form body at random.
+- The **script** itself is editable. A changed choice regenerates it and
+  replaces your changes, so make them last. Each changed line ends with a
+  comment holding the request as captured: to send an original value again,
+  move it back from the comment.
+- On the **raw** tab, a view shows the request bytes as hex and as text,
+  with the values the script replaces marked.
+
+**Add to Farm** saves the tab as an exploit on the stream's service, with
+the packages it needs in its manifest. **Test** runs it once against every
+enabled enemy team and shows, per team, the flags found and the result.
 
 What it does not do:
 
-- **Only HTTP.** A stream that is not HTTP has nothing to generate and the
-  button explains so.
 - **Repeats requests, it does not invent them.** If the attack lay in a
-  crafted value the script leaves alone (a payload, an offset), read the
-  script and add it yourself.
-- **No loops.** A stream with a hundred similar requests becomes a hundred
-  requests in the script.
-- **A captured address inside a request body is left as it is.** Only headers
-  are cleaned.
+  crafted value the script leaves it alone (a payload, an offset); mark the
+  value as part of the attack if the script changes it.
+- **Check a loop by replaying it.** A loop is folded only when each of its
+  changing values has a known source and fits every recorded request. When
+  one does not, the requests stay written out and the notes say which value.
+  The check reads the recorded stream; it sends nothing.
+- **Compile the script.** Core does not run Python. The first Farm run shows
+  a syntax error.
+- **Test against a team without Farm.** Test and Add to Farm need Farm and
+  a configured host runtime; without one, the first run reports it.
 
-The script needs the `requests` library. In Farm, add `requests` to the
-exploit's Python dependencies.
-
-A flag pattern must be configured in Settings; without one the script could
-not recognise a flag, and the button says so.
-
-### Mirroring
-
-Diagnostic copies of selected service traffic to an approved collector or a
-managed archive. This is **not** forwarding, not flag substitution and not a
-filter. It is off by default and never changes the original service response.
-
-- **Destinations** — an approved collector identity or a managed archive
-  identifier; credentials stay as opaque references.
-- **Policies** — which services, directions and ports to copy, at which
-  capture level (metadata only, preview or full payload) and to which
-  destination. A policy that would copy raw payload content stays
-  **Pending raw approval** until you explicitly click **Approve raw**;
-  **Revoke approval** returns it to pending and stops it.
-- **Apply history** — what the data plane actually applied or rejected.
-
-### Users / audit
-
-All active accounts have identical full privileges. Create accounts in the form at the top of the
-page, **Edit account** (username, active
-yes/no) and **Reset password** (at least 12 characters; a password change
-revokes every session of that account). **Your sessions** lists your current
-sign-ins. **Load audit** shows the history of every performed action with
-time, actor, action, target and outcome.
-
-### Settings
-
-- **Traffic history** — **Space for saved traffic (MiB)** (default 1024,
-  allowed 64–65536) and **Zstandard compression level (1–19)** (default 1).
-  Both apply live when saved. Saved traffic is compressed; the space limit is
-  the only retention limit, and flagged streams keep their first and last
-  512 KiB until everything else is gone.
-- **Flag regex** — the one regex used everywhere (default ForcAD format,
-  31 uppercase letters or digits followed by `=`). Clear the field to disable
-  flag matching entirely.
-- **Automatically submit captured flags** — sends flags found in traffic to
-  the submitter queue without manual pasting.
-- **Checker adapter** — the competition checker Hydra itself queries: protocol
-  **HTTP**, **HTTPS**, **TCP** or **Custom TCP** (request template with
-  `{items}`, accepted response prefix, batch size), its address, and an
-  optional credential (leave untouched to preserve the saved one).
-- **Exploit execution** — **Run exploits as host child processes** enables
-  Farm runs on the server (see Troubleshooting). When enabled you set the
-  **uv executable**, the **Python launcher** (uv or system python), the
-  system python path and the **Host working directory**. Uploaded code runs
-  with the console's host permissions — use trusted competition code only.
-- **Running configuration** — a read-only table of the effective values.
-  **Export service and filter configuration** downloads the configuration as
-  a JSON file. Some changes take effect after the console service restarts;
-  the page says so explicitly when it does.
-
----
 
 ## 5. Traffic handling: capture in place vs relay
 

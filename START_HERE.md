@@ -8,7 +8,7 @@ Read in this order:
 2. [SPEC](SPEC.md), [AGENTS](AGENTS.md) and [repository structure](REPOSITORY_STRUCTURE.md) — product authority and engineering boundaries. Explicit amendments supersede older conflicting text.
 3. [Current handoff](docs/HANDOFF.md) — implemented scope, known limits and last recorded verification.
 4. [Developer guide](docs/DEVELOPMENT.md) — source map, local startup, contracts and change workflow.
-5. [Implementation plan](IMPLEMENTATION_PLAN.md) — original delivery order; consult [progress](PROGRESS.md) and [decisions](DECISIONS.md) before treating an item as unfinished.
+5. Delivery history — the original implementation plan was removed on 2026-12-16 (`06ca67d`); consult [progress](PROGRESS.md) and [decisions](DECISIONS.md) before treating an item as unfinished.
 6. `contracts/` and the relevant feature guide from the [documentation index](docs/README.md).
 
 Inspect `git status` and recent commits before editing. Preserve unrelated local files. Generated REST contracts and the canonical protobuf must match the implementation; historical draft contracts are reference material only.

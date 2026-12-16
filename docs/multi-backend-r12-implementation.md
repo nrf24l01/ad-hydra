@@ -19,7 +19,7 @@ static audit are complete** — see
 SAFETY-BLOCKED pending the operator's review.
 
 Design: [`multi-backend-r12-consumer-diagnostic-design.md`](multi-backend-r12-consumer-diagnostic-design.md)
-(rev 3). Plan: [`superpowers/plans/2026-12-03-r12-consumer-diagnostic.md`](../superpowers/plans/2026-12-03-r12-consumer-diagnostic.md).
+(rev 3). Plan: `superpowers/plans/2026-12-03-r12-consumer-diagnostic.md` (`2026-12-03-r12-consumer-diagnostic.md`, deleted in 06ca67d).
 Reviews: [`r12-diagnostic-design-review.md`](multi-backend-r12-diagnostic-design-review.md),
 [`r12-review-matrix.md`](multi-backend-r12-review-matrix.md) (M1–M6).
 

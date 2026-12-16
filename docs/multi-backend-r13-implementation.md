@@ -15,7 +15,7 @@ Design review: [`multi-backend-r13-live-ingest-design-review.md`](multi-backend-
 (APPROVE with required S1–S5, all folded in below).
 Frozen code review: [`multi-backend-r13-code-review.md`](multi-backend-r13-code-review.md)
 (**APPROVE BUILD** at `4700cb1a…`, 551 inputs; no source fixes required).
-Plan/ledger: [`superpowers/plans/2026-12-03-r13-live-ingest.md`](superpowers/plans/2026-12-03-r13-live-ingest.md).
+Plan/ledger: `superpowers/plans/2026-12-03-r13-live-ingest.md` (`2026-12-03-r13-live-ingest.md`, deleted in 06ca67d).
 
 **What this change claims:** a *mechanism*. One contiguous live run inside one
 delivered batch now opens **one** SQLite FULL-sync transaction instead of one per

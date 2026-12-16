@@ -13,7 +13,7 @@ preserved untouched). After this change: `760f02c5adbe605661fd3866cb94bb163af2d5
 Design: [`multi-backend-r14-live-coalescer-design.md`](multi-backend-r14-live-coalescer-design.md)
 (updated with manager rulings M1/D1/D2/C1–C8 before coding).
 Independent review: [`multi-backend-r14-live-coalescer-design-review.md`](multi-backend-r14-live-coalescer-design-review.md).
-Plan/ledger: [`superpowers/plans/2026-12-03-r14-live-coalescer.md`](superpowers/plans/2026-12-03-r14-live-coalescer.md).
+Plan/ledger: `superpowers/plans/2026-12-03-r14-live-coalescer.md` (`2026-12-03-r14-live-coalescer.md`, deleted in 06ca67d).
 Decision record: DECISIONS042.
 
 **What this claims:** a *mechanism*. The second copy of a duplicate live event now

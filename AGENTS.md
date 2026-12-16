@@ -1,6 +1,6 @@
 # AGENTS.md — persistent instructions for Hydra coding agent
 
-You are implementing Hydra from `SPEC.md` for authorized A/D CTF use. Treat `SPEC.md` as product truth, `IMPLEMENTATION_PLAN.md` as delivery order, and `contracts/` as a **draft** interface starting point. If they disagree, prefer `SPEC.md`. Log meaningful deviations in `DECISIONS.md`; do not invent features to fill ambiguity.
+You are implementing Hydra from `SPEC.md` for authorized A/D CTF use. Treat `SPEC.md` as product truth and `DECISIONS.md` as the record of delivery decisions; the original `IMPLEMENTATION_PLAN.md` was removed on 2026-12-16 (`06ca67d`). Treat `contracts/` as a **draft** interface starting point. If they disagree, prefer `SPEC.md`. Log meaningful deviations in `DECISIONS.md`; do not invent features to fill ambiguity.
 
 > **Product amendment — 2026-12-12 (standing).** Explicit user direction: *"remove hydra proxy fully"*. The proxy data plane is **removed product-wide**: no `apps/hydra-proxy`, no proxy contract or codegen, no proxy artifacts or installer paths. The product is the **Core + Guard pair**; `Backend::Guard` is the only backend, and the startup migration deletes stored proxy-backed service documents (see `DECISIONS.md`). Norms that survive unchanged: Core as the sole SQLite owner, the no-Core↔data-plane and no-data-plane↔data-plane import rules, bounded state, the mode gates, secret and privilege boundaries, and the `unsafe_code` scope.
 

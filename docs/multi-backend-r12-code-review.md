@@ -6,7 +6,7 @@ push. Gate 3 remains **FAIL** (r11 36.488 s vs 15 s); no performance fix claimed
 
 Inputs: [`r12-implementation`](multi-backend-r12-implementation.md),
 [`r12 design`](multi-backend-r12-consumer-diagnostic-design.md),
-[`plan`](../superpowers/plans/2026-12-03-r12-consumer-diagnostic.md),
+`plan` (`2026-12-03-r12-consumer-diagnostic.md`, deleted in 06ca67d),
 [`design review`](multi-backend-r12-diagnostic-design-review.md),
 [`review matrix`](multi-backend-r12-review-matrix.md).
 
