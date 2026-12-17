@@ -321,9 +321,6 @@ impl Control {
             tx.commit()?;Ok(())
         }).await
     }
-    pub async fn observe_hit(&self, id: String) -> anyhow::Result<()> {
-        self.db.run(move|db|{db.execute("UPDATE control_attribution SET hit_count=MIN(hit_count+1,9223372036854775807) WHERE kind='filter' AND id=?1",[id])?;Ok(())}).await
-    }
 
     pub async fn new(db: Database, auth: AuthState) -> anyhow::Result<Self> {
         db.migrate(

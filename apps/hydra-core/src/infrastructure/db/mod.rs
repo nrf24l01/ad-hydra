@@ -1,5 +1,4 @@
 mod compression;
-pub mod read_pool;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,8 +20,6 @@ pub const ROW_CHECK_BYTES: usize = 524_288 + 512;
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
     slots: Arc<Semaphore>,
-    /// Canonical file path, so read-only siblings open the same database.
-    path: Option<std::path::PathBuf>,
     /// Test-only: successful [`Database::run`] calls on this instance.
     ///
     /// Incremented **after** the operation closure returns `Ok`, so a refused
@@ -91,7 +88,6 @@ impl Database {
             Ok(Self {
                 connection: Arc::new(Mutex::new(connection)),
                 slots: Arc::new(Semaphore::new(32)),
-                path: Some(path.clone()),
                 #[cfg(test)]
                 commits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
@@ -187,22 +183,7 @@ impl Database {
         self.run(|db| Ok(db.query_row("PRAGMA synchronous", [], |row| row.get(0))?))
             .await
     }
-
-    /// Path-independent read-only pool for list/detail queries, so a long read
-    /// never queues behind the writer.
-    pub async fn read_pool(&self, connections: usize) -> anyhow::Result<read_pool::ReadPool> {
-        let path = self.path()?;
-        read_pool::ReadPool::open(&path, connections).await
-    }
-
-    /// Database file path, captured at open time for read-only siblings.
-    fn path(&self) -> anyhow::Result<std::path::PathBuf> {
-        self.path
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("database path unavailable"))
-    }
 }
-
 /// SQLite also creates WAL/SHM files beside the database. Require an owned,
 /// private directory, and reject unsafe existing files rather than chmod user data.
 fn protect_storage(path: &Path) -> anyhow::Result<()> {

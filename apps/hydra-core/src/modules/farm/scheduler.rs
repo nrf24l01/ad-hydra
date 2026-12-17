@@ -55,7 +55,9 @@ impl Farm {
             let (exploit, version, manifest, targets, status,service_id,team_ids,snapshot): (String,String,String,String,String,Option<String>,String,Option<String>) = tx.query_row("SELECT exploit_id,version,manifest,target_ids,status,service_id,team_ids,target_snapshot FROM farm_runs WHERE id=?1", [&origin], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?;
             anyhow::ensure!(!["queued", "running"].contains(&status.as_str()), "active run cannot be retried");
             anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_exploits WHERE id=?1 AND enabled=1)", [&exploit], |r| r.get::<_,bool>(0))?, "exploit disabled or missing");
-            anyhow::ensure!(tx.query_row("SELECT count(*) FROM farm_runs", [], |r| r.get::<_,i64>(0))? < 5000, "run history quota exhausted");
+            // Bounded quota probe at the boundary (audit #41): a full count
+            // scanned up to 5000 rows per enqueue.
+            anyhow::ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_runs LIMIT 1 OFFSET 4999)", [], |r| r.get::<_,bool>(0))?, "run history quota exhausted");
             if let (Some(service),Some(snapshot))=(&service_id,&snapshot) {super::catalog::validate_snapshot(&tx,service,&serde_json::from_str::<Vec<Target>>(snapshot)?)?;}else{
             for id in serde_json::from_str::<Vec<String>>(&targets)? {
                 anyhow::ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_targets WHERE id=?1 AND enabled=1)", [id], |r| r.get::<_,bool>(0))?, "target unavailable");
@@ -257,8 +259,15 @@ fn enqueue_tx(
             );
         }
     }
-    let count: i64 = tx.query_row("SELECT count(*) FROM farm_runs", [], |r| r.get(0))?;
-    anyhow::ensure!(count < 5000, "run history/queue quota exhausted");
+    // Bounded quota probe at the boundary (audit #41).
+    anyhow::ensure!(
+        !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM farm_runs LIMIT 1 OFFSET 4999)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?,
+        "run history/queue quota exhausted"
+    );
     let run = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO farm_runs(id,exploit_id,version,manifest,target_ids,initiated_by,status,created_at,idempotency_key,request_hash) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?8,?9)",params![run,id,version,manifest,targets,a.id,now(),key,request])?;
     tx.execute(

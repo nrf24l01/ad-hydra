@@ -145,6 +145,7 @@ impl Flags {
                 tx.execute("INSERT INTO flag_submitter_batches(id,revision,flag_count,status,started_at,input_gzip) VALUES(?1,?2,?3,'running',?4,?5)",params![batch,revision,items.len() as u32,now(),encode_compressed(&input)?])?;
                 audit::append(&tx,&audit_actor,"submitter.batch.start",&batch,&batch,true,now())?;
             }
+            prune_submitter_history(&tx)?;
             tx.commit()?;Ok(items)
         }).await?;
         drop(configuration_guard);
@@ -298,5 +299,30 @@ fn rotate_logs(tx: &rusqlite::Transaction<'_>, request: &str) -> anyhow::Result<
             &serde_json::json!({"removed":removed}),
         )?;
     }
+    Ok(())
+}
+
+/// Bounded submitter history (audit #37): batch records and manual requests
+/// grew forever. Finished rows past 30 days go first; a hard ceiling of 500
+/// finished rows keeps a pathological submitter from growing the ledger
+/// without bound. Running rows are never touched.
+fn prune_submitter_history(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
+    let cutoff = now() - 30 * 86400;
+    tx.execute(
+        "DELETE FROM flag_submitter_batches WHERE status NOT IN ('running') AND COALESCE(finished_at,started_at)<=?1",
+        [cutoff],
+    )?;
+    tx.execute(
+        "DELETE FROM flag_submitter_batches WHERE id IN (SELECT id FROM flag_submitter_batches WHERE status NOT IN ('running') ORDER BY COALESCE(finished_at,started_at) DESC LIMIT -1 OFFSET 500)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM flag_submitter_requests WHERE status NOT IN ('running') AND created_at<=?1",
+        [cutoff],
+    )?;
+    tx.execute(
+        "DELETE FROM flag_submitter_requests WHERE id IN (SELECT id FROM flag_submitter_requests WHERE status NOT IN ('running') ORDER BY created_at DESC LIMIT -1 OFFSET 500)",
+        [],
+    )?;
     Ok(())
 }

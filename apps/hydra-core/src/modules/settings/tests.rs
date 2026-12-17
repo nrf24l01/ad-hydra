@@ -237,7 +237,9 @@ async fn save_actor_audit_outcome_and_restart_view_are_real() {
     .unwrap()
     .0;
     assert!(saved.restart_required);
-    assert_eq!(saved.flag_pattern.as_deref(), Some("FLAG_[A-Z]+"));
+    // The live pattern was refreshed at save time (audit #52): the view
+    // reports the new pattern, not the startup one.
+    assert_eq!(saved.flag_pattern.as_deref(), Some("NEW_[A-Z]+"));
     assert_eq!(
         saved.editable_config.flag_pattern.as_deref(),
         Some("NEW_[A-Z]+")

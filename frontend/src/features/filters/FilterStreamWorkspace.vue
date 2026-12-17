@@ -20,6 +20,8 @@ const props = defineProps<{
   error: string
   enabled: boolean
   mode: string
+  /** False in farm mode: no /traffic/events/stream exists to connect to. */
+  liveEvents: boolean
 }>()
 const emit = defineEmits<{ closed: [] }>()
 const selected = ref('')
@@ -41,6 +43,7 @@ function status(id: string): string {
   return previewVerdict(result, props.mode)
 }
 onMounted(() => {
+  if (!props.liveEvents) return
   void events(frame => {
     try {
       if (parseEventFrame(frame)?.event === 'loss') { conversation.value?.resync(); return }

@@ -51,6 +51,7 @@ impl Farm {
         revision: i64,
     ) -> anyhow::Result<ExploitDeletion> {
         let directory = self.directory.clone();
+        let id_prefix = format!("{id}-");
         let (outcome, paths) = self
             .auth
             .db
@@ -111,7 +112,28 @@ impl Farm {
                 blobs += 1;
             }
         }
-        Ok(ExploitDeletion { blobs, ..outcome })
+        // The generated exploit's library (from `upload_library`) is not a
+        // farm_versions row; it lives beside the blobs under the shared name
+        // and must go with the exploit, or it eats the upload-file quota.
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let candidate = name.to_string_lossy();
+            if candidate.starts_with(&id_prefix) && candidate.ends_with("-adkit.py") {
+                let stored = directory.join(&*name).to_string_lossy().into_owned();
+                if unlink_owned(&directory, &stored)? {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(ExploitDeletion {
+            blobs: blobs + removed,
+            ..outcome
+        })
     }
 
     /// Delete exactly one finished run with its log chunks and process results.
@@ -157,6 +179,9 @@ impl Farm {
                         "run {id} is the origin of {retries} retry run(s); delete those first"
                     ))
                 );
+                // flags.run_id has no FK (0007); deleting the run would
+                // leave a dangling reference the UI cannot resolve.
+                tx.execute("UPDATE flags SET run_id=NULL WHERE run_id=?1", [&id])?;
                 anyhow::ensure!(
                     tx.execute("DELETE FROM farm_runs WHERE id=?1", [&id])? == 1,
                     "run not found"

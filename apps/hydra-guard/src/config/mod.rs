@@ -243,7 +243,10 @@ impl Default for InlineConfig {
             queue_len_default: 128,
             queue_len_max: 256,
             copy_range_bytes: u16::MAX.into(),
-            payload_budget_bytes: 4 * 1024 * 1024,
+            // At most one NFQUEUE copy (<=65535 bytes) ever reaches userspace;
+            // a bigger budget could never fire (audit #27). 64 KiB keeps the
+            // bound real and reachable.
+            payload_budget_bytes: 64 * 1024,
         }
     }
 }

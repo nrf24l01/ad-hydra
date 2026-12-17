@@ -228,6 +228,10 @@ impl Settings {
                 EditableConfig::redacted(&settings).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             view.saved_revision = Some(revision);
             view.restart_required = restart;
+            // The live pattern was refreshed at save time (see below); the
+            // view must say so, not keep the startup value until restart
+            // (audit #52).
+            view.flag_pattern = view.editable_config.flag_pattern.clone();
         }
         view.configuration_editable = reason.is_none();
         view.readonly_reason = reason;

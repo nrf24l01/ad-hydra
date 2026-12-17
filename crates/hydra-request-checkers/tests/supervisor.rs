@@ -146,21 +146,15 @@ def raw_filter(packet):
         .unwrap_err();
     assert_eq!(error, SupervisorError::TimedOut, "{error:?}");
 
-    // Immediately after a failure the slot serves the restart gate.
-    let error = supervisor
-        .decide(&opts, &request(b"ok"), Duration::from_secs(3))
-        .await
-        .unwrap_err();
-    assert_eq!(error, SupervisorError::Restarting);
-
-    // After the restart delay the worker recovers.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A deliberate timeout kill restarts at once (audit #33): the next
+    // decision pays the spawn inline instead of gating on a fixed delay.
     assert_eq!(
         supervisor
             .decide(&opts, &request(b"ok"), Duration::from_secs(3))
             .await
             .unwrap(),
-        Decision::Match
+        Decision::Match,
+        "the replacement worker is spawned without a restart gate"
     );
 
     std::fs::remove_dir_all(root).unwrap();

@@ -2977,7 +2977,7 @@ again on the host; pins guard `6f835ffa…`, core `89f41a8c…`, config `705c8ed
 `APPROVE_FOR_BOUNDED_TEAM1_SAT1_RUN` (harness only) + round-7 review. Harness at HEAD
 `11cb3d64fa8e…`; local pure suite passed. Pinned inputs `/var/tmp/hydra-pinned-20261208/`
 and all five product artifacts verified byte-for-byte before and after staging. Report:
-[`docs/team1-guard-sat1-run-1.md`](team1-guard-sat1-run-1.md); evidence
+[`docs/team1-guard-sat1-run-1.md` — `team1-guard-sat1-run-1.md` (deleted); evidence
 `/tmp/opencode/team1-sat1-run-20261208-4f7c2a91/`. Token `4f7c2a91`.
 
 - **BLOCKED / INCONCLUSIVE, acceptance exit 1.** 5/5 preflight PASS; Guard attached
@@ -3061,7 +3061,7 @@ byte-identical to round 9 (`driver.sh 5582f42d…`, `saturation_lib.sh 7a52196e�
 `verify_saturation.py 6093ebba…`, `test_shell.sh 0a635cbd…`, `test_host_snapshot.sh
 e4deaed3…`, `README.md 57e7dea1…`); only `test_producer_integration.sh` differs (round 10,
 `720ca19f…`, 43 checks). Pins/artifacts verified on the build host and on staged bytes.
-Report: [`docs/team1-guard-sat1-run-2.md`](team1-guard-sat1-run-2.md); evidence
+Report: [`docs/team1-guard-sat1-run-2.md` — `team1-guard-sat1-run-2.md` (deleted); evidence
 `/tmp/opencode/team1-sat1-run2-20261208-b2d6dedc/`. Token `b2d6dedc`.
 
 - **BLOCKED / INCONCLUSIVE, acceptance exit 1.** Preflight 5/5 PASS; Guard ingress+egress
@@ -3191,7 +3191,7 @@ parent-verified round-12 fix. Harness `driver.sh cf7906fd…`, `saturation_lib.s
 `test_producer_integration.sh 4af5bf6f…`, `README.md 8c059958…`; local suites green (53
 producer-integration checks + saturation/shell/host/resource/selftest). Pins and all five product
 artifacts verified on the build host and on staged bytes. Report:
-[`docs/team1-guard-sat1-run-3.md`](team1-guard-sat1-run-3.md); evidence
+[`docs/team1-guard-sat1-run-3.md` — `team1-guard-sat1-run-3.md` (deleted); evidence
 `/tmp/opencode/team1-sat1-run3-20261209-c66e3366/`. Token `c66e3366`.
 
 - **First run to evaluate the full saturation phase: 30 PASS / 0 FAIL / 2 NOT RUN.** Preflight 5/5;
@@ -3235,7 +3235,7 @@ artifacts verified on the build host and on staged bytes. Report:
 `test_producer_integration.sh 4af5bf6f…`, `README.md 8471d7c6…`; local suites green (53
 producer-integration checks + saturation/shell/host/resource/selftest). Pins and all five product
 artifacts verified on the build host and on staged bytes. Report:
-[`docs/team1-guard-sat1-run-4.md`](team1-guard-sat1-run-4.md); evidence
+[`docs/team1-guard-sat1-run-4.md` — `team1-guard-sat1-run-4.md` (deleted); evidence
 `/tmp/opencode/team1-sat1-run4-20261209-4bf3348f/`. Token `4bf3348f`.
 
 - **All 21 saturation gates PASS, including the two that blocked runs 1–3.** `finalize` exit 0
@@ -3623,4 +3623,4 @@ the first non-PASS). No case is INCONCLUSIVE/NOT RUN by verdict.
 - **Not claimed:** no counter, saturation, mirroring, capability, least-privilege, runtime or release
   claim; no case PASS or INCONCLUSIVE; case 4's reviewed NOT-RUN expectation still unexercised;
   `docs/DELIVERY_STATUS.md` untouched; no self-approval. Report:
-  [`docs/team2-guard-m3-run5.md`](team2-guard-m3-run5.md).
+  [`docs/team2-guard-m3-run5.md` — `team2-guard-m3-run5.md` (deleted).

@@ -114,6 +114,7 @@ pub fn assign_redirect_ports(
     mut specs: Vec<RelaySpec>,
     ports: RedirectPorts,
     persisted: &PersistedRedirectPorts,
+    previous: &[RelaySpec],
 ) -> Vec<RelaySpec> {
     // Allocation order must be deterministic for the base ports to be stable.
     specs.sort_by(|a, b| {
@@ -129,10 +130,28 @@ pub fn assign_redirect_ports(
     let mut reserved: std::collections::HashSet<u16> =
         specs.iter().map(|spec| spec.listen.port()).collect();
     for spec in &mut specs {
+        // The persisted port is only reused when the destination is unchanged
+        // (audit #31): an operator-changed destination keeping the old port
+        // would race the stale listener holding it, fail with EADDRINUSE and
+        // leave the OLD plan active. The applied specs are the truth a port
+        // was bound for; the persisted table alone cannot see a re-point.
+        let old_destination = previous
+            .iter()
+            .find(|old| {
+                old.service_id == spec.service_id
+                    && old.transport == spec.transport
+                    && old.listen.port() == spec.listen.port()
+            })
+            .map(|old| (old.destination_host.as_str(), old.destination_port));
         let persisted_port = persisted
             .get(&spec.service_id)
             .and_then(|ports| ports.get(&spec.listen.port()).copied())
-            .filter(|port| ports.contains(*port) && !reserved.contains(port));
+            .filter(|port| ports.contains(*port) && !reserved.contains(port))
+            .filter(|_| {
+                old_destination.is_none_or(|(host, port)| {
+                    host == spec.destination_host && port == spec.destination_port
+                })
+            });
         let chosen = match persisted_port {
             Some(port) => port,
             None => {
@@ -302,13 +321,14 @@ impl RelaySpec {
         plan: &crate::config::scope::ScopePlan,
         ports: RedirectPorts,
         persisted: &PersistedRedirectPorts,
+        previous: &[RelaySpec],
     ) -> Vec<RelaySpec> {
         let specs: Vec<RelaySpec> = plan
             .services
             .iter()
             .flat_map(RelaySpec::from_scope)
             .collect();
-        assign_redirect_ports(specs, ports, persisted)
+        assign_redirect_ports(specs, ports, persisted, previous)
     }
 
     /// Split a validated scope plan into the kernel capture plan (capture-
@@ -319,6 +339,7 @@ impl RelaySpec {
         plan: &crate::config::scope::ScopePlan,
         ports: RedirectPorts,
         persisted: &PersistedRedirectPorts,
+        previous: &[RelaySpec],
     ) -> (crate::config::scope::ScopePlan, Vec<RelaySpec>) {
         let mut kernel = crate::config::scope::ScopePlan::default();
         let mut relay = Vec::new();
@@ -329,7 +350,10 @@ impl RelaySpec {
                 kernel.services.push(service.clone());
             }
         }
-        (kernel, assign_redirect_ports(relay, ports, persisted))
+        (
+            kernel,
+            assign_redirect_ports(relay, ports, persisted, previous),
+        )
     }
 
     /// The listener map key: transport + redirect port.

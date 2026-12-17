@@ -290,16 +290,22 @@ impl GuardControl for Rpc {
         // fresh apply does not reuse the persisted map, so an operator-changed
         // range takes effect at the next apply.
         let pattern = Some(snapshot.flag_pattern.as_str()).filter(|p| !p.is_empty());
+        // The currently applied relay specs are what each port was bound for;
+        // a re-pointed destination takes a new port instead of racing the
+        // stale listener (audit #31).
+        let previous_relay = self.state.relay().0;
         let (kernel_plan, relay_plan) = match self.relay.as_ref() {
             Some(relay) => crate::relay::RelaySpec::partition(
                 &validated.plan,
                 relay.ports(),
                 &std::collections::BTreeMap::new(),
+                &previous_relay,
             ),
             None => crate::relay::RelaySpec::partition(
                 &validated.plan,
                 crate::relay::RedirectPorts::default(),
                 &std::collections::BTreeMap::new(),
+                &previous_relay,
             ),
         };
         let kernel_snapshot = crate::grpc::snapshot::ValidatedSnapshot {
@@ -734,11 +740,13 @@ impl Rpc {
         };
         // Re-partitioning the plan gives the listeners this snapshot would
         // have; every one of them must be running on the Guard now.
+        let previous_relay = self.state.relay().0;
         let relay_specs = self.relay.as_ref().map_or(Vec::new(), |relay| {
             crate::relay::RelaySpec::partition(
                 plan,
                 relay.ports(),
                 &std::collections::BTreeMap::new(),
+                &previous_relay,
             )
             .1
         });
@@ -760,6 +768,7 @@ impl Rpc {
                 plan,
                 relay.ports(),
                 &std::collections::BTreeMap::new(),
+                &previous_relay,
             );
             if let Err(error) = relay.apply(relay_plan, pattern, revision).await {
                 // The substitution update failed; the applied services plan is

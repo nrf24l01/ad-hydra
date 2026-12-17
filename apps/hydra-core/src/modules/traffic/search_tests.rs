@@ -522,6 +522,9 @@ async fn undecodable_backing_row_is_counted_and_does_not_abort_the_query() {
     t.auth
         .db
         .run(move |db| {
+            // The corrupt row must survive insertion: drop the expression
+            // index that would decode the blob on insert, and restore it —
+            // the query path handles undecodable rows by counting.
             db.execute_batch("DROP INDEX traffic_message_direction")?;
             db.execute(
                 "INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,?5)",
@@ -531,7 +534,6 @@ async fn undecodable_backing_row_is_counted_and_does_not_abort_the_query() {
         })
         .await
         .unwrap();
-
     let page = t.search(query("STILL_FINDABLE_NEEDLE")).await.unwrap();
     assert_eq!(ids(&page), vec!["m-good"]);
     assert!(

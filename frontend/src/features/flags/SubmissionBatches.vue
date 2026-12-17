@@ -21,7 +21,15 @@ async function load(){
  }catch(cause){if(mounted)error.value=errorMessage(cause)}finally{loading=false;busy.value=false}
 }
 async function open(row:SubmitterBatchSummary){selectedId.value=row.id;selected.value=undefined;busy.value=true;try{const detail=await api<SubmitterBatch>(`/submitter/batches/${encodeURIComponent(row.id)}`);if(mounted&&selectedId.value===row.id)selected.value=detail}catch(cause){error.value=errorMessage(cause)}finally{busy.value=false}}
-function turn(delta:number){offset.value=Math.max(0,offset.value+delta);void load()}
+function turn(delta:number){
+ offset.value=Math.max(0,offset.value+delta)
+ // A page click wins over the in-flight poll: supersede it instead of
+ // dropping the click when `loading` was set (audit #55).
+ sequence++
+ loading=false
+ busy.value=false
+ void load()
+}
 onMounted(()=>{void load();timer=setInterval(()=>{void load()},4000)})
 onUnmounted(()=>{mounted=false;sequence++;if(timer)clearInterval(timer)})
 </script>

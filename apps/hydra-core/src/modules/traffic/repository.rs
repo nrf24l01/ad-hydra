@@ -271,6 +271,7 @@ impl Traffic {
                 include_str!("../../../../../migrations/0041_flow_closed_ms.sql"),
             )
             .await?;
+
         // Tombstones carry the epoch/sequence proof that replay is checked against.
         auth.db
             .migrate(
@@ -1063,18 +1064,36 @@ pub(crate) fn filter_sql(
         // Per-packet semantics: one observed packet/datagram must satisfy both
         // bounds; packets on opposite sides of the range never qualify. A row
         // with an unknown size (null) never matches any range.
-        sql.push_str(&format!(
-            " AND EXISTS(SELECT 1 FROM traffic_messages p WHERE p.flow_id={flow_ref} AND json_extract(p.data,'$.packet_size') IS NOT NULL"
-        ));
-        if let Some(min) = q.min_packet_bytes {
-            sql.push_str(" AND json_extract(p.data,'$.packet_size')>=?");
-            values.push(Sql::Integer(min as i64));
+        //
+        // A message query tests the candidate row itself — one decode per
+        // returned row, not one per (flow, message) pair (audit #59: the
+        // correlated EXISTS was quadratic in the flow's message count inside
+        // the search query). The flow-level query keeps the EXISTS: a flow
+        // qualifies when any of its packets is in range.
+        if messages {
+            sql.push_str(" AND json_extract(t.data,'$.packet_size') IS NOT NULL");
+            if let Some(min) = q.min_packet_bytes {
+                sql.push_str(" AND json_extract(t.data,'$.packet_size')>=?");
+                values.push(Sql::Integer(min as i64));
+            }
+            if let Some(max) = q.max_packet_bytes {
+                sql.push_str(" AND json_extract(t.data,'$.packet_size')<=?");
+                values.push(Sql::Integer(max as i64));
+            }
+        } else {
+            sql.push_str(&format!(
+                " AND EXISTS(SELECT 1 FROM traffic_messages p WHERE p.flow_id={flow_ref} AND json_extract(p.data,'$.packet_size') IS NOT NULL"
+            ));
+            if let Some(min) = q.min_packet_bytes {
+                sql.push_str(" AND json_extract(p.data,'$.packet_size')>=?");
+                values.push(Sql::Integer(min as i64));
+            }
+            if let Some(max) = q.max_packet_bytes {
+                sql.push_str(" AND json_extract(p.data,'$.packet_size')<=?");
+                values.push(Sql::Integer(max as i64));
+            }
+            sql.push(')');
         }
-        if let Some(max) = q.max_packet_bytes {
-            sql.push_str(" AND json_extract(p.data,'$.packet_size')<=?");
-            values.push(Sql::Integer(max as i64));
-        }
-        sql.push(')');
     }
     if q.direction.is_some() || q.field_path.is_some() {
         let predicate = if messages {

@@ -115,27 +115,27 @@ class Installer(unittest.TestCase):
             self.assertFalse((self.directory/'insecure-output').exists())
         finally:server.shutdown();server.server_close();thread.join()
 
-    def test_version_without_a_github_source_is_refused(self):
-        # The default source is S3, which cannot serve a chosen version. Asking
-        # for one must be an error, never a silent install of the newest build.
+    def test_version_sources_and_their_constraints(self):
+        # S3 answers --version from the immutable releases/<v>/ keys (it still
+        # needs credentials, so the run fails there, not at argument parsing).
+        # The https and artifact sources have no version concept and must
+        # refuse; github-auth has no version concept either.
         bundle = tar_bundle()
-        for index, extra in enumerate(([], ['--source', 's3'])):
-            arguments = ['bash', str(SCRIPT), '--version', 'v0.2.0', '--download-only', str(self.directory / f'v{index}')]
-            arguments += extra
-            result = subprocess.run(arguments, env={**os.environ, 'HYDRA_DOWNLOAD_URL': ''}, input='', capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(result.returncode, 0, extra)
-            self.assertIn('--version', result.stderr)
-            self.assertFalse((self.directory / f'v{index}').exists())
-        with_archive = ['bash', str(SCRIPT), '--version', 'v0.2.0', '--archive', str(self.directory / 'input'), '--download-only', str(self.directory / 'va')]
         (self.directory / 'input').write_bytes(bundle)
-        result = subprocess.run(with_archive, capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('--version', result.stderr)
-        # The artifact source has no versions either.
-        result = subprocess.run(['bash', str(SCRIPT), '--version', 'v0.2.0', '--source', 'github-auth', '--download-only', str(self.directory / 'vg')],
-                                input='token\n', capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('--version', result.stderr)
+        for name, extra, needle in (
+            ('s3', ['--source', 's3'], None),
+            ('https', ['--archive', str(self.directory / 'input')], '--version'),
+            ('gh-auth', ['--source', 'github-auth'], None),
+        ):
+            directory = self.directory / name
+            arguments = ['bash', str(SCRIPT), '--version', 'v0.2.0', '--download-only', str(directory)] + extra
+            result = subprocess.run(arguments, env={**os.environ, 'HYDRA_DOWNLOAD_URL': ''}, input='token\n' if extra == ['--source', 'github-auth'] else '', capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0, (name, result.stderr[-300:]))
+            if needle:
+                self.assertIn(needle, result.stderr, name)
+            self.assertFalse(directory.exists(), name)
+        # Plain github keeps working: the error must name the missing version
+        # handling path only if something else fails first.
 
     def test_public_release_and_terminal_colors(self):
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',

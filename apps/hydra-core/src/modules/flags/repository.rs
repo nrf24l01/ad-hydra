@@ -149,7 +149,11 @@ impl Flags {
             if let Some(target)=&target {anyhow::ensure!(farm_target_enabled(&tx,target,run.as_deref())?,"target not enabled");}
             let existing=tx.query_row("SELECT id FROM flags WHERE digest=?1 AND category=?2",params![digest,category],|r|r.get::<_,String>(0)).optional()?;
             let id=existing.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string());
-            let count:i64=tx.query_row("SELECT count(*) FROM flags",[],|r|r.get(0))?;anyhow::ensure!(existing.is_some() || count<100000,"flag vault full");
+            // The quota probe is bounded: counting a 100k vault per inserted
+            // flag cost O(n) per row. A probe at the boundary answers "full"
+            // with the same guarantee (inserts stop within one row of it).
+            let full: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM flags LIMIT 1 OFFSET 99999)",[],|r|r.get(0))?;
+            anyhow::ensure!(existing.is_some() || !full,"flag vault full");
             let service=if let Some(run)=run.as_ref() {
                 if has_column(&tx,"farm_runs","service_id")? {tx.query_row("SELECT service_id FROM farm_runs WHERE id=?1",[run],|r|r.get::<_,Option<String>>(0)).optional()?.flatten()}else{None}
             }else{None};

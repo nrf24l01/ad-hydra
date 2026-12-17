@@ -23,6 +23,7 @@ EXPECTED_FILES = {
     'guard.toml',
     'hydra-core.service',
     'hydra-guard.service',
+    'hydra-exploit.slice',
 }
 
 

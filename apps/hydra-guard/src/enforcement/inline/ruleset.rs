@@ -260,6 +260,16 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
                                 "right": "reply",
                             }
                         }),
+                        // Pin the ORIGINAL destination: another service DNATed
+                        // to the same ports on a different address must not
+                        // receive this service's verdicts (audit #30).
+                        json!({
+                            "match": {
+                                "op": "==",
+                                "left": {"ct": {"key": addr_field, "dir": "original"}},
+                                "right": addr,
+                            }
+                        }),
                         json!({
                             "match": {
                                 "op": "==",

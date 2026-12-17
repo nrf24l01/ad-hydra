@@ -262,6 +262,7 @@ fn redirect_ports_are_deterministic_and_collision_free() {
         vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
         ports,
         &Default::default(),
+        &[],
     );
     assert!(
         first
@@ -279,6 +280,7 @@ fn redirect_ports_are_deterministic_and_collision_free() {
         vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
         ports,
         &Default::default(),
+        &[],
     );
     assert_eq!(first, second);
     // The persisted assignment wins over the deterministic base.
@@ -288,6 +290,7 @@ fn redirect_ports_are_deterministic_and_collision_free() {
         vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
         ports,
         &persisted,
+        &[],
     );
     assert_eq!(third[0].redirect_port, 24000);
     assert_ne!(third[1].redirect_port, 24000);
@@ -827,7 +830,7 @@ async fn a_restart_restores_the_listeners() {
         restored_state.clone(),
         &directory,
     );
-    let specs = RelaySpec::from_plan(&plan, relay.ports(), &loaded.relay_redirect_ports);
+    let specs = RelaySpec::from_plan(&plan, relay.ports(), &loaded.relay_redirect_ports, &[]);
     assert_eq!(specs.len(), 1);
     relay
         .apply(specs.clone(), Some(&loaded.flag_pattern), 3)
@@ -859,7 +862,7 @@ fn relay_specs_thread_from_the_scope_plan() {
         min: 20000,
         max: 29999,
     };
-    let specs = RelaySpec::from_plan(&plan, ports, &Default::default());
+    let specs = RelaySpec::from_plan(&plan, ports, &Default::default(), &[]);
     assert_eq!(specs.len(), 1);
     assert_eq!(
         specs[0].listen,
@@ -873,7 +876,7 @@ fn relay_specs_thread_from_the_scope_plan() {
         "the redirect port comes from the configured range"
     );
     // Partitioning puts the relay service outside the kernel capture scope.
-    let (kernel, relay) = RelaySpec::partition(&plan, ports, &Default::default());
+    let (kernel, relay) = RelaySpec::partition(&plan, ports, &Default::default(), &[]);
     assert!(kernel.services.is_empty());
     assert_eq!(relay.len(), 1);
 }

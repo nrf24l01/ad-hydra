@@ -3,6 +3,7 @@ import {username} from '@/shared/users/directory'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { FilterInput, ListResponse } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
+import { parseConsoleMode } from '@/app/consoleMode'
 import { listServices } from '@/shared/api/services'
 import { applyErrorBanner, applyErrorCode, splitErrorReference } from '@/shared/api/errors'
 import { enforceSavedFilter } from './filterWorkflow'
@@ -35,6 +36,12 @@ const savingState = ref('')
 const serviceColors = computed(() => resolveServiceColors(services.value))
 const serviceNames = computed(() => Object.fromEntries(services.value.map(service => [service.id, service.name])))
 const editorOpen = ref(false)
+// Farm mode serves no live event stream: the editor's stream workspace must
+// not connect (I4: a 404 retry loop every second).
+const liveEvents = ref(false)
+onMounted(async () => {
+  try { liveEvents.value = parseConsoleMode(await api('/system/mode')) === 'full' } catch { liveEvents.value = true }
+})
 watch(editorOpen, open => { if (!open) fromTraffic.value = null })
 const editing = ref<Filter | undefined>()
 const testing = ref<Filter | null>(null)
@@ -244,7 +251,7 @@ onMounted(async () => {
 
 <template>
   <section class="space-y-4">
-    <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" :initial-pattern="streamPattern" :sidebar-service-id="serviceFilter" @save="saveFilter" />
+    <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :live-events="liveEvents" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" :initial-pattern="streamPattern" :sidebar-service-id="serviceFilter" @save="saveFilter" />
     <FilterTestDialog v-model:open="testOpen" :filter="testing" :service-name="testing ? serviceNames[testing.service_id] ?? testing.service_id : ''" />
     <h1 class="text-2xl font-semibold">Filters</h1>
     <p class="text-sm text-muted-foreground">Choose a service to add a filter. Test checks saved traffic without changing the service.</p>

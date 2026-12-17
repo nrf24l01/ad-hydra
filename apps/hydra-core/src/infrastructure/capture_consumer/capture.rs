@@ -658,6 +658,22 @@ impl Writer {
             // delivered ahead of it. This preserves the old per-event ordering.
             self.flush_live(&mut live).await;
             if let Some((first, last)) = loss_range(&event) {
+                // A definitive spool proof must name a plausible range. The
+                // spool's own `lost_range_after` never names a sequence beyond
+                // what was ever durable, and this consumer has only ever
+                // committed up to `next_expected`; a proof ending past the
+                // guard bound (u64::MAX-style, e.g. a producer bug) would pin
+                // the cursor at infinity permanently and wedge replay.
+                const PROOF_LIMIT: u64 = u64::MAX / 4;
+                if last >= PROOF_LIMIT || first >= PROOF_LIMIT {
+                    self.counters.gaps += 1;
+                    tracing::warn!(
+                        first,
+                        last,
+                        "implausible EventLoss range ignored (producer bug)"
+                    );
+                    continue;
+                }
                 // Definitive spool proof. Never inferred from arrival order.
                 self.proofs.push((first, last, loss_reason(&event)));
                 if self.proofs.len() > MAX_PENDING_PROOFS {

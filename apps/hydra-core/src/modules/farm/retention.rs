@@ -17,6 +17,9 @@ impl Farm {
         self.auth.db.run(move |db| {
             let tx=db.transaction()?;
             let cutoff=now()-i64::from(days)*86400;
+            // flags.run_id has no FK (0007): null it for the runs about to go,
+            // so no flag keeps a dangling reference the UI cannot resolve.
+            tx.execute("UPDATE flags SET run_id=NULL WHERE run_id IN (SELECT id FROM farm_runs WHERE status NOT IN ('queued','running') AND id<>?1 AND id NOT IN (SELECT origin_run_id FROM farm_runs WHERE origin_run_id IS NOT NULL))",params![active])?;
             // A run a retry still references (`origin_run_id`, 0013) is kept: its FK
             // would fail the whole statement, the per-tick cleanup would error
             // every second and NO scheduled run would ever start.

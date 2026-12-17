@@ -56,22 +56,23 @@ pub fn feed(message: &MessageEvent, session: &mut HttpSession) -> Option<Outcome
     } else {
         session.buffer.extend_from_slice(bytes);
     }
-    if session.buffer.len() > HEADER_BLOCK_MAX
-        && !session
-            .buffer
-            .windows(4)
-            .any(|window| window == b"\r\n\r\n")
-    {
-        // No header terminator in sight: disable rather than grow.
+    // The header block limit is absolute: a terminator beyond it is outside
+    // the enforced boundary (audit #28). Scan only the enforced window, so a
+    // huge split header block cannot grow the buffer without bound while a
+    // terminator technically exists further out.
+    let scan_end = session.buffer.len().min(HEADER_BLOCK_MAX);
+    let terminator = session.buffer[..scan_end]
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4);
+    if session.buffer.len() > HEADER_BLOCK_MAX && terminator.is_none() {
+        // No header terminator inside the enforced boundary: disable rather
+        // than grow.
         session.buffer.clear();
         session.failed = true;
         return Some(error_outcome("header_limit"));
     }
-    let end = session
-        .buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| position + 4)?;
+    let end = terminator?;
     let Ok(header) = std::str::from_utf8(&session.buffer[..end]) else {
         session.buffer.clear();
         session.failed = true;

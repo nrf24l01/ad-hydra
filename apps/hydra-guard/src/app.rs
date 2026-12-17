@@ -364,10 +364,13 @@ pub async fn restore_startup_plan(runtime: &Runtime) {
             .relay
             .as_ref()
             .map_or_else(crate::relay::RedirectPorts::default, |relay| relay.ports());
+        // The startup restore re-applies the persisted plan, whose own specs
+        // are the destinations the ports were bound for.
         let (kernel_plan, relay_specs) = crate::relay::RelaySpec::partition(
             &startup.plan,
             ports,
             &runtime.persisted_relay_redirect_ports,
+            &[],
         );
         // The first stage failure, by typed code. Any failed stage means the
         // services snapshot as a whole is NOT applied (D2).

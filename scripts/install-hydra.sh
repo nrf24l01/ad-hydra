@@ -565,6 +565,20 @@ StateDirectoryMode=0700
 LimitNOFILE=16384
 TasksMax=64
 MemoryMax=512M
+# Exactly the two capabilities needed to load the object and attach TCX on a
+# Linux 6.6+ kernel. Core and the UI never receive these. A memlock limit
+# (CAP_SYS_RESOURCE) is only needed if the deployed kernel/limits require it;
+# do not add CAP_SYS_ADMIN.
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target

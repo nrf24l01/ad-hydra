@@ -805,6 +805,14 @@ impl CaptureSpool {
 
     /// Highest sequence that was ever durable: valid records, or the watermark a
     /// trusted state file proved. Never invented from an unfsynced tail.
+    /// The trimmed prefix a fresh consumer must be told about: `[1..=floor]`.
+    /// Persisted evidence (`acked_floor` lives in state.json), so the loss
+    /// proof survives a restart (audit #60) — the *counter* is process-local
+    /// by design, the proof is not.
+    pub fn trimmed_prefix(&self, epoch: &str) -> Option<(u64, u64)> {
+        self.floor_gap_after(epoch, 0)
+    }
+
     pub fn resolved_through(&self) -> u64 {
         self.metrics
             .resolved

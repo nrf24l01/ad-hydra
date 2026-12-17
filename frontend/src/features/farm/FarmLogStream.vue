@@ -19,8 +19,21 @@ async function load(){
   page.value=result;offset.value=Math.max(result.start_offset,requested);error.value=''
  }catch(cause){if(mounted)error.value=friendlyError(cause,'load the run output')}finally{if(request===sequence)busy.value=false}
 }
-function move(next:number){follow.value=false;offset.value=Math.max(0,next);void load()}
-function tail(){follow.value=true;void load()}
+function move(next:number){
+ // A page click supersedes the in-flight poll instead of being swallowed by
+ // `busy` (audit #55).
+ sequence++
+ busy.value=false
+ follow.value=false
+ offset.value=Math.max(0,next)
+ void load()
+}
+function tail(){
+ sequence++
+ busy.value=false
+ follow.value=true
+ void load()
+}
 watch(()=>props.runId,()=>{sequence++;offset.value=0;page.value=undefined;follow.value=true;busy.value=false;void load()})
 onMounted(()=>{void load();timer=setInterval(()=>{if(follow.value)void load()},2000)})
 onUnmounted(()=>{mounted=false;sequence++;if(timer)clearInterval(timer)})

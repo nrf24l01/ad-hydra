@@ -276,6 +276,18 @@ impl ArchiveSink {
         error
     }
 
+    /// Clear the poisoned state after a successful retention retry. A
+    /// transient retention failure (disk full, momentary IO error) must not
+    /// disable mirroring until the next revision change (audit #43): the
+    /// write path retries the cleanup on the next record and a success here
+    /// restores the sink.
+    fn clear_poison(&self, state: &mut ArchiveState) {
+        if state.poisoned {
+            state.poisoned = false;
+            state.retention_pending = true;
+        }
+    }
+
     fn open_new(&self, state: &mut ArchiveState, now_ms: u64) -> Result<(), SinkError> {
         // Build the header before creating the file so a header failure cannot leave an empty file.
         let header = archive_header(&self.dir, now_ms)?;
@@ -401,10 +413,17 @@ impl MirrorSink for ArchiveSink {
     fn write(&self, record: &MirrorRecord) -> Result<(), SinkError> {
         let mut state = self.lock();
         if state.poisoned {
-            return Err(SinkError::new(
-                SinkErrorKind::Io,
-                "archive sink stopped after a retention/rotation failure",
-            ));
+            // The poison came from a retention/rotation failure: retry the
+            // cleanup now. Success restores the sink; failure keeps it
+            // failing (still reported honestly in health).
+            if self.cleanup(&mut state, true).is_err() {
+                return Err(SinkError::new(
+                    SinkErrorKind::Io,
+                    "archive sink stopped after a retention/rotation failure",
+                ));
+            }
+            self.clear_poison(&mut state);
+            tracing::info!("archive sink recovered after a retention failure");
         }
         let now = self.clock.now_ms();
         if state.retention_pending {

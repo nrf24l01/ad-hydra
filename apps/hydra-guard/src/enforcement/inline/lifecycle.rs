@@ -337,7 +337,13 @@ impl InlineLifecycle {
             reply_queue = self.queue_cfg.queue_start.saturating_add(1),
             "inline activation live"
         );
-        Ok(self.idle_facts_bound())
+        Ok(QueueFacts {
+            bound: true,
+            queue_num: self.queue_cfg.queue_start,
+            reply_queue_num: self.queue_cfg.queue_start.saturating_add(1),
+            queue_max_len: self.queue_cfg.queue_len_default,
+            copy_range_bytes: self.queue_cfg.copy_range_bytes.min(u16::MAX as u32),
+        })
     }
 
     /// Restore the previous activation after a failed install. When the
@@ -407,14 +413,6 @@ impl InlineLifecycle {
         }
     }
 
-    /// Bound queue facts for a committed activation.
-    fn idle_facts_bound(&self) -> QueueFacts {
-        QueueFacts {
-            bound: true,
-            ..self.idle_facts()
-        }
-    }
-
     /// Best-effort removal of the owned table through a fresh backend
     /// handle. Used where no engine exists but the table may still: the
     /// backend's `remove_table` is unconditional, idempotent and routed
@@ -448,9 +446,47 @@ impl InlineLifecycle {
             tracing::info!("inline startup stale-table cleanup: none");
             return Ok(());
         }
+        // A table whose lease is still unexpired belongs to a LIVE Guard
+        // instance (a second process started against the same nft state, or a
+        // supervisor restart racing the old one). Removing it would tear the
+        // running activation's rules out from under it — split-brain (audit
+        // #32). Leave it; its own owner refreshes or expires it.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut skipped_live = 0usize;
+        let mut stale: Vec<String> = Vec::new();
+        for name in names {
+            let instance = name
+                .strip_prefix(ruleset::TABLE_PREFIX)
+                .unwrap_or(&name)
+                .to_owned();
+            let live = ruleset::lease_expiry(&instance)
+                .ok()
+                .flatten()
+                .is_some_and(|expiry| expiry > now);
+            if live {
+                skipped_live += 1;
+                tracing::warn!(
+                    table = %name,
+                    "inline startup stale-table cleanup: lease still unexpired; left for its owner"
+                );
+                continue;
+            }
+            stale.push(name);
+        }
+        if stale.is_empty() {
+            tracing::info!(
+                skipped_live,
+                "inline startup stale-table cleanup: only live leases present"
+            );
+            return Ok(());
+        }
+        let mut names = stale;
         let mut removed = 0usize;
         let mut first_error: Option<InlineError> = None;
-        for name in names {
+        for name in std::mem::take(&mut names) {
             let instance = name
                 .strip_prefix(ruleset::TABLE_PREFIX)
                 .unwrap_or(&name)
@@ -470,7 +506,11 @@ impl InlineLifecycle {
                 }
             }
         }
-        tracing::info!(removed, "inline startup stale-table cleanup done");
+        tracing::info!(
+            removed,
+            skipped_live,
+            "inline startup stale-table cleanup done"
+        );
         first_error.map_or(Ok(()), Err)
     }
 

@@ -3469,3 +3469,35 @@ async fn a_backlog_survives_repeated_session_breaks_without_a_stall() {
     assert_eq!(flows, 600, "no backlog event may be skipped by a resync");
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn an_implausible_loss_range_never_pins_the_cursor() {
+    // A producer bug that names u64::MAX in a loss must be ignored, not
+    // committed: the cursor would never move again (audit #44).
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let mut writer = make_writer(&traffic, ack.clone(), "epoch", 0);
+    let proof = proto::Event {
+        event_id: "absurd".into(),
+        service_id: "svc".into(),
+        flow_id: String::new(),
+        capture_sequence: u64::MAX,
+        spool_epoch_id: "epoch".into(),
+        payload: Some(Payload::Loss(proto::EventLoss {
+            count: 2,
+            reason: "spool_hole".into(),
+            first_sequence: u64::MAX - 1,
+            last_sequence: u64::MAX,
+            spool_epoch_id: "epoch".into(),
+        })),
+        ..Default::default()
+    };
+    writer.apply(batch("epoch", vec![proof])).await.unwrap();
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        None,
+        "the cursor did not jump to infinity"
+    );
+    assert_eq!(writer.counters.gaps, 1, "the implausible proof is counted");
+    std::fs::remove_dir_all(path).ok();
+}

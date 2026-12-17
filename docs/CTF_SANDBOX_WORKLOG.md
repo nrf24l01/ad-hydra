@@ -44,7 +44,7 @@ CI file.
 
 ## 2. Scope, user amendments, architecture boundaries
 
-- Product authority remains [`SPEC.md`](../SPEC.md); delivery order [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md);
+- Product authority remains [`SPEC.md`](../SPEC.md); delivery order [`IMPLEMENTATION_PLAN.md` — the implementation plan (deleted, 06ca67d);
   interface drafts under `contracts/`. [`AGENTS.md`](../AGENTS.md) and
   [`REPOSITORY_STRUCTURE.md`](../REPOSITORY_STRUCTURE.md) are binding and were not modified.
 - Authorized A/D CTF use only. All traffic work is against the explicit team1 allowlist; no arbitrary-host

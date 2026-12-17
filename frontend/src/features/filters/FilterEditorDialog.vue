@@ -38,7 +38,7 @@ export interface FilterRecord extends Omit<FilterInput, 'expected_revision'> {
   hit_count: number
 }
 interface ServiceOption { id: string; name: string; transport: string; protocol_id: string; backend?: { kind: 'guard'; inspection_mode?: string } }
-const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; filter?: FilterRecord; initialServiceId?: string; initialFlowIds?: string[]; initialPattern?: string; sidebarServiceId?: string }>()
+const props = defineProps<{ open: boolean; busy: boolean; error: string; services: ServiceOption[]; filter?: FilterRecord; initialServiceId?: string; initialFlowIds?: string[]; initialPattern?: string; sidebarServiceId?: string; liveEvents?: boolean }>()
 const emit = defineEmits<{ 'update:open': [value: boolean]; save: [value: Omit<FilterInput, 'expected_revision'>, draft?: Draft] }>()
 const isOpen = computed({ get: () => props.open, set: value => { if (!props.busy) emit('update:open', value) } })
 const hasSelectedStreams = computed(() => Boolean(props.initialFlowIds?.length))
@@ -434,7 +434,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         <p v-if="ruleError || error" role="alert" class="text-sm text-destructive">{{ ruleError || error }}</p>
         <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || loadingSource || !!sourceError || !form.service_id || !expressionEditable">{{ busy ? 'Saving…' : 'Save filter' }}</Button></DialogFooter>
       </form>
-      <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :service-name="selectedServices.find(s => s.id === form.service_id)?.name" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" :python="isPythonRule" @closed="schedulePreview" />
+      <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :live-events="liveEvents !== false" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :service-name="selectedServices.find(s => s.id === form.service_id)?.name" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" :python="isPythonRule" @closed="schedulePreview" />
       </div>
     </DialogContent>
   </Dialog>

@@ -78,6 +78,10 @@ jobs:
             --target x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler musl-tools zstd bubblewrap libseccomp2 apparmor apparmor-profiles qemu-user
+          # buf (contract lint/breaking) — pinned release, expanded in place.
+          curl -fsSL -o /usr/local/bin/buf \
+            "https://github.com/bufbuild/buf/releases/latest/download/buf-linux-x86_64"
+          chmod +x /usr/local/bin/buf
           # The kernel object's static checks read disassembly; they are written
           # against LLVM 23 (same major as the pinned bpf-linker), not the
           # distribution default.

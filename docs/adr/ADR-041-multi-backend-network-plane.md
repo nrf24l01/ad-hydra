@@ -393,7 +393,7 @@ not build, run or verify anything.
 - [`SPEC.md`](../../SPEC.md) — product truth, as amended 2026-12-01.
 - [`AGENTS.md`](../../AGENTS.md) — persistent engineering rules, as amended.
 - [`REPOSITORY_STRUCTURE.md`](../../REPOSITORY_STRUCTURE.md) — tree and dependency contract.
-- [`IMPLEMENTATION_PLAN.md`](../../IMPLEMENTATION_PLAN.md) — ordered milestones.
+- [`IMPLEMENTATION_PLAN.md` — the implementation plan (deleted, 06ca67d) — ordered milestones.
 - [`DECISIONS.md`](../../DECISIONS.md) — 041 index entry; 040 for the generated-protobuf location.
 - [`docs/multi-backend-progress.md`](../multi-backend-progress.md) — honest status and gates.
 - [`docs/HANDOFF.md`](../HANDOFF.md) and [`docs/CTF_SANDBOX_WORKLOG.md`](../CTF_SANDBOX_WORKLOG.md) —

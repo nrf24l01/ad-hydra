@@ -40,7 +40,10 @@ fn victims_cap(tx: &Transaction<'_>, limit: i64) -> anyhow::Result<usize> {
 /// payload bytes (arrival order, both directions combined, overlap once).
 pub(super) const FLAG_HEAD_TAIL_BYTES: i64 = 512 * 1024;
 /// Bounded candidate window for the message step (arrival order).
-const MESSAGE_CANDIDATE_WINDOW: usize = 512;
+/// The oldest-messages candidate window. It must cover the scaled victim cap
+/// (a tiny window could sit entirely inside protected flows while evictable
+/// rows queue behind them, stalling the budget).
+const MESSAGE_CANDIDATE_WINDOW: usize = 4096;
 /// Bounded number of flagged flows classified per pass.
 const FLAG_FLOWS_PER_PASS: usize = 32;
 

@@ -17,7 +17,11 @@ use tokio::{
 };
 
 /// Delay before a failed slot may spawn a fresh worker.
-pub const RESTART_DELAY: Duration = Duration::from_secs(2);
+/// The restart gate after a worker was killed BY US (timeout) is short: the
+/// kill was deliberate, not a crash, and a fresh spawn should start at once
+/// so the packet path does not spend its budget on back-to-back timeouts
+/// (audit #33). A crashed worker keeps the longer gate.
+pub const RESTART_DELAY: Duration = Duration::from_millis(50);
 
 /// Maximum fresh worker spawns per [`SPAWN_WINDOW`], charged on every
 /// spawn attempt regardless of outcome, so a broken sandbox or a failing
@@ -207,8 +211,17 @@ impl Worker {
                 "ALL",
                 "--die-with-parent",
                 "--new-session",
+                // A private root instead of a read-only host root: the whole
+                // filesystem was visible before (audit #25), which leaked far
+                // more than the interpreter needs. The tmpfs root comes FIRST,
+                // then only the trees the runtime requires are bound on top.
+                "--tmpfs",
+                "/",
+                "--dev",
+                "/dev",
+                "--dir",
+                "/usr/bin",
             ])
-            .args(["--dev", "/dev", "--dir", "/usr/bin"])
             .args(["--ro-bind", "/usr/lib", "/usr/lib"])
             .args(["--ro-bind-try", "/usr/lib64", "/usr/lib64"])
             .args(["--ro-bind-try", "/lib", "/lib"])
@@ -219,11 +232,14 @@ impl Worker {
         match options.runtime {
             Runtime::Python => {
                 command.args([
+                    // The symlink /usr/bin/python3 -> python3.14 resolves
+                    // inside the sandbox, so the real binary is bound too.
                     "--ro-bind",
                     "/usr/bin/python3",
                     "/usr/bin/python3",
-                    "--remount-ro",
-                    "/",
+                    "--ro-bind-try",
+                    "/usr/bin/python3.14",
+                    "/usr/bin/python3.14",
                     "--chdir",
                     "/",
                     "--",
@@ -352,18 +368,25 @@ impl CheckerSupervisor {
         request: &Request,
     ) -> Result<Decision, SupervisorError> {
         let mut slot = self.slot.try_lock().map_err(|_| SupervisorError::Busy)?;
-        slot.process.take();
         let mut budget = self.budget.lock().await;
-        if !budget.try_charge() {
-            return Err(SupervisorError::SpawnBudgetExhausted);
-        }
-        let mut worker = Worker::start(options).map_err(|_| SupervisorError::SpawnFailed)?;
+        // take_or_spawn reuses a live worker when there is one; a healthy
+        // validation returns it to the slot, so repeated validations do not
+        // burn a spawn per call (audit #34).
+        let mut worker = slot.take_or_spawn(options, &mut budget).await?;
         let outcome = tokio::time::timeout(
             Duration::from_secs(1),
             decide_categorized(&mut worker, request),
         )
         .await;
         match outcome {
+            // NoMatch = a healthy raw-check worker; Match = a healthy
+            // validation ("validate" always answers Match). Both prove the
+            // worker is alive: return it to the slot, or every validation
+            // would burn a fresh spawn (audit #34).
+            Ok(Ok(decision @ (Decision::NoMatch | Decision::Match))) => {
+                slot.restore(worker);
+                Ok(decision)
+            }
             Ok(Ok(decision)) => Ok(decision),
             Ok(Err(SupervisorError::WorkerExited)) => {
                 budget.note_killed();
