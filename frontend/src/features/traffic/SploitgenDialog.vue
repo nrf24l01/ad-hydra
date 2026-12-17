@@ -22,7 +22,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { addToFarm, farmRuns, finished, generateExploit, runAgainstAllTeams, type FarmRun } from './exploitApi'
+import { ApiError } from '@/shared/api/client'
+import { Latest, addFarmService, addToFarm, farmRuns, farmServiceOf, finished, generateExploit, runAgainstAllTeams, type FarmRun } from './exploitApi'
 
 const props = defineProps<{ open: boolean; flowId: string }>()
 const emit = defineEmits<{ close: []; saved: [value: { exploit_id: string; version: string }] }>()
@@ -61,7 +62,8 @@ const loading = ref(false)
 const saving = ref(false)
 const saved = ref('')
 const copied = ref('')
-const rawOpen = ref(false)
+/** One per regeneration: only the newest answer is applied. */
+const latest = new Latest()
 
 /** The editor differs from what was generated. */
 const edited = computed(() => view.value !== null && text.value !== view.value.script)
@@ -73,6 +75,7 @@ watch([tab, seed, shuffle, edits, () => props.open, () => props.flowId], regener
 
 async function regenerate() {
   if (!props.open || !props.flowId) return
+  const isCurrent = latest.begin()
   loading.value = true
   error.value = ''
   try {
@@ -82,13 +85,22 @@ async function regenerate() {
       shuffle: shuffle.value,
     }
     if (seed.value.trim() && Number.isSafeInteger(Number(seed.value))) request.seed = Number(seed.value)
-    view.value = await generateExploit(props.flowId, request)
-    text.value = view.value.script
+    const next = await generateExploit(props.flowId, request)
+    // A newer choice was made while this answer was on its way: drop it.
+    if (!isCurrent()) return
+    view.value = next
+    text.value = next.script
+    // The exploit is no longer the one saved in Farm.
+    if (savedId.value) {
+      savedId.value = ''
+      savedRevision.value = 0
+      saved.value = ''
+    }
     if (!name.value) name.value = suggestedName()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'The exploit could not be generated.'
+    if (isCurrent()) error.value = cause instanceof Error ? cause.message : 'The exploit could not be generated.'
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -187,20 +199,29 @@ async function addFarm(silent = false): Promise<{ exploit_id: string } | undefin
   saving.value = true
   error.value = ''
   try {
-    const request: { backend: Backend; edits: Edit[]; shuffle: boolean; name: string; seed?: number } = {
+    const request: { backend: Backend; edits: Edit[]; shuffle: boolean; name: string; seed?: number; revision?: number } = {
       backend: tab.value,
       edits: edits.value,
       shuffle: shuffle.value,
       name: name.value.trim(),
     }
+    // Saved before and changed since: a new version of the same exploit.
+    if (savedRevision.value) request.revision = savedRevision.value
     if (seed.value.trim() && Number.isSafeInteger(Number(seed.value))) request.seed = Number(seed.value)
     const result = await addToFarm(props.flowId, request)
+    serviceMissing.value = ''
     savedId.value = result.exploit_id
-    if (!silent) saved.value = `Saved to Farm as ${result.exploit_id}.`
+    savedRevision.value = result.revision
+    if (!silent) saved.value = `Saved to Farm as ${result.exploit_id}, version ${result.version}.`
     emit('saved', result)
     return result
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'The exploit could not be saved to Farm.'
+    if (cause instanceof ApiError && cause.code === 'exploitgen_service_not_in_farm') {
+      serviceMissing.value = cause.message
+      error.value = ''
+    } else {
+      error.value = cause instanceof Error ? cause.message : 'The exploit could not be saved to Farm.'
+    }
     return undefined
   } finally {
     saving.value = false
@@ -242,7 +263,7 @@ async function testAll() {
     const exploitId = savedId.value || (await addFarm(true))?.exploit_id
     if (!exploitId) return
     teams = await loadTeams()
-    await runAgainstAllTeams(exploitId, 1)
+    await runAgainstAllTeams(exploitId, savedRevision.value)
     await waitForRuns(exploitId)
   } catch (cause) {
     testError.value = cause instanceof Error ? cause.message : 'The test could not be run.'
@@ -253,6 +274,10 @@ async function testAll() {
 }
 
 const savedId = ref('')
+/** Farm's revision of the saved exploit; a run and a new version need it. */
+const savedRevision = ref(0)
+/** Set when the stream's service is not in Farm: offers to add it. */
+const serviceMissing = ref('')
 
 async function loadTeams(): Promise<{ id: string; name: string; host: string }[]> {
   const page = (await api<{ items: { id: string; name?: string; host?: string; enabled?: boolean }[] }>('/farm/teams?limit=100')) as { items: { id: string; name?: string; host?: string; enabled?: boolean }[] }
@@ -309,10 +334,30 @@ function firstError(run: FarmRun): string {
 
 onBeforeUnmount(stopPolling)
 
+/** Put the stream's service into Farm's catalog, then save the exploit. */
+async function addServiceAndFarm() {
+  if (saving.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    addFarmService(await farmServiceOf(props.flowId))
+    serviceMissing.value = ''
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'The service could not be added to Farm.'
+  } finally {
+    saving.value = false
+  }
+  await addFarm()
+}
+
 function close() {
+  // An answer still on its way must not refill a closed window.
+  latest.begin()
   copied.value = ''
   saved.value = ''
   savedId.value = ''
+  savedRevision.value = 0
+  serviceMissing.value = ''
   stopPolling()
   emit('close')
 }
@@ -497,6 +542,11 @@ function close() {
           </table>
         </template>
       </section>
+
+      <p v-if="serviceMissing" role="alert" class="flex flex-wrap items-center gap-2 text-sm text-destructive" data-testid="sploitgen-service-missing">
+        <span>{{ serviceMissing }}</span>
+        <Button variant="outline" size="sm" :disabled="saving" data-testid="sploitgen-add-service" @click="addServiceAndFarm">Add service to Farm</Button>
+      </p>
 
       <p v-if="saved" role="status" class="text-sm text-muted-foreground" data-testid="sploitgen-saved">{{ saved }}</p>
       <p v-if="copied" role="status" class="text-xs text-muted-foreground">{{ copied }}</p>

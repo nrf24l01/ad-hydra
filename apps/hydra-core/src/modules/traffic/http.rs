@@ -250,6 +250,10 @@ pub(super) enum ExploitError {
     NoFlagPattern,
     /// Farm is not running, so the exploit cannot be saved.
     NoFarm,
+    /// An exploit with this name is already in Farm.
+    NameTaken(String),
+    /// The stream's service is not in Farm's catalog.
+    NoServiceInFarm(String, u16),
     Invalid(String),
     Refused(super::exploit::Error),
 }
@@ -282,6 +286,18 @@ impl IntoResponse for ExploitError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "exploitgen_no_flag_pattern",
                 "No flag pattern is configured, so the script could not recognise a flag. Set a flag pattern in Settings first.".into(),
+            ),
+            Self::NameTaken(name) => (
+                StatusCode::CONFLICT,
+                "exploitgen_name_taken",
+                format!("An exploit named {name} is already in Farm. Choose another name."),
+            ),
+            Self::NoServiceInFarm(service, port) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "exploitgen_service_not_in_farm",
+                format!(
+                    "Service {service} (port {port}) is not in Farm. Add the service on the Farm page, then try again."
+                ),
             ),
             Self::NoFarm => (
                 StatusCode::SERVICE_UNAVAILABLE,

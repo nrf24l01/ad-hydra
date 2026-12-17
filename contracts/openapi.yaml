@@ -3071,6 +3071,14 @@ components:
           name:
             type: string
             description: The exploit's name in Farm; 1 to 64 letters, digits, `-` or `_`.
+          revision:
+            type:
+            - integer
+            - 'null'
+            format: int64
+            description: |-
+              To save a new version of an exploit already in Farm: the revision Farm
+              reported when it was saved. Without it a taken name is refused.
       description: 'What "Add to Farm" saves: the chosen tab as a Farm exploit.'
     ExploitFarmView:
       type: object
@@ -3078,6 +3086,7 @@ components:
       required:
       - exploit_id
       - version
+      - revision
       - backend
       - packages
       properties:
@@ -3089,6 +3098,10 @@ components:
           type: array
           items:
             type: string
+        revision:
+          type: integer
+          format: int64
+          description: Farm's revision of the exploit after saving; a run or a new version needs it.
         version:
           type: string
     ExploitInput:
