@@ -32,13 +32,9 @@ async fn setup() -> (crate::modules::traffic::Traffic, std::path::PathBuf) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let traffic = crate::modules::traffic::Traffic::open(AuthState::new(
-        db,
-        crypto,
-        "https://hydra.test".into(),
-    ))
-    .await
-    .unwrap();
+    let traffic = crate::modules::traffic::Traffic::open(AuthState::new(db, crypto))
+        .await
+        .unwrap();
     (traffic, path)
 }
 

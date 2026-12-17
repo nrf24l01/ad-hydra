@@ -43,9 +43,6 @@ pub enum Error {
     /// The destination is still referenced by these policies (delete, or a routing/disable edit).
     DestinationInUse(Vec<String>),
     Auth(crate::modules::auth::AuthFailure),
-    /// A state-changing request carried an `Origin` header that does not match the configured
-    /// origin (defense-in-depth CSRF check, same policy as the other mutating modules).
-    Forbidden,
     Internal(anyhow::Error),
 }
 

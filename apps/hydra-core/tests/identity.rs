@@ -14,10 +14,7 @@ async fn setup() -> (AuthState, std::path::PathBuf) {
         .unwrap();
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    (
-        AuthState::new(db, crypto, "https://hydra.test".into()),
-        path,
-    )
+    (AuthState::new(db, crypto), path)
 }
 #[tokio::test]
 async fn rotation_reuse_revokes_access_and_absolute_deadline() {
@@ -201,7 +198,7 @@ async fn equal_accounts_manage_each_other_and_no_public_registration() {
     std::fs::remove_dir_all(path).unwrap();
 }
 #[tokio::test]
-async fn cookies_and_origin_csrf_are_enforced() {
+async fn cookies_and_csrf_are_enforced() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -218,22 +215,10 @@ async fn cookies_and_origin_csrf_are_enforced() {
     .unwrap();
     let app = hydra_core::modules::auth::router(state.clone());
     let login = r#"{"username":"alice","password":"correct horse battery"}"#;
-    let denied = app
-        .clone()
-        .oneshot(
-            Request::post("/api/v1/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(login))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     let response = app
         .clone()
         .oneshot(
             Request::post("/api/v1/auth/login")
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(login))
                 .unwrap(),
@@ -247,7 +232,7 @@ async fn cookies_and_origin_csrf_are_enforced() {
         .iter()
         .map(|h| h.to_str().unwrap().to_owned())
         .collect();
-    assert!(cookies[0].contains("HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth"));
+    assert!(cookies[0].contains("HttpOnly; SameSite=Strict; Path=/api/v1/auth"));
     assert!(cookies[1].contains("Path=/;"));
     let json: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
@@ -257,11 +242,11 @@ async fn cookies_and_origin_csrf_are_enforced() {
         .map(|s| s.split(';').next().unwrap())
         .collect::<Vec<_>>()
         .join("; ");
+    // Refresh without the CSRF pair is refused; cookie and header together pass.
     let denied = app
         .clone()
         .oneshot(
             Request::post("/api/v1/auth/refresh")
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -272,7 +257,6 @@ async fn cookies_and_origin_csrf_are_enforced() {
     let ok = app
         .oneshot(
             Request::post("/api/v1/auth/refresh")
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(header::COOKIE, &cookie)
                 .header("x-csrf-token", csrf)
                 .body(Body::empty())
@@ -471,7 +455,6 @@ async fn logout_clears_cookie_paths_used_by_login() {
     let response = hydra_core::modules::auth::router(state.clone())
         .oneshot(
             Request::post("/api/v1/auth/logout")
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", tokens.response.access_token),
@@ -536,7 +519,6 @@ async fn http2_split_cookie_headers_support_refresh() {
         .unwrap();
     let app = hydra_core::modules::auth::router(state.clone());
     let request = Request::post("/api/v1/auth/refresh")
-        .header(header::ORIGIN, "https://hydra.test")
         .header(
             header::COOKIE,
             format!("hydra_csrf={}", tokens.response.csrf_token),
@@ -697,7 +679,6 @@ async fn authenticated_creation_preserves_actor_and_full_rights() {
                     header::AUTHORIZATION,
                     format!("Bearer {}", tokens.response.access_token),
                 )
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"username":"new-member","password":"new-member-password"}"#,
@@ -750,7 +731,6 @@ async fn authenticated_creation_preserves_actor_and_full_rights() {
                     header::AUTHORIZATION,
                     format!("Bearer {}", new_tokens.response.access_token),
                 )
-                .header(header::ORIGIN, "https://hydra.test")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"username":"third","password":"third-safe-password"}"#,
@@ -765,7 +745,7 @@ async fn authenticated_creation_preserves_actor_and_full_rights() {
 }
 
 #[tokio::test]
-async fn creation_requires_auth_origin_valid_fields_and_bounded_body() {
+async fn creation_requires_auth_valid_fields_and_bounded_body() {
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
@@ -777,63 +757,44 @@ async fn creation_requires_auth_origin_valid_fields_and_bounded_body() {
     let app = hydra_core::modules::auth::router(state.clone());
     let valid = serde_json::json!({"username":"new", "password":"new-safe-password"});
     let cases = [
-        (
-            false,
-            Some("https://hydra.test"),
-            valid.clone(),
-            StatusCode::UNAUTHORIZED,
-        ),
-        (true, None, valid.clone(), StatusCode::UNAUTHORIZED),
+        (false, valid.clone(), StatusCode::UNAUTHORIZED),
         (
             true,
-            Some("https://evil.test"),
-            valid,
-            StatusCode::UNAUTHORIZED,
-        ),
-        (
-            true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"alice","password":"duplicate-safe-password"}),
             StatusCode::CONFLICT,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"","password":"new-safe-password"}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"bad/name","password":"new-safe-password"}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"new","password":"short"}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"new","password":"x".repeat(1025)}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"new","password":"new-safe-password","actor":"forged"}),
             StatusCode::BAD_REQUEST,
         ),
         (
             true,
-            Some("https://hydra.test"),
             serde_json::json!({"username":"new","password":"x".repeat(20000)}),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
     ];
-    for (authenticated, origin, body, expected) in cases {
+    for (authenticated, body, expected) in cases {
         let mut request =
             Request::post("/api/v1/users").header(header::CONTENT_TYPE, "application/json");
         if authenticated {
@@ -841,9 +802,6 @@ async fn creation_requires_auth_origin_valid_fields_and_bounded_body() {
                 header::AUTHORIZATION,
                 format!("Bearer {}", tokens.response.access_token),
             );
-        }
-        if let Some(origin) = origin {
-            request = request.header(header::ORIGIN, origin);
         }
         let response = app
             .clone()
@@ -991,7 +949,6 @@ async fn login_storage_failure_is_503_and_is_not_a_failed_login_audit_row() {
     let app = hydra_core::modules::auth::router(state.clone());
     let login = |password: &str| {
         Request::post("/api/v1/auth/login")
-            .header(header::ORIGIN, "https://hydra.test")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(format!(
                 r#"{{"username":"alice","password":"{password}"}}"#

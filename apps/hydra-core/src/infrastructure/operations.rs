@@ -336,7 +336,6 @@ mod tests {
         let auth = AuthState::new(
             Database::open(directory.join("db")).await.unwrap(),
             Crypto::load(&directory.join("key")).unwrap(),
-            "https://localhost".into(),
         );
         let flags = flags::Flags::open(
             auth,

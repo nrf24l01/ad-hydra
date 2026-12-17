@@ -26,7 +26,7 @@ async fn fixture() -> (Mirroring, std::path::PathBuf, Actor) {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let mirroring = Mirroring::open(
         auth,
         hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
@@ -1109,7 +1109,7 @@ async fn destination_rename_preserves_credential() {
         }
         let db = Database::open(path.join("db")).await.unwrap();
         let crypto = Crypto::load(&path.join("key")).unwrap();
-        let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+        let auth = AuthState::new(db, crypto);
         let m = Mirroring::open(auth, allowlist_with_lab()).await.unwrap();
         (m, path, Actor::user("alice".into()))
     };
@@ -1180,7 +1180,7 @@ async fn snapshot_rechecks_the_allowlist() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
     let with_lab = Mirroring::open(auth.clone(), allowlist_with_lab())
         .await
@@ -1281,7 +1281,7 @@ async fn existing_mirroring_install_gains_the_global_revision() {
     .await
     .unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     // Opening runs 0034 on the existing database.
     let m = Mirroring::open(
         auth,
@@ -1465,7 +1465,7 @@ async fn narrowed_allowlist_clears_the_collector_policy() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
 
     // Allowlist A approves collector "lab". Create an ENABLED raw collector policy A + a valid
@@ -1605,7 +1605,7 @@ async fn revoke_and_disable_survive_a_narrowed_allowlist() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
     let with_lab = Mirroring::open(auth.clone(), allowlist_with_lab())
         .await
@@ -1693,7 +1693,7 @@ async fn enable_or_approve_unauthorized_collector_is_a_hard_error() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
     let m = Mirroring::open(
         auth,
@@ -1783,7 +1783,7 @@ async fn existing_install_seeds_from_legacy_max_desired() {
     .await
     .unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let m = Mirroring::open(
         auth,
         hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
@@ -1839,7 +1839,7 @@ async fn suspended_policy_reports_no_applied_revision() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
 
     let with_lab = Mirroring::open(auth.clone(), allowlist_with_lab())
@@ -2044,7 +2044,7 @@ async fn approve_on_enabled_deauthorized_collector_is_a_hard_error() {
     }
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+    let auth = AuthState::new(db, crypto);
     let actor = Actor::user("alice".into());
 
     let with_lab = Mirroring::open(auth.clone(), allowlist_with_lab())

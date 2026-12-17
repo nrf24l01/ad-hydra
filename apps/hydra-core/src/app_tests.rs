@@ -31,7 +31,6 @@ async fn farm_mode_opens_an_existing_full_database() {
     let auth = crate::modules::auth::AuthState::new(
         db,
         crate::infrastructure::crypto::Crypto::load(&dir.join("key")).unwrap(),
-        "https://hydra.test".into(),
     );
     // Full-mode state: the flag tables and traffic tables, opened in the order
     // full mode uses (Flags applies 0018 before Traffic creates its triggers).

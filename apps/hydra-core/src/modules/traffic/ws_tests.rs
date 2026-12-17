@@ -2,7 +2,7 @@
 //!
 //! These tests drive the real axum router over a real TCP socket with a real
 //! `tokio-tungstenite` client (dev-dependency added alongside the `ws` feature).
-//! Only public behaviour is asserted: upgrade/origin rules, close codes, frame
+//! Only public behaviour is asserted: upgrade rules, close codes, frame
 //! shape and `request_id` echoing. No private per-connection state is touched.
 use super::*;
 use crate::{
@@ -23,7 +23,6 @@ use tokio_tungstenite::{
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-const ORIGIN: &str = "https://hydra.test";
 const PROTOCOL: &str = "hydra.traffic.v1";
 
 async fn setup() -> (Traffic, AuthState, std::path::PathBuf) {
@@ -33,7 +32,7 @@ async fn setup() -> (Traffic, AuthState, std::path::PathBuf) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, ORIGIN.into());
+    let auth = AuthState::new(db, crypto);
     let traffic = Traffic::open(auth.clone()).await.unwrap();
     (traffic, auth, path)
 }
@@ -86,11 +85,8 @@ async fn spawn(t: Traffic) -> (String, tokio::task::JoinHandle<()>) {
     (format!("ws://{addr}/api/v1/traffic/events/socket"), handle)
 }
 
-async fn connect(url: &str, origin: &str) -> Result<(Ws, Value), tungstenite::Error> {
+async fn connect(url: &str) -> Result<(Ws, Value), tungstenite::Error> {
     let mut request = url.into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("origin", HeaderValue::from_str(origin).unwrap());
     request
         .headers_mut()
         .insert("sec-websocket-protocol", HeaderValue::from_static(PROTOCOL));
@@ -100,7 +96,7 @@ async fn connect(url: &str, origin: &str) -> Result<(Ws, Value), tungstenite::Er
 }
 
 async fn connect_ok(url: &str) -> Ws {
-    connect(url, ORIGIN).await.expect("upgrade accepted").0
+    connect(url).await.expect("upgrade accepted").0
 }
 
 async fn next(ws: &mut Ws, within: Duration) -> Option<Message> {
@@ -205,22 +201,6 @@ fn message(event_id: &str, flow: &str, service: &str) -> proto::Event {
 }
 
 #[tokio::test]
-async fn origin_mismatch_is_rejected_before_upgrade() {
-    let (t, _auth, path) = setup().await;
-    let (url, server) = spawn(t.clone()).await;
-    let error = connect(&url, "https://evil.test")
-        .await
-        .expect_err("must fail");
-    match error {
-        tungstenite::Error::Http(response) => assert_eq!(response.status().as_u16(), 403),
-        other => panic!("expected HTTP 403, got {other:?}"),
-    }
-    server.abort();
-    drop(t);
-    std::fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
 async fn missing_auth_frame_closes_with_4401_within_deadline() {
     let (t, _auth, path) = setup().await;
     let (url, server) = spawn(t.clone()).await;
@@ -238,9 +218,6 @@ async fn valid_auth_negotiates_subprotocol_and_reports_ready() {
     let (url, server) = spawn(t.clone()).await;
 
     let mut request = url.as_str().into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("origin", HeaderValue::from_static(ORIGIN));
     request
         .headers_mut()
         .insert("sec-websocket-protocol", HeaderValue::from_static(PROTOCOL));
@@ -377,7 +354,7 @@ async fn two_sockets_per_actor_and_permit_released_on_close() {
     auth_frame(&mut second, &tokens.response.access_token).await;
 
     // Third socket is refused while both permits are held: HTTP rejection or 4429.
-    match connect(&url, ORIGIN).await {
+    match connect(&url).await {
         Err(tungstenite::Error::Http(response)) => {
             assert!(matches!(response.status().as_u16(), 403 | 429 | 503));
         }
@@ -398,7 +375,7 @@ async fn two_sockets_per_actor_and_permit_released_on_close() {
     // Bounded wait for the server to release the permits, then a new socket succeeds.
     let mut recovered = None;
     for _ in 0..20 {
-        match connect(&url, ORIGIN).await {
+        match connect(&url).await {
             Ok((mut ws, _)) => {
                 send(
                     &mut ws,

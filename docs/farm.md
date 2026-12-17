@@ -44,7 +44,7 @@ Core can start in **Farm-only mode**. It then serves Farm, the flag queue, flag 
 
 ```bash
 hydra-core --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem \
-  serve --mode farm --listen 127.0.0.1:8080 --origin https://localhost:8080 \
+  serve --mode farm --listen 127.0.0.1:14488 \
   --operations /etc/hydra/core-settings/operations.json
 ```
 

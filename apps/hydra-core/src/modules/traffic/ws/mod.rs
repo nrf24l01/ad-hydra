@@ -27,7 +27,7 @@ use axum::{
         State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use frames::{MAX_INBOUND, PROTOCOL};
@@ -46,16 +46,13 @@ const HEARTBEAT: Duration = Duration::from_secs(20);
 const COUNTERS_EVERY: Duration = Duration::from_secs(2);
 const POLL_EVERY: Duration = Duration::from_secs(1);
 
-/// Upgrade entry point. Origin and subprotocol are checked before upgrading;
-/// the socket itself is never awaited inside the request future.
+/// Upgrade entry point. The subprotocol is checked before upgrading; the
+/// socket itself is never awaited inside the request future.
 pub async fn socket(
     State(t): State<Traffic>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(t.auth.origin.as_str()) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let subprotocol = headers
         .get("sec-websocket-protocol")
         .and_then(|v| v.to_str().ok())

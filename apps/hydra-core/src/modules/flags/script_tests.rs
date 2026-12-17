@@ -49,11 +49,7 @@ async fn fixture(body: &[u8]) -> Fixture {
         system_python: "/usr/bin/python3".into(),
         work_dir: directory.join("runtime"),
     };
-    let auth = AuthState::new(
-        db,
-        Crypto::load(&directory.join("key")).unwrap(),
-        "https://localhost".into(),
-    );
+    let auth = AuthState::new(db, Crypto::load(&directory.join("key")).unwrap());
     let flags = Flags::open(
         auth,
         Settings {
@@ -321,7 +317,6 @@ async fn configure_submitter_does_not_override_a_configured_system_pattern() {
     let auth = AuthState::new(
         db,
         crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap(),
-        "https://localhost".into(),
     );
     let orphan = Flags::open(
         auth,

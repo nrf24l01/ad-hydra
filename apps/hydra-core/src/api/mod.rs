@@ -394,7 +394,6 @@ mod tests {
         let auth = AuthState::new(
             db,
             crate::infrastructure::crypto::Crypto::load(&dir.join("key")).unwrap(),
-            "https://hydra.test".into(),
         );
         let settings = crate::modules::settings::SettingsView::from_settings(
             &crate::infrastructure::operations::Settings::default(),

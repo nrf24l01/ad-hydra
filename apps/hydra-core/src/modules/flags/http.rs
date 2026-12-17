@@ -32,9 +32,7 @@ impl IntoResponse for Error {
     }
 }
 pub(super) async fn actor(f: &Flags, h: &HeaderMap, mutation: bool) -> Result<Actor, Error> {
-    if mutation && h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&f.auth.origin) {
-        return Err(Error(StatusCode::FORBIDDEN, "flags_request_failed", None));
-    }
+    let _ = mutation;
     let token = h
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

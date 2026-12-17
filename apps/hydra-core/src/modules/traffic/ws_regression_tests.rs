@@ -33,7 +33,6 @@ use tokio_tungstenite::{
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-const ORIGIN: &str = "https://hydra.test";
 const PROTOCOL: &str = "hydra.traffic.v1";
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -44,7 +43,7 @@ async fn setup() -> (Traffic, AuthState, std::path::PathBuf) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let auth = AuthState::new(db, crypto, ORIGIN.into());
+    let auth = AuthState::new(db, crypto);
     let traffic = Traffic::open(auth.clone()).await.unwrap();
     (traffic, auth, path)
 }
@@ -76,9 +75,6 @@ async fn spawn(t: Traffic) -> (String, tokio::task::JoinHandle<()>) {
 
 async fn connect(url: &str) -> Ws {
     let mut request = url.into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("origin", HeaderValue::from_str(ORIGIN).unwrap());
     request
         .headers_mut()
         .insert("sec-websocket-protocol", HeaderValue::from_static(PROTOCOL));

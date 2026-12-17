@@ -202,7 +202,6 @@ async fn source_epochs_are_selected_per_backend() {
     let traffic = crate::modules::traffic::Traffic::open(crate::modules::auth::AuthState::new(
         db.clone(),
         crypto,
-        "https://hydra.test".into(),
     ))
     .await
     .unwrap();
@@ -306,7 +305,6 @@ async fn a_steady_state_guard_status_advances_filter_hit_attribution() {
     let control = crate::modules::services::Control::open(crate::modules::auth::AuthState::new(
         db.clone(),
         crate::infrastructure::crypto::Crypto::load(&dir.join("key")).unwrap(),
-        "https://hydra.test".into(),
     ))
     .await
     .unwrap();
@@ -594,7 +592,7 @@ mod loop_tests {
     async fn harness() -> Harness {
         let (directory, db) = database().await;
         let crypto = crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap();
-        let auth = crate::modules::auth::AuthState::new(db, crypto, "https://hydra.test".into());
+        let auth = crate::modules::auth::AuthState::new(db, crypto);
         let control = crate::modules::services::Control::open(auth.clone())
             .await
             .unwrap();

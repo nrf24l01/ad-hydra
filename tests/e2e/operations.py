@@ -33,20 +33,20 @@ class Operations(unittest.TestCase):
         checker=http.server.ThreadingHTTPServer(('127.0.0.1',0),Checker)
         threading.Thread(target=checker.serve_forever,daemon=True).start()
         with tempfile.TemporaryDirectory(prefix='hydra-operations-') as directory:
-            tmp=pathlib.Path(directory);ap=port();origin='https://hydra.test';log=open(tmp/'log','w+')
+            tmp=pathlib.Path(directory);ap=port();log=open(tmp/'log','w+')
             cfg=tmp/'operations.json';cfg.write_text(json.dumps({'flag_pattern':'FLAG\\{[a-z0-9]{8}\\}','auto_submit_captured':False,'checker':{'kind':'http','address':f'127.0.0.1:{checker.server_port}','host':'localhost','path':'/submit','bearer':None}}));cfg.chmod(0o600)
             args=[str(BIN/'hydra-core'),'--database',str(tmp/'db'),'--key',str(tmp/'key')]
             subprocess.run(args+['create','user','operator','test-password-1234'],check=True,stdout=log,stderr=log,timeout=10)
             processes=[]
             def request(method,path,value=None,token=None,headers=None,raw=False):
-                h={'Origin':origin,**(headers or {})}
+                h={**(headers or {})}
                 if token:h['Authorization']='Bearer '+token
                 if value is not None:h['Content-Type']='application/octet-stream' if raw else 'application/json'
                 c=http.client.HTTPConnection('127.0.0.1',ap,timeout=5);c.request(method,'/api/v1'+path,value if raw else json.dumps(value) if value is not None else None,h);r=c.getresponse();body=r.read();status=r.status;c.close();return status,json.loads(body) if body else None
             def good(method,path,value=None,token=None,headers=None,raw=False):
                 status,body=request(method,path,value,token,headers,raw);self.assertIn(status,[200,201,202,204],(status,body));return body
             def start():
-                p=subprocess.Popen(args+['serve','--listen',f'127.0.0.1:{ap}','--origin',origin,'--operations',str(cfg)],stdout=log,stderr=log);processes.append(p)
+                p=subprocess.Popen(args+['serve','--listen',f'127.0.0.1:{ap}','--operations',str(cfg)],stdout=log,stderr=log);processes.append(p)
                 for _ in range(100):
                     try:
                         if request('GET','/farm/targets')[0]==401:return p

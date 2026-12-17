@@ -121,15 +121,7 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .flat_map(|value| value.split(';'))
         .find_map(|part| part.trim().strip_prefix(&prefix).map(str::to_owned))
 }
-fn origin(state: &AuthState, headers: &HeaderMap) -> Result<(), AuthError> {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(state.origin.as_str()) {
-        Ok(())
-    } else {
-        Err(AuthError::Unauthenticated)
-    }
-}
-fn csrf(state: &AuthState, headers: &HeaderMap) -> Result<(), AuthError> {
-    origin(state, headers)?;
+fn csrf(headers: &HeaderMap) -> Result<(), AuthError> {
     let value = cookie(headers, "hydra_csrf").ok_or(AuthError::Unauthenticated)?;
     if value.len() >= 32
         && headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) == Some(value.as_str())
@@ -149,7 +141,8 @@ fn token_response(tokens: Tokens) -> Result<Response, AuthError> {
     response.headers_mut().append(
         header::SET_COOKIE,
         format!(
-            "hydra_refresh={}; HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth; Max-Age={age}",
+            // HTTP only: no Secure flag, the rest of the cookie defense stays.
+            "hydra_refresh={}; HttpOnly; SameSite=Strict; Path=/api/v1/auth; Max-Age={age}",
             tokens.refresh
         )
         .parse()
@@ -160,7 +153,7 @@ fn token_response(tokens: Tokens) -> Result<Response, AuthError> {
 fn attach_csrf(mut response: Response, value: &str, age: i64) -> Result<Response, AuthError> {
     response.headers_mut().append(
         header::SET_COOKIE,
-        format!("hydra_csrf={value}; Secure; SameSite=Strict; Path=/; Max-Age={age}")
+        format!("hydra_csrf={value}; SameSite=Strict; Path=/; Max-Age={age}")
             .parse()
             .map_err(|_| AuthError::Unauthenticated)?,
     );
@@ -169,10 +162,9 @@ fn attach_csrf(mut response: Response, value: &str, age: i64) -> Result<Response
 #[utoipa::path(post,path="/api/v1/auth/login",request_body=LoginRequest,responses((status=200,body=TokenResponse),(status=401),(status=429)),tag="auth")]
 pub async fn login(
     State(state): State<AuthState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, AuthError> {
-    origin(&state, &headers)?;
     let tokens = state
         .login(body.username, body.password, request_id())
         .await?;
@@ -185,7 +177,7 @@ pub async fn refresh(
     State(state): State<AuthState>,
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
-    csrf(&state, &headers)?;
+    csrf(&headers)?;
     let tokens = state
         .refresh(
             cookie(&headers, "hydra_refresh").ok_or(AuthError::Unauthenticated)?,
@@ -201,7 +193,7 @@ pub async fn logout(
     State(state): State<AuthState>,
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
-    csrf(&state, &headers)?;
+    csrf(&headers)?;
     let token = cookie(&headers, "hydra_refresh").ok_or(AuthError::Unauthenticated)?;
     let access = headers
         .get(header::AUTHORIZATION)
@@ -219,7 +211,7 @@ pub async fn logout(
     for (name, path) in [("hydra_refresh", "/api/v1/auth"), ("hydra_csrf", "/")] {
         response.headers_mut().append(
             header::SET_COOKIE,
-            format!("{name}=; Secure; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0")
+            format!("{name}=; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0")
                 .parse()
                 .map_err(|_| AuthError::Unauthenticated)?,
         );
@@ -241,12 +233,9 @@ pub async fn list_users(
 pub async fn create_user(
     State(state): State<AuthState>,
     Authenticated(actor): Authenticated,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     input: Result<Json<users::CreateUser>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = origin(&state, &headers) {
-        return error.into_response();
-    }
     let input = match input {
         Ok(Json(input)) => input,
         Err(error) => {

@@ -35,7 +35,6 @@ class HostFarm(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hydra-farm-host-') as tmp:
             root = pathlib.Path(tmp)
             address = port()
-            origin = f'https://localhost:{address}'
             config = {'host_runtime': {'uv': uv, 'work_dir': str(root / 'work')},
                       'flag_pattern': 'TESTFLAG_[A-Z]{4}'}
             ops = root / 'ops.json'
@@ -45,10 +44,10 @@ class HostFarm(unittest.TestCase):
             subprocess.run(base + ['create', 'user', 'farm-test', 'long-farm-test-password'], check=True, capture_output=True, timeout=10)
             token = None
             log = open(root / 'process.log', 'w+')
-            core = subprocess.Popen(base + ['serve', '--listen', f'127.0.0.1:{address}', '--origin', origin, '--operations', str(ops)], stdout=log, stderr=log)
+            core = subprocess.Popen(base + ['serve', '--listen', f'127.0.0.1:{address}', '--operations', str(ops)], stdout=log, stderr=log)
 
             def api(method, path, value=None, raw=False):
-                headers = {'Origin': origin, 'Idempotency-Key': os.urandom(16).hex()}
+                headers = {'Idempotency-Key': os.urandom(16).hex()}
                 if token:
                     headers['Authorization'] = 'Bearer ' + token
                 if value is not None:

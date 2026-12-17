@@ -7,11 +7,7 @@ async fn fixture() -> (Flags, std::path::PathBuf) {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(dir.join("db")).await.unwrap();
     db.run(|db|{db.execute_batch("INSERT INTO farm_targets VALUES('allowed','allowed','127.0.0.1',80,'tcp',1,1,0,0,'user'),('disabled','disabled','127.0.0.1',80,'tcp',0,1,0,0,'user');")?;Ok(())}).await.unwrap();
-    let auth = AuthState::new(
-        db,
-        Crypto::load(&dir.join("key")).unwrap(),
-        "https://localhost".into(),
-    );
+    let auth = AuthState::new(db, Crypto::load(&dir.join("key")).unwrap());
     let flags = Flags::open(
         auth,
         Settings {
@@ -316,11 +312,7 @@ async fn migration_forgets_legacy_defensive_values_and_preserves_detection_metad
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(dir.join("db")).await.unwrap();
     db.run(|db|{db.execute_batch("INSERT INTO flags VALUES('old-own','digest-own','own_exposed','FLAG999',NULL,NULL,'proxy',0); INSERT INTO flag_events(event_id,flag_id,flow_id,service_id) VALUES('old-event','old-own','flow','docs'); INSERT INTO submissions(id,flag_id,next_attempt,created_at,initiated_by) VALUES('old-sub','old-own',0,0,'proxy');")?;Ok(())}).await.unwrap();
-    let auth = AuthState::new(
-        db,
-        Crypto::load(&dir.join("key")).unwrap(),
-        "https://localhost".into(),
-    );
+    let auth = AuthState::new(db, Crypto::load(&dir.join("key")).unwrap());
     let flags = Flags::open(
         auth,
         Settings {

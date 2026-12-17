@@ -36,8 +36,6 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "target" / os.environ.get("HYDRA_BUILD_PROFILE", "debug")
-
-ORIGIN = "https://hydra.test"
 USER = "guard-pair"
 PASSWORD = "test-password-12345"
 
@@ -115,14 +113,14 @@ class GuardPair(unittest.TestCase):
         self.procs.append(subprocess.Popen(
             [str(BIN / "hydra-core"), "--guard-socket", str(self.tmp / "guard.sock"),
              "--database", str(self.database), "--key", str(self.tmp / "jwt.pem"),
-             "serve", "--listen", f"127.0.0.1:{self.http_port}", "--origin", ORIGIN],
+             "serve", "--listen", f"127.0.0.1:{self.http_port}"],
             stdout=self.log, stderr=self.log))
         token = self.login()
         self.wait_guard_connected(token)
         return token
 
     def request(self, method, path, payload=None, token=None):
-        headers = {"Origin": ORIGIN}
+        headers = {}
         body = None
         if payload is not None:
             headers["Content-Type"] = "application/json"

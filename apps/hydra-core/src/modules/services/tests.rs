@@ -12,9 +12,7 @@ pub(super) async fn setup() -> (Control, std::path::PathBuf) {
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
     (
-        Control::open(AuthState::new(db, crypto, "https://hydra.test".into()))
-            .await
-            .unwrap(),
+        Control::open(AuthState::new(db, crypto)).await.unwrap(),
         path,
     )
 }
@@ -850,11 +848,7 @@ async fn cumulative_counters_are_durable_idempotent_and_epoch_aware() {
     );
     drop(control);
     let db = Database::open(path.join("db")).await.unwrap();
-    let auth = AuthState::new(
-        db,
-        Crypto::load(&path.join("key")).unwrap(),
-        "https://hydra.test".into(),
-    );
+    let auth = AuthState::new(db, Crypto::load(&path.join("key")).unwrap());
     let control = Control::open(auth).await.unwrap();
     control
         .observe_counters(
@@ -1195,7 +1189,6 @@ async fn startup_migration_drops_proxy_services_and_sanitizes_guard_remnants() {
     let reopened = Control::open(AuthState::new(
         Database::open(path.join("db")).await.unwrap(),
         Crypto::load(&path.join("key")).unwrap(),
-        "https://hydra.test".into(),
     ))
     .await
     .unwrap();

@@ -217,13 +217,9 @@ async fn legacy_json_migrates_and_recovers_cards_for_retained_orphan_messages() 
   db.execute("INSERT INTO traffic_messages(id,flow_id,service_id,occurred_ms,data) VALUES('legacy-message','legacy','aquarius',123,?1)",[message.to_string()])?;
   Ok(())
  }).await.unwrap();
-    let traffic = Traffic::open(AuthState::new(
-        db,
-        Crypto::load(&path.join("key")).unwrap(),
-        "https://hydra.test".into(),
-    ))
-    .await
-    .unwrap();
+    let traffic = Traffic::open(AuthState::new(db, Crypto::load(&path.join("key")).unwrap()))
+        .await
+        .unwrap();
     let recovered = traffic
         .messages("legacy".into(), Default::default())
         .await

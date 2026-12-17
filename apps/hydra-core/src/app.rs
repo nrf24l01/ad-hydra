@@ -40,16 +40,10 @@ pub(crate) enum Command {
     Serve {
         #[arg(long)]
         operations: Option<PathBuf>,
-        #[arg(long, default_value = "127.0.0.1:8080")]
+        #[arg(long, default_value = "127.0.0.1:14488")]
         listen: SocketAddr,
         #[arg(long)]
         snapshot: Option<PathBuf>,
-        #[arg(long, default_value = "https://localhost:8080")]
-        origin: String,
-        #[arg(long, requires = "tls_key")]
-        tls_cert: Option<PathBuf>,
-        #[arg(long, requires = "tls_cert")]
-        tls_key: Option<PathBuf>,
         /// Which modules to start. `farm` runs Farm without traffic, filters or Guard.
         #[arg(long, value_enum, default_value_t = Mode::Full)]
         mode: Mode,
@@ -127,13 +121,10 @@ async fn serve_farm(
     key: std::path::PathBuf,
     operations: Option<std::path::PathBuf>,
     listen: SocketAddr,
-    origin: String,
-    tls_cert: Option<std::path::PathBuf>,
-    tls_key: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let db = Database::open(&database).await?;
     let crypto = Crypto::load(&key)?;
-    let auth = AuthState::new(db, crypto, origin);
+    let auth = AuthState::new(db, crypto);
     let settings = crate::infrastructure::operations::Settings::load(operations.as_deref())?;
     hydra_compression::set_level(settings.traffic_history_compression_level)?;
     let database_dir = database
@@ -178,38 +169,22 @@ async fn serve_farm(
         settings: settings_state,
     });
     let listener = listener.into_std()?;
-    let result = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-        let mut server =
-            axum_server::from_tcp_rustls(listener, config).map(api::acceptor::Limited::new);
-        server
-            .http_builder()
-            .http1()
-            .timer(hyper_util::rt::TokioTimer::new())
-            .max_headers(64)
-            .max_buf_size(32768)
-            .header_read_timeout(std::time::Duration::from_secs(5));
-        server.http_builder().http2().max_concurrent_streams(16);
-        server
-            .handle(handle)
-            .serve(router.into_make_service())
-            .await
-    } else {
-        let mut server = axum_server::from_tcp(listener).map(api::acceptor::Limited::new);
-        server
-            .http_builder()
-            .http1()
-            .timer(hyper_util::rt::TokioTimer::new())
-            .max_headers(64)
-            .max_buf_size(32768)
-            .header_read_timeout(std::time::Duration::from_secs(5));
-        server.http_builder().http2().max_concurrent_streams(16);
-        server
-            .handle(handle)
-            .serve(router.into_make_service())
-            .await
-    };
+    // Plain HTTP only. The ring provider is installed for the outbound TLS the
+    // flag submitter's ForcAD adapter may open; the console itself serves HTTP.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut server = axum_server::from_tcp(listener).map(api::acceptor::Limited::new);
+    server
+        .http_builder()
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .max_headers(64)
+        .max_buf_size(32768)
+        .header_read_timeout(std::time::Duration::from_secs(5));
+    server.http_builder().http2().max_concurrent_streams(16);
+    let result = server
+        .handle(handle)
+        .serve(router.into_make_service())
+        .await;
     shutdown.cancel();
     submitter_task.await??;
     farm_task.await?;
@@ -240,34 +215,18 @@ pub async fn run() -> anyhow::Result<()> {
             operations,
             listen,
             snapshot,
-            origin,
-            tls_cert,
-            tls_key,
             mode,
         } => {
             ensure!(
                 listen.ip().is_loopback(),
-                "management API with trusted documentation must bind to loopback; use an HTTPS reverse proxy"
-            );
-            ensure!(
-                origin.starts_with("https://") && !origin.ends_with('/'),
-                "origin must be an HTTPS origin without trailing slash"
+                "the management API with trusted documentation must bind to loopback"
             );
             if mode == Mode::Farm {
                 ensure!(
                     snapshot.is_none(),
                     "a service snapshot needs the traffic stack; it is not used in farm mode"
                 );
-                return serve_farm(
-                    args.database,
-                    args.key,
-                    operations,
-                    listen,
-                    origin,
-                    tls_cert,
-                    tls_key,
-                )
-                .await;
+                return serve_farm(args.database, args.key, operations, listen).await;
             }
             let snapshot = match snapshot {
                 Some(path) => Some(load_snapshot(&path).await?),
@@ -275,7 +234,7 @@ pub async fn run() -> anyhow::Result<()> {
             };
             let db = Database::open(&args.database).await?;
             let crypto = Crypto::load(&args.key)?;
-            let auth = AuthState::new(db, crypto, origin);
+            let auth = AuthState::new(db, crypto);
             let settings =
                 crate::infrastructure::operations::Settings::load(operations.as_deref())?;
             hydra_compression::set_level(settings.traffic_history_compression_level)?;
@@ -418,39 +377,19 @@ pub async fn run() -> anyhow::Result<()> {
                 mirroring,
             });
             let listener = listener.into_std()?;
-            let result = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-                let config =
-                    axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-                let mut server =
-                    axum_server::from_tcp_rustls(listener, config).map(api::acceptor::Limited::new);
-                server
-                    .http_builder()
-                    .http1()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .max_headers(64)
-                    .max_buf_size(32768)
-                    .header_read_timeout(std::time::Duration::from_secs(5));
-                server.http_builder().http2().max_concurrent_streams(16);
-                server
-                    .handle(handle)
-                    .serve(router.into_make_service())
-                    .await
-            } else {
-                let mut server = axum_server::from_tcp(listener).map(api::acceptor::Limited::new);
-                server
-                    .http_builder()
-                    .http1()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .max_headers(64)
-                    .max_buf_size(32768)
-                    .header_read_timeout(std::time::Duration::from_secs(5));
-                server.http_builder().http2().max_concurrent_streams(16);
-                server
-                    .handle(handle)
-                    .serve(router.into_make_service())
-                    .await
-            };
+            let mut server = axum_server::from_tcp(listener).map(api::acceptor::Limited::new);
+            server
+                .http_builder()
+                .http1()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .max_headers(64)
+                .max_buf_size(32768)
+                .header_read_timeout(std::time::Duration::from_secs(5));
+            server.http_builder().http2().max_concurrent_streams(16);
+            let result = server
+                .handle(handle)
+                .serve(router.into_make_service())
+                .await;
             shutdown.cancel();
             if crate::modules::traffic::ingest::probe_trace::IngestTrace::global().enabled() {
                 tracing::info!(

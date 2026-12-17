@@ -160,7 +160,6 @@ mod tests {
         let auth = AuthState::new(
             Database::open(directory.join("db")).await.unwrap(),
             Crypto::load(&directory.join("key")).unwrap(),
-            "https://hydra.test".into(),
         );
         let user = users::create(
             &auth.db,

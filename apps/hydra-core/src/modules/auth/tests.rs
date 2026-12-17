@@ -7,11 +7,7 @@ async fn auth_state() -> (AuthState, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("hydra-auth-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let db = Database::open(dir.join("db")).await.unwrap();
-    let state = AuthState::new(
-        db,
-        Crypto::load(&dir.join("key")).unwrap(),
-        "https://hydra.test".into(),
-    );
+    let state = AuthState::new(db, Crypto::load(&dir.join("key")).unwrap());
     (state, dir)
 }
 

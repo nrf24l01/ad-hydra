@@ -196,7 +196,6 @@ async fn save_actor_audit_outcome_and_restart_view_are_real() {
             .await
             .unwrap(),
         crate::infrastructure::crypto::Crypto::load(&fixture.dir.join("key")).unwrap(),
-        "https://localhost".into(),
     );
     let running = operations::Settings::load(Some(&fixture.path)).unwrap();
     let state = Settings::new(
@@ -210,27 +209,25 @@ async fn save_actor_audit_outcome_and_restart_view_are_real() {
     let mut config = view.editable_config;
     config.flag_pattern = Some("NEW_[A-Z]+".into());
     let original = std::fs::read(&fixture.path).unwrap();
-    for headers in [
-        HeaderMap::new(),
-        HeaderMap::from_iter([(header::ORIGIN, "https://foreign.invalid".parse().unwrap())]),
-    ] {
+    {
+        // Without an origin gate the only refusal here is a stale revision.
         let denied = update_settings(
             State(state.clone()),
             Authenticated(audit::Actor::user("operator-id".into())),
-            headers,
+            HeaderMap::new(),
             Json(UpdateSettingsRequest {
-                saved_revision: view.saved_revision.clone().unwrap(),
+                saved_revision: "stale".to_owned(),
                 editable_config: config.clone(),
             }),
         )
         .await;
-        assert!(matches!(denied, Err((StatusCode::FORBIDDEN, _))));
+        assert!(matches!(denied, Err((StatusCode::CONFLICT, _))));
         assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
     }
     let saved = update_settings(
         State(state.clone()),
         Authenticated(audit::Actor::user("operator-id".into())),
-        HeaderMap::from_iter([(header::ORIGIN, "https://localhost".parse().unwrap())]),
+        HeaderMap::new(),
         Json(UpdateSettingsRequest {
             saved_revision: view.saved_revision.clone().unwrap(),
             editable_config: config.clone(),
@@ -248,7 +245,7 @@ async fn save_actor_audit_outcome_and_restart_view_are_real() {
     let conflict = update_settings(
         State(state.clone()),
         Authenticated(audit::Actor::user("operator-id".into())),
-        HeaderMap::from_iter([(header::ORIGIN, "https://localhost".parse().unwrap())]),
+        HeaderMap::new(),
         Json(UpdateSettingsRequest {
             saved_revision: view.saved_revision.unwrap(),
             editable_config: config,
@@ -259,11 +256,12 @@ async fn save_actor_audit_outcome_and_restart_view_are_real() {
     let events=state.auth.db.run(|db| {
         Ok(db.prepare("SELECT actor_id,success,metadata FROM audit WHERE action='settings.update.result' ORDER BY id")?.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?)
     }).await.unwrap();
-    assert_eq!(events.len(), 4);
+    // stale revision, a saved change, then a conflict: one audit event each
+    assert_eq!(events.len(), 3);
     assert!(events.iter().all(|event| event.0 == "operator-id"));
     assert_eq!(
         events.iter().map(|event| event.1).collect::<Vec<_>>(),
-        vec![false, false, true, false]
+        vec![false, true, false]
     );
     assert!(
         events
@@ -344,7 +342,6 @@ async fn storage_limit_updates_are_live_and_audited() {
             .await
             .unwrap(),
         crate::infrastructure::crypto::Crypto::load(&fixture.dir.join("key")).unwrap(),
-        "https://localhost".into(),
     );
     let running = operations::Settings::load(Some(&fixture.path)).unwrap();
     let state = Settings::new(
@@ -360,7 +357,7 @@ async fn storage_limit_updates_are_live_and_audited() {
     let saved = update_settings(
         State(state.clone()),
         Authenticated(audit::Actor::user("operator-id".into())),
-        HeaderMap::from_iter([(header::ORIGIN, "https://localhost".parse().unwrap())]),
+        HeaderMap::new(),
         Json(UpdateSettingsRequest {
             saved_revision: view.saved_revision.unwrap(),
             editable_config: config,

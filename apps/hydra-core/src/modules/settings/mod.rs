@@ -9,7 +9,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -286,7 +286,7 @@ async fn record(
 async fn update_settings(
     State(state): State<Settings>,
     Authenticated(actor): Authenticated,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     Json(input): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsView>, ErrorResponse> {
     // Serialize API writers across revision check, audit intent, and atomic replacement.
@@ -302,14 +302,7 @@ async fn update_settings(
         metadata.clone(),
     )
     .await?;
-    let result = if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        != Some(state.auth.origin.as_str())
-    {
-        Err(error(
-            StatusCode::FORBIDDEN,
-            "Settings changes require the configured Origin",
-        ))
-    } else if file.readonly_reason().is_some() {
+    let result = if file.readonly_reason().is_some() {
         Err(error(
             StatusCode::FORBIDDEN,
             "Configuration file is read-only; see readonly_reason",

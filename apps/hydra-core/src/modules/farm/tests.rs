@@ -9,11 +9,7 @@ pub(super) async fn setup() -> (Farm, std::path::PathBuf) {
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(dir.join("db")).await.unwrap();
-    let auth = AuthState::new(
-        db,
-        Crypto::load(&dir.join("key")).unwrap(),
-        "https://localhost".into(),
-    );
+    let auth = AuthState::new(db, Crypto::load(&dir.join("key")).unwrap());
     (
         Farm::open(auth, dir.join("uploads"), Arc::new(UnavailableRunner))
             .await

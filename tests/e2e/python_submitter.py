@@ -37,7 +37,6 @@ class PythonSubmitter(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hydra-submitter-') as temporary:
             root = pathlib.Path(temporary)
             address = port()
-            origin = f'https://localhost:{address}'
             operations = root / 'operations.json'
             operations.write_text(json.dumps({
                 'auto_submit_captured': False,
@@ -59,14 +58,13 @@ class PythonSubmitter(unittest.TestCase):
             processes = []
 
             def start_core():
-                process = subprocess.Popen(base + ['serve', '--listen', f'127.0.0.1:{address}',
-                                                  '--origin', origin, '--operations', str(operations)],
+                process = subprocess.Popen(base + ['serve', '--listen', f'127.0.0.1:{address}', '--operations', str(operations)],
                                            stdout=log, stderr=log)
                 processes.append(process)
                 return process
 
             def request(method, path, value=None, raw=False):
-                headers = {'Origin': origin, 'Idempotency-Key': os.urandom(16).hex()}
+                headers = {'Idempotency-Key': os.urandom(16).hex()}
                 if token:
                     headers['Authorization'] = 'Bearer ' + token
                 if value is not None:

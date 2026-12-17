@@ -51,11 +51,10 @@ export HYDRA_DEV_DIR=/tmp/hydra-dev.REPLACE_ME
 target/debug/hydra-core --database "$HYDRA_DEV_DIR/hydra.sqlite3" \
   --key "$HYDRA_DEV_DIR/jwt.pem" \
   --guard-socket "$HYDRA_DEV_DIR/run/guard.sock" serve \
-  --listen 127.0.0.1:8080 --origin https://localhost:8080 \
-  --tls-cert "$HYDRA_DEV_DIR/tls.crt" --tls-key "$HYDRA_DEV_DIR/tls.key"
+  --listen 127.0.0.1:14488
 ```
 
-Open `https://localhost:8080`, accept your local certificate and log in. Add a guard service (interfaces/addresses/ports/mode) as described in [configuration](CONFIGURATION.md); on an objectless default build the apply is honestly refused with `kernel_unavailable` until a kernel build runs in the authorized lab. If 8080 is occupied, change both `--listen` and `--origin` and use that URL. Stop both processes with Ctrl-C before removing the throwaway directory.
+Open `http://localhost:14488` and log in. Add a guard service (interfaces/addresses/ports/mode) as described in [configuration](CONFIGURATION.md); on an objectless default build the apply is honestly refused with `kernel_unavailable` until a kernel build runs in the authorized lab. If 8080 is occupied, change both `--listen` and `--origin` and use that URL. Stop both processes with Ctrl-C before removing the throwaway directory.
 
 For the Core+Guard contract smoke, run `python3 tests/e2e/guard_pair.py` after building. It owns temporary state and the pair's own sockets.
 

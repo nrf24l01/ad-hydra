@@ -686,9 +686,7 @@ mod tests {
         let db = Database::open(path.join("db")).await.unwrap();
         let crypto = Crypto::load(&path.join("key")).unwrap();
         (
-            Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
-                .await
-                .unwrap(),
+            Traffic::open(AuthState::new(db, crypto)).await.unwrap(),
             path,
         )
     }
@@ -811,9 +809,7 @@ mod tests {
     async fn seeded_guard(path: &std::path::Path, payload: &[u8]) -> Traffic {
         let db = Database::open(path.join("db")).await.unwrap();
         let crypto = Crypto::load(&path.join("key")).unwrap();
-        let traffic = Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
-            .await
-            .unwrap();
+        let traffic = Traffic::open(AuthState::new(db, crypto)).await.unwrap();
         let mut message = crate::modules::traffic::ingest::tests::capture_message("gflow", 4, 1);
         if let Some(preview) = message.preview.as_mut_slice().first_mut() {
             *preview = payload[0];

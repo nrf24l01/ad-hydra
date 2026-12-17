@@ -20,7 +20,7 @@ Hydra runs as **two native processes** — `hydra-core` (control plane) and `hyd
 ```mermaid
 flowchart LR
     Game["Your game services"] -->|observed in place| Guard["hydra-guard (kernel capture + userspace inspection)"]
-    Operator["Operator browser"] <-->|HTTPS on loopback via SSH tunnel| Core["hydra-core"]
+    Operator["Operator browser"] <-->|HTTP on loopback via SSH tunnel| Core["hydra-core"]
     Core -->|Configuration and rules over local gRPC| Guard
     Guard -->|Parsed events and counters over local gRPC| Core
     Core --> DB[("SQLite: users, configuration, audit, traffic index")]
@@ -57,21 +57,21 @@ sudo cat /root/hydra-install-credentials.json
 From your workstation, open an SSH tunnel. Replace `user@your-vm` with your SSH login.
 
 ```bash
-ssh -N -L 8080:127.0.0.1:8080 user@your-vm
+ssh -N -L 14488:127.0.0.1:14488 user@your-vm
 ```
 
-Open **https://localhost:8080** and log in. A fresh install uses a self-signed localhost certificate. Follow the [configuration guide](docs/CONFIGURATION.md) to connect your first service, check captured traffic, and set up filters and retention.
+Open **http://localhost:14488** and log in. Follow the [configuration guide](docs/CONFIGURATION.md) to connect your first service, check captured traffic, and set up filters and retention.
 
 ## Maintain an installation
 
 | Installed item | Purpose or location |
 | --- | --- |
-| `hydra-core.service` | Runs the HTTPS console and API on `127.0.0.1:8080` under the `hydra-core` account. |
+| `hydra-core.service` | Runs the HTTP console and API on `127.0.0.1:14488` under the `hydra-core` account. |
 | `hydra-guard.service` | Runs Guard as root for kernel capture and Inline enforcement. |
 | Binaries and unit files | `/usr/local/bin/hydra-{core,guard}` and `/etc/systemd/system/hydra-{core,guard}.service`. |
 | Core state | SQLite, the signing key, and other private files under `/var/lib/hydra-core/`. |
 | Guard state | Bounded spool and the last applied configuration under `/var/lib/hydra-guard/`. |
-| Configuration | `/etc/hydra/guard.toml`, `/etc/hydra/core-settings/operations.json`, and TLS files under `/etc/hydra/`. |
+| Configuration | `/etc/hydra/guard.toml` and `/etc/hydra/core-settings/operations.json` under `/etc/hydra/`. |
 | Local control socket | `/run/hydra-guard/guard.sock`. The installer creates a `hydra-control` group for socket access. |
 | Python runtime tooling | The installer reuses an available `uv` or installs its pinned version to `/usr/local/bin/uv` by default. It is not a systemd service. |
 

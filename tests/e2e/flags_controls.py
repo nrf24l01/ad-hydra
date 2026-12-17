@@ -27,8 +27,7 @@ class FlagControls(unittest.TestCase):
         self.assertIsNotNone(uv, 'real uv is required')
         with tempfile.TemporaryDirectory(prefix='hydra-flag-controls-') as directory:
             root = pathlib.Path(directory)
-            origin = 'https://localhost:' + str(port())
-            address = origin.rsplit(':', 1)[1]
+            address = str(port())
             operations = root / 'operations.json'
             operations.write_text(json.dumps({'host_runtime':{'uv':uv,'work_dir':str(root/'runtime')},'flag_pattern':r'FLAG\{[^}]+\}'}))
             operations.chmod(0o600)
@@ -42,7 +41,7 @@ class FlagControls(unittest.TestCase):
             processes=[]
             token=None
             def api(path, body=None, method=None):
-                headers={'Origin':origin,'Content-Type':'application/json'}
+                headers={'Content-Type':'application/json'}
                 if token:headers['Authorization']='Bearer '+token
                 request=urllib.request.Request('http://127.0.0.1:'+address+'/api/v1'+path, None if body is None else json.dumps(body).encode(), headers, method=method)
                 try:
@@ -60,7 +59,7 @@ class FlagControls(unittest.TestCase):
                     time.sleep(.1)
                 self.fail('condition timed out: '+str(result))
             try:
-                processes.append(subprocess.Popen(args+['serve','--listen','127.0.0.1:'+address,'--origin',origin,'--operations',str(operations)],stdout=log,stderr=log))
+                processes.append(subprocess.Popen(args+['serve','--listen','127.0.0.1:'+address,'--operations',str(operations)],stdout=log,stderr=log))
                 for _ in range(150):
                     try:
                         token=api('/auth/login',{'username':'test-user','password':'local-test-password'})['access_token'];break

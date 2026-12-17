@@ -43,7 +43,7 @@ release tag, the archive's SHA-256 checksums and the static x86_64 ELF headers. 
 flag on a host without S3 credentials: the default source is S3 and will prompt for an endpoint,
 bucket and keys (S3 also verifies a build-commit metadata field).
 
-The console serves HTTPS on `127.0.0.1:8080` by default (open `https://localhost:8080`). If that port
+The console serves HTTP on `127.0.0.1:14488` by default (open `http://localhost:14488`). If that port
 is already taken — Docker commonly publishes it — pass `--core-port` and the installer uses the new
 port everywhere (unit, health check, console URL):
 

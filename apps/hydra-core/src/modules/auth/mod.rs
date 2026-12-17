@@ -12,16 +12,14 @@ use utoipa::ToSchema;
 pub struct AuthState {
     pub db: Database,
     pub crypto: Crypto,
-    pub origin: String,
     /// Per-account login failure budget; successes never consume it.
     budget: std::sync::Arc<std::sync::Mutex<LoginBudget>>,
 }
 impl AuthState {
-    pub fn new(db: Database, crypto: Crypto, origin: String) -> Self {
+    pub fn new(db: Database, crypto: Crypto) -> Self {
         Self {
             db,
             crypto,
-            origin,
             budget: Default::default(),
         }
     }

@@ -45,11 +45,6 @@ impl IntoResponse for Error {
                 failure.code().to_owned(),
                 failure.message().to_owned(),
             ),
-            Error::Forbidden => (
-                StatusCode::FORBIDDEN,
-                "mirror_origin_rejected".to_owned(),
-                "request Origin does not match the configured origin".to_owned(),
-            ),
             Error::NotFound => (
                 StatusCode::NOT_FOUND,
                 "mirror_not_found".to_owned(),
@@ -97,14 +92,7 @@ impl IntoResponse for Error {
 }
 
 async fn actor(mirroring: &Mirroring, headers: &HeaderMap, mutation: bool) -> Result<Actor, Error> {
-    // Defense-in-depth CSRF origin check for state-changing requests, matching the other mutating
-    // modules: an authenticated browser context driven by a third-party page must not be able to
-    // mutate mirroring configuration.
-    if mutation
-        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&mirroring.auth.origin)
-    {
-        return Err(Error::Forbidden);
-    }
+    let _ = mutation;
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -426,7 +414,7 @@ mod tests {
         }
         let db = Database::open(path.join("db")).await.unwrap();
         let crypto = Crypto::load(&path.join("key")).unwrap();
-        let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+        let auth = AuthState::new(db, crypto);
         let mirroring = Mirroring::open(
             auth,
             hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
@@ -436,50 +424,21 @@ mod tests {
         (mirroring, path)
     }
 
-    fn headers_with(origin: Option<&str>) -> HeaderMap {
+    fn headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
             header::HeaderValue::from_str("Bearer x").unwrap(),
         );
-        if let Some(origin) = origin {
-            headers.insert(
-                header::ORIGIN,
-                header::HeaderValue::from_str(origin).unwrap(),
-            );
-        }
         headers
     }
 
-    /// Mutations require the configured Origin; a mismatched third-party origin is rejected.
     #[tokio::test]
-    async fn mutation_rejects_a_mismatched_origin() {
+    async fn an_invalid_token_fails_as_auth_even_for_mutations() {
         let (m, path) = mirroring().await;
-        let err = actor(&m, &headers_with(Some("https://evil.example")), true)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Forbidden));
-        std::fs::remove_dir_all(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn mutation_without_an_origin_header_is_rejected() {
-        let (m, path) = mirroring().await;
-        let err = actor(&m, &headers_with(None), true).await.unwrap_err();
-        assert!(matches!(err, Error::Forbidden));
-        std::fs::remove_dir_all(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn matching_origin_and_reads_do_not_require_the_header() {
-        let (m, path) = mirroring().await;
-        // The token is deliberately invalid: passing the origin check must fail as *auth*, never
-        // as the Forbidden origin rejection.
-        let err = actor(&m, &headers_with(Some("https://hydra.test")), true)
-            .await
-            .unwrap_err();
+        let err = actor(&m, &headers(), true).await.unwrap_err();
         assert!(matches!(err, Error::Auth(_)));
-        let err = actor(&m, &headers_with(None), false).await.unwrap_err();
+        let err = actor(&m, &headers(), false).await.unwrap_err();
         assert!(matches!(err, Error::Auth(_)));
         std::fs::remove_dir_all(path).unwrap();
     }

@@ -26,9 +26,7 @@ async fn setup() -> (Traffic, std::path::PathBuf) {
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
     (
-        Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
-            .await
-            .unwrap(),
+        Traffic::open(AuthState::new(db, crypto)).await.unwrap(),
         path,
     )
 }

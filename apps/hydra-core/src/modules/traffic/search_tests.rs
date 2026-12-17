@@ -19,7 +19,7 @@ async fn setup_with_pattern(pattern: Option<&str>) -> (Traffic, std::path::PathB
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let db = Database::open(path.join("db")).await.unwrap();
     let crypto = Crypto::load(&path.join("key")).unwrap();
-    let traffic = Traffic::open(AuthState::new(db, crypto, "https://hydra.test".into()))
+    let traffic = Traffic::open(AuthState::new(db, crypto))
         .await
         .unwrap()
         .with_highlight_pattern(pattern.map(str::to_owned));

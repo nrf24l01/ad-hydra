@@ -486,11 +486,7 @@ mod tests {
             Ok(())
         }).await.unwrap();
         let flags = flags::Flags::open(
-            AuthState::new(
-                db.clone(),
-                Crypto::load(&directory.join("key")).unwrap(),
-                "https://localhost".into(),
-            ),
+            AuthState::new(db.clone(), Crypto::load(&directory.join("key")).unwrap()),
             flags::Settings {
                 pattern: Some("FLAG_[A-Z]+".into()),
                 checker: None,
@@ -701,11 +697,7 @@ mod tests {
         for pattern in ["^FLAG_[A-Z]+", r"\bFLAG_[A-Z]+"] {
             let (directory, _settings, job, _flags, db) = fixture(b"true").await;
             let flags = flags::Flags::open(
-                AuthState::new(
-                    db.clone(),
-                    Crypto::load(&directory.0.join("key")).unwrap(),
-                    "https://localhost".into(),
-                ),
+                AuthState::new(db.clone(), Crypto::load(&directory.0.join("key")).unwrap()),
                 flags::Settings {
                     pattern: Some(pattern.into()),
                     ..Default::default()

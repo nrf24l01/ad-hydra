@@ -51,11 +51,10 @@ The console is served only on the VM's loopback address, so open an SSH tunnel
 from your workstation (`user@your-vm` is your SSH login):
 
 ```bash
-ssh -N -L 8080:127.0.0.1:8080 user@your-vm
+ssh -N -L 14488:127.0.0.1:14488 user@your-vm
 ```
 
-Then open **https://localhost:8080**. A fresh install uses a self-signed
-localhost certificate; accept the browser warning. Sign in with the username
+Then open **http://localhost:14488**. Sign in with the username
 and password from the credentials file. Additional accounts are created from
 the **Users / audit** page — all active accounts have identical full privileges.
 

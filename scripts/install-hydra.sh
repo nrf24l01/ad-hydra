@@ -16,7 +16,7 @@ mode=install
 archive=""
 output=""
 source_kind=""
-core_port=8080
+core_port=14488
 core_mode=full
 release_version=""
 while (($#)); do
@@ -48,7 +48,7 @@ main-branch GitHub Release, without credentials. --source github-auth selects
 the latest Actions archive and requires a repository read token. Set
 HYDRA_GITHUB_REPOSITORY to select a fork. --archive installs a downloaded archive without a network
 source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
---core-port PORT serves the Core HTTPS console on 127.0.0.1:PORT (default 8080).
+--core-port PORT serves the Core HTTP console on 127.0.0.1:PORT (default 14488).
 --mode full|farm starts Core with every module (default) or in Farm-only mode:
        Farm, flags, submission and settings, without traffic, filters or Guard.
 --version TAG installs a chosen versioned release, e.g. v0.2.0 (default: newest).
@@ -501,7 +501,7 @@ RuntimeDirectory=hydra-core
 RuntimeDirectoryMode=0700
 StateDirectory=hydra-core
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/hydra-core --guard-socket /run/hydra-guard/guard.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:{port} --origin https://localhost:{port} --tls-cert /etc/hydra/tls.crt --tls-key /etc/hydra/tls.key --operations /etc/hydra/core-settings/operations.json
+ExecStart=/usr/local/bin/hydra-core --guard-socket /run/hydra-guard/guard.sock --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem serve --listen 127.0.0.1:{port} --operations /etc/hydra/core-settings/operations.json
 Restart=on-failure
 RestartSec=1
 TimeoutStopSec=10
@@ -631,7 +631,7 @@ def check_console_port(requested):
         existing=unit.read_text(encoding='utf-8',errors='replace')
     port=console_port(requested,existing)
     if port!=requested:
-        report('Keeping the existing Core console port %d. To change it, update --listen and --origin in the Core unit.'%port)
+        report('Keeping the existing Core console port %d. To change it, update --listen in the Core unit.'%port)
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         try:
@@ -705,12 +705,10 @@ def install(bundle,directory):
         shutil.rmtree(pathlib.Path('/run/hydra-proxy'),ignore_errors=True)
         owned_dir(ROOT/'core-settings','hydra-core');owned_dir(DATA/'farm-host','hydra-core')
         write_new(ROOT/'core-settings/operations.json',operations_config(uv_path),'hydra-core')
-        require((ROOT/'tls.key').exists()==(ROOT/'tls.crt').exists(),'Incomplete existing TLS certificate pair')
-        if not (ROOT/'tls.key').exists():
-            run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','365','-keyout',str(ROOT/'tls.key'),'-out',str(ROOT/'tls.crt'),'-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1')
-            account=pwd.getpwnam('hydra-core')
-            for path in [ROOT/'tls.key',ROOT/'tls.crt']: os.chown(path,account.pw_uid,account.pw_gid);os.chmod(path,0o600)
-        pathlib.Path('/usr/local/bin').mkdir(parents=True,exist_ok=True)
+        # Plain HTTP: a leftover TLS pair from an older install is removed.
+        for name in ('tls.key','tls.crt'):
+            legacy_tls=pathlib.Path(ROOT/name)
+            if legacy_tls.exists(): legacy_tls.unlink()
         for name,source in [('hydra-core',CORE),('hydra-guard',GUARD)]:
             target=pathlib.Path('/usr/local/bin')/name;temporary=target.with_name(name+'.install-'+uuid.uuid4().hex)
             try:
