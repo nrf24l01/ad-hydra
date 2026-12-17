@@ -299,10 +299,28 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(input): Json<users::UpdateUser>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    users::update(&state,actor,id,input,request_id()).await.map_err(|e|{
-        let code=if e.to_string()=="revision conflict"{StatusCode::CONFLICT}else{StatusCode::BAD_REQUEST};
-        (code,Json(serde_json::json!({"error":{"code":"user_update_failed","message":"Account update failed; check fields and revision"}})))
-    })?;
+    users::update(&state, actor, id, input, request_id())
+        .await
+        .map_err(|e| {
+            let text = e.to_string();
+            let (code, message) = if text == "revision conflict" {
+                (
+                    StatusCode::CONFLICT,
+                    "Account changed elsewhere; reload and retry",
+                )
+            } else if text == "user not found" {
+                (StatusCode::NOT_FOUND, "No account with this id")
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Account update failed; check fields and revision",
+                )
+            };
+            (
+                code,
+                Json(serde_json::json!({"error":{"code":"user_update_failed","message":message}})),
+            )
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(serde::Serialize, ToSchema)]

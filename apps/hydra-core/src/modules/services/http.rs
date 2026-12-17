@@ -255,7 +255,7 @@ pub struct ListResponse {
 }
 pub(crate) async fn list(
     control: &Control,
-    actor: Actor,
+    _actor: Actor,
     query: ListQuery,
     kind: &str,
 ) -> anyhow::Result<ListResponse> {
@@ -374,23 +374,9 @@ pub(crate) async fn list(
         None
     };
     items.truncate(limit);
-    control
-        .db
-        .run(move |db| {
-            let tx = db.transaction()?;
-            crate::modules::audit::append(
-                &tx,
-                &actor,
-                "control.list",
-                "configuration",
-                &request(),
-                true,
-                crate::modules::auth::now(),
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
+    // A read of configuration is not audited: every listing would add one row
+    // per page view to a ledger whose rows cannot be deleted (the growth was
+    // unbounded and the signal-to-noise poor). Mutations are audited below.
     Ok(ListResponse {
         revision,
         applied_revision: applied,

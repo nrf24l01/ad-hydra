@@ -5,6 +5,10 @@ export const userNames=shallowRef<Record<string,string>>({})
 let generation=0
 const userFields=new Set(['author_id','actor_id','initiated_by','created_by','updated_by','user_id'])
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** Add or rename one account without a full reload (creation from the UI). */
+export function upsertUserDirectory(user:Pick<User,'id'|'username'>):void {
+  userNames.value={...userNames.value,[user.id]:user.username}
+}
 export function setUserDirectory(users:Pick<User,'id'|'username'>[]):void {generation++;userNames.value=Object.fromEntries(users.map(user=>[user.id,user.username]))}
 export function clearUserDirectory():void {generation++;userNames.value={}}
 export async function loadUserDirectory():Promise<void>{const current=++generation;const users=await api<User[]>('/users');if(current===generation)userNames.value=Object.fromEntries(users.map(user=>[user.id,user.username]))}

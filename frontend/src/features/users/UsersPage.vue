@@ -4,7 +4,7 @@ import type { Actor, AuditEvent, Session, User } from '@/generated/contracts'
 import { api, clear, errorMessage } from '@/shared/api/client'
 import { openEditor } from '@/shared/editor'
 import { date } from '@/shared/format'
-import {setUserDirectory,username,identityMetadata} from '@/shared/users/directory'
+import {setUserDirectory,upsertUserDirectory,username,identityMetadata} from '@/shared/users/directory'
 import CreateUserForm from './CreateUserForm.vue'
 import DataTable from '@/components/DataTable.vue'
 import { actorKindLabel } from '@/shared/labels'
@@ -24,6 +24,7 @@ function signOutSelf(id: string) { if (id === actor.value?.id) { clear(); window
 function editUser(user: User) {
   openEditor('Account', { username: user.username, active: user.active }, async value => {
     await api(`/users/${encodeURIComponent(user.id)}`, 'PATCH', { ...value, expected_revision: user.revision })
+    upsertUserDirectory({ id: user.id, username: String(value.username) })
     if (value.active === false && signOutSelf(user.id)) return
     await load()
   })
@@ -43,7 +44,10 @@ async function loadAudit(reset = false) {  auditLoading.value = true; error.valu
   try {
     const cursor = reset ? 0 : (audit.value.at(-1)?.id || 0)
     const rows = await api<AuditEvent[]>(`/audit?after=${cursor}`)
-    audit.value = rows; auditEnd.value = !rows.length; auditLoaded.value = true
+    // "More" appends after the cursor; a reset replaces. Replacing on every
+    // page turned the button into a no-op that lost older rows.
+    audit.value = reset ? rows : [...audit.value, ...rows]
+    auditEnd.value = !rows.length; auditLoaded.value = true
   } catch (e) { error.value = errorMessage(e) }
   finally { auditLoading.value = false }
 }
@@ -65,7 +69,7 @@ onMounted(load)
     <h1 class="text-2xl font-semibold">Users and audit</h1>
     <p class="text-muted-foreground">All active accounts have identical full privileges. Add accounts below; CLI account recovery remains available. Password changes revoke every session of that account.</p>
     <Alert v-if="error" variant="destructive"><AlertDescription>{{ error }}</AlertDescription></Alert>
-    <CreateUserForm @created="load" />
+    <CreateUserForm @created="user => { upsertUserDirectory(user); load() }" />
     <Button variant="outline" :disabled="loading" @click="load">{{ loading ? 'Loading…' : 'Refresh accounts' }}</Button>
     <DataTable :columns="[{key:'username',label:'Username'},{key:'active',label:'Active'},{key:'dates',label:'Created / updated'},{key:'actions',label:'Actions'}]" :rows="users">
       <template #cell-dates="{row}">{{ date(row.created_at) }} / {{ date(row.updated_at) }}</template>

@@ -63,7 +63,7 @@ pub(crate) fn append_tx(
 
 pub(crate) async fn page(
     db: &Database,
-    actor: Actor,
+    _actor: Actor,
     id: String,
     stream: String,
     offset: u64,
@@ -100,7 +100,11 @@ pub(crate) async fn page(
             }
             (start,total as u64,position+bytes.len() as u64,bytes)
         };
-        audit::append(&tx,&actor,"farm.run.logs.read",&id,"farm",true,now())?;tx.commit()?;
+        // Reading logs is not audited: the console polls this endpoint every
+        // second while a run's log is open, and one audit row per poll would
+        // flood the ledger (~43k rows/day/stream). Mutations of the log data
+        // are audited by the paths that write it.
+        tx.commit()?;
         Ok(json!({"stream":stream,"text":String::from_utf8_lossy(&bytes),"start_offset":start,"next_offset":next,"end_offset":end,"done": complete && !["queued","running"].contains(&status.as_str()) && next>=end,"dropped_bytes":start,"history_lost":offset<start}))
     }).await
 }

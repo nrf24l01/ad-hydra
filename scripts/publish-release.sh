@@ -36,9 +36,11 @@ archive="$artifact_dir/hydra-linux-x86_64-musl.tar.gz"
 archive_sha=$(sha256sum "$archive" | cut -d' ' -f1)
 
 # ---- Refusals: nothing below this line runs unless all of them pass. --------
-if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" >/dev/null 2>&1; then
-  fail "tag $version already exists; a release is never reused or moved"
-fi
+# A rerun that finds the tag but NO release resumes: the interrupted run
+# pushed the tag and died before `gh release create`. Refusing forever would
+# leave that version unpublishable without manual API work. A rerun that
+# finds BOTH the tag and the release is a true duplicate and refuses (a
+# release is never reused or moved).
 main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
 [[ "$main_sha" == "$GITHUB_SHA" ]] || fail "commit $GITHUB_SHA is superseded on main by $main_sha; dispatch again from main's head"
 
@@ -79,9 +81,19 @@ trap 'rm -f "$notes"' EXIT
 } > "$notes"
 
 # ---- Publish: tag, then release, then assets ---------------------------------
-git tag "$version" "$GITHUB_SHA"
-git push origin "refs/tags/$version"
-gh release create "$version" --title "Hydra $version" --notes-file "$notes" --verify-tag --latest
+if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" >/dev/null 2>&1; then
+  # Tag exists (an interrupted earlier run). It must still point at HEAD.
+  tagged_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" --jq .object.sha)
+  [[ "$tagged_sha" == "$GITHUB_SHA" ]] || fail "tag $version exists on $tagged_sha, not $GITHUB_SHA"
+  if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+    fail "release $version already exists; a release is never reused or moved"
+  fi
+  gh release create "$version" --title "Hydra $version" --notes-file "$notes" --verify-tag --latest
+else
+  git tag "$version" "$GITHUB_SHA"
+  git push origin "refs/tags/$version"
+  gh release create "$version" --title "Hydra $version" --notes-file "$notes" --verify-tag --latest
+fi
 gh release upload "$version" "$archive" --clobber
 gh release upload "$version" "$core" "$guard" "$sums" --clobber
 

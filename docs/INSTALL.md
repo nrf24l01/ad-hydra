@@ -96,10 +96,10 @@ The installer creates private state, service users, a localhost TLS certificate,
 sudo cat /root/hydra-install-credentials.json
 ```
 
-From your workstation, forward the console port and open **https://localhost:8080**:
+From your workstation, forward the console port and open **http://localhost:14488**:
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 root@YOUR_MACHINE
+ssh -L 14488:127.0.0.1:14488 root@YOUR_MACHINE
 ```
 
 Accept the generated certificate for your own machine. Configure Services with each listener/upstream pair, choose its decoder and enable it. Configure authorized Farm teams explicitly. Competition service applications are installed separately; this script installs Hydra itself. Swagger is at `/docs/`.
@@ -115,7 +115,7 @@ an old `preview_bytes` override, an object digest pinned to another release,
 and missing `[capture.python]` or `[inline]` settings. See
 [Python filter setup](CONFIGURATION.md) before enabling Python rules.
 
-The installer stops Core before taking a consistent SQLite backup, then verifies both services and the HTTPS console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
+The installer stops Core before taking a consistent SQLite backup, then verifies both services and the HTTP console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
 
 Standard paths are `/etc/hydra/`, `/var/lib/hydra-core/`, `/var/lib/hydra-guard/` and `/usr/local/bin/hydra-{core,guard}`. Existing deployments with custom Core database, key or operations paths must use their normal deployment procedure. This script does not overwrite custom unit files. Console access stays on loopback. Reinstalling on a host that still runs the removed proxy plane stops, disables and deletes its unit, binary and state.
 

@@ -1,6 +1,6 @@
 # Creating and using capture decoders
 
-This guide covers the complete path from choosing a parser to writing a Rust/WASM decoder, uploading it, testing it against a saved capture, and enabling it for a service. Hydra's parsers only inspect bytes that the TCP/UDP relay has already received. They never change forwarded bytes. Use this only for services you are authorized to operate.
+This guide covers the complete path from choosing a parser to writing a decoder, uploading it, testing it against a saved capture, and enabling it for a service. Hydra's parsers only inspect bytes that the TCP/UDP relay has already received. They never change forwarded bytes. Use this only for services you are authorized to operate.
 
 ## Choose the right decoder
 
@@ -12,6 +12,10 @@ In **Protocols → Capture decoder**, choose a decoder and service, then select 
 | `utf8` | `utf8.text` string events, split into bounded chunks. Invalid sequences appear as U+FFFD. | Line-oriented or otherwise unframed text where best-effort text is useful. |
 | `http` | Bounded HTTP/1.1 request/response fields supported by Hydra's parser. | Supported HTTP/1.1 services. |
 | `<id>/<version>` | Typed events from an installed WASM decoder or framing profile. | A proprietary/binary protocol or a supported frame boundary. |
+
+> **Retired (2026-12-12).** The WASM decoder/plugin surface was removed
+> product-wide. The framing-profile and native Rust parser paths below remain;
+> the WASM upload steps are historical.
 
 For a fixed-size, delimiter, or length-prefixed protocol, first try **Create framing profile** on the Protocols page. This avoids writing code and emits a typed `protocol.payload` bytes field. Use WASM when a frame needs semantic parsing, validation, nested fields, or stateful interpretation. `raw` is deliberately not a fictional parser: it creates no empty or fabricated message.
 

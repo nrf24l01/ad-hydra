@@ -17,7 +17,7 @@ pub struct User {
 mod creation;
 pub use creation::{CreateError, CreateUser, create, create_authenticated, create_prompt};
 
-pub async fn list(db: &Database, actor: Actor, request_id: String) -> anyhow::Result<Vec<User>> {
+pub async fn list(db: &Database, _actor: Actor, _request_id: String) -> anyhow::Result<Vec<User>> {
     db.run(move |c| {
         let tx = c.transaction()?;
         let users = tx
@@ -35,15 +35,9 @@ pub async fn list(db: &Database, actor: Actor, request_id: String) -> anyhow::Re
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        audit::append(
-            &tx,
-            &actor,
-            "users.list",
-            "users",
-            &request_id,
-            true,
-            super::auth::now(),
-        )?;
+        // A user listing is not audited (see the control.list note): the
+        // Users page would write a row per poll into a delete-protected
+        // ledger. Creation, update and deactivation remain audited.
         tx.commit()?;
         Ok(users)
     })
@@ -100,7 +94,15 @@ pub async fn update(
     };
     auth.db.run(move|db|{
         let tx=db.transaction()?;
-        let (name,active,revision):(String,bool,i64)=tx.query_row("SELECT username,active,revision FROM users WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (name,active,revision):(String,bool,i64)=tx.query_row("SELECT username,active,revision FROM users WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|error| {
+            // A missing account is a 404, never a 401 (which would sign the
+            // operator out) or a generic 400.
+            if error == rusqlite::Error::QueryReturnedNoRows {
+                anyhow::Error::msg("user not found")
+            } else {
+                anyhow::Error::new(error).context("user lookup failed")
+            }
+        })?;
         anyhow::ensure!(revision==input.expected_revision,"revision conflict");
         let new_name=input.username.unwrap_or_else(||name.clone());let new_active=input.active.unwrap_or(active);let reset=hash.is_some();
         tx.execute("UPDATE users SET username=?2,active=?3,password_hash=COALESCE(?4,password_hash),revision=revision+1,updated_at=?5 WHERE id=?1",params![id,new_name,new_active,hash,super::auth::now()])?;

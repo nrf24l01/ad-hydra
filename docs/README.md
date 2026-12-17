@@ -14,7 +14,6 @@ Start with the [product README](../README.md) for installation and architecture.
 | [AGENTS](../AGENTS.md) | Persistent engineering instructions |
 | [Repository structure](../REPOSITORY_STRUCTURE.md) | Ownership and dependency boundaries |
 | [Decisions](../DECISIONS.md) | Design choices and compatibility notes |
-| [Implementation plan](../IMPLEMENTATION_PLAN.md) | Original phase order and acceptance criteria |
 | [Delivery status](DELIVERY_STATUS.md) | **Current** delivery snapshot: scope, frozen pins, gate matrix, blockers, non-claims |
 | [Progress](../PROGRESS.md) | Historical milestone evidence; newest handoff takes precedence over old status descriptions |
 
@@ -22,7 +21,7 @@ Start with the [product README](../README.md) for installation and architecture.
 
 - [Install, upgrade and recover](INSTALL.md), [configuration walkthrough](CONFIGURATION.md), and [manual systemd deployment](../deploy/README.md)
 - [Service port mapping](service-port-mapping.md), [traffic viewer](traffic-view.md), and [service limits and favourites](traffic-protection.md)
-- [Filter behavior](rules-integration.md) and [Python/WASI request checkers and persistent storage](REQUEST_CHECKERS.md)
+- [Filter behavior](rules-integration.md) and [Python request checkers and persistent storage](REQUEST_CHECKERS.md)
 - [Farm setup, runtimes, persistent files and logs](farm.md), [Python Farm authoring guide (Russian)](exploits-python.ru.md), and [flag operations](flags-operations.md)
 - [Flag submission semantics](flags.md) and [forwarding with flag substitution](flag-forwarding.md)
 - [CI artifacts, public releases and optional S3 publication](CI_RELEASES.md)
@@ -30,7 +29,7 @@ Start with the [product README](../README.md) for installation and architecture.
 ## Extend and verify
 
 - [Development and local startup](DEVELOPMENT.md), [verification commands](VERIFICATION.md), and [frontend](vue-frontend.md)
-- [Capture decoder tutorial](CUSTOM_DECODERS.md), [WASM ABI](PLUGIN_ABI.md), and [protocol integration](protocol-integration.md)
-- [Core/Proxy control](control-integration.md), [critical telemetry replay](CRITICAL_SPOOL.md), and [performance evidence](PERFORMANCE.md)
+- [Capture decoder tutorial](CUSTOM_DECODERS.md) and [protocol integration](protocol-integration.md)
+- [Guard control](control-integration.md), [critical telemetry replay](CRITICAL_SPOOL.md), and [performance evidence](PERFORMANCE.md)
 
 The generated public API is [contracts/openapi.yaml](../contracts/openapi.yaml); the internal wire source is [guard.proto](../contracts/hydra/guard/v1/guard.proto). `openapi.future-draft.yaml`, `API_DESIGN_v1.1.md`, `ORIGINAL_HANDOFF_README.md`, dated design plans and older integration milestone paragraphs are historical references. They do not establish current implementation status or override SPEC amendments.

@@ -13,7 +13,7 @@ Hydra runs as **two native processes** — `hydra-core` (control plane) and `hyd
 - **Filter traffic.** Add a rule as one regex over the captured scope, or as a Python script decided by the bounded Guard checker pool; richer AND/OR conditions stay one click away. See desired and applied revisions, match counts, and author history.
 - **Enforce in place.** Guard modes are `observe` (capture only), `shadow` (verdicts without enforcement), `fast` (synchronous packet/network enforcement) and `inline` (NFQUEUE packet drop, optionally python-decided). `strict_response` stays unavailable until its acceptance gates pass.
 - **Mirror diagnostics.** Copy selected traffic to approved collectors or a bounded local archive — never a service response, never forwarding.
-- **Manage the workspace.** Manage users and settings through the console, review audit events, and use the documented HTTPS API.
+- **Manage the workspace.** Manage users and settings through the console, review audit events, and use the documented HTTP API.
 
 ## Architecture
 

@@ -102,7 +102,11 @@ pub struct CaptureSpoolConfig {
 impl Default for CaptureSpoolConfig {
     fn default() -> Self {
         Self {
-            path: PathBuf::from("/var/lib/hydra-proxy/capture-spool"),
+            // The proxy data plane is removed product-wide; the capture spool
+            // is Guard's own bounded state (see DECISIONS040-era notes and the
+            // Core+Guard pair amendment). The real path comes from Guard's
+            // configuration; this default matches its state directory.
+            path: PathBuf::from("/var/lib/hydra-guard/capture-spool"),
             quota_bytes: 64 * 1024 * 1024,
         }
     }

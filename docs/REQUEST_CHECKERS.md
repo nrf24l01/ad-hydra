@@ -1,4 +1,8 @@
-# Python and WASM request checkers
+# Python request checkers
+
+> **Retired (2026-12-12).** The WASM checker surface was removed product-wide.
+> The WASM section below is historical reference only; Python checkers are the
+> runtime extension surface.
 
 A request checker runs before Proxy forwards client traffic to a local service. It receives the original bytes and returns a Boolean decision. A checker runs in its own Bubblewrap sandbox with persistent storage at **`/state`**. Use this for defensive checks on services you operate.
 
@@ -44,7 +48,7 @@ Managed source changes are applied by the Proxy program registry without choosin
 
 ## Register a WASM checker
 
-Install the [Wasmtime CLI](https://docs.wasmtime.dev/cli-install.html) on the Proxy host. Proxy checks `/usr/bin/wasmtime` and `/usr/local/bin/wasmtime`. Set the Proxy service environment variable `HYDRA_WASMTIME` to use another absolute path. Bubblewrap and `prlimit` are also required.
+Install the [Wasmtime CLI](https://docs.wasmtime.dev/cli-install.html) on the Guard host. Guard checks `/usr/bin/wasmtime` and `/usr/local/bin/wasmtime`. Set the Proxy service environment variable `HYDRA_WASMTIME` to use another absolute path. Bubblewrap and `prlimit` are also required.
 
 Compile the [example checker](../plugins/examples/request-checker/main.rs) for WASI Preview 1:
 

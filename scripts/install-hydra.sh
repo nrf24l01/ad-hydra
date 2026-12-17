@@ -87,10 +87,11 @@ if [[ -n "$archive" ]]; then source_kind=archive
 elif [[ -z "$source_kind" ]]; then
   if [[ -n "$DOWNLOAD_URL" ]]; then source_kind=https; else source_kind=s3; fi
 fi
-# Only the public GitHub release source can serve a chosen version. Every other
-# source must refuse `--version`, never silently install a different build.
-if [[ -n "$release_version" && "$source_kind" != github ]]; then
-  echo "--version needs --source github (a versioned public release); '$source_kind' only provides the newest build. Omit --version for that source." >&2; exit 2
+# GitHub serves a chosen version from public release assets. S3 serves it
+# from the immutable releases/<version>/ keys publish-s3 writes. The default
+# (unversioned) S3 keys only provide the newest build.
+if [[ -n "$release_version" && "$source_kind" != github && "$source_kind" != s3 ]]; then
+  echo "--version needs --source github or --source s3 (both serve versioned builds); '$source_kind' only provides the newest build. Omit --version for that source." >&2; exit 2
 fi
 # --core-port validation. Only the port changes; the address stays 127.0.0.1.
 [[ "$core_port" =~ ^[0-9]{1,5}$ ]] || { echo "--core-port must be a number from 1 to 65535 (got '$core_port')" >&2; exit 2; }
@@ -307,6 +308,7 @@ def verify_binaries(directory,checks):
 
 
 def fetch_s3(directory):
+    global release_version
     endpoint,region,bucket,key,secret,token=read_s3_input()
     parsed=valid_url(endpoint)
     path=urllib.parse.quote(urllib.parse.unquote(parsed.path).rstrip('/')+'/'+bucket,safe='/-_.~')
@@ -315,8 +317,12 @@ def fetch_s3(directory):
     if token: configuration+='header = '+curl_quote('x-amz-security-token: '+token)+'\n'
     configuration+='header = "Cache-Control: no-cache"\n'
     bundle=directory/'verified';bundle.mkdir(mode=0o700);checks={};commit=None
+    # `--version` selects the immutable releases/<version>/ prefix that
+    # publish-s3 writes; the default keys stay the moving newest build.
+    prefix=('releases/'+release_version) if release_version else ''
     for remote,local in [('hydra-core',CORE),('hydra-guard',GUARD)]:
-        headers=curl_download(base+'/'+remote,bundle/local,64*1024*1024,configuration,follow=False)
+        remote_key=(prefix+'/'+remote) if prefix else remote
+        headers=curl_download(base+'/'+remote_key,bundle/local,64*1024*1024,configuration,follow=False)
         sha=headers.get('x-amz-meta-sha256','');current=headers.get('x-amz-meta-commit','');target=headers.get('x-amz-meta-target','')
         require(re.fullmatch(r'[0-9a-f]{64}',sha) and re.fullmatch(r'[0-9a-f]{40}',current) and target=='x86_64-unknown-linux-musl','Missing or invalid S3 release checksum/commit/target metadata')
         require(commit is None or commit==current,'S3 release changed during download: Core and Guard commits differ; retry after publication finishes')
@@ -459,7 +465,8 @@ def render_config(directory):
     files=[('operations.json',operations_config('/usr/local/bin/uv'),0o600),
            ('guard.toml',guard_config(core_uid),0o600),
            ('hydra-core.service',core_unit(core_port,core_mode),0o644),
-           ('hydra-guard.service',GUARD_UNIT,0o644)]
+           ('hydra-guard.service',GUARD_UNIT,0o644),
+           ('hydra-exploit.slice',EXPLOIT_SLICE,0o644)]
     created=[];preserved=[]
     for name,content,mode in files:
         (created if write_plain(directory/name,content,mode) else preserved).append(name)
@@ -513,10 +520,25 @@ ReadWritePaths=/var/lib/hydra-core /run/hydra-core /etc/hydra/core-settings
 LimitNOFILE=4096
 TasksMax=128
 MemoryMax=1G
+# Host-run exploits (Farm) live in their own slice: one runaway script
+# exhausts the slice, not the console's cgroup (OOM isolation).
+Slice=hydra-exploit.slice
 
 [Install]
 WantedBy=multi-user.target
 '''
+# A systemd slice isolating host-run exploits (Farm) from the console's
+# cgroup: one runaway script exhausts the slice, not the Core unit.
+EXPLOIT_SLICE = '''[Unit]
+Description=Hydra host-run exploit isolation slice
+Before=hydra-core.service
+
+[Slice]
+TasksMax=128
+MemoryMax=1G
+CPUQuota=50%
+'''
+
 def core_unit(port,mode='full'):
     unit=CORE_UNIT_TEMPLATE.format(port=port)
     # The default unit stays byte-identical to before the mode existed.
@@ -730,6 +752,7 @@ def install(bundle,directory):
         else:
             report('Existing Core unit already matches this build; left unchanged.','32')
         write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
+        write_new('/etc/systemd/system/hydra-exploit.slice',EXPLOIT_SLICE,'root',0o644)
         write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
         # A guard bundle that cannot capture is an install that finishes
         # without a working data plane. Verify the shipped binary before
@@ -757,6 +780,7 @@ def install(bundle,directory):
         # nothing would serve its socket.
         enabled_names=[name for name in names if not (core_mode=='farm' and name=='hydra-guard')]
         active_names=[name for name in enabled_names if name=='hydra-core' or core_mode!='farm']
+        run('systemctl','daemon-reload')
         run('systemctl','enable',*enabled_names)
         if core_mode=='farm':
             run('systemctl','disable','hydra-guard',check=False)
