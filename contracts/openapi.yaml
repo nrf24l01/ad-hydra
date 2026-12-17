@@ -4301,6 +4301,7 @@ components:
       type: object
       description: 'One line of the raw view: 16 bytes of the request as hex and as text.'
       required:
+      - request
       - offset
       - hex
       - text
@@ -4311,13 +4312,16 @@ components:
           description: The bytes as two-digit hex, separated by spaces.
         offset:
           type: integer
-          description: Where the line starts in the request, in bytes.
+          description: Where the line starts in the request's body, in bytes.
           minimum: 0
         replaced:
           type: array
           items:
             $ref: '#/components/schemas/RawRange'
           description: The ranges in this line that the script replaces, by offset in the request.
+        request:
+          type: string
+          description: The request the bytes belong to, as `POST /register`.
         text:
           type: string
           description: The bytes as text; a byte that is not printable is `·`.

@@ -323,12 +323,16 @@ The window shows what the script changes and why, and lets you change it:
   replaces your changes, so make them last. Each changed line ends with a
   comment holding the request as captured: to send an original value again,
   move it back from the comment.
-- On the **raw** tab, a view shows the request bytes as hex and as text,
+- On the **raw** tab, a view shows each request's body as hex and as text,
   with the values the script replaces marked.
 
 **Add to Farm** saves the tab as an exploit on the stream's service, with
-the packages it needs in its manifest. **Test** runs it once against every
-enabled enemy team and shows, per team, the flags found and the result.
+the packages it needs in its manifest. The stream's service must be in Farm:
+if it is not, the window says so and offers to add it. A name already in
+Farm is refused; saving again from the same window makes a new version.
+**Test** runs it once against every enabled enemy team (saving a new version
+first if you changed something) and shows, per team, the host, the flags
+found and the result.
 
 What it does not do:
 

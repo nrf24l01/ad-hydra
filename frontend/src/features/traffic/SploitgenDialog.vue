@@ -90,10 +90,10 @@ async function regenerate() {
     if (!isCurrent()) return
     view.value = next
     text.value = next.script
-    // The exploit is no longer the one saved in Farm.
+    // The exploit in Farm is the one before this change: it keeps its id and
+    // revision, so the next save becomes a new version of it.
     if (savedId.value) {
-      savedId.value = ''
-      savedRevision.value = 0
+      savedChanged.value = true
       saved.value = ''
     }
     if (!name.value) name.value = suggestedName()
@@ -102,6 +102,11 @@ async function regenerate() {
   } finally {
     if (isCurrent()) loading.value = false
   }
+}
+
+/** The request a raw line belongs to; an older Core sends none. */
+function rawRequestOf(line: { hex: string }): string {
+  return (line as { request?: string }).request ?? ''
 }
 
 function suggestedName(): string {
@@ -212,6 +217,7 @@ async function addFarm(silent = false): Promise<{ exploit_id: string } | undefin
     serviceMissing.value = ''
     savedId.value = result.exploit_id
     savedRevision.value = result.revision
+    savedChanged.value = false
     if (!silent) saved.value = `Saved to Farm as ${result.exploit_id}, version ${result.version}.`
     emit('saved', result)
     return result
@@ -260,7 +266,8 @@ async function testAll() {
   testSummary.value = ''
   try {
     // Already saved and unchanged: run that exploit. Otherwise save it first.
-    const exploitId = savedId.value || (await addFarm(true))?.exploit_id
+    const exploitId =
+      savedId.value && !savedChanged.value ? savedId.value : (await addFarm(true))?.exploit_id
     if (!exploitId) return
     teams = await loadTeams()
     await runAgainstAllTeams(exploitId, savedRevision.value)
@@ -276,6 +283,8 @@ async function testAll() {
 const savedId = ref('')
 /** Farm's revision of the saved exploit; a run and a new version need it. */
 const savedRevision = ref(0)
+/** The script changed since the exploit was saved: Test saves a new version first. */
+const savedChanged = ref(false)
 /** Set when the stream's service is not in Farm: offers to add it. */
 const serviceMissing = ref('')
 
@@ -307,7 +316,15 @@ async function waitForRuns(exploitId: string) {
 function show(runs: FarmRun[]) {
   const out: TeamRow[] = []
   for (const run of runs) {
-    const perTeam = run.flag_counts?.length ? run.flag_counts : [{ target_id: run.target_id, new_flags: run.new_flags ?? 0, existing_flags: run.existing_flags ?? 0 }]
+    // One row per team the run went to; teams without a flag count as zero.
+    const counted = new Map((run.flag_counts ?? []).map(entry => [entry.target_id, entry]))
+    const teamIds = run.target_ids?.length ? run.target_ids : [...counted.keys()]
+    const perTeam = teamIds.length
+      ? teamIds.map(id => {
+          const count = counted.get(id)
+          return { target_id: id, new_flags: count?.new_flags ?? 0, existing_flags: count?.existing_flags ?? 0 }
+        })
+      : [{ target_id: run.target_id, new_flags: run.new_flags ?? 0, existing_flags: run.existing_flags ?? 0 }]
     for (const entry of perTeam) {
       const team = teams.find(item => item.id === entry.target_id)
       const failed = run.status !== 'succeeded'
@@ -357,6 +374,7 @@ function close() {
   saved.value = ''
   savedId.value = ''
   savedRevision.value = 0
+  savedChanged.value = false
   serviceMissing.value = ''
   stopPolling()
   emit('close')
@@ -378,7 +396,7 @@ function close() {
       <div class="flex flex-wrap items-center gap-2">
         <Label for="sploitgen-name" class="sr-only">Name</Label>
         <Input id="sploitgen-name" v-model="name" maxlength="64" placeholder="name" class="min-w-64 flex-1" data-testid="sploitgen-name" />
-        <Button variant="outline" :disabled="loading || saving" data-testid="sploitgen-farm" @click="addFarm">Add to Farm</Button>
+        <Button variant="outline" :disabled="loading || saving" data-testid="sploitgen-farm" @click="addFarm()">Add to Farm</Button>
         <Button variant="outline" :disabled="loading || !text" data-testid="sploitgen-download" @click="download">Download</Button>
       </div>
 
@@ -422,12 +440,16 @@ function close() {
         </p>
 
         <details v-if="view.raw_view?.length" class="rounded-md border p-3" open data-testid="sploitgen-raw">
-          <summary class="cursor-pointer text-sm font-medium">Bytes, as the script sends them</summary>
+          <summary class="cursor-pointer text-sm font-medium">Request bodies, as the script sends them</summary>
           <div class="mt-2 overflow-x-auto font-mono text-xs">
             <table class="w-full border-collapse">
               <thead><tr class="text-muted-foreground"><th class="pr-4 text-left font-normal">offset</th><th class="pr-4 text-left font-normal">hex</th><th class="text-left font-normal">text</th></tr></thead>
               <tbody>
-                <tr v-for="line in view.raw_view" :key="line.offset" class="align-top">
+                <template v-for="(line, index) in view.raw_view" :key="`${rawRequestOf(line)}-${line.offset}`">
+                <tr v-if="index === 0 || rawRequestOf(view.raw_view[index - 1]!) !== rawRequestOf(line)" class="border-t">
+                  <td colspan="3" class="pt-3 font-mono text-muted-foreground">Request {{ rawRequestOf(line) }} · body</td>
+                </tr>
+                <tr class="align-top">
                   <td class="pr-4 text-muted-foreground">{{ line.offset.toString(16).padStart(4, '0') }}</td>
                   <td class="whitespace-pre pr-4">
                     <template v-for="(byte, i) in line.hex.split(' ')" :key="i">
@@ -442,6 +464,7 @@ function close() {
                     </template>
                   </td>
                 </tr>
+                </template>
               </tbody>
             </table>
           </div>
