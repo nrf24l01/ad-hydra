@@ -724,13 +724,37 @@ impl Rpc {
     ) -> Response<ApplyResult> {
         let applied_pattern = self.state.relay().1;
         let pattern = Some(snapshot.flag_pattern.as_str()).filter(|p| !p.is_empty());
-        if pattern != Some(applied_pattern.as_str())
-            && let Some(relay) = self.relay.as_ref()
+        // The relay is live when a listener in the plan is actually running;
+        // an identical snapshot after a lease failure must re-apply, not
+        // short-circuit on the unchanged revision. `status_rows` is async and
+        // cheap (an in-memory snapshot).
+        let relay_rows = match self.relay.as_ref() {
+            Some(relay) => relay.status_rows().await,
+            None => Vec::new(),
+        };
+        // Re-partitioning the plan gives the listeners this snapshot would
+        // have; every one of them must be running on the Guard now.
+        let relay_specs = self.relay.as_ref().map_or(Vec::new(), |relay| {
+            crate::relay::RelaySpec::partition(
+                plan,
+                relay.ports(),
+                &std::collections::BTreeMap::new(),
+            )
+            .1
+        });
+        let relay_live = relay_specs.iter().all(|spec| {
+            relay_rows
+                .iter()
+                .any(|row| row.service_id == spec.service_id && row.state == "running")
+        });
+        if let Some(relay) = self.relay.as_ref()
+            && (!relay_live || pattern != Some(applied_pattern.as_str()))
         {
             tracing::info!(
                 revision,
-                "flag pattern changed at an unchanged services revision; updating the relay \
-                 substitution without touching the applied scope or INLINE"
+                relay_live,
+                "relay substitution update or INLINE liveness restore at an unchanged services \
+                 revision"
             );
             let (_kernel_plan, relay_plan) = crate::relay::RelaySpec::partition(
                 plan,
@@ -753,6 +777,37 @@ impl Rpc {
                     error_message: message,
                     applied_at: Some(super::now()),
                 });
+            }
+        }
+        // An identical snapshot after an INLINE lease failure or degradation
+        // must restore the packet decision path: the plan is the same, but
+        // "applied" with a dead engine is enforcement in name only.
+        if let Some(inline) = self.inline.as_ref() {
+            let scopes = crate::enforcement::inline::InlineScope::from_plan(&plan.services);
+            if !scopes.is_empty() && !inline.is_live() {
+                match inline.update(&scopes) {
+                    Ok(_facts) => tracing::info!(
+                        revision,
+                        "INLINE liveness restored by the identical re-apply"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            code = %error.code,
+                            "INLINE restore during the identical re-apply failed"
+                        );
+                        let message = crate::state::runtime::bounded_error_text(
+                            format!("kernel scope applied; inline stage failed: {error}"),
+                            MAX_APPLY_ERROR_BYTES,
+                        );
+                        self.state.set_error(Some(message.clone()));
+                        self.state.set_applied_services_fingerprint(None);
+                        return Response::new(inline_activation_failure(
+                            revision,
+                            "inline_activation_failed",
+                            &message,
+                        ));
+                    }
+                }
             }
         }
         Response::new(ApplyResult {

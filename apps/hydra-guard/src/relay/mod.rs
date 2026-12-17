@@ -765,17 +765,28 @@ impl RelayManager {
         specs: &[ruleset::RelayRuleSpec],
         previous: &[ruleset::RelayRuleSpec],
     ) -> Result<(), RelayError> {
-        let _ = self.nft.install(&ruleset::remove_batch(&self.instance));
+        // One atomic nft transaction: the table replace (remove + install) is
+        // a single batch, so a plan change never leaves a window where the
+        // rules are absent. An empty plan removes the table entirely.
         if specs.is_empty() {
-            return Ok(());
+            return self.nft.install(&ruleset::remove_batch(&self.instance));
         }
-        let batch = ruleset::plan_batch(&self.instance, specs);
+        let mut batch = ruleset::remove_batch(&self.instance);
+        let plan = ruleset::plan_batch(&self.instance, specs);
+        if let (Some(target), Some(nftables)) = (
+            batch["nftables"].as_array_mut(),
+            plan["nftables"].as_array(),
+        ) {
+            // The plan batch re-adds the table; skip the removal batch's
+            // metainfo and keep the plan's own operations in order.
+            target.extend(nftables.iter().skip(1).cloned());
+        }
         match self.nft.install(&batch) {
             Ok(()) => Ok(()),
             Err(error) => {
-                // Restore the previous plan's rules if there was one: the
-                // previous listeners are still running and must not be left
-                // unredirected.
+                // The single batch failed atomically: either nothing changed
+                // or the table is gone. Restore the previous plan's rules so
+                // the still-running listeners are not left unredirected.
                 if !previous.is_empty() {
                     let _ = self
                         .nft

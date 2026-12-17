@@ -23,7 +23,19 @@ pub(crate) fn storage_limit_i64() -> i64 {
     storage_limit_bytes().min(i64::MAX as u64) as i64
 }
 /// Victims deleted by one bounded maintenance pass.
+/// The floor of victims per maintenance pass; the effective cap scales with
+/// the measured overshoot so one large burst is caught up in the same
+/// transaction instead of a few dozen rows per ingest batch.
 pub(super) const VICTIMS_PER_PASS: usize = 64;
+/// The cap scaled by the overshoot: 64 victims normally, more when the store
+/// is far past its limit (each victim step checks the budget, so the scale is
+/// an upper bound, never a fixed count).
+fn victims_cap(tx: &Transaction<'_>, limit: i64) -> anyhow::Result<usize> {
+    let over = total_stored_bytes(tx)?.saturating_sub(limit);
+    // 1 GiB overshoot at the 1 GiB default → up to 1024 victims this pass.
+    let scaled = (over / (16 * 1024 * 1024)).max(1) as usize * VICTIMS_PER_PASS;
+    Ok(scaled.min(4096))
+}
 /// Task 14: a flagged flow keeps its first and last 512 KiB of retained
 /// payload bytes (arrival order, both directions combined, overlap once).
 pub(super) const FLAG_HEAD_TAIL_BYTES: i64 = 512 * 1024;
@@ -70,7 +82,8 @@ fn within_budget(tx: &Transaction<'_>, limit: i64) -> rusqlite::Result<bool> {
 /// order: `seq` is a global autoincrement), with the safety order kept inside
 /// each flow: whole closed flows before live ones, and a flagged stream's
 /// first and last 512 KiB only as a last resort. At most [`VICTIMS_PER_PASS`]
-/// rows are deleted and the pass never loops until the budget is met. A store
+/// rows are deleted (the cap scales with the overshoot) and the pass never
+/// loops until the budget is met. A store
 /// whose remaining rows are all protected is reported as
 /// [`QuotaDisposition::QuotaExhausted`] with one loss disposition, so the
 /// caller can keep the transaction, the cursor and every healthy neighbour
@@ -98,17 +111,18 @@ pub(super) fn enforce_bounded(
     // A flagged flow whose messages are still retained is excluded here
     // (Task 14): it must fall through to the message step, where its head
     // and tail are protected until nothing else is left to evict.
+    let cap = victims_cap(tx, limit)?;
     let victims = {
         let mut q = tx.prepare(
-            "SELECT f.id,f.service_id FROM traffic_flows f WHERE json_type(f.data,'$.closed')='object' AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=f.id) AND NOT EXISTS(SELECT 1 FROM traffic_flag_marks k WHERE k.flow_id=f.id AND EXISTS(SELECT 1 FROM traffic_messages_zstd m WHERE m.flow_id=f.id)) ORDER BY f.seq LIMIT ?1",
+            "SELECT f.id,f.service_id FROM traffic_flows f WHERE f.closed_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=f.id) AND NOT EXISTS(SELECT 1 FROM traffic_flag_marks k WHERE k.flow_id=f.id AND EXISTS(SELECT 1 FROM traffic_messages_zstd m WHERE m.flow_id=f.id)) ORDER BY f.seq LIMIT ?1",
         )?;
-        q.query_map([VICTIMS_PER_PASS as i64], |r| {
+        q.query_map([cap as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
     for (id, service) in victims {
-        if deleted >= VICTIMS_PER_PASS || within_budget(tx, limit)? {
+        if deleted >= cap || within_budget(tx, limit)? {
             break;
         }
         // Read the trusted durable extent *before* deleting, so the floor
@@ -153,7 +167,7 @@ pub(super) fn enforce_bounded(
     // flows, in arrival order, as a last resort. Candidates span all services
     // (`m.seq` is the global arrival order), so the oldest traffic goes first
     // regardless of which service stored it.
-    if !within_budget(tx, limit)? && deleted < VICTIMS_PER_PASS {
+    if !within_budget(tx, limit)? && deleted < cap {
         // One bounded candidate window in arrival order (both directions
         // combined).
         let candidates = {
@@ -234,7 +248,7 @@ pub(super) fn enforce_bounded(
         // Evicted-middle bookkeeping per flagged flow: bytes and range.
         let mut evicted_middles: Vec<(String, i64, i64, i64)> = Vec::new();
         for (id, flow, service, seq, data) in victims {
-            if deleted >= VICTIMS_PER_PASS || within_budget(tx, limit)? {
+            if deleted >= cap || within_budget(tx, limit)? {
                 break;
             }
             // One individual trim: its own sequence raises the floor and its
@@ -384,7 +398,7 @@ fn enforce_service_once(tx: &Transaction<'_>, service: &str, limit: i64) -> anyh
     let victims = if let Some(id) = orphan {
         vec![id]
     } else {
-        let mut q=tx.prepare("SELECT f.id FROM traffic_flows f WHERE f.service_id=?1 AND json_type(f.data,'$.closed')='object' AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=f.id) ORDER BY f.seq LIMIT 64")?;
+        let mut q=tx.prepare("SELECT f.id FROM traffic_flows f WHERE f.service_id=?1 AND f.closed_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM traffic_favorites p WHERE p.flow_id=f.id) ORDER BY f.seq LIMIT 64")?;
         q.query_map([service], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };

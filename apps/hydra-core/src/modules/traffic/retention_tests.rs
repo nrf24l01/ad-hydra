@@ -552,6 +552,12 @@ async fn a_flow_eviction_records_a_bounded_flow_tombstone() {
                 "UPDATE traffic_flows SET data=json_set(data,'$.closed',json('{\"reason\":\"eof\"}')) WHERE id='gone'",
                 [],
             )?;
+            // The real flow_closed ingest also stamps the indexed column; do
+            // both here, as ingest would.
+            db.execute(
+                "UPDATE traffic_flows_zstd SET closed_ms=occurred_ms WHERE id='gone'",
+                [],
+            )?;
             Ok(())
         })
         .await
@@ -755,6 +761,12 @@ async fn flow_eviction_removes_its_watermarks_and_the_table_is_capped() {
         .run(|db| {
             db.execute(
                 "UPDATE traffic_flows SET data=json_set(data,'$.closed',json('{\"reason\":\"eof\"}')) WHERE id='gone'",
+                [],
+            )?;
+            // The real flow_closed ingest also stamps the indexed column; do
+            // both here, as ingest would.
+            db.execute(
+                "UPDATE traffic_flows_zstd SET closed_ms=occurred_ms WHERE id='gone'",
                 [],
             )?;
             Ok(())

@@ -392,17 +392,35 @@ pub(crate) fn run_batch(batch: &Value) -> Result<(), InlineError> {
             ));
         }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| InlineError::new("nft_failed", format!("waiting for nft: {error}")))?;
-    if !output.status.success() {
+    // A bounded wait: every caller of this function (plan apply, lease
+    // refresh, sweep) runs on a packet-path or scheduler thread, and a hung
+    // nft would stop verdicts or the reconcile loop indefinitely. On timeout
+    // the child is killed and the stage fails with a typed code, which the
+    // callers already treat as a bounded, retryable failure.
+    const NFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + NFT_TIMEOUT;
+    let output = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("nft did not finish within 10s; killed".to_owned());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => break Err(format!("waiting for nft: {error}")),
+        }
+    };
+    let output_status = match output {
+        Ok(status) => status,
+        Err(message) => {
+            return Err(InlineError::new("nft_failed", message));
+        }
+    };
+    if !output_status.success() {
         return Err(InlineError::new(
             "nft_failed",
-            format!(
-                "nft exit {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
+            format!("nft exit {output_status}"),
         ));
     }
     Ok(())

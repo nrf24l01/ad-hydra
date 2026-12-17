@@ -326,6 +326,29 @@ pub fn validate_scope(
     snapshot: &ServiceSnapshot,
     inline_available: bool,
 ) -> Result<ScopePlan, ScopeRejection> {
+    // One INLINE scope per activation is the lifecycle's hard limit (the
+    // reply direction is attributed to the single scope by queue identity).
+    // Refusing here gives the operator a typed, descriptive error at plan
+    // time instead of an activation-time `too_many_inline_scopes` that the
+    // reconcile loop would hit on every apply forever.
+    let inline_count = snapshot
+        .services
+        .iter()
+        .filter(|service| {
+            service.backend_kind() == BackendKind::Guard
+                && service
+                    .guard()
+                    .is_some_and(|guard| guard.inspection_mode == Some(InspectionMode::Inline))
+        })
+        .count();
+    if inline_count > 1 {
+        return Err(ScopeRejection::new(
+            "too_many_inline_scopes",
+            format!(
+                "exactly one INLINE service per plan is supported (got {inline_count}); configure                  the rest as OBSERVE"
+            ),
+        ));
+    }
     let mut services = Vec::new();
     for service in &snapshot.services {
         if service.backend_kind() != BackendKind::Guard {
@@ -647,6 +670,31 @@ mod tests {
             revision: 1,
             services: vec![service],
         }
+    }
+
+    fn inline_service(id: &str) -> Service {
+        let mut service = guard_service();
+        service.id = id.into();
+        let Backend::Guard(guard) = &mut service.backend;
+        guard.inspection_mode = Some(InspectionMode::Inline);
+        service
+    }
+
+    /// Two INLINE services are refused at plan time with the typed code the
+    /// lifecycle would otherwise only produce at activation, which made the
+    /// reconcile loop fail on every apply forever.
+    #[test]
+    fn more_than_one_inline_service_is_refused_with_a_typed_error() {
+        let snapshot = ServiceSnapshot {
+            revision: 1,
+            services: vec![inline_service("svc-a"), inline_service("svc-b")],
+        };
+        let error = validate_scope(&snapshot, true).unwrap_err();
+        assert_eq!(error.code, "too_many_inline_scopes");
+        assert!(
+            error.message.contains("2"),
+            "the message names the count: {error:?}"
+        );
     }
 
     #[test]

@@ -343,8 +343,9 @@ async fn an_nft_failure_keeps_the_previous_plan_active() {
         hydra_domain::RelaySubstitution::None,
     );
     relay.apply(vec![old_spec.clone()], None, 1).await.unwrap();
-    // The next install fails (the first two batches already succeeded).
-    nft.fail_from_next(2);
+    // The plan change is ONE atomic nft batch now; the scripted failure
+    // covers it and the old rules must be restored afterwards.
+    nft.fail_from_next(0);
     let error = relay
         .apply(
             vec![spec(

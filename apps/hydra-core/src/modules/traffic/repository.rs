@@ -262,6 +262,15 @@ impl Traffic {
                 include_str!("../../../../../migrations/0040_traffic_service_history.sql"),
             )
             .await?;
+        // The eviction candidate query needs a plain indexed `closed_ms`
+        // instead of decompressing every flow row (0041). Registered here with
+        // the other traffic migrations, after 40.
+        auth.db
+            .migrate(
+                41,
+                include_str!("../../../../../migrations/0041_flow_closed_ms.sql"),
+            )
+            .await?;
         // Tombstones carry the epoch/sequence proof that replay is checked against.
         auth.db
             .migrate(
@@ -1273,6 +1282,7 @@ fn ingest_legacy(
                 "UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",
                 params![row.flow_id, row.data],
             )?;
+            stamp_closed_ms(tx, &row.flow_id, row.at)?;
         }
         return Ok(published);
     }
@@ -1339,6 +1349,7 @@ fn ingest_legacy(
                 "UPDATE traffic_flows SET data=json_set(data,'$.closed',json(?2)) WHERE id=?1",
                 params![row.flow_id, row.data],
             )?;
+            stamp_closed_ms(tx, &row.flow_id, row.at)?;
         }
         "message" => {
             let inserted = tx.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5)) ON CONFLICT(id) DO NOTHING",params![row.message_id,row.flow_id,row.service_id,row.at,row.data])?;
@@ -2464,6 +2475,22 @@ impl Traffic {
 
 /// Write one bounded loss/gap aggregate, merging into a neighbouring row for the
 /// same service, epoch and reason so a hot loop cannot grow the ledger.
+/// Stamp the indexed `closed_ms` column for one flow. The eviction candidate
+/// query selects whole closed flows through this plain column instead of
+/// decompressing every flow's JSON (`json_type(data,'$.closed')`), which ran
+/// inside ingest transactions on the single writer.
+pub(super) fn stamp_closed_ms(
+    tx: &Transaction<'_>,
+    flow_id: &str,
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE traffic_flows_zstd SET closed_ms=?2 WHERE id=?1",
+        params![flow_id, at_ms],
+    )?;
+    Ok(())
+}
+
 pub(super) fn write_loss(tx: &Transaction<'_>, loss: &LossRow) -> anyhow::Result<()> {
     anyhow::ensure!(
         !loss.service_id.is_empty()
