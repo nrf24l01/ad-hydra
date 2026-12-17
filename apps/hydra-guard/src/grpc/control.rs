@@ -233,14 +233,12 @@ impl GuardControl for Rpc {
     ) -> Result<Response<ApplyResult>, Status> {
         let snapshot = request.into_inner();
         check_provenance(snapshot.actor.as_ref(), &snapshot.request_id)?;
-        // The applied revision before this snapshot: if a later activation
-        // stage (relay listeners, INLINE packet path) fails, the snapshot as a
-        // whole is NOT applied, and the revision is restored to this value so
-        // Core's reconcile keeps retrying (lab defect A). The kernel apply
-        // below advances the revision before those stages run; without the
-        // restore a single failed activation would be reported as current and
-        // the Guard would sit unenforced until an unrelated desired change.
-        let previous_revision = self.state.applied_services_revision();
+        // If a later activation stage (relay listeners, INLINE packet path)
+        // fails, the kernel scope has already applied: the revision stays and
+        // the partial state is reported honestly (`applied: false` with the
+        // applied revision, plus `apply_error` on Core). Reverting only the
+        // number would leave the kernel running the new plan while the state
+        // claimed the old one, with rules compiled against a rejected plan.
         self.state.set_desired_services_revision(snapshot.revision);
         let validated = match validate_request(&snapshot, self.inline_enabled) {
             Ok(validated) => validated,
@@ -359,14 +357,19 @@ impl GuardControl for Rpc {
         // revision, exactly like an INLINE activation failure.
         if let Some(relay) = self.relay.as_ref() {
             if let Err(error) = relay.apply(relay_plan, pattern, validated.revision).await {
+                // The kernel scope already applied: reverting only the revision
+                // number would leave the kernel running the new plan while the
+                // state claims the old one. Keep the applied revision and report
+                // the partial state honestly; Core records `apply_error` and the
+                // console shows it until a later apply succeeds in full.
                 let message = crate::state::runtime::bounded_error_text(
-                    error.to_string(),
+                    format!("kernel scope applied; relay stage failed: {error}"),
                     MAX_APPLY_ERROR_BYTES,
                 );
                 self.state.set_error(Some(message.clone()));
-                self.restore_previous_revision(previous_revision, error.code);
+                self.state.set_applied_services_fingerprint(None);
                 return Ok(Response::new(ApplyResult {
-                    applied_revision: previous_revision,
+                    applied_revision: report.revision,
                     applied: false,
                     error_code: error.code.into(),
                     error_message: message,
@@ -374,9 +377,12 @@ impl GuardControl for Rpc {
                 }));
             }
         } else if !relay_plan.is_empty() {
-            self.restore_previous_revision(previous_revision, "relay_unavailable");
+            self.state.set_error(Some(
+                "kernel scope applied; the relay manager is not available".into(),
+            ));
+            self.state.set_applied_services_fingerprint(None);
             return Ok(Response::new(ApplyResult {
-                applied_revision: previous_revision,
+                applied_revision: report.revision,
                 applied: false,
                 error_code: "relay_unavailable".into(),
                 error_message: "the relay manager is not available".into(),
@@ -411,13 +417,15 @@ impl GuardControl for Rpc {
                     // report `applied: false` with that revision (never the
                     // rejected request's).
                     let message = crate::state::runtime::bounded_error_text(
-                        error.to_string(),
+                        format!("kernel scope applied; inline stage failed: {error}"),
                         MAX_APPLY_ERROR_BYTES,
                     );
                     self.state.set_error(Some(message.clone()));
-                    self.restore_previous_revision(previous_revision, error.code);
+                    // Kernel truth over bookkeeping: the revision stays, the
+                    // partial state is reported (see the relay stage above).
+                    self.state.set_applied_services_fingerprint(None);
                     return Ok(Response::new(inline_activation_failure(
-                        previous_revision,
+                        report.revision,
                         "inline_activation_failed",
                         &message,
                     )));

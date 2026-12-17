@@ -808,6 +808,18 @@ impl CaptureSpool {
             .max(self.metrics.durable_seq.load(Ordering::Acquire))
     }
 
+    /// The range the caller can never see because the ACK floor is above its
+    /// cursor, as `(first, last)` — the trimmed prefix a consumer that lost its
+    /// own state (a restored Core database) must be told about explicitly.
+    /// `None` when the cursor is at or above the floor or the epoch differs.
+    pub fn floor_gap_after(&self, epoch: &str, after: u64) -> Option<(u64, u64)> {
+        if epoch != self.epoch {
+            return None;
+        }
+        let acked = self.metrics.acked_floor.load(Ordering::Acquire);
+        (after < acked).then_some((after.saturating_add(1), acked))
+    }
+
     /// First authoritative hole that ends after `after`, as `(first, last)`.
     ///
     /// A hole is a sequence that *was* durable and is now provably gone (torn

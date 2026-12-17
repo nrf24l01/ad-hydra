@@ -1184,6 +1184,50 @@ async fn an_empty_epoch_adopts_the_current_epoch_from_zero() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A Core cursor below the spool's ACK floor (a restored Core database against
+/// a live Guard) must receive an explicit loss for the trimmed range before
+/// records resume: Core only moves its cursor over contiguous records or an
+/// explicit loss, so a silent clamp would wedge replay forever.
+#[tokio::test]
+async fn a_cursor_below_the_acked_floor_is_reported_as_an_explicit_loss() {
+    let (rpc, spool, dir, shutdown) = spool_rpc("floor-loss", 4);
+    let current = spool.epoch().to_owned();
+    // A previous Core committed through 3; the spool's floor covers 1..=3.
+    for _ in 0..200 {
+        if spool.status().durable_seq >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let acked = spool.ack(&current, 3).await.unwrap();
+    assert_eq!(acked, 3);
+    let mut stream = rpc
+        .stream_telemetry(tonic::Request::new(telemetry_request(&current, 1)))
+        .await
+        .expect("a matching epoch with a low cursor opens")
+        .into_inner();
+    let batches = read_batches(&mut stream, 1).await;
+    let loss = batches
+        .iter()
+        .flat_map(|batch| batch.events.iter())
+        .find_map(|event| match event.payload.as_ref() {
+            Some(v1::event::Payload::Loss(loss)) => Some(loss.clone()),
+            _ => None,
+        })
+        .expect("the trimmed prefix is reported before records resume");
+    assert_eq!(
+        (
+            loss.first_sequence,
+            loss.last_sequence,
+            loss.reason.as_str()
+        ),
+        (2, 3, "spool_floor_advanced"),
+        "{loss:?}"
+    );
+    shutdown.cancel();
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Existing empty-epoch semantics are preserved: the cursor is honoured, it is
 /// not silently forced back to zero.
 #[tokio::test]
@@ -1322,11 +1366,13 @@ async fn first_apply_activates_inline_and_relay_without_further_change() {
     assert!(status.inline_counters.is_some());
 }
 
-/// A failed INLINE activation after the kernel scope applied must NOT leave
-/// the snapshot reported as applied: Core's reconcile retries only while the
-/// applied revision lags the desired one, so the applied revision is restored.
+/// A failed INLINE activation after the kernel scope applied reports the
+/// PARTIAL state honestly: the kernel scope really runs the new plan, so the
+/// applied revision stays and the failure is carried as `applied: false` with
+/// a stage error. The content fingerprint is cleared, so Core's Force retry of
+/// the same revision runs a full apply instead of the identical no-op.
 #[tokio::test]
-async fn a_failed_inline_activation_reports_the_snapshot_as_not_applied() {
+async fn a_failed_inline_activation_reports_the_partial_state() {
     let (rpc, _backend, _nft) = full_rpc(1, 0, 31100);
     let result = rpc
         .apply_service_snapshot(tonic::Request::new(relay_service(1)))
@@ -1335,14 +1381,18 @@ async fn a_failed_inline_activation_reports_the_snapshot_as_not_applied() {
         .into_inner();
     assert!(!result.applied);
     assert_eq!(result.error_code, "inline_activation_failed");
-    assert_ne!(
+    assert_eq!(
         result.applied_revision, 1,
-        "a failed apply must never carry the requested revision: Core would never retry"
+        "the kernel scope applied: the revision is the truth, never reverted"
+    );
+    assert!(
+        result.error_message.contains("kernel scope applied"),
+        "the message names the stage that failed: {result:?}"
     );
     assert_eq!(
-        rpc.state.applied_services_revision(),
-        0,
-        "the applied revision must be restored so the snapshot is retried"
+        rpc.state.applied_services_fingerprint(),
+        None,
+        "no fingerprint: a Core retry of the same revision applies in full"
     );
 }
 
@@ -1466,7 +1516,7 @@ async fn flag_pattern_update_at_same_revision_applies_without_inline_churn() {
 /// A failed relay activation after the kernel scope applied behaves the same:
 /// the snapshot is not applied and the applied revision is restored.
 #[tokio::test]
-async fn a_failed_relay_activation_reports_the_snapshot_as_not_applied() {
+async fn a_failed_relay_activation_reports_the_partial_state() {
     let (rpc, _backend, _nft) = full_rpc(0, 1, 31200);
     let result = rpc
         .apply_service_snapshot(tonic::Request::new(relay_service(1)))
@@ -1475,14 +1525,14 @@ async fn a_failed_relay_activation_reports_the_snapshot_as_not_applied() {
         .into_inner();
     assert!(!result.applied);
     assert_eq!(result.error_code, "relay_nft_failed");
-    assert_ne!(
+    assert_eq!(
         result.applied_revision, 1,
-        "a failed apply must never carry the requested revision"
+        "the kernel scope applied: the revision is the truth, never reverted"
     );
     assert_eq!(
-        rpc.state.applied_services_revision(),
-        0,
-        "the applied revision must be restored so the snapshot is retried"
+        rpc.state.applied_services_fingerprint(),
+        None,
+        "no fingerprint: a Core retry of the same revision applies in full"
     );
 }
 

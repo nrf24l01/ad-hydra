@@ -474,9 +474,14 @@ impl Traffic {
                         Prepared::Capture(capture) => {
                             // Capture/reparse events are never cached: their stable
                             // revision semantics and the durable ACK stay outside.
-                            if let Some(data) =
-                                ingest_capture(&tx, &capture, &mut result, highlight.as_ref())?
-                            {
+                            let mut live_losses = Vec::new();
+                            if let Some(data) = ingest_capture(
+                                &tx,
+                                &capture,
+                                &mut result,
+                                highlight.as_ref(),
+                                &mut live_losses,
+                            )? {
                                 published.push(data);
                             }
                         }
@@ -1324,11 +1329,14 @@ fn ingest_legacy(
 }
 
 /// Upsert one projected capture message as the latest revision of its row.
+/// Refusals (quota, favourites budget, oversize) push an explicit loss row so
+/// the committed cursor never silently skips spool records.
 fn ingest_capture(
     tx: &Transaction<'_>,
     capture: &ProjectedCapture,
     result: &mut IngestResult,
     pattern: Option<&Regex>,
+    losses: &mut Vec<LossRow>,
 ) -> anyhow::Result<Option<Value>> {
     let row = &capture.row;
     let flow_id = text(row, "flow_id")?;
@@ -1338,17 +1346,35 @@ fn ingest_capture(
     // rather than growing the ceiling by one batch per ingest forever. The event
     // is counted and the durable cursor still advances; other services and the
     // flow's protected rows are untouched.
+    let size = serde_json::to_vec(row).map_or(0, |bytes| bytes.len());
     if quota_exhausted(tx, service_id)? {
         result.refused += 1;
+        losses.push(LossRow {
+            service_id: service_id.to_owned(),
+            epoch: String::new(),
+            reason: "quota_refused".into(),
+            first_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+            last_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+            count: 1,
+            bytes_rejected: size as u64,
+        });
         return Ok(None);
     }
-    let size = serde_json::to_vec(row).map_or(0, |bytes| bytes.len());
     if let Some(state) = pinned(tx, flow_id)?
         && pin_exceeded(state, size, true)
     {
         // The favourites budget protects one flow's decoded copy; capture data
         // for it is refused and reported, never silently kept.
         result.rejected += 1;
+        losses.push(LossRow {
+            service_id: service_id.to_owned(),
+            epoch: String::new(),
+            reason: "favourites_budget".into(),
+            first_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+            last_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+            count: 1,
+            bytes_rejected: size as u64,
+        });
         return pinned_incomplete(tx, flow_id, service_id);
     }
     let revision = row["revision"].as_u64().unwrap_or(0);
@@ -1361,6 +1387,15 @@ fn ingest_capture(
         Err(error) if is_encoder_oversize_any(&error) => {
             result.rejected += 1;
             tracing::debug!(%error, "capture row refused by the encoder; counted as poison");
+            losses.push(LossRow {
+                service_id: service_id.to_owned(),
+                epoch: String::new(),
+                reason: "poison_row".into(),
+                first_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+                last_seq: capture.row["capture_sequence"].as_u64().unwrap_or(0),
+                count: 1,
+                bytes_rejected: size as u64,
+            });
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -2201,6 +2236,7 @@ impl Traffic {
         let mut prepared = Vec::with_capacity(events.len());
         let mut rejected = 0usize;
         let mut highest = 0u64;
+        let mut core_losses: Vec<LossRow> = Vec::new();
         for event in events {
             let sequence = event.capture_sequence;
             if sequence == 0 {
@@ -2215,6 +2251,15 @@ impl Traffic {
                 Ok(item) => prepared.push(item),
                 Err(error) => {
                     rejected += 1;
+                    core_losses.push(LossRow {
+                        service_id: "unknown".into(),
+                        epoch: String::new(),
+                        reason: "poison_row".into(),
+                        first_seq: sequence,
+                        last_seq: sequence,
+                        count: 1,
+                        bytes_rejected: 0,
+                    });
                     tracing::debug!(%error, sequence, "durable event rejected as poison");
                 }
             }
@@ -2253,7 +2298,7 @@ impl Traffic {
         if tracing && let (Some(us), Some((first, last))) = (batch_start_us, prepared_range) {
             probe.note_prepare_done(&probe_epoch, first, last, us);
         }
-        let losses_for_write = losses.clone();
+        let mut losses_for_write = losses.clone();
         self.consumer_probe()
             .phase(crate::modules::traffic::ingest::consumer_probe::Phase::Tx);
         // The configured highlight pattern drives eager flag marking (Task 14).
@@ -2287,7 +2332,13 @@ impl Traffic {
                             ingest_legacy(&tx, row, &mut result, highlight.as_ref())?
                         }
                         Prepared::Capture(capture) => {
-                            ingest_capture(&tx, &capture, &mut result, highlight.as_ref())?
+                            ingest_capture(
+                                &tx,
+                                &capture,
+                                &mut result,
+                                highlight.as_ref(),
+                                &mut core_losses,
+                            )?
                         }
                     };
                     if let Some(data) = event {
@@ -2303,6 +2354,13 @@ impl Traffic {
                 {
                     result.quota_exhausted = Some(service_id);
                 }
+                // Core-side refusals (quota, poison, favourites) are loss rows
+                // in this transaction, so the committed cursor never skips
+                // spool records without a durable disposition.
+                for loss in &mut core_losses {
+                    loss.epoch = epoch.clone();
+                }
+                losses_for_write.append(&mut core_losses);
                 for loss in &losses_for_write {
                     write_loss(&tx, loss)?;
                 }

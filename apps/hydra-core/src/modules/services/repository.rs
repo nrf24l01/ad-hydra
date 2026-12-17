@@ -254,15 +254,19 @@ impl Control {
         error: Option<String>,
     ) -> anyhow::Result<()> {
         let error = error.map(|e| e.chars().take(2048).collect::<String>());
+        // The Guard's own report is authoritative: assign it, never MAX — a stale higher
+        // value (Core database restored while the Guard ran ahead) would show "applied"
+        // for a plan the Guard is not running.
         let advance = |column: &'static str, acked: Option<u64>| -> Option<String> {
-            error.is_none().then(|| {
-                acked.map(|revision| {
-                    format!(
-                        "UPDATE control_state SET {column}=MAX({column},?1),apply_error=NULL WHERE id=1"
-                    )
-                    .replace("?1", &format!("{}", revision.min(i64::MAX as u64) as i64))
+            error
+                .is_none()
+                .then(|| {
+                    acked.map(|revision| {
+                        format!("UPDATE control_state SET {column}=?1,apply_error=NULL WHERE id=1")
+                            .replace("?1", &format!("{}", revision.min(i64::MAX as u64) as i64))
+                    })
                 })
-            }).flatten()
+                .flatten()
         };
         let services_sql = advance("services_applied_revision", services);
         let rules_sql = advance("rules_applied_revision", rules);

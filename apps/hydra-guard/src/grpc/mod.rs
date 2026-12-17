@@ -132,24 +132,6 @@ impl Rpc {
             None => Vec::new(),
         }
     }
-
-    /// Restore the previously applied services revision after a failed
-    /// snapshot stage (lab defect A). Core's reconcile retries a snapshot
-    /// only while the Guard's applied revision lags the desired one; leaving
-    /// the kernel-applied revision in place after a failed relay or INLINE
-    /// activation would make the Guard look current and the retry would never
-    /// happen. The restore is logged once with the failing stage's code.
-    pub fn restore_previous_revision(&self, previous: u64, failed_stage_code: &str) {
-        if self.state.applied_services_revision() != previous {
-            tracing::warn!(
-                code = failed_stage_code,
-                restored_revision = previous,
-                "service snapshot not applied; the applied revision was restored so the \
-                 snapshot is retried"
-            );
-            self.state.set_applied_services_revision(previous);
-        }
-    }
 }
 
 pub(crate) fn now() -> prost_types::Timestamp {

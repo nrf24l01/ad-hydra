@@ -183,9 +183,9 @@ pub async fn record_applied(
     }
 }
 
-/// Record a live-but-connected backend at an already-known applied revision (for example a Guard
-/// that reports it already applied the desired revision). Never advances applied past what the
-/// backend reported.
+/// Record a live-but-connected backend at the applied revision the backend itself reports.
+/// The report is authoritative — a restored Core database must not keep a stale higher revision
+/// here, or the console shows "applied" for a plan the Guard is not running.
 pub async fn record_connected(
     db: &Database,
     kind: BackendKind,
@@ -200,8 +200,8 @@ pub async fn record_connected(
                 "INSERT INTO backend_instances (kind, desired_revision, applied_revision, connected, last_error, updated_ms) \
                  VALUES (?1, ?2, ?3, 1, NULL, ?4) \
                  ON CONFLICT(kind) DO UPDATE SET \
-                   desired_revision=MAX(desired_revision, excluded.desired_revision), \
-                   applied_revision=MAX(applied_revision, excluded.applied_revision), \
+                   desired_revision=excluded.desired_revision, \
+                   applied_revision=excluded.applied_revision, \
                    connected=1, last_error=NULL, updated_ms=excluded.updated_ms",
                 rusqlite::params![kind.as_str(), desired, applied, crate::modules::auth::now()],
             )?;

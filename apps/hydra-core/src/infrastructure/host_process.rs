@@ -90,8 +90,17 @@ pub(crate) async fn run(
     // A generated exploit imports adkit; the library goes beside it, with the
     // flag pattern Hydra is configured with.
     // A generated exploit imports adkit; its library was saved beside the
-    // artifact as `<artifact>.adkit` when it was added to Farm.
-    let saved = job.artifact.with_extension("adkit");
+    // artifacts with Farm's shared file name when it was added to Farm.
+    let saved = job
+        .artifact
+        .parent()
+        .map(|parent| {
+            parent.join(crate::modules::farm::library_file_name(
+                &job.exploit_id,
+                &job.version,
+            ))
+        })
+        .unwrap_or_default();
     if job.manifest.generated && saved.is_file() {
         let library = directory.join("adkit.py");
         std::fs::write(&library, std::fs::read(&saved)?)?;
@@ -845,10 +854,16 @@ printf 'error-output' >&2
         job.manifest.runtime = "python".into();
         job.manifest.generated = true;
         job.manifest.timeout_seconds = 60;
-        // The route that adds an exploit to Farm saves the library beside the
-        // artifact.
+        // The route that adds an exploit to Farm saves the library with
+        // Farm's shared file name beside the artifact.
         std::fs::write(
-            job.artifact.with_extension("adkit"),
+            job.artifact
+                .parent()
+                .unwrap()
+                .join(crate::modules::farm::library_file_name(
+                    &job.exploit_id,
+                    &job.version,
+                )),
             crate::modules::traffic::exploit::render_adkit(
                 &crate::modules::traffic::exploit::AdkitConfig {
                     flag_pattern: "[A-Z0-9]{31}=".into(),

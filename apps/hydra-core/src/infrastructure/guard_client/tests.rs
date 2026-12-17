@@ -562,6 +562,69 @@ mod loop_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_stale_higher_reported_revision_is_recorded_as_reported_not_kept() {
+        // A Core database restored while the Guard ran ahead: the backend row must
+        // name what the Guard actually reported (here a lower re-applied revision),
+        // never the stale higher value, or the console shows "applied" for a plan
+        // the Guard is not running.
+        let (_dir, db) = database().await;
+        let registry = crate::infrastructure::backends::Registry::new(db.clone())
+            .await
+            .unwrap();
+        crate::infrastructure::backends::record_applied(
+            &db,
+            BackendKind::Guard,
+            11,
+            "guard-instance-1",
+        )
+        .await;
+        crate::infrastructure::backends::record_connected(&db, BackendKind::Guard, 3, 3).await;
+        let status = registry.status().await.unwrap();
+        let guard = status
+            .iter()
+            .find(|row| row.kind == BackendKind::Guard)
+            .unwrap();
+        assert_eq!(guard.desired_revision, 3, "{guard:?}");
+        assert_eq!(guard.applied_revision, 3, "the report is authoritative");
+    }
+
+    #[tokio::test]
+    async fn gate_applies_when_the_guard_ran_ahead_of_the_restored_desired() {
+        // tick_once's Gate decision must treat "Guard applied a higher revision"
+        // (Core database restored) as a difference that re-applies the desired
+        // plan, not as already-applied.
+        let mut harness = harness().await;
+        harness
+            .control
+            .seed_snapshot(ServiceSnapshot {
+                revision: 3,
+                services: vec![guard_service("svc-g")],
+            })
+            .await
+            .unwrap();
+        // The harness loop is running; let it settle, then make the Guard run
+        // ahead (a Core database restored under it).
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        harness.stub.applied_services.store(11, RELAXED);
+        let outcome = super::reconcile::tick_once(
+            &harness.socket,
+            &harness.control,
+            None,
+            super::reconcile::ApplyDecision::Gate,
+        )
+        .await;
+        harness.shutdown.cancel();
+        assert!(outcome.applied_snapshot, "{outcome:?}");
+        assert_eq!(outcome.desired_revision, 3);
+        // The Gate re-applied the desired plan: the Guard reports 3 again.
+        assert_eq!(
+            harness.stub.applied_services.load(RELAXED),
+            3,
+            "the desired plan was re-applied over the stale higher revision"
+        );
+    }
+
     fn spawn_server(socket: &std::path::Path, stub: LoopStub) -> tokio::task::JoinHandle<()> {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         tokio::spawn(async move {

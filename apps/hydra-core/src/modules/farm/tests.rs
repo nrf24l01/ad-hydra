@@ -17,6 +17,54 @@ pub(super) async fn setup() -> (Farm, std::path::PathBuf) {
         dir,
     )
 }
+#[tokio::test]
+async fn reuploading_a_live_version_never_deletes_its_blob() {
+    let (farm, dir) = setup().await;
+    let script = b"print('v1 script')";
+    farm.upload(
+        Actor::user("tester".into()),
+        "shop".into(),
+        "v1".into(),
+        script.to_vec(),
+    )
+    .await
+    .unwrap();
+    farm.upload_library("shop".into(), "v1".into(), b"FLAG = 'x'\n".to_vec())
+        .await
+        .unwrap();
+    // The same bytes again: refused as an immutable version, and the live
+    // blob (deterministic path, same content hash) must stay intact.
+    let blob = dir
+        .join("uploads")
+        .join(format!("shop-v1-{}", blob_hash(script)));
+    assert!(blob.is_file());
+    let err = farm
+        .upload(
+            Actor::user("tester".into()),
+            "shop".into(),
+            "v1".into(),
+            script.to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("immutable version exists"),
+        "{err}"
+    );
+    assert!(blob.is_file(), "the live blob was deleted by the re-upload");
+    let library = dir
+        .join("uploads")
+        .join(crate::modules::farm::library_file_name("shop", "v1"));
+    assert!(library.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The blob hash scheme of `Farm::upload`, for asserting the file name.
+fn blob_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub(super) fn target() -> Target {
     Target {
         id: "local".into(),

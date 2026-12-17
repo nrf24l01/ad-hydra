@@ -7,7 +7,7 @@
 
 use super::{MAX_BATCH_EVENTS, MAX_TAIL_EVENTS, Rpc};
 use hydra_wire::guard::guard_telemetry_server::GuardTelemetry;
-use hydra_wire::v1::{EventBatch, StreamTelemetryRequest};
+use hydra_wire::v1::{Event, EventBatch, EventLoss, StreamTelemetryRequest};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -70,6 +70,42 @@ impl GuardTelemetry for Rpc {
             loop {
                 if shutdown.is_cancelled() {
                     break;
+                }
+                // Core only moves its cursor over contiguous records or an
+                // explicit loss, so every proven absence must be reported
+                // before tailing, or replay wedges forever behind the hole.
+                let proofs = [
+                    spool
+                        .floor_gap_after(&epoch, after)
+                        .map(|(first, last)| (first, last, "spool_floor_advanced")),
+                    spool
+                        .lost_range_after(after)
+                        .map(|(first, last)| (first, last, "spool_hole")),
+                ];
+                if let Some((first, last, reason)) = proofs.into_iter().flatten().next() {
+                    let batch = EventBatch {
+                        proxy_epoch_id: epoch.clone(),
+                        first_sequence: first,
+                        critical: false,
+                        events: vec![Event {
+                            event_id: format!("spool-loss-{first}-{last}"),
+                            capture_sequence: first,
+                            spool_epoch_id: epoch.clone(),
+                            payload: Some(hydra_wire::v1::event::Payload::Loss(EventLoss {
+                                count: last - first + 1,
+                                reason: reason.to_owned(),
+                                first_sequence: first,
+                                last_sequence: last,
+                                spool_epoch_id: epoch.clone(),
+                            })),
+                            ..Default::default()
+                        }],
+                    };
+                    if sender.send(Ok(batch)).await.is_err() {
+                        return;
+                    }
+                    after = last.max(after);
+                    continue;
                 }
                 let batches = match spool.tail(&epoch, after, MAX_TAIL_EVENTS).await {
                     Ok(batches) => batches,

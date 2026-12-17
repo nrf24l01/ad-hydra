@@ -129,6 +129,12 @@ pub(super) fn identifier(s: &str) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// The blob file name of a generated exploit's library. Shared with the host
+/// runner, which copies it into the run directory as `adkit.py`.
+pub(crate) fn library_file_name(id: &str, version: &str) -> String {
+    format!("{id}-{version}-adkit.py")
+}
+
 impl Farm {
     pub async fn open(
         auth: AuthState,
@@ -307,8 +313,9 @@ impl Farm {
             .unwrap_or(false)
     }
 
-    /// The library of a generated exploit, saved beside its artifact so a run
-    /// finds it next to `exploit.py`. Farm owns the directory layout.
+    /// The library of a generated exploit, saved beside its artifacts so a run
+    /// finds it next to `exploit.py`. Farm owns the directory layout: the file
+    /// name is shared with the host runner through [`library_file_name`].
     pub async fn upload_library(
         &self,
         id: String,
@@ -318,7 +325,7 @@ impl Farm {
         identifier(&id)?;
         identifier(&version)?;
         anyhow::ensure!(bytes.len() <= 2 * 1024 * 1024, "library size invalid");
-        let target = self.directory.join(format!("{id}-{version}-adkit.py"));
+        let target = self.directory.join(library_file_name(&id, &version));
         std::fs::write(&target, bytes)?;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
         Ok(())
@@ -341,10 +348,13 @@ impl Farm {
         let path = self.directory.join(format!("{id}-{version}-{hash}"));
         let path2 = path.clone();
         let hash2 = hash.clone();
-        self.auth.db.run(move|db|{let result=(||->anyhow::Result<()>{let tx=db.transaction()?;let n:i64=tx.query_row("SELECT count(*) FROM farm_versions",[],|r|r.get(0))?;anyhow::ensure!(n<256,"version quota exhausted");anyhow::ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_versions WHERE exploit_id=?1 AND version=?2)",params![id,version],|r|r.get::<_,bool>(0))?,"immutable version exists");anyhow::ensure!(std::fs::read_dir(path2.parent().ok_or_else(||anyhow::anyhow!("missing upload directory"))?)?.take(258).count()<257,"upload file quota exhausted (including orphans)");let mut f=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path2)?;f.write_all(&bytes)?;f.sync_all()?;tx.execute("INSERT INTO farm_versions(exploit_id,version,sha256,path,created_at,author_id) VALUES(?1,?2,?3,?4,?5,?6)",params![id,version,hash2,path2.to_string_lossy(),now(),a.id])?;if let Some(manifest)=tx.query_row("SELECT manifest FROM farm_exploits WHERE id=?1 AND version=?2",params![id,version],|r|r.get::<_,String>(0)).optional()? {let manifest:Manifest=serde_json::from_str(&manifest)?;let binding=serde_json::to_string(&(manifest.runtime,&manifest.python_packages))?;tx.execute("UPDATE farm_versions SET runtime_binding=?3 WHERE exploit_id=?1 AND version=?2",params![id,version,binding])?;} audit::append(&tx,&a,"farm.version.upload",&id,"farm",true,now())?;tx.commit()?;Ok(())})();
+        self.auth.db.run(move|db|{let mut created=false;let result=(||->anyhow::Result<()>{let tx=db.transaction()?;let n:i64=tx.query_row("SELECT count(*) FROM farm_versions",[],|r|r.get(0))?;anyhow::ensure!(n<256,"version quota exhausted");anyhow::ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM farm_versions WHERE exploit_id=?1 AND version=?2)",params![id,version],|r|r.get::<_,bool>(0))?,"immutable version exists");anyhow::ensure!(std::fs::read_dir(path2.parent().ok_or_else(||anyhow::anyhow!("missing upload directory"))?)?.take(258).count()<257,"upload file quota exhausted (including orphans)");let mut f=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path2)?;created=true;f.write_all(&bytes)?;f.sync_all()?;tx.execute("INSERT INTO farm_versions(exploit_id,version,sha256,path,created_at,author_id) VALUES(?1,?2,?3,?4,?5,?6)",params![id,version,hash2,path2.to_string_lossy(),now(),a.id])?;if let Some(manifest)=tx.query_row("SELECT manifest FROM farm_exploits WHERE id=?1 AND version=?2",params![id,version],|r|r.get::<_,String>(0)).optional()? {let manifest:Manifest=serde_json::from_str(&manifest)?;let binding=serde_json::to_string(&(manifest.runtime,&manifest.python_packages))?;tx.execute("UPDATE farm_versions SET runtime_binding=?3 WHERE exploit_id=?1 AND version=?2",params![id,version,binding])?;} audit::append(&tx,&a,"farm.version.upload",&id,"farm",true,now())?;tx.commit()?;Ok(())})();
         // A failed transaction would otherwise orphan the artifact file under its
         // content hash, so the same content could never be uploaded again (EEXIST).
-        if result.is_err() {let _=std::fs::remove_file(&path2);}
+        // Remove only a blob this call created. On "immutable version exists"
+        // the deterministic path is the LIVE version's blob (same content
+        // hashes to the same name); deleting it would break every future run.
+        if result.is_err() && created {let _=std::fs::remove_file(&path2);}
         result?;Ok(())}).await?;
         Ok(hash)
     }

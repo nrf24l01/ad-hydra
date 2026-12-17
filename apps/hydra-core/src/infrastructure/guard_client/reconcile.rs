@@ -199,6 +199,8 @@ pub async fn run_loop(
     // no apply is sent before this deadline; the delay doubles per consecutive
     // failure up to `backoff_max`.
     let mut backoff_until: Option<Instant> = None;
+    // A partial failure needs one Force re-apply once the backoff expires.
+    let mut partial_failure = false;
     let mut backoff_attempts: u32 = 0;
     // Bounded mirror-apply retry: after a mirror rejection (e.g. the Guard
     // mirror engine unavailable by configuration) the next attempt waits at
@@ -227,7 +229,11 @@ pub async fn run_loop(
             .unwrap_or(0);
         let decision = if backoff_active {
             ApplyDecision::Skip
-        } else if pattern_pending || reconnect_pending {
+        } else if pattern_pending || reconnect_pending || partial_failure {
+            // A partial failure (kernel applied, a later stage failed) left the
+            // Guard's applied revision equal to the desired one: only a Force
+            // re-applies the whole snapshot (the Guard clears its fingerprint on
+            // a partial failure, so the same-revision apply runs in full).
             ApplyDecision::Force
         } else if acked_revision != Some(desired_revision) {
             ApplyDecision::Gate
@@ -253,12 +259,19 @@ pub async fn run_loop(
                 sent_pattern = current_pattern.clone();
                 pattern_pending = false;
                 reconnect_pending = false;
+                partial_failure = false;
                 backoff_until = None;
                 backoff_attempts = 0;
             } else if outcome.apply_attempted {
                 // Failed or refused apply: bounded backoff before the next attempt.
                 backoff_attempts = backoff_attempts.saturating_add(1);
                 backoff_until = Some(Instant::now() + backoff_delay(&config, backoff_attempts));
+                // A partial failure (kernel applied, a later stage failed) is
+                // reported with the applied revision equal to the desired one;
+                // Gate alone would then never retry. Remember it.
+                if outcome.applied_revision == outcome.desired_revision {
+                    partial_failure = true;
+                }
             }
         }
         let mut current = view.write().await;
@@ -552,10 +565,12 @@ pub async fn tick_once(
     // A Guard that already applied this desired revision is not re-applied: the loop is
     // idempotent and a re-apply would churn its revision and last-known-good state. `Skip`
     // and `Gate` both defer to that rule; only `Force` (pattern change, reconnect resync)
-    // applies at an unchanged revision.
+    // applies at an unchanged revision. `Gate` applies on any *difference*, including a
+    // Guard whose applied revision is ahead of Core's desired (a restored Core database):
+    // the desired plan must be applied again, never reported as already applied.
     let apply_services_now = match decision {
         ApplyDecision::Skip => false,
-        ApplyDecision::Gate => applied_revision < desired_revision,
+        ApplyDecision::Gate => applied_revision != desired_revision,
         ApplyDecision::Force => true,
     };
     if !apply_services_now {

@@ -844,3 +844,67 @@ async fn commit_durable_never_consults_the_live_cache() {
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn quota_refusal_and_poison_rows_are_durable_losses_not_silent_skips() {
+    use crate::modules::traffic::{CaptureSource, DurableBatch, DurableOutcome};
+    let (t, path) = setup().await;
+    // Mark the service's quota exhausted so every capture for `svc` is refused.
+    t.auth
+        .db
+        .run(|db| {
+            Ok(db.execute(
+                "INSERT INTO traffic_quota_state(service_id,exhausted,bytes,reason,updated_ms) VALUES('svc',1,0,'protected_rows',1)",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    let mut event = crate::modules::traffic::ingest::tests::capture_event(
+        "durable-q",
+        "flow-q",
+        "svc",
+        crate::modules::traffic::ingest::tests::capture_message("flow-q", 4, 1),
+    );
+    event.capture_sequence = 1;
+    event.spool_epoch_id = "epoch".into();
+    let outcome: DurableOutcome = t
+        .commit_durable(DurableBatch {
+            source: CaptureSource::proxy(),
+            epoch: "epoch".into(),
+            through_sequence: 1,
+            events: vec![event],
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+    // The cursor moved (the spool record is ACKed), and the refusal is a
+    // durable loss row in the same transaction — not a silent skip.
+    assert_eq!(outcome.committed_sequence, 1, "{outcome:?}");
+    // The refusal is a durable loss, not a silent cursor skip.
+    assert_eq!(outcome.losses, 1, "{outcome:?}");
+    let rows = t
+        .auth
+        .db
+        .run(|db| {
+            Ok(db
+                .prepare("SELECT reason,service_id,first_seq,last_seq FROM capture_loss WHERE epoch='epoch'")?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![("quota_refused".to_owned(), "svc".to_owned(), 1, 1)],
+        "{rows:?}"
+    );
+    std::fs::remove_dir_all(path).ok();
+}

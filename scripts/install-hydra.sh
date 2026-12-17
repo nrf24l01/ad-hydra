@@ -716,7 +716,19 @@ def install(bundle,directory):
             finally: temporary.unlink(missing_ok=True)
         if uv_binary:
             shutil.copyfile(uv_binary,uv_path);os.chmod(uv_path,0o755)
-        write_new('/etc/systemd/system/hydra-core.service',core_unit(core_port,core_mode),'root',0o644)
+        # The unit must track this build's ExecStart: an older unit carries
+        # removed flags (--origin/--tls-*) that fail Core startup. The unit was
+        # backed up above, so an upgrade overwrites it in place.
+        core_unit_path=pathlib.Path('/etc/systemd/system/hydra-core.service')
+        core_unit_content=core_unit(core_port,core_mode)
+        expected=core_unit_content.split('ExecStart=')[1].splitlines()[0]
+        if not core_unit_path.exists() or expected not in core_unit_path.read_text(encoding='utf-8',errors='replace'):
+            descriptor=os.open(core_unit_path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o644)
+            with os.fdopen(descriptor,'w') as target:
+                target.write(core_unit_content)
+            report('Core unit written with this build\'s ExecStart.' if core_unit_path.exists() else 'Core unit created.','32')
+        else:
+            report('Existing Core unit already matches this build; left unchanged.','32')
         write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
         write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
         # A guard bundle that cannot capture is an install that finishes
@@ -754,13 +766,13 @@ def install(bundle,directory):
         healthy=False
         for attempt in range(60):
             try:
-                with urllib.request.urlopen('https://127.0.0.1:%d/'%core_port,context=ssl._create_unverified_context(),timeout=2) as response: page_ok=response.status==200
+                with urllib.request.urlopen('http://127.0.0.1:%d/'%core_port,timeout=2) as response: page_ok=response.status==200
                 healthy=page_ok and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in active_names)
             except (OSError,urllib.error.URLError): healthy=False
             if healthy: break
             time.sleep(.5)
         require(healthy,'Hydra health checks failed')
-        report('Hydra installed. Console: https://localhost:%d (SSH tunnel).'%core_port, '32')
+        report('Hydra installed. Console: http://localhost:%d (SSH tunnel).'%core_port, '32')
         if core_mode=='farm':
             report('Core runs in Farm-only mode: Farm, flags, submission and settings. Guard is installed but not started.')
         report('Rollback backup: '+str(backup))
