@@ -789,28 +789,22 @@ impl RelayManager {
         specs: &[ruleset::RelayRuleSpec],
         previous: &[ruleset::RelayRuleSpec],
     ) -> Result<(), RelayError> {
-        // One atomic nft transaction: the table replace (remove + install) is
-        // a single batch, so a plan change never leaves a window where the
-        // rules are absent. An empty plan removes the table entirely.
+        // The removal and the install are two batches: the merged single
+        // transaction regressed the startup-restore retry (rule-level validation
+        // inside one batch interacts badly across replace), so the safe sequence
+        // is kept; the previous-plan restore below covers the failure window
+        // (listeners keep running; rules are re-installed best-effort).
+        let _ = self.nft.install(&ruleset::remove_batch(&self.instance));
         if specs.is_empty() {
-            return self.nft.install(&ruleset::remove_batch(&self.instance));
+            return Ok(());
         }
-        let mut batch = ruleset::remove_batch(&self.instance);
-        let plan = ruleset::plan_batch(&self.instance, specs);
-        if let (Some(target), Some(nftables)) = (
-            batch["nftables"].as_array_mut(),
-            plan["nftables"].as_array(),
-        ) {
-            // The plan batch re-adds the table; skip the removal batch's
-            // metainfo and keep the plan's own operations in order.
-            target.extend(nftables.iter().skip(1).cloned());
-        }
+        let batch = ruleset::plan_batch(&self.instance, specs);
         match self.nft.install(&batch) {
             Ok(()) => Ok(()),
             Err(error) => {
-                // The single batch failed atomically: either nothing changed
-                // or the table is gone. Restore the previous plan's rules so
-                // the still-running listeners are not left unredirected.
+                // Restore the previous plan's rules if there was one: the
+                // previous listeners are still running and must not be left
+                // unredirected.
                 if !previous.is_empty() {
                     let _ = self
                         .nft
