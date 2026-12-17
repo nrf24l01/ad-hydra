@@ -23,7 +23,7 @@ hydra-filter-engine = { path = "crates/hydra-filter-engine" }
 hydra-request-checkers = { path = "crates/hydra-request-checkers" }
 hydra-wire = { path = "crates/hydra-wire" }
 hyper-util = { version = "0.1", features = ["tokio"] }
-nix = { version = "0.30", features = ["user"] }
+nix = { version = "0.30", features = ["user", "net"] }
 prost = "0.13"
 prost-types = "0.13"
 serde = { version = "1", features = ["derive"] }

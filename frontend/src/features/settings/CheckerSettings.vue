@@ -3,6 +3,8 @@ import type { CheckerConfig } from '@/generated/contracts'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select'
+import { Button } from '@/components/ui/button'
+import { ref } from 'vue'
 const model = defineModel<CheckerConfig | null | undefined>({ required: true })
 function select(value: unknown) {
   const kind = String(value)
@@ -13,12 +15,20 @@ function select(value: unknown) {
   if (kind === 'tcp') model.value = { ...common, kind, secret: { mode: 'keep' } }
   if (kind === 'custom_tcp') model.value = { ...common, kind, secret: { mode: 'keep' }, request_template: '{items}\n', accepted_prefix: 'OK', batch_size: 32 }
 }
+/** The typed credential, held until it is explicitly confirmed. */
+const pendingCredential = ref('')
+/** True once the pending text was confirmed: the model carries the replace. */
+const credentialConfirmed = ref(false)
 function credential(event: Event) {
+  pendingCredential.value = (event.target as HTMLInputElement).value
+  credentialConfirmed.value = false
+}
+function confirmCredential() {
   if (!model.value) return
-  const value = (event.target as HTMLInputElement).value
-  const update = { mode: 'replace' as const, value: value || null }
+  const update = { mode: 'replace' as const, value: pendingCredential.value || null }
   if ('bearer' in model.value) model.value.bearer = update
   else model.value.secret = update
+  credentialConfirmed.value = true
 }
 </script>
 <template>
@@ -41,8 +51,12 @@ function credential(event: Event) {
         <Label for="checker-prefix">Accepted response prefix</Label><Input id="checker-prefix" v-model="model.accepted_prefix" required />
         <Label for="checker-batch">Batch size</Label><Input id="checker-batch" v-model.number="model.batch_size" type="number" min="1" max="32" required />
       </template>
-      <Label for="checker-credential">Replace credential (optional)</Label><Input id="checker-credential" type="password" autocomplete="new-password" placeholder="Leave untouched to preserve saved credential" @input="credential" />
-      <p class="text-sm text-muted-foreground">{{ model.credential_configured ? 'A credential is saved.' : 'No credential is saved.' }} An untouched field preserves it; entering and then clearing the field removes it.</p>
+      <Label for="checker-credential">Replace credential (optional)</Label>
+      <div class="flex flex-wrap items-center gap-2">
+        <Input id="checker-credential" type="password" autocomplete="new-password" placeholder="Leave untouched to preserve saved credential" :model-value="pendingCredential" @input="credential" />
+        <Button type="button" variant="outline" :disabled="credentialConfirmed && !pendingCredential" data-testid="checker-credential-confirm" @click="confirmCredential">{{ pendingCredential ? 'Replace credential' : 'Remove credential' }}</Button>
+      </div>
+      <p class="text-sm text-muted-foreground">{{ model.credential_configured ? 'A credential is saved.' : 'No credential is saved.' }} {{ credentialConfirmed ? 'The typed credential will replace it on Save.' : 'Typing here does nothing until you confirm the replacement.' }}</p>
     </template>
   </fieldset>
 </template>

@@ -17,6 +17,8 @@ import { flagSortLabel } from '@/shared/labels'
 const pageData=ref<FlagPage>(),submissions=ref<SubmissionView[]>([]),services=ref<{id:string;name:string}[]>([])
 const offset=ref(0),pageSize=ref('50'),sort=ref('created_at'),order=ref('desc'),service=ref('all'),state=ref('all'),query=ref(''),search=ref(''),target=ref(''),submissionOffset=ref(0)
 const recordsOpen=ref(false),submissionsOpen=ref(false)
+const triageTargets=ref<Record<string,string>>({})
+
 const loading=ref(true),busy=ref(false),error=ref(''),notice=ref('')
 const columns=[{key:'flag_id',label:'Flag ID'},{key:'state',label:'State'},{key:'attempts',label:'Attempts'},{key:'initiated_by',label:'Initiated by'},{key:'created_at',label:'Created'},{key:'response',label:'Checker outcome'}]
 const serviceNames=computed(()=>Object.fromEntries(services.value.map(item=>[item.id,item.name])))
@@ -39,7 +41,13 @@ function find(){search.value=query.value;offset.value=0;refresh()}
 function submit(flag:FlagView){void action(async()=>{await api(`/flags/${encodeURIComponent(flag.id)}/submit`,'POST');await load()},'Submission queued.')}
 function triage(flag:FlagView,resolution:string){void action(async()=>{
  const body:Triage={resolution}
- if(resolution==='captured'){if(!target.value)throw new Error('Enter an enabled authorized target ID.');body.target_id=target.value}
+ if(resolution==='captured'){
+   // The target for a triage is chosen here, not inherited from the capture
+   // form above: reusing that field would attribute an unknown flag to the
+   // target of some unrelated pasted capture.
+   const target=triageTargets.value[flag.id]??''
+   if(!target)throw new Error('Enter an enabled authorized target ID.');body.target_id=target
+ }
  await api(`/flags/${encodeURIComponent(flag.id)}/triage`,'POST',body);await load()
 },'Triage saved.')}
 async function poll(){if(!mounted||polling||busy.value||(!recordsOpen.value&&!submissionsOpen.value))return;polling=true;try{await load(true)}catch(cause){if(mounted)error.value=errorMessage(cause)}finally{polling=false}}
@@ -68,7 +76,7 @@ onUnmounted(()=>{mounted=false;request++;if(timer)clearInterval(timer)})
   </div>
   <div class="flex flex-wrap items-center gap-3"><Button variant="outline" :disabled="busy||offset===0" @click="offset=Math.max(0,offset-Number(pageSize));refresh()">Previous</Button><Button variant="outline" :disabled="busy||offset+Number(pageSize)>=(pageData?.total??0)" @click="offset+=Number(pageSize);refresh()">Next</Button><p class="text-sm text-muted-foreground">Page {{Math.floor(offset/Number(pageSize))+1}} · {{pageData?.total??0}} total flags</p></div>
   <p v-if="loading" role="status">Loading retained records…</p>
-  <FlagRecords :flags="pageData?.items??[]" :service-names="serviceNames" :busy="busy" @submit="submit" @triage="triage" />
+  <FlagRecords v-model:triage-targets="triageTargets" :flags="pageData?.items??[]" :service-names="serviceNames" :busy="busy" @submit="submit" @triage="triage" />
   </DisclosureSection>
   <DisclosureSection v-model:open="submissionsOpen" title="Submissions"><DataTable :columns="columns" :rows="submissions"><template #cell-created_at="{row}">{{date(row.created_at)}}</template></DataTable><div class="flex gap-2"><Button variant="outline" :disabled="busy||!submissionOffset" @click="submissionOffset=Math.max(0,submissionOffset-100);refresh()">Previous submissions</Button><Button variant="outline" :disabled="busy||submissions.length<100" @click="submissionOffset+=100;refresh()">Next submissions</Button></div></DisclosureSection>
  </div>

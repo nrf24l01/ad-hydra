@@ -10,6 +10,8 @@ import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 const settings = ref<SettingsView>()
 const draft = ref<EditableConfig>()
+/** Another operator saved while this page holds a draft: Save is blocked. */
+const staleDraft = ref(false)
 const saving = ref(false), notice = ref('')
 const loading = ref(false), exporting = ref(false), error = ref('')
 let timer:ReturnType<typeof setInterval>|undefined
@@ -18,7 +20,18 @@ async function checkHistory(){
  // Compression applies synchronously on save, so the periodic re-check exists only
  // to pick up out-of-band changes; there is no data-plane acknowledgement to wait for.
  if(disposed||saving.value||loading.value)return
- try{const current=await api<SettingsView>('/system/settings');if(!disposed&&!saving.value)settings.value=current}catch(e){if(!disposed)error.value=errorMessage(e)}
+ try{
+   const current=await api<SettingsView>('/system/settings')
+   if(disposed||saving.value)return
+   if(current.saved_revision!==settings.value?.saved_revision){
+     // Someone else saved while this page holds a draft: refreshing the view
+     // would let Save send the new revision with the stale draft (a silent
+     // revert of their change). Freeze and demand an explicit reload.
+     staleDraft.value=true
+     return
+   }
+   settings.value=current
+ }catch(e){if(!disposed)error.value=errorMessage(e)}
 }
 const rows = computed(() => settings.value ? [
   { key:'Applied farm log zstd level in Core',value:String(settings.value.core_compression_level_applied) },
@@ -35,12 +48,12 @@ const rows = computed(() => settings.value ? [
 ] : [])
 async function load() {
   loading.value = true; error.value = ''
-  try { settings.value = await api<SettingsView>('/system/settings'); draft.value = structuredClone(toRaw(settings.value.editable_config)) }
+  try { settings.value = await api<SettingsView>('/system/settings'); draft.value = structuredClone(toRaw(settings.value.editable_config)); staleDraft.value=false }
   catch (e) { error.value = errorMessage(e) }
   finally { loading.value = false }
 }
 async function save() {
-  if (!settings.value?.saved_revision || !draft.value) return
+  if (!settings.value?.saved_revision || !draft.value || staleDraft.value) return
   saving.value = true; error.value = ''; notice.value = ''
   try {
     settings.value = await api<SettingsView>('/system/settings', 'PUT', {saved_revision: settings.value.saved_revision, editable_config: draft.value})
@@ -71,9 +84,10 @@ onUnmounted(()=>{disposed=true;clearInterval(timer)})
     <p v-if="loading" role="status">Loading settings…</p>
     <p v-if="notice" role="status">{{notice}}</p>
     <p v-if="settings?.restart_required" role="status" class="font-medium">Saved configuration is pending a Core restart.</p>
+    <p v-if="staleDraft" role="alert" class="text-sm text-destructive" data-testid="settings-stale">Settings were changed by someone else. Refresh to load their version; your unsaved changes were kept.</p>
     <p v-if="settings?.readonly_reason" role="status">{{settings.readonly_reason}}</p>
     <form v-if="settings && draft" id="settings-form" class="space-y-4" @submit.prevent="save">
-      <fieldset :disabled="saving || !settings.configuration_editable" class="space-y-4"><ConfigurationForm :key="settings.saved_revision || 'readonly'" v-model="draft" :used-bytes="settings.traffic_storage_used_bytes" /><Button type="submit">{{saving ? 'Saving…' : 'Save settings'}}</Button></fieldset>
+      <fieldset :disabled="saving || staleDraft || !settings.configuration_editable" class="space-y-4"><ConfigurationForm :key="settings.saved_revision || 'readonly'" v-model="draft" :used-bytes="settings.traffic_storage_used_bytes" /><Button type="submit">{{saving ? 'Saving…' : 'Save settings'}}</Button></fieldset>
     </form>
     <h2 v-if="settings" class="text-lg font-semibold">Running configuration</h2>
     <DataTable v-if="settings" :columns="[{key:'key',label:'Setting'},{key:'value',label:'Value'}]" :rows="rows" />

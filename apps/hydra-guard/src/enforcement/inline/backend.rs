@@ -125,6 +125,10 @@ mod real {
         /// retry cannot double-submit: a completed id is never re-queued.
         pending: VecDeque<(u16, Message)>,
         installed: bool,
+        /// Where the next `recv` starts: a flooded service-side stream must
+        /// not starve the reply direction (both queues are checked every
+        /// call; the cursor only decides who goes first).
+        recv_cursor: usize,
     }
 
     impl NfqBackend {
@@ -141,6 +145,7 @@ mod real {
                 reply_queue: None,
                 pending: VecDeque::new(),
                 installed: false,
+                recv_cursor: 0,
             }
         }
 
@@ -246,11 +251,16 @@ mod real {
                 Ok(message) => Ok(Some(message)),
                 // Non-blocking socket with nothing queued.
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-                Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ENOSPC as i32) => {
-                    // Kernel queue full: the packet was already dropped by
-                    // the kernel queue-length bound. Report honestly; the
-                    // nft `bypass` flag does not cover this case, so this
-                    // is a real loss of a queued packet's verdict.
+                // Kernel queue full: the packet was already dropped by the
+                // kernel queue-length bound. Report honestly; the nft
+                // `bypass` flag does not cover this case, so this is a real
+                // loss of a queued packet's verdict. Both errnos occur:
+                // ENOSPC from the queue length, ENOBUFS from the netlink
+                // socket buffer.
+                Err(error)
+                    if error.raw_os_error() == Some(nix::errno::Errno::ENOSPC as i32)
+                        || error.raw_os_error() == Some(nix::errno::Errno::ENOBUFS as i32) =>
+                {
                     Err(InlineError::new(
                         "queue_overflow",
                         format!("kernel queue {queue_num} full; packet lost before userspace"),
@@ -322,10 +332,15 @@ mod real {
         }
 
         fn recv(&mut self) -> Result<Option<QueuedPacket>, InlineError> {
-            // Alternating reads keep neither direction starved; both sockets
-            // are non-blocking, so an empty direction costs one WouldBlock.
+            // Both sockets are non-blocking, so an empty direction costs one
+            // WouldBlock. The starting point rotates: a flood of requests
+            // otherwise keeps the cursor pinned to the request queue and the
+            // reply direction (its verdicts, its rules) starves.
             let numbers = [self.queue_num, self.reply_queue_num];
-            for queue_num in numbers {
+            let start = self.recv_cursor % numbers.len();
+            self.recv_cursor = self.recv_cursor.wrapping_add(1);
+            for offset in 0..numbers.len() {
+                let queue_num = numbers[(start + offset) % numbers.len()];
                 self.bind_one(queue_num)?;
                 let socket = self.queue_mut(queue_num)?;
                 let Some(message) = Self::recv_from(socket, queue_num)? else {

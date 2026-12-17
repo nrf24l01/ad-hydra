@@ -14,7 +14,12 @@ import { storageSummary, storageUsedMib } from './storageSummary'
 const props = defineProps<{ usedBytes?: number }>()
 const model = defineModel<EditableConfig>({ required: true })
 function hostRuntime(value: boolean | 'indeterminate') {
-  model.value.host_runtime = value ? { uv: '/usr/local/bin/uv', python_runtime: 'uv', system_python: '/usr/bin/python3', work_dir: '/var/lib/hydra-core/farm-host' } : null
+  // Empty paths: this machine is not necessarily the installer's layout, and
+  // saving guessed paths would make every run fail. The operator enters the
+  // real ones (the placeholder shows the installer's defaults as a hint).
+  model.value.host_runtime = value
+    ? { uv: '', python_runtime: 'uv', system_python: '', work_dir: '' }
+    : null
 }
 </script>
 <template>
@@ -29,10 +34,10 @@ function hostRuntime(value: boolean | 'indeterminate') {
       <div class="flex items-center gap-2"><Checkbox id="settings-host" :model-value="!!model.host_runtime" @update:model-value="hostRuntime" /><Label for="settings-host">Run exploits as host child processes</Label></div>
       <p class="text-sm text-muted-foreground">Uploaded code runs with Core's host permissions. Use trusted competition code.</p>
       <template v-if="model.host_runtime">
-        <Label for="settings-host-uv">uv executable</Label><Input id="settings-host-uv" v-model="model.host_runtime.uv" required />
+        <Label for="settings-host-uv">uv executable</Label><Input id="settings-host-uv" v-model="model.host_runtime.uv" required placeholder="/usr/local/bin/uv" />
         <Label for="settings-python-runtime">Python launcher</Label><Select :model-value="model.host_runtime.python_runtime" @update:model-value="model.host_runtime.python_runtime = $event === 'system' ? 'system' : 'uv'"><SelectTrigger id="settings-python-runtime"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="uv">uv (resolves dependencies per run)</SelectItem><SelectItem value="system">System python (uses pre-installed packages)</SelectItem></SelectContent></Select>
-        <Label for="settings-system-python">System python executable</Label><Input id="settings-system-python" v-model="model.host_runtime.system_python" required />
-        <Label for="settings-host-work">Host working directory</Label><Input id="settings-host-work" v-model="model.host_runtime.work_dir" required />
+        <Label for="settings-system-python">System python executable</Label><Input id="settings-system-python" v-model="model.host_runtime.system_python" placeholder="/usr/bin/python3" required />
+        <Label for="settings-host-work">Host working directory</Label><Input id="settings-host-work" v-model="model.host_runtime.work_dir" required placeholder="/var/lib/hydra-core/farm-host" />
         <p class="text-sm text-muted-foreground">With the system launcher, listed Python packages are installed once by Core into a private directory under the working directory (needs pip) and reused by later runs.</p>
       </template>
     </fieldset>

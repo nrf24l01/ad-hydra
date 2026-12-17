@@ -48,7 +48,11 @@ impl Crypto {
                     .to_public_key_pem(Default::default())?
                     .as_bytes(),
             )?),
-            hashing: Arc::new(Semaphore::new(1)),
+            // Two lanes: one very slow Argon2 verify must not answer
+            // concurrent legitimate logins with "busy" (a trivial flood of
+            // wrong-password attempts pins the single permit today). The
+            // semaphore still bounds concurrent hashing CPU.
+            hashing: Arc::new(Semaphore::new(2)),
         })
     }
     pub async fn hash(&self, password: String) -> anyhow::Result<String> {
@@ -63,11 +67,15 @@ impl Crypto {
         hash: Option<String>,
     ) -> anyhow::Result<(String, bool)> {
         anyhow::ensure!(password.len() <= 1024, "password too long");
-        let permit = self
-            .hashing
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("password hashing busy"))?;
+        // A short bounded wait instead of try-acquire: a concurrent login is
+        // served seconds later rather than refused as unavailable.
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.hashing.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("password hashing busy"))?
+        .map_err(|_| anyhow::anyhow!("password hashing stopped"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             match hash {

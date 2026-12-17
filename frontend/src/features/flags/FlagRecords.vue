@@ -4,9 +4,14 @@ import { flagStateLabel } from './flagStates'
 import { flagCategoryLabel, triageLabel } from '@/shared/labels'
 import DataTable from '@/components/DataTable.vue'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { date } from '@/shared/format'
 defineProps<{ flags: FlagView[]; serviceNames: Record<string,string>; busy: boolean }>()
 const emit = defineEmits<{ submit: [flag: FlagView]; triage: [flag: FlagView, resolution: string] }>()
+/** The target id typed for the `captured` triage of one row, keyed by flag id. */
+const triageTargets = defineModel<Record<string, string>>("triageTargets", { required: true })
+const triageTargetFor = (id: string) => triageTargets.value[id] ?? ''
+
 const columns = [{ key: 'service_id', label: 'Service' }, { key: 'state', label: 'Sending' }, { key: 'category', label: 'Source' }, { key: 'value', label: 'Flag' }, { key: 'target_id', label: 'Target' }, { key: 'run_id', label: 'Run' }, { key: 'initiated_by', label: 'Found by' }, { key: 'created_at', label: 'Found at' }, { key: 'actions', label: 'Actions' }]
 </script>
 <template>
@@ -19,7 +24,12 @@ const columns = [{ key: 'service_id', label: 'Service' }, { key: 'state', label:
       <template #cell-created_at="{ row }">{{ date(row.created_at) }}</template>
       <template #cell-actions="{ row }">
         <Button v-if="row.category === 'captured' && row.triage !== 'own_exposed'" variant="outline" :disabled="busy" @click="emit('submit', row)">{{row.state==='failed'?'Resubmit':'Send now'}}</Button>
-        <div v-else-if="row.category === 'unknown' && !row.triage" class="flex flex-wrap gap-2"><Button v-for="resolution in ['dismissed', 'captured']" :key="resolution" variant="outline" :disabled="busy" @click="emit('triage', row, resolution)">{{ triageLabel(resolution) }}</Button></div>
+        <div v-else-if="row.category === 'unknown' && !row.triage" class="flex flex-wrap items-center gap-2">
+          <template v-for="resolution in ['dismissed', 'captured']" :key="resolution">
+            <Input v-if="resolution === 'captured'" :model-value="triageTargetFor(row.id)" aria-label="Target ID for this triage" placeholder="target ID" class="h-8 w-40 font-mono text-xs" @update:model-value="value => triageTargets[row.id] = String(value)" />
+            <Button variant="outline" :disabled="busy || (resolution === 'captured' && !triageTargetFor(row.id))" @click="emit('triage', row, resolution)">{{ triageLabel(resolution) }}</Button>
+          </template>
+        </div>
         <span v-else>{{ triageLabel(row.triage) || 'Defensive finding' }}</span>
       </template>
     </DataTable>

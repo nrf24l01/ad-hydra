@@ -594,7 +594,7 @@ mod loop_tests {
         // tick_once's Gate decision must treat "Guard applied a higher revision"
         // (Core database restored) as a difference that re-applies the desired
         // plan, not as already-applied.
-        let mut harness = harness().await;
+        let harness = harness().await;
         harness
             .control
             .seed_snapshot(ServiceSnapshot {

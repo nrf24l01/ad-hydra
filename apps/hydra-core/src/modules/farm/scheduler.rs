@@ -104,14 +104,20 @@ impl Farm {
     pub(super) async fn tick(&self, shutdown: &CancellationToken) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
         if now() - self.last_cleanup.load(Ordering::Relaxed) >= 60 {
-            self.prune_runs(
-                Actor {
-                    kind: "system".into(),
-                    id: "farm-retention".into(),
-                },
-                7,
-            )
-            .await?;
+            // Housekeeping must never break the scheduling tick: a failed
+            // cleanup is logged and the next pass retries.
+            if let Err(e) = self
+                .prune_runs(
+                    Actor {
+                        kind: "system".into(),
+                        id: "farm-retention".into(),
+                    },
+                    7,
+                )
+                .await
+            {
+                tracing::warn!(error=%e,"farm run retention failed; will retry next tick");
+            }
             super::runtimes::compress_legacy_logs(&self.auth.db).await?;
             self.last_cleanup.store(now(), Ordering::Relaxed);
         }

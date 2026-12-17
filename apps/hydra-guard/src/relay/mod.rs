@@ -915,6 +915,20 @@ async fn run_tcp(
             },
         };
         let (client, remote) = accepted;
+        // Only nftables-redirected traffic is served. The nft rule keeps the
+        // original destination in the socket's SO_ORIGINAL_DST; a client that
+        // connected to the listener address directly (the redirect port on any
+        // host, since the bind is wildcard) has the LISTENER there — refuse it
+        // instead of running an unauthenticated forwarder.
+        if original_dst(&client).map(|dst| dst == listener.local_addr().unwrap_or(spec.listen))
+            == Some(true)
+        {
+            telemetry.flow_closed(
+                &telemetry.make_flow(&spec.service_id, Transport::Tcp, spec.listen, remote),
+                "direct_connection_refused",
+            );
+            continue;
+        }
         // The global connection bound: a full relay parks new accepts here
         // (bounded backpressure), never drops them silently.
         let Ok(permit) = connections.clone().acquire_owned().await else {
@@ -938,6 +952,20 @@ async fn run_tcp(
             .await;
         });
     }
+}
+
+/// The destination the packet was originally addressed to, as the kernel
+/// recorded it before the nftables redirect. `None` when it cannot be read
+/// (no transparent redirect involved, or the option is unsupported).
+fn original_dst(stream: &tokio::net::TcpStream) -> Option<SocketAddr> {
+    use nix::sys::socket::{getsockopt, sockopt};
+    // The nft redirect keeps the pre-redirect destination here (IPv4); the
+    // redirect is only installed for IPv4 service addresses.
+    let v4 = getsockopt(stream, sockopt::OriginalDst).ok()?;
+    Some(SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))),
+        u16::from_be(v4.sin_port),
+    ))
 }
 
 /// One relayed TCP connection: one upstream connection, two bounded pumps.

@@ -59,6 +59,73 @@ async fn reuploading_a_live_version_never_deletes_its_blob() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn run_retention_never_claims_a_run_a_retry_references() {
+    let (farm, dir) = setup().await;
+    let actor = Actor::user("operator".into());
+    farm.target(actor.clone(), target()).await.unwrap();
+    farm.upload(actor.clone(), "toy".into(), "v1".into(), vec![1])
+        .await
+        .unwrap();
+    farm.exploit(actor.clone(), exploit()).await.unwrap();
+    let original = farm
+        .enqueue(actor.clone(), "toy".into(), 1, "original".into())
+        .await
+        .unwrap();
+    farm.cancel(actor.clone(), original.clone()).await.unwrap();
+    let retry = farm
+        .retry(actor.clone(), original.clone(), "retry".into())
+        .await
+        .unwrap();
+    // Force the origin past any retention window without touching the retry.
+    let origin_for_age = original.clone();
+    farm.auth
+        .db
+        .run(move |db| {
+            Ok(db.execute(
+                "UPDATE farm_runs SET created_at=0,finished_at=0 WHERE id=?1",
+                [&origin_for_age],
+            )?)
+        })
+        .await
+        .unwrap();
+    // The cleanup keeps the referenced origin (its FK would fail the whole
+    // statement, breaking every scheduling tick) and the retry survives.
+    let deleted = farm
+        .prune_runs(
+            Actor {
+                kind: "system".into(),
+                id: "farm-retention".into(),
+            },
+            7,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0, "{deleted}");
+    let states = farm
+        .auth
+        .db
+        .run(move |db| {
+            Ok(db
+                .prepare("SELECT id,status FROM farm_runs ORDER BY id")?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        states.iter().any(|(id, _)| id == &original),
+        "the referenced origin survives: {states:?}"
+    );
+    assert!(
+        states.iter().any(|(id, _)| id == &retry),
+        "the retry survives: {states:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The blob hash scheme of `Farm::upload`, for asserting the file name.
 fn blob_hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};

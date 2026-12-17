@@ -798,13 +798,22 @@ impl Traffic {
 
     /// Every message of one stream, oldest first, with whole bytes. A message
     /// too large to be stored in its row is fetched from the Guard in pages.
+    ///
+    /// Bounded: a stream with thousands of datagrams must not build an
+    /// unbounded in-memory document (a remote OOM through one authorized
+    /// request). The budget is generous for a real stream; hitting it marks
+    /// the result `stream_truncated` instead of growing further.
     pub(crate) async fn stream_messages(
         &self,
         flow: String,
         actor: crate::modules::audit::Actor,
         request_id: String,
     ) -> anyhow::Result<Vec<Value>> {
-        let mut rows = Vec::new();
+        const MAX_ROWS: usize = 2000;
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let mut rows: Vec<Value> = Vec::new();
+        let mut bytes: usize = 0;
+        let mut truncated = false;
         let mut after: Option<i64> = None;
         loop {
             let page = self
@@ -818,7 +827,17 @@ impl Traffic {
                 )
                 .await?;
             let next = page.next_cursor;
-            rows.extend(page.items);
+            for row in page.items {
+                bytes += serde_json::to_vec(&row).map_or(0, |encoded| encoded.len());
+                if rows.len() >= MAX_ROWS || bytes > MAX_BYTES {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+            }
+            if truncated {
+                break;
+            }
             match next {
                 Some(next) => after = Some(next),
                 None => break,
@@ -853,6 +872,14 @@ impl Traffic {
                 row["preview_hex"] =
                     Value::String(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
                 row["preview_truncated"] = Value::Bool(false);
+            }
+        }
+        if truncated {
+            // The envelope says what the caller may rely on: the editor and
+            // the stream view see the bound honestly instead of assuming the
+            // whole stream is held.
+            if let Some(last) = rows.last_mut() {
+                last["stream_truncated"] = Value::Bool(true);
             }
         }
         Ok(rows)

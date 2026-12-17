@@ -38,6 +38,11 @@ async function status() {
 }
 onMounted(() => {
   void loadUserDirectory().catch(e=>{notice.value=errorMessage(e)})
+  // The header must show the live Guard state: one immediate poll, then the
+  // interval (5 s) keeps it current. Guard falling over is visible in the
+  // header within one period, not only after a navigation.
+  void status()
+  interval = setInterval(() => { void status() }, 5000)
 })
 onUnmounted(() => { mounted=false;clearUserDirectory();abort.abort(); clearInterval(interval) })
 </script>
